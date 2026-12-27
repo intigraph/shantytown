@@ -6810,8 +6810,14 @@ def test_context_budget_only_overridden_claude(store, monkeypatch, capsys):
 @pytest.mark.parametrize("name", ["claude", "codex"])
 def test_context_budget_default_command_is_unchanged(store, monkeypatch, name):
     """Only a raised Claude budget may change the command a job starts with."""
+    import shlex
     from shantytown.harness import ClaudeHarness, CodexHarness
     root, _, launched = store
+    if name == "codex":
+        worker = root / "settings/codex/worker/packages/standalone/current/codex"
+        worker.parent.mkdir(parents=True, exist_ok=True)
+        worker.write_text("#!/bin/sh\necho 'codex-cli 0.177.3'\n")
+        worker.chmod(0o755)
     assert _task(root, "it-1", "--harness", name) == cli.OK
     monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
     job, = eph.live(root)
@@ -6829,6 +6835,7 @@ def test_context_budget_default_command_is_unchanged(store, monkeypatch, name):
     assert line(max_context_k_overridden=False, pool_max_context_k=300) == before
     raised = line(max_context_k_overridden=True, max_context_k=800, autocompact_k=900)
     if name == "codex":
+        assert str(worker.resolve()) in shlex.split(before)
         assert raised == before
     else:
         assert raised != before
