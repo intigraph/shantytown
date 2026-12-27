@@ -460,7 +460,8 @@ def test_forge_aliases_do_not_authorize_github_origins(monkeypatch):
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_overlap_handoff_without_comments_on_retry(candidate, failed):
+@pytest.mark.parametrize("large", [False, True])
+def test_overlap_handoff_without_comments_on_retry(candidate, failed, large):
     from test_pr_preflight import pull, create, OTHER
 
     class OverlapForge(Forgejo):
@@ -476,11 +477,17 @@ def test_overlap_handoff_without_comments_on_retry(candidate, failed):
             return super().__call__(path, body)
 
     api = OverlapForge()
-    api.world.rows = [pull()]
+    if large:
+        candidate["files"] = [f"src/{i:04d}/{'x' * 90}.py" for i in range(700)]
+    api.world.rows = [pull(files=candidate["files"])]
     api.lost = True
     result = create(api)
     assert result["overlaps"][0]["head"] == OTHER
-    assert f"PR #1 @ {OTHER}" in api.world.writes[0]["body"]
+    assert result["overlaps"][0]["files"] == candidate["files"]
+    body = api.world.writes[0]["body"]
+    assert len(body) <= 65_536
+    assert (f"PR #1 @ {OTHER}" in body) == (not large)
+    assert any("body limit" in w for w in result["warnings"]) == large
     assert any("label unavailable" in w for w in result["warnings"]) == failed
     with pytest.raises(p.Refused, match="already has an open PR"):
         create(api)

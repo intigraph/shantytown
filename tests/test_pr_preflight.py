@@ -817,3 +817,45 @@ def test_overlap_filename_cannot_add_a_pr_trailer(candidate):
     assert result["overlaps"][0]["files"] == [name]
     assert "\nSupersedes:" not in forge.writes[0]["body"]
     assert f"PR #1 @ {OTHER}" in forge.writes[0]["body"]
+
+
+@pytest.mark.parametrize("public,size,count", [
+    (True, 65_500, 1),
+    (True, 20, 700),
+    (False, 65_200, 1),
+])
+def test_overlap_body_budget(candidate, public, size, count):
+    files = [f"src/{i:04d}/{'x' * 90}.py" for i in range(count)]
+    candidate["files"] = files
+    forge = Forge([pull(files=files)])
+    description = "Change\n".ljust(size, "x")
+    attempts = []
+
+    def api(path, body=None):
+        if path == f"repos/{REPO}/pulls" and body is not None:
+            attempts.append(body)
+            if len(body["body"]) > 65_536:
+                raise p.GitHubError("POST", path, 1, 422, "body too long")
+            created = forge(path, body)
+            row = pull(99, head=HEAD)
+            row["head"]["ref"] = "feature"
+            row["html_url"] = created["html_url"]
+            forge.rows.append(row)
+            if count > 1:
+                raise p.Refused("lost reply")
+            return created
+        return forge(path, body)
+
+    def submit():
+        return p.run("unused", REPO, "main", "project-new", description, "New work",
+                     [], create=True, api=api, ending_public=public)
+
+    result = submit()
+    assert result["created"] and result["overlaps"][0]["files"] == files
+    assert any("body limit" in warning for warning in result["warnings"])
+    trailer = "" if public else "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    assert forge.writes[0]["body"] == description + trailer
+    with pytest.raises(p.Refused, match="already has an open PR"):
+        submit()
+    assert len(attempts) == len(forge.writes) == 1
+    assert forge.comments == []

@@ -925,10 +925,11 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         raise Refused(str(error)) from None
     review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft,
               "dispositions": chosen}
-    appendix = item_trailer(body, bead, public)
+    required = item_trailer(body, bead, public)
     if not public:
-        appendix += "\n\nOverlap preflight: " + review["inventory_digest"]
-    elif review["overlaps"] or review["warnings"]:
+        required += "\n\nOverlap preflight: " + review["inventory_digest"]
+    appendix = required
+    if public and (review["overlaps"] or review["warnings"]):
         appendix += "\n\nOverlap preflight (advisory):"
     for overlap in review["overlaps"]:
         # A path with a newline must not introduce a PR body trailer.
@@ -940,7 +941,15 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
             appendix += f"; item families: {', '.join(overlap['families']) or '(none)'}"
     for warning in review["warnings"]:
         appendix += "\n- Advisory: " + warning
-    if public and appendix:
+    dispositions_text = ""
+    if not public:
+        for d in chosen:
+            dispositions_text += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
+    # Advisory detail must never turn a valid description into a rejected create.
+    if appendix != required and len(body) + len(appendix) + len(dispositions_text) > 65_536:
+        review["warnings"].append("Overlap details withheld to fit the PR body limit.")
+        appendix = required
+    elif public and appendix:
         # An unsafe filename used to suppress the separate advisory comment.
         # Keep that failure advisory without exempting the final body from scanning.
         try:
@@ -948,9 +957,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         except publication_text.Refused as error:
             review["warnings"].append("Overlap details withheld: " + str(error))
             appendix = ""
-    if not public:
-        for d in chosen:
-            appendix += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
+    appendix += dispositions_text
     because = ""
     if hold_paths and not hold:
         from . import pr_hold
