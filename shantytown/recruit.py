@@ -317,18 +317,18 @@ def target(policy) -> int:
                - eph.reserved_slots(policy.max_agents, policy.priority_slots))
 
 
-def free_slots(root, policy, live=None, queued=None) -> int:
+def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> int:
     """target - live - queued, where P0 work counts against the reserved slots
     first. A count that decides needs eph.lock(). Pass the live records
     and tickets already read under that lock to avoid reading them again."""
-    pool = eph.pool_state(root)
+    pool = eph.pool_state(root) if pool is None else pool
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
     # A ticket kept for a passing reason wants no slot until it is due. Counting
     # it let one red repository stop recruitment for all the others.
-    now = time.time()
+    now = time.time() if now is None else now
     used = [*eph.slot_holders(live), *(t for t in eph.taking_slots(queued) if not eph.on_hold(t, now))]
     return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
                target(policy) - sum(1 for job in used if not eph.urgent(job)))
@@ -780,10 +780,27 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         keys = {ev["item"], *(req.bound_members if bound else ())}
         if keys & claimed(root, live_now, queued_now):
             return None, "claimed"
-        full = free_slots(root, policy, live_now, queued_now) <= 0
+        capacity_queue = queued_now
+        if capacity:
+            for t in queued_now:
+                if t.get("state") == eph.CLAIMED and (
+                        not eph.claim_pid_known(t.get("claimed_by"))
+                        or type(t.get("claimed_at")) not in (int, float)
+                        or not math.isfinite(t["claimed_at"])
+                        or not t.get("job")):
+                    return None, "claim occupancy UNKNOWN"
+            # Until settlement the same launch appears in both ledgers. Only
+            # discount its own claim, since a requeue keeps the ticket id.
+            holders = eph.slot_holders(live_now)
+            launches = [r for r in holders if r.get("ticket_claim")]
+            capacity_queue = [t for t in queued_now if t.get("state") != eph.CLAIMED
+                              or not t.get("claim_id") or eph.claim_record(t, launches) is None]
+            full = free_slots(root, policy, live_now, capacity_queue, pool=pool, now=now) <= 0
+        else:
+            full = free_slots(root, policy, live_now, queued_now) <= 0
         if full and not (allow_wait or releasing):
             return None, "pool full"
-        rooms = eph.harness_rooms(policy, live_now, queued_now)
+        rooms = eph.harness_rooms(policy, live_now, capacity_queue)
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
@@ -797,16 +814,10 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         if capacity and (limit := eph.job_cap(policy, "task")) is not None:
             # Use the strict snapshot and the actual ticket (including rank and
             # tie-breaking id). A second, tolerant read could lose a reservation.
-            for t in queued_now:
-                if t.get("state") == eph.CLAIMED and (
-                        type(t.get("claimed_by")) is not int
-                        or type(t.get("claimed_at")) not in (int, float)
-                        or not math.isfinite(t["claimed_at"])
-                        or not t.get("job")):
-                    return None, "claim occupancy UNKNOWN"
-            reserved = eph.starting(root, history, now, queue=queued_now)
-            holders = [*eph.slot_holders(live_now), *eph.claims_ahead(reserved, ticket)]
-            tasks = [r for r in holders if r.get("job") == "task"]
+            jobs = [r for r in history if r.get("ticket_claim")]
+            reserved = eph.starting(root, jobs, now, queue=capacity_queue)
+            ahead = eph.claims_ahead(reserved, ticket)
+            tasks = [r for r in (*holders, *ahead) if r.get("job") == "task"]
             if eph.room(tasks, limit, policy.priority_slots, ticket) <= 0:
                 return None, "task concurrency cap"
         if full:

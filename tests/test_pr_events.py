@@ -2541,7 +2541,7 @@ rest_reserve = 100
     _ready_ctx(monkeypatch, root, case.rows)
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor=None: lambda *args: None)
     case.real_free_slots = recruit.free_slots
-    monkeypatch.setattr(recruit, "free_slots", lambda *args: case.free)
+    monkeypatch.setattr(recruit, "free_slots", lambda *args, **kwargs: case.free)
     monkeypatch.setattr(cli.time, "time", lambda: 1800000000 + case.offset)
     case.offset = 0
 
@@ -2807,6 +2807,7 @@ def test_capacity_task_reservation(capacity_case, monkeypatch, at_release, prior
 @pytest.mark.parametrize("claim,priority,allowed", [
     ("active", 1, False), ("active", 0, True), ("later", 1, True),
     ("dead", 1, True), ("expired", 1, True), ("represented", 1, True),
+    ("oversized", 1, False), ("oversized_uncapped", 1, False),
     ("launched", 1, False), ("unknown", 1, False),
 ])
 def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, claim, priority, allowed):
@@ -2818,11 +2819,12 @@ def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, clai
     context = cli._drain_ready_context
     # With two ordinary task slots, counting both a claim and its launch would refuse.
     cap = 3 if claim == "represented" else 2
+    limits = {} if claim == "oversized_uncapped" else {"task": {"max_concurrent": cap}}
 
     def reserved(a, ctx):
         ctx = context(a, ctx)
         ctx["policy"] = replace(ctx["policy"], max_agents=5, recruit_reserve=1,
-                                priority_slots=1, limits={"task": {"max_concurrent": cap}})
+                                priority_slots=1, limits=limits)
         return ctx
 
     monkeypatch.setattr(cli, "_drain_ready_context", reserved)
@@ -2853,13 +2855,15 @@ def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, clai
             case.offset += eph.LAUNCH_GRACE_S + 1
         if claim == "unknown":
             eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_at=None))
+        if claim.startswith("oversized"):
+            eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_by=2**80))
         if claim in ("represented", "launched"):
             job = dict(held, name="eph-task-demo", state=eph.LIVE, ticket=tid, ticket_claim=held["claim_id"])
             eph.write_kept(eph.record_path(case.root, "eph-task-demo"), job)
         else:
             assert not eph.records(case.root)
         if not at_release:
-            for i in range(1 if claim in ("represented", "launched") else 2):
+            for i in range(1 if claim == "launched" else 2):
                 enqueue(f"fill-{i}")
 
     if at_release:
@@ -2872,6 +2876,77 @@ def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, clai
         assert case.marker.exists() == allowed
     admitted = [t for t in eph.tickets(case.root) if t["item"] == case.ev["item"]]
     assert len(admitted) == int(at_release and allowed)
+
+    if claim.startswith("oversized"):
+        assert not pe.settled(case.root)
+        assert case.marker.with_suffix(".slot").exists() == at_release
+        with eph.lock(case.root):
+            for ticket in eph.tickets(case.root):
+                if ticket["item"].startswith("fill-"):
+                    eph.settle(case.root, ticket["id"])
+            enqueue("unrelated")
+            other, _ = eph.claim_next(case.root, cap=5, item_state=lambda _: "open", now=now)
+            assert other and other["item"] == "unrelated"
+            assert eph.read_ticket(case.root, tid)["state"] == eph.CLAIMED
+
+
+@pytest.mark.parametrize("at_release", [False, True])
+@pytest.mark.parametrize("scenario", ["room", "full", "tight", "previous", "previous_pool", "duplicate"])
+def test_capacity_launch_overlap(capacity_case, monkeypatch, at_release, scenario):
+    from dataclasses import replace
+    from shantytown import recruit
+
+    case = capacity_case
+    context = cli._drain_ready_context
+
+    def policy(a, ctx):
+        ctx = context(a, ctx)
+        ctx["policy"] = replace(ctx["policy"], max_agents=6 if scenario == "tight" else 5,
+                                recruit_reserve=1, priority_slots=1,
+                                max_agents_by_harness={"claude": 4, "codex": 0} if scenario == "tight" else {},
+                                limits={"task": {"max_concurrent": 3}})
+        return ctx
+
+    monkeypatch.setattr(cli, "_drain_ready_context", policy)
+    if at_release:
+        case.offer()
+        assert case.marker.exists()
+    monkeypatch.setattr(recruit, "free_slots", case.real_free_slots)
+    now = cli.time.time()
+
+    def enqueue(item):
+        eph.enqueue(case.root, eph.ticket_for(eph.Request("task", item, repo="o/n"), harness="claude",
+                                              priority=1, requester="pool", now=now - 1))
+
+    def claim():
+        return eph.claim_next(case.root, cap=5, item_state=lambda _: "open", now=now)[0]
+
+    with eph.lock(case.root):
+        enqueue(case.ev["item"] if scenario == "duplicate" else "demo-2")
+        held = claim()
+        if scenario.startswith("previous"):
+            eph.release(case.root, held["id"])
+            current = claim()
+            assert current["id"] == held["id"] and current["claim_id"] != held["claim_id"]
+        job = dict(held, name="eph-task-demo", state=eph.LAUNCHING,
+                   ticket=held["id"], ticket_claim=held["claim_id"])
+        if scenario == "previous_pool":
+            job.update(job="review", ticket_claim=None)
+        eph.write(case.root, job)
+        enqueue("fill-1")
+        if scenario == "full":
+            enqueue("fill-2")
+
+    if at_release:
+        case.release()
+        case.release()
+    else:
+        case.offer()
+    admitted = scenario in ("room", "tight")
+    waiting = scenario in ("full", "previous_pool") or (at_release and not admitted)
+    assert case.marker.exists() == waiting
+    assert (case.ev["event_id"] in pe.settled(case.root)) == admitted
+    assert sum(t.get("request_id") == case.ev["event_id"] for t in eph.tickets(case.root)) == int(admitted)
 
 
 def test_capacity_missing_slot_is_not_admission(capacity_case):

@@ -2538,7 +2538,16 @@ def hold_red_base(root, first: dict, reason: str, not_before: float) -> list[str
     return out
 
 
+def claim_pid_known(pid):
+    # os.kill converts to a signed pid_t even for a signal-zero probe.
+    return type(pid) is int and 0 <= pid <= 2**31 - 1
+
+
 def claim_active(ticket, now, pid_alive):
+    # An unreadable owner cannot prove death. Keep its reservation while
+    # letting the drain consider unrelated work in the remaining slots.
+    if not claim_pid_known(ticket.get("claimed_by")):
+        return True
     return (now - (ticket.get("claimed_at") or 0) <= LAUNCH_GRACE_S
             and pid_alive(ticket.get("claimed_by")))
 
