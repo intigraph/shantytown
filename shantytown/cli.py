@@ -9025,8 +9025,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # The Codex spelling of the same allowlist, in the job's own
             # daemon home: without it every gh call waits on a prompt.
             from .codex_daemon import runtime_home
-            from . import codex_retirement
-            codex_retirement.reserve(rec)
             rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
                                               unattended=unattended)
             rec["codex_rules"] = str(rules) if rules else None
@@ -9034,7 +9032,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["codex_rules_sha256"] = eph.kit_settings_sha256(rules)
             choose_scratch = (not unattended and not rec.get("uid_binding") and eph.source_job(rec)
                               and bool(eph.codex_job_tool_env(rec)))
-            if rules or choose_scratch or rec.get("runtime_home"):
+            if rules or choose_scratch:
                 # Sandbox provisioning can fail before the next ledger write.
                 save_launch(choose_scratch=choose_scratch)
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
@@ -12425,17 +12423,9 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     with one_fetch_per_repository():
         result = _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
     from . import codex_retirement
-    cfg, error = config.load_or_default(Path(a.root))
+    cfg, _ = config.load_or_default(Path(a.root))
     if line := codex_retirement.warning(cfg.ephemeral.runtime_warn_percent):
         print(f"  {line}", file=sys.stderr)
-    if not dry_run and not error and cfg.ephemeral.runtime_grace_minutes:
-        try:
-            removed = codex_retirement.sweep(
-                Path(a.root), cfg.ephemeral.runtime_grace_minutes, _panes(a))
-            if removed:
-                print(f"  retired {removed} Codex runtime homes", file=sys.stderr)
-        except Exception as exc:  # A failed census must not interrupt supervision.
-            print(f"  Codex runtime retirement UNKNOWN ({type(exc).__name__})", file=sys.stderr)
     return result
 
 

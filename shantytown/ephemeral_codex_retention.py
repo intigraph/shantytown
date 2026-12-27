@@ -24,9 +24,8 @@ START_MARGIN = 2.0
 class Readers(set):
     """Readable holder paths, plus the start time of each unreadable process."""
 
-    def __init__(self, paths=(), started=None, denied=None, agents=()):
+    def __init__(self, paths=(), started=None, denied=None):
         super().__init__(paths)
-        self.agents = set(agents)
         self.started = dict(started or {})
         self.denied = dict(denied or {})
 
@@ -165,7 +164,6 @@ def readers(proc=Path('/proc')):
     refuses here, exactly as the denial did before.
     """
     denied = {}
-    agents = set()
     paths = process_paths(proc, unreadable=denied)
     for process in proc.iterdir():
         if not process.name.isdigit():
@@ -180,8 +178,6 @@ def readers(proc=Path('/proc')):
             environment = process_read(process, 'environ-read',
                                        lambda: (process / 'environ').read_bytes(), denied)
             for entry in (environment or b'').split(b'\0'):
-                if entry.startswith(b'SHANTY_AGENT='):
-                    agents.add(os.fsdecode(entry.split(b'=', 1)[1]))
                 if entry.startswith(b'CODEX_HOME='):
                     paths.add(os.fsdecode(entry.split(b'=', 1)[1]))
         except FileNotFoundError:
@@ -201,7 +197,7 @@ def readers(proc=Path('/proc')):
         except (OSError, ValueError, IndexError, StopIteration):
             raise Refused(f'live process inspection unavailable: operation={operation} '
                           f'pid={pid} errno={number}') from None
-    return Readers(paths, started, denied, agents)
+    return Readers(paths, started, denied)
 
 
 def digest(path):

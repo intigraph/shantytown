@@ -2896,19 +2896,10 @@ A copy in use, or a folder with any other content, stays.
 **Codex runtime storage.** On each reap pass, including quiet `st fleet tend`,
 st warns on stderr when the runtime filesystem reaches
 `[ephemeral] runtime_warn_percent` (default 80, range 1–100). This measures
-the whole filesystem that holds the control sockets. Pressure never shortens
-the grace period.
-
-On Linux with `XDG_RUNTIME_DIR` set, a pass considers up to 24 homes after
-`runtime_grace_minutes` (default 15) from teardown. Set it to 0 to stop
-retirement while keeping warnings. Only newly tracked Codex homes qualify.
-They need a saved job report, completed teardown, no crew card, and clear
-pane and process checks. Under the runtime reservation lock, the reaper
-temporarily moves each candidate into a private directory, checks both paths
-for holders and verifies the inventory again before deletion. If checks fail,
-it restores the home without overwriting a replacement. Older, replaced, uncertain and separately owned
-homes stay in place. The runtime symlinks disappear with the home. Saved
-sessions on disk and shared configuration remain. A dry run never retires homes.
+the whole filesystem that holds the control sockets. If usage cannot be measured, st reports
+`usage UNKNOWN`. The reaper leaves all runtime homes and linked sessions in
+place. It accepts `runtime_grace_minutes` for compatibility, but no value
+enables automatic cleanup.
 
 **Disk floor** (aegis-xa6w). `[ephemeral] disk_floor_gb` (default `0` = off) is
 the free space, in GB, the filesystem worktrees land on must keep. That path is

@@ -8200,16 +8200,6 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         from .job_evidence import requires_alert_evidence
         if requires_alert_evidence(rec):
             problems.append("report evidence UNKNOWN (missing writer)")
-    # DONE alone also covers failed report delivery and forced endings.
-    if not problems and rec.get("runtime_home") and cause == "report":
-        try:
-            with lock(root):
-                current = read(root, name)
-                if current and current.get("result") == rec.get("result"):
-                    current["runtime_report_saved"] = True
-                    write(root, current)
-        except _RECORD_ERRORS as error:
-            _skip_record(_path(root, name), error)
     schedule_teardown(name)
     return rec, problems
 

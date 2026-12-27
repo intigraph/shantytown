@@ -265,7 +265,8 @@ class Ephemeral:
     # a replacement still on its way is not reported (shantytown/stranded_starts.py).
     stranded_grace_minutes: int = 30
     runtime_warn_percent: int = 80
-    runtime_grace_minutes: int = 15
+    # Accepted for compatibility only. A renamed child remains writable by fd.
+    runtime_grace_minutes: int = 0
     # aegis-xa6w: free-space floor, in GB, on the filesystem worktrees land on
     # (shantytown/disk.py). Below it a spawn queues and the drain holds; tend
     # drains once space returns. 0 = off. disk_path overrides the watched path

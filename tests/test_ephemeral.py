@@ -2424,10 +2424,6 @@ def test_a_codex_task_job_gets_its_sandbox_profile_at_spawn(codex_store, monkeyp
         assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
         (rec,) = eph.records(root)
         from shantytown.codex_daemon import runtime_home
-        import sys
-        if sys.platform == "linux":
-            home = runtime_home(rec["name"])
-            assert rec["runtime_home"][:3] == [str(home), home.stat().st_dev, home.stat().st_ino]
         assert rec["codex_sandbox"] == str(runtime_home(rec["name"]) / eph.CODEX_SANDBOX_FILE)
         args = eph.codex_daemon_sandbox_args(rec["name"], runtime_home(rec["name"]))
         assert "sandbox_workspace_write.network_access=true" in args
