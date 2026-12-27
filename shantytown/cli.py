@@ -11191,7 +11191,9 @@ def _release_ready_capacity(a, binding):
                         try:
                             slot.stat()
                         except FileNotFoundError:
-                            pe.settle(a.root, ev, "admitted", time.time(), "capacity slot consumed")
+                            if not capacity.consumed(a.root, ev):
+                                raise ValueError("missing capacity slot without admission evidence")
+                            pe.settle(a.root, ev, "admitted", time.time(), "recovered capacity admission")
                         else:
                             ctx = {"_items": {ev["item"]}, "_release": binding}
                             counts = dict(pending=0, admitted=0, superseded=0)
@@ -11272,8 +11274,13 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
     binding = ctx["policy"].ready_capacity
-    scoped = guarded = capacity.scoped(binding, ev)
-    if guarded and not releasing:
+    scoped = capacity.scoped(binding, ev)
+    guarded = scoped
+    if scoped and not releasing:
+        limits = getattr(a, "github_rest_budget", None)
+        if limits and (binding["rest_limit"] > limits[0] or binding["rest_reserve"] < limits[1]):
+            _drain_event_pending(a, pe, ev, label, refused, counts, "release REST budget exceeds event limits")
+            return False
         try:
             if "_prior_keys" not in ctx:
                 ctx["_prior_keys"] = capacity.prior_keys(a.root)

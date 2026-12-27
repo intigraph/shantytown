@@ -966,6 +966,8 @@ board configuration. All fields are required.
 | `since` | Quoted UTC activation time, for example `"2030-01-01T00:00:00Z"` |
 | `rest_limit`, `rest_reserve` | Nonnegative integers for the release drain's GitHub REST budget and core reserve |
 
+The release limit must not exceed the event drain's GitHub REST limit, and
+the reserve must be at least as high, when the event drain specifies them.
 The pin identifies settings. Verify the executable separately. Changing the
 binding leaves existing waits inactive. No event can select the executable,
 configuration, board or pin.

@@ -118,11 +118,24 @@ def save(root, ev, binding):
 def read(path, binding):
     data = json.loads(path.read_text(), object_pairs_hook=unique)
     ev = pe.parse(json.dumps(data["event"]))
-    if (path.stem != ev["event_id"] or data["kind"] != "ready-capacity/v1"
+    if (set(data) != {"kind", "event", "binding"} or data["event"] != pe.ready_work_wire(ev)
+            or path.stem != ev["event_id"] or data["kind"] != "ready-capacity/v1"
             or configuration(data["binding"]) != binding
             or not scoped(binding, ev)):
         raise ValueError("wait identity or configuration changed")
     return ev
+
+
+def consumed(root, ev):
+    """Missing staging data alone cannot prove a successful admission."""
+    with eph.lock(root):
+        history = eph.records(root, strict=True, include_archive=True,
+                              where=lambda row: row.get("item") == ev["item"])
+        kept = eph.kept_tickets(root)
+        evidence = history + [ticket for _, ticket in kept.values()]
+        return any(row.get("request_id") == ev["event_id"] and row.get("job") == "task"
+                   and row.get("item") == ev["item"] and row.get("repo") == ev["repo"]
+                   for row in evidence)
 
 
 def enqueue(root, ev, ticket):

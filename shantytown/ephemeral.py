@@ -3321,12 +3321,13 @@ def account_slot_released(root, *, source=None):
     else:
         kick_drain(root, source=source)
     cfg = config.load(root)
+    binding = getattr(getattr(cfg, "ephemeral", None), "ready_capacity", None)
     for peer in cfg.host_peers.values():
         if peer.name == cfg.host_name:
             continue
         command = ('PATH="$HOME/.local/bin:$PATH" st --root '
                    + shlex.quote(peer.root) + ' agent spawn --drain'
-                   + (' --slot-released' if cfg.ephemeral.ready_capacity else ''))
+                   + (' --slot-released' if binding else ''))
         subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
                           '--', peer.ssh, command], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

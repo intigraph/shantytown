@@ -2643,7 +2643,8 @@ def test_capacity_crash_after_enqueue(capacity_case, monkeypatch):
         with pytest.raises(RuntimeError, match="crash"):
             case.release()
     ticket, = eph.tickets(case.root)
-    eph.settle(case.root, ticket["id"])
+    with eph.lock(case.root):
+        eph.drop(case.root, ticket["id"], "refused", cli.time.time())
     case.release()
     assert not eph.tickets(case.root)
     assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "admitted"
@@ -2766,3 +2767,22 @@ def test_capacity_producer_refusal_cannot_fall_through_on_second_offer(capacity_
     case.free = 1
     case.offer()
     assert not eph.tickets(case.root)
+
+
+def test_capacity_missing_slot_is_not_admission(capacity_case):
+    case = capacity_case
+    case.offer()
+    case.marker.with_suffix(".slot").unlink()
+    case.free = 1
+    case.release()
+    assert case.marker.exists()
+    assert not pe.settled(case.root) and not eph.tickets(case.root)
+
+
+@pytest.mark.parametrize("limits", [(9, 100), (10, 101)])
+def test_capacity_release_budget_cannot_relax_event_limits(capacity_case, limits):
+    case = capacity_case
+    case.args.github_rest_budget = limits
+    with pe.lock(case.root):
+        assert not cli._drain_ready_work(case.args, pe, case.ev, {}, dict(pending=0), {})
+    assert not case.marker.exists()
