@@ -246,8 +246,10 @@ class Pass:
 
     def clean(self, cache, *, admission=False):
         step, path, command = cache.step, cache.path, cache.command
+        if admission and not self.safe(path):
+            return
         limit = self.timeout(step, 30 if admission else TOOL_TIMEOUT_S)
-        if limit is None or (admission and not self.safe(path)):
+        if limit is None:
             return
         before = size(path, run=self.run, timeout=limit)
         action = "cleanup" if admission else " ".join(command[1:])
@@ -286,10 +288,11 @@ class Pass:
             return False
 
     def report(self, step, path, before, outcome):
-        limit = self.timeout(step, 30)
         after = None
-        if limit and self.safe(path):
-            after = size(path, run=self.run, timeout=limit)
+        if self.safe(path):
+            limit = self.timeout(step, 30)
+            if limit is not None:
+                after = size(path, run=self.run, timeout=limit)
         elif not os.path.lexists(path):
             after = 0
         freed = before - after if after is not None else "UNKNOWN"
@@ -511,6 +514,10 @@ def low_notice(root, policy, reading, deliver, *, run=None, now=None, deadline=N
     if not policy.cache_before_spawn or reading.state != disk.LOW:
         return
     job_caller.require(root, "report disk pressure")
-    limit = 60 if deadline is None else min(60, deadline - time.monotonic())
-    if limit > 0 and _claim(root, ".cache-low-notice", time.time() if now is None else now, 86400):
-        deliver(f"{reading.line()}. Largest home folders: {largest(Path.home(), run or _run, limit)}")
+    def left():
+        return 60 if deadline is None else min(60, deadline - time.monotonic())
+
+    if left() > 0 and _claim(root, ".cache-low-notice", time.time() if now is None else now, 86400):
+        limit = left()
+        folders = largest(Path.home(), run or _run, limit) if limit > 0 else "UNKNOWN"
+        deliver(f"{reading.line()}. Largest home folders: {folders}")

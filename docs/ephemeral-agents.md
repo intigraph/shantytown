@@ -2937,7 +2937,7 @@ unknown or busy processes, linked cache roots, other filesystems and paths
 outside `tool_cache_allowed_roots` are skipped. A tool starting after the
 process check may need to retry a download or rebuild its cache.
 The pass has 180 seconds total, including process checks, size readings and
-the notice scan. The pass replaces the shared cache sweep below, including its
+the notice scan; the one message of the day is sent after it. The pass replaces the shared cache sweep below, including its
 temp folder steps. It logs allocated bytes before and after each cleanup and
 free space to stderr. If space remains below the floor the host administrator
 gets one inbox notice per day with the five largest readable home folders.
