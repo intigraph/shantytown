@@ -4041,6 +4041,10 @@ def _run_command(a) -> int:
     return _not_yet(a.cmd)
 
 
+def _hook_profile(card, receivers):
+    return "lead" if card.role == "worker" and card.name in receivers else card.role
+
+
 def _default_settings(root: Path, agents=(), *, prepare_missing=False):
     """Resolve a card -> the settings file that wires its graph role's hooks.
 
@@ -4067,7 +4071,7 @@ def _default_settings(root: Path, agents=(), *, prepare_missing=False):
         # config.toml — a file that does not exist, so every codex launch would
         # refuse for a reason that had nothing to do with the card.
         program = harness_mod.for_card(card, root=root)
-        profile = "lead" if card.role == "worker" and card.name in receivers else card.role
+        profile = _hook_profile(card, receivers)
         from .config import load
         capture_stamp = Path(root) / "settings" / f".operator-capture-{card.name}"
         if (program.name in ("claude", "codex")
@@ -12844,10 +12848,44 @@ def _harness_lane_held(a, cfg, target: str) -> bool:
         return False
 
 
+def _check_switch_hooks(program, selected, profile, root):
+    from .hook_bundles import _read_hooks
+    from .runtime import role_stop_hooks, session_start_hooks
+
+    hooks = _read_hooks(program.name, Path(selected))
+    # A capture hook also fires on Stop. Its presence says nothing about
+    # delivery, or whether a receiver will drain its reports.
+    required = {
+        "SessionStart": session_start_hooks(None if program.name == "codex" else root)[0]["hooks"],
+        "Stop": role_stop_hooks(profile, root),
+    }
+    for event, expected in required.items():
+        groups = hooks.get(event) if isinstance(hooks, dict) else None
+        if isinstance(groups, list):
+            # Preserve execution order while allowing additional operator hooks.
+            commands = (hook.get("command") for group in groups
+                        if isinstance(group, dict) and "matcher" not in group
+                        and isinstance(group.get("hooks"), list)
+                        for hook in group["hooks"] if isinstance(hook, dict)
+                        and hook.get("type") == "command" and not hook.get("async"))
+            if all(hook["command"] in commands for hook in expected):
+                continue
+        raise SettingsError(f"{program.name} settings unreadable or missing lifecycle hooks ({event})")
+
+
+def _switch_codex_config(root, selected):
+    if not selected:
+        raise SettingsError("missing Codex launch settings")
+    path = Path(selected)
+    if path.resolve() != (Path(root).resolve() / path.relative_to(root)):
+        raise SettingsError("refusing to provision a redirected Codex home")
+    return path
+
+
 def _prepare_harness_switch(a, card, agents):
     """Resolve the same override and receiver profile as the real launch."""
     import shutil
-    from . import hook_bundles
+    from . import codex_auth
     root = Path(a.root)
     harness_mod.require_role_harness(card, root=root)
     program = harness_mod.for_card(card, root=root)
@@ -12859,30 +12897,47 @@ def _prepare_harness_switch(a, card, agents):
         check_workspace_controls(card.workspace)
     resolve = _default_settings(root, agents, prepare_missing=True)
     selected = resolve(card)
-    hooks = hook_bundles._read_hooks(program.name, Path(selected))
-    try:
-        valid = isinstance(hooks, dict) and all(
-            isinstance(hooks.get(event), list) and hook_bundles._commands_in(hooks[event])
-            for event in ("SessionStart", "Stop"))
-    except (TypeError, ValueError):
-        valid = False
-    if not valid:
-        raise SettingsError(f"{program.name} settings unreadable or missing lifecycle hooks")
+    profile = _hook_profile(card, {agent.reports_to for agent in agents})
+    _check_switch_hooks(program, selected, profile, root)
     # Compose checks role capabilities and provider options without a pane.
     ClaudeRuntime(None, lambda _: selected, root=root).compose(card)
     # A previously provisioned home may have an independent login. Do not
     # replace it with the invoking operator's credentials during a switch.
-    if program.name == "codex" and (Path(selected).parent / "auth.json").exists():
-        return
-    for note in program.provision(selected, root=root, workspaces=()):
-        print(f"  ⚠ {note}", file=sys.stderr)
+    if program.name == "codex":
+        config = _switch_codex_config(root, selected)
+        login = codex_auth.auth_file(config)
+        if codex_auth.login_available(config):
+            return
+        if not (login.exists() or login.is_symlink()):
+            for note in program.provision(selected, root=root):
+                print(f"  ⚠ {note}", file=sys.stderr)
+        if a.now and not codex_auth.login_available(config):
+            raise SettingsError("Codex authentication unavailable in the selected home")
+    else:
+        for note in program.provision(selected, root=root):
+            print(f"  ⚠ {note}", file=sys.stderr)
 
 
-def _save_harness_switch(a, reg, original, updated):
+def _save_harness_switch(a, reg, original, updated, selected=None):
     import shutil
     from datetime import datetime, timezone
     if reg.get(a.agent) != original:
         raise ValueError("card changed during conversion, retry")
+    if a.now and updated.harness == "codex":
+        from . import codex_auth, ephemeral
+        import tomllib
+        # Only after admission and the job trust guard. Recheck the actual
+        # launch home after workspace provisioning, even on same-card recovery.
+        config = _switch_codex_config(a.root, selected)
+        if not codex_auth.login_available(config):
+            raise SettingsError("Codex authentication unavailable in the selected home")
+        if updated.workspace:
+            workspace = str(updated.workspace)
+            projects = tomllib.loads(config.read_text()).get("projects", {})
+            entry = projects.get(workspace, {}) if isinstance(projects, dict) else None
+            if not isinstance(entry, dict) or entry.get("trust_level", "trusted") != "trusted":
+                raise SettingsError("refusing to override Codex workspace trust policy")
+            ephemeral.trust_codex_workspace({"workspace": workspace}, config)
     if original == updated:
         return
     src = Path(getattr(reg, "root", Path(a.root) / "crew")) / f"{a.agent}.json"
@@ -12998,7 +13053,7 @@ def _cmd_harness(a) -> int:
     # the conversion once it is ready to replace the pane.
     from copy import copy
     launch_args = copy(a)
-    launch_args._commit_harness_switch = lambda: _save_harness_switch(a, reg, card, updated)
+    launch_args._commit_harness_switch = lambda selected: _save_harness_switch(a, reg, card, updated, selected)
     panes = _panes(a)
     try:
         rc = _launch(launch_args, updated, panes, _runtime(a, panes),
@@ -13734,9 +13789,9 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         _check_admission(a)
     if commit_switch := getattr(a, "_commit_harness_switch", None):
         try:
-            commit_switch()
+            commit_switch(runtime.settings_path(card))
             a._switch_rollback.pop_all()
-        except (OSError, ValueError, LookupError) as exc:
+        except (OSError, ValueError, LookupError, SettingsError, _eph_refused()) as exc:
             return _launch_refused(a, exc)
     try:
         if reuse_session:

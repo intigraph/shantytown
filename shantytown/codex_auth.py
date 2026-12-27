@@ -72,6 +72,37 @@ def auth_file(codex_config) -> Path | None:
     return Path(codex_config).parent / "auth.json" if codex_config else None
 
 
+def login_available(config: Path) -> bool:
+    """Check local evidence only. Revocation can still surface at launch."""
+    import tomllib
+
+    settings = tomllib.loads(config.read_text())
+    providers = settings.get("model_providers", {})
+    name = settings.get("model_provider", "openai")
+    if not isinstance(providers, dict) or not isinstance(name, str):
+        return False
+    provider = providers.get(name, {})
+    if not isinstance(provider, dict):
+        return False
+    if "env_key" in provider:
+        key = provider["env_key"]
+        return isinstance(key, str) and bool(os.environ.get(key, "").strip())
+
+    login = auth_file(config)
+    try:
+        if not login.is_file():
+            return False
+        data = json.loads(login.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    tokens = data.get("tokens")
+    access = tokens.get("access_token") if isinstance(tokens, dict) else None
+    return any(isinstance(value, str) and value.strip()
+               for value in (data.get("OPENAI_API_KEY"), access))
+
+
 def mark(root, pane: str, auth: Path | None) -> None:
     """Record that Codex on this host is signed out. Never raises: losing the
     hold costs one more failed launch, and the launch failure is named anyway."""

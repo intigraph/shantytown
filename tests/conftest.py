@@ -896,7 +896,8 @@ def harness_home(tmp_path, monkeypatch):
     binaries = home / "bin"
     binaries.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("CODEX_HOME", raising=False)
+    for name in ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     (binaries / "git").symlink_to(shutil.which("git"))
     monkeypatch.setenv("PATH", str(binaries))
     for name in ("claude", "codex", "opencode", "agy"):

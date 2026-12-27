@@ -262,7 +262,12 @@ current card has an explicit model. Unsupported options are retained with a noti
 and omitted from the target command. `--dry-run` writes nothing; a real conversion
 backs up the card and takes effect on the next relaunch unless `--now` is chosen.
 Before saving, conversion checks the executable, prepares missing role settings,
-validates the selected hooks and composes the target launch. With `--now`,
+checks the startup commands and stop routing for the selected role, and composes
+the target launch. For Codex, `--now` requires local evidence of authentication
+in the selected home or a configured provider key in the environment. This
+check cannot detect a remotely revoked token. After launch admission, conversion
+records and verifies trust for the card’s workspace before replacing the pane.
+An explicit untrusted entry blocks conversion. With `--now`,
 launch admission and workspace provisioning also precede the card write and
 pane replacement. If provisioning fails, conversion restores the workspace MCP
 and consent files. For agy, this includes the native hook and MCP files.

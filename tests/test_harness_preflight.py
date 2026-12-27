@@ -1,6 +1,7 @@
 """Conversion may prepare a target but must leave a working pane alone on refusal."""
 from dataclasses import replace
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -82,7 +83,8 @@ def test_refusal_preserves_card_and_workspace(conversion, harness_home, failure,
 
 
 @pytest.mark.parametrize("current", ["claude", "codex"])
-def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
+@pytest.mark.parametrize("auth", ["linked", "independent", "provider", "trust_failure"])
+def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current, harness_home, auth):
     root, reg, switch = conversion
     reg.set(replace(reg.get("scratch"), role="administrator", harness=current))
     monkeypatch.setattr(cli, "_refresh_clone", lambda *_: pytest.fail("live checkout"))
@@ -94,6 +96,24 @@ def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
     monkeypatch.setattr(codex_daemon, "repair", Mock(return_value=Mock(blocked=False)))
 
     workspace = Path(reg.get("scratch").workspace)
+    config = root / "settings/codex/administrator/config.toml"
+    login = config.with_name("auth.json")
+    source = harness_home.parent / ".codex/auth.json"
+    source.parent.mkdir()
+    if auth == "provider":
+        cli._emit_role_settings(root, {"administrator"}, harness_name="codex")
+        config.write_text('model_provider = "sample"\n' + config.read_text()
+                          + '\n[model_providers.sample]\nenv_key = "SAMPLE_KEY"\n')
+        monkeypatch.setenv("SAMPLE_KEY", "fixture")
+    else:
+        source.write_text('{"tokens":{"access_token":"fixture"}}')
+    if auth == "independent":
+        cli._emit_role_settings(root, {"administrator"}, harness_name="codex")
+        config.write_text(config.read_text() + '\n[projects."/existing"]\ntrust_level = "trusted"\n')
+        login.write_text('{"OPENAI_API_KEY":"independent"}')
+    if auth == "trust_failure":
+        from shantytown import codex
+        monkeypatch.setattr(codex, "trust_projects", lambda text, workspaces: text)
     mcp = workspace / ".mcp.json"
     consent = workspace / ".claude" / provision.CONSENT_TEMPLATE
     mcp.write_text('{"mcpServers": {}}')
@@ -112,6 +132,7 @@ def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
     assert panes.exists("original")
     assert mcp.read_text() == '{"mcpServers": {}}'
     assert not consent.exists()
+    assert str(workspace) not in tomllib.loads(config.read_text()).get("projects", {})
     assert not list((root / "crew").glob("*.bak*"))
 
     monkeypatch.setattr(cli, "provision_ws", lambda *args, **kw: [])
@@ -121,13 +142,25 @@ def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
         updated = reg.get("scratch")
         assert updated.harness == "codex" and not updated.chrome
         assert updated.harness_options["claude"]["chrome"]
-        assert (root / "settings/codex/administrator/config.toml").is_file()
+        projects = tomllib.loads(config.read_text())["projects"]
+        assert projects[str(workspace)]["trust_level"] == "trusted"
+        if auth == "independent":
+            assert projects["/existing"]["trust_level"] == "trusted"
+            assert not login.is_symlink()
+            assert json.loads(login.read_text())["OPENAI_API_KEY"] == "independent"
+        elif auth == "provider":
+            assert not login.is_symlink()
+        else:
+            assert login.resolve() == source
         replaced.append(session)
         raise RuntimeError("stop before launching a process")
 
     monkeypatch.setattr(panes, "respawn", replace_pane)
     assert switch("codex", "--now") == cli.REFUSED
-    assert replaced == ["original"]
+    if auth == "trust_failure":
+        assert not replaced and reg.get("scratch").chrome and panes.exists("original")
+    else:
+        assert replaced == ["original"]
 
 
 def test_invalid_native_mcp_preserves_hooks(conversion):
@@ -160,3 +193,35 @@ def test_native_controls_restored_after_late_failure(conversion):
         mcp.unlink()
     assert hooks.read_bytes() == b'{"personal": {}}\n'
     assert mcp.read_bytes() == b'{"mcpServers": {}}\n'
+
+
+@pytest.mark.parametrize("contents", [None, "invalid", "{}", '{"tokens":{"access_token":" "}}'])
+def test_restart_needs_selected_login(conversion, contents, capsys):
+    root, reg, switch = conversion
+    before = reg.get("scratch")
+    if contents is not None:
+        login = root / "settings/codex/worker/auth.json"
+        login.parent.mkdir(parents=True)
+        login.write_text(contents)
+    assert switch("codex", "--now") == cli.REFUSED
+    assert "authentication" in capsys.readouterr().err
+    assert reg.get("scratch") == before
+    assert not list((root / "crew").glob("*.bak*"))
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "Stop", "receiver"])
+def test_restart_requires_role_routing(conversion, event, capsys):
+    root, reg, switch = conversion
+    before = replace(reg.get("scratch"), harness="codex")
+    reg.set(before)
+    path = cli._emit_role_settings(root, {"worker"})[0]
+    if event == "receiver":
+        reg.set(Agent(name="report", role="worker", reports_to="scratch"))
+    else:
+        settings = json.loads(path.read_text())
+        settings["hooks"][event] = [{"hooks": [{"type": "command", "command": "true"}]}]
+        path.write_text(json.dumps(settings))
+    path.rename(root / "settings" / harness.get("claude").agent_settings_name("scratch"))
+    assert switch("claude", "--now") == cli.REFUSED
+    assert "lifecycle hooks" in capsys.readouterr().err
+    assert reg.get("scratch") == before

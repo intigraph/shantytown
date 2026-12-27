@@ -551,6 +551,9 @@ def test_no_command_called_harmless_leads_to_a_stop_or_a_start():
 def test_a_job_cannot_restart_another_agent_through_its_harness(
         tmp_path, inside, monkeypatch, capsys, harness_home):
     from shantytown.protocols import Agent
+    login = harness_home.parent / ".codex/auth.json"
+    login.parent.mkdir()
+    login.write_text('{"OPENAI_API_KEY":"fixture"}')
     crew = cli.FilesRegistry(tmp_path / "crew")
     crew.set(Agent(name="crewone", role="worker", pane="st-crewone", harness="claude"))
     card = (tmp_path / "crew" / "crewone.json").read_bytes()
@@ -563,7 +566,7 @@ def test_a_job_cannot_restart_another_agent_through_its_harness(
     def launch(args, updated, panes, runtime, *, reuse_session):
         assert reuse_session and not killed
         assert (tmp_path / "crew" / "crewone.json").read_bytes() == card
-        args._commit_harness_switch()
+        args._commit_harness_switch(tmp_path / "settings/codex/worker/config.toml")
         restarts.append(updated.pane)
         return cli.OK
 
