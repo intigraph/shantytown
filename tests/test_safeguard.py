@@ -54,7 +54,7 @@ def test_real_send_guard_refuses_before_typing(monkeypatch):
 
 
 def test_actual_tend_and_durable_report_once_without_recovery(tmp_path, monkeypatch):
-    panes = NullPanes(CURRENT)
+    panes = NullPanes(CURRENT, cmdlines={CARD.pane: "claude"})
     runtime = ClaudeRuntime(panes, lambda c: None)
     runtime.start = lambda *a: pytest.fail("automatic start/cycle")
     tender = tend.Tender(panes, runtime, None, codex_block=lambda c: None,
