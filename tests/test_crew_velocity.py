@@ -566,6 +566,8 @@ def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4):
     monkeypatch.setattr(cv.time, "sleep", sleep)
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: Tracker())
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+    # A real forge child would charge subprocess waits to the fake retry clock.
+    monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
     monkeypatch.setattr(vf.Forges, "repo_events",
                         lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                          [], [], cutoff))
@@ -668,6 +670,7 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_priority_snapshot",
                         lambda a, **kw: ([{"id": "w-1", "priority": 1, "assignee": "owen"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 5})
+    monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
     monkeypatch.setattr(vf.Forges, "repo_events",
                         lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                          [], [], cutoff))
@@ -737,6 +740,7 @@ def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=(), accepted=()):
     monkeypatch.setattr(cli, "_priority_snapshot",
                         lambda a, **kw: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+    monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
     monkeypatch.setattr(vf.Forges, "repo_events",
                         lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                          [], [], cutoff))
