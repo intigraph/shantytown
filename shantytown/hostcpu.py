@@ -14,15 +14,14 @@ pressure 44% and under its limit, so jobs were admitted while tasks waited for t
 disk 41 to 55% of the time. `[hostio]` reads `/proc/pressure/io` by the same rule,
 with its own numbers. Either limit alone holds.
 
-THE RULE, over the two kernel-maintained windows:
+WHEN TO START HOLDING, over the two kernel-maintained windows:
 
     hold  when either window is at or above pressure_pct AND both are at or above
           clear_pct
-    admit otherwise
+    otherwise do not start a hold
 
-One short burst lifts avg60 while avg300 stays low, so it does not hold. After a
-long hold avg300 decays slowly, but avg60 falling below clear_pct releases it. No
-state is kept: every reader computes the same answer from the same file.
+CPU evaluates this rule afresh. Disk IO remembers a hold across drains until both
+windows fall below clear_pct. Unknown disk state counts as held.
 
 FAIL-SAFE DIRECTION: OPEN, LOUDLY, like hostmem. An unreadable signal admits and
 alarms, because a probe bug must never stop the whole crew.
@@ -31,6 +30,8 @@ It never kills and never drains. It refuses to add load.
 """
 from __future__ import annotations
 
+import fcntl
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +40,7 @@ IO_PRESSURE = Path("/proc/pressure/io")
 #: clear_pct when only pressure_pct is configured.
 CLEAR_RATIO = 0.75
 MAX_SETTLE_S = 120
+_CLEAR = b"clear\n"
 
 
 class HostCpuError(ValueError):
@@ -140,9 +142,33 @@ class Verdict:
                     pressure_pct=self.limits.pressure_pct, clear_pct=self.limits.clear_at)
 
 
-def check(limits: Limits, reading: Reading | None = None, resource: Resource = CPU) -> Verdict:
+def check(limits: Limits, reading: Reading | None = None, resource: Resource = CPU,
+          *, io_state: Path | None = None) -> Verdict:
     """May new work start on this host now, as far as this one resource goes?"""
+    if resource is IO and limits.active and io_state is not None:
+        # Serialize the sample too, so a slow reader cannot overwrite a newer hold.
+        try:
+            fd = os.open(io_state, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "r+b", buffering=0) as state:
+                fcntl.flock(state, fcntl.LOCK_EX)
+                held = state.read(len(_CLEAR) + 1) != _CLEAR
+                if reading is None:
+                    reading = read(IO_PRESSURE)
+                verdict = _verdict(limits, reading, resource, held)
+                if reading.readable and held != bool(verdict.refusal):
+                    # An interrupted update leaves an empty or partial file, both held.
+                    state.truncate(0)
+                    state.seek(0)
+                    state.write(b"held\n" if verdict.refusal else _CLEAR)
+                return verdict
+        except OSError:
+            # An unavailable state file cannot vouch for a previous calm reading.
+            pass
     got = read(IO_PRESSURE if resource is IO else PRESSURE) if reading is None else reading
+    return _verdict(limits, got, resource, held=resource is IO)
+
+
+def _verdict(limits: Limits, got: Reading, resource: Resource, held: bool) -> Verdict:
     if not limits.active:
         return Verdict(got, limits, resource=resource)
     if not got.readable:
@@ -150,11 +176,15 @@ def check(limits: Limits, reading: Reading | None = None, resource: Resource = C
             f"{resource.table} SIGNAL LOST: {got.error or 'no reading'}; admitting UNGOVERNED "
             f"by {resource.name} until this reads again"))
     high, clear = limits.pressure_pct, limits.clear_at
-    if max(got.avg60, got.avg300) >= high and min(got.avg60, got.avg300) >= clear:
+    peak = max(got.avg60, got.avg300)
+    trigger = peak >= high and min(got.avg60, got.avg300) >= clear
+    if trigger or (held and peak >= clear):
+        release = (f"both fall below {clear:.0f}%" if resource is IO else
+                   f"either falls below {clear:.0f}% or both fall below {high:.0f}%")
         return Verdict(got, limits, resource=resource, refusal=(
             f"host {resource.name} high: tasks waited for {resource.awaited} "
-            f"{got.avg60:.0f}% of the last 60s and {got.avg300:.0f}% of the last 300s, limit {high:.0f}%; clears when either "
-            f"falls below {clear:.0f}% or both fall below {high:.0f}%"))
+            f"{got.avg60:.0f}% of the last 60s and {got.avg300:.0f}% of the last 300s, limit {high:.0f}%; "
+            f"clears when {release}"))
     return Verdict(got, limits, resource=resource)
 
 

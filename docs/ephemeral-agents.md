@@ -2968,10 +2968,17 @@ CPU. New work is held when either the 60 s or the 300 s average is at or above
 `pressure_pct` and both are at or above `clear_pct` (default 75% of it), so one short
 burst does not hold and a long hold clears once the last minute is calm.
 
-`[hostio]` applies the same rule and the same keys to `/proc/pressure/io`, the share of
+`[hostio]` uses the same trigger and keys to `/proc/pressure/io`, the share of
 time a task waited for the disk. Its numbers are its own and nothing is inherited from
 `[hostcpu]`. CPU pressure does not count a task that waits for the disk, so a host can
 be blocked on its disk while its CPU reading is calm.
+
+Once disk pressure holds new work, both averages must fall strictly below
+`clear_pct` to release it. Admissions and queue drains share `hostio.state` beside
+`shantytown.toml`. A missing, unreadable or invalid file counts as held until a
+clear reading, including on first use. With the settings below, 55% on both
+windows admits after a calm reading and holds after a 70%/65% reading. With
+`[hostio]` off, the state file is left untouched.
 
 ```toml
 [hostio]
