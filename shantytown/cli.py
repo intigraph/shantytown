@@ -5978,6 +5978,27 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
     return mode
 
 
+def _spawn_claim_review_landing(root, job, head):
+    """A mailbox result can be replayed between the forge write and teardown."""
+    from . import ephemeral as eph
+    with eph.lock(root):
+        current = eph.read(root, job["name"])
+        if (not current or current.get("state") not in (eph.LAUNCHING, eph.LIVE)
+                or any(current.get(key) != job.get(key)
+                       for key in ("job", "uid_binding", "repo", "pr", "head", "forge"))):
+            raise eph.Refused("review binding changed before landing")
+        if "landing" in current:
+            prior = current["landing"]
+            if not isinstance(prior, dict) or prior.get("head") != head:
+                raise eph.Refused("prior review landing identity UNKNOWN")
+            return prior.get("receipt") or prior.get("error") or "prior landing UNKNOWN"
+        # A crash after this point cannot prove whether the forge acted.
+        current["landing"] = {"state": "unproved", "head": head,
+                              "error": "review landing acknowledgement UNKNOWN, not retried"}
+        eph.write(root, current)
+        return ""
+
+
 def _spawn_record_landing(root, name, outcome, *, field="landing"):
     """Keep the APPROVE's arm outcome (or a refused fix round, under `field`)
     in the job record. Never raises.
@@ -12460,6 +12481,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 spec, digest = job_launch.load(rec['name'])
                                 if rec['uid_binding'] == {'uid': spec['uid'], 'sha256': digest}:
                                     verified = job_review.confirmed(spec, result)
+                                    if verified and verdict == "approve" and rec.get("forge") != "forgejo":
+                                        verified = (spec["principal"] == rec["name"] and all(
+                                            spec["review"][key] == rec.get(key)
+                                            for key in ("repo", "pr", "head")))
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
                         if verified:
@@ -12488,7 +12513,12 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 problems.append(f"{rec['name']}: {refused}")
                                 _spawn_record_landing(a.root, rec['name'], refused[:300],
                                                       field="lifecycle_refusal")
-                        if verified and verdict == 'approve' and not posted:
+                        prior = ""
+                        if verified and verdict == "approve" and posted:
+                            prior = _spawn_claim_review_landing(a.root, rec, result["review"]["head"])
+                        if prior:
+                            summary += "\n\n" + prior
+                        elif verified and verdict == 'approve' and not posted:
                             summary += "\n\n" + REVIEW_COMMENT_LANDING_HELD
                             _spawn_record_landing(a.root, rec['name'], {
                                 "state": "unproved", "head": result["review"]["head"],
@@ -12506,6 +12536,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             try:
                                 _state, receipt = _spawn_auto_merge(
                                     a, rec["repo"], rec["pr"], result["review"]["head"])
+                                _spawn_record_landing(a.root, rec["name"], {
+                                    "state": _state, "head": result["review"]["head"],
+                                    "receipt": str(receipt)[:600]})
                                 summary += "\n\n" + receipt
                             except Exception as error:  # preserve reporting and teardown
                                 detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
