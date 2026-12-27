@@ -643,6 +643,7 @@ def check_push(checkout, urls, src, dst, *, run):
     """Check effective forge push destinations before any peer receives work."""
     from .forgejo import parse_remote
     from .pr_preflight import github, GitHubError
+    from .publication_providers import from_host
 
     def read(*args):
         rc, out = run(checkout, *args)
@@ -653,7 +654,7 @@ def check_push(checkout, urls, src, dst, *, run):
     item_exists = item_checker()
     for url in urls:
         parsed = parse_remote(url)
-        if not parsed or parsed[0].lower() not in ("github.com", "www.github.com"):
+        if not parsed or not from_host(parsed[0]).cli_transport:
             continue
         repo = "/".join(parsed[1:])
         public = public_target(github, repo, forge="github")

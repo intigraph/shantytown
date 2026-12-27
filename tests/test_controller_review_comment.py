@@ -250,7 +250,7 @@ class Reap:
         monkeypatch.setattr(eph, "live", lambda _: [self.rec])
         monkeypatch.setattr(eph, "reap", lambda *a, **kw: [])
         monkeypatch.setattr(job_launch, "poll", lambda *a: {})
-        monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1}, "s"))
+        monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1, "principal": name}, "s"))
         monkeypatch.setattr(job_review, "confirmed", lambda spec, result: True)
         monkeypatch.setattr(eph, "apply_mailbox", lambda *a: (self.result, None))
         monkeypatch.setattr(cli, "_spawn_end", lambda *a, **kw: self.endings.append(a))
@@ -277,6 +277,17 @@ class Reap:
         cli._spawn_reap(SimpleNamespace(root=self.root, dry_run=False), quiet=True)
         (ending,) = self.endings
         return ending
+
+
+@pytest.mark.parametrize("fault", ["principal", "uid", "digest"])
+def test_bound_approval_requires_launch_identity(tmp_path, monkeypatch, quiet_items, fault):
+    from shantytown import job_launch
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    spec = {"uid": 2 if fault == "uid" else 1,
+            "principal": "other" if fault == "principal" else reap.rec["name"]}
+    monkeypatch.setattr(job_launch, "load", lambda name: (spec, "bad" if fault == "digest" else "s"))
+    assert reap.run()[2] == "blocked"
+    assert not reap.order and not reap.forge.calls
 
 
 def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt(

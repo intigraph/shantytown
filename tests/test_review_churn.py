@@ -1,4 +1,5 @@
 """Offline producer actions through the actual PR drain and file inbox."""
+from forge_fixtures import GITHUB, FORGEJO
 import hashlib
 import json
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ LATER = "2026-12-18T14:01:00Z"
 
 
 def action(forge="github"):
-    identity = "forgejo:o/n" if forge == "forgejo" else "o/n"
+    identity = "forgejo:o/n" if forge == FORGEJO else "o/n"
     return dict(event_id=hashlib.sha256(f"{identity}|7||lead".encode()).hexdigest(),
                 repo="o/n", pr=7, head="a" * 40, job="lead", item=None,
                 reason="review-churn", observed_at="2026-12-18T14:00:00Z",
@@ -23,7 +24,7 @@ def action(forge="github"):
                 held=False, changes_requested=False,
                 task="Diagnose the repeated reviews or comments and coordinate correction. "
                      "Respect holds and vetoes. Do not request another review or merge.",
-                **({"forge": forge} if forge != "github" else {}))
+                **({"forge": forge} if forge != GITHUB else {}))
 
 
 @pytest.mark.parametrize("bad", [
@@ -90,7 +91,7 @@ def scenario(store, tmp_path, monkeypatch):
 def test_one_notice_even_across_pushes(scenario, forge):
     s = scenario
     ev = action(forge)
-    if forge == "forgejo":
+    if forge == FORGEJO:
         for row in s.reviews:
             row["state"] = "REQUEST_CHANGES"
     with pytest.raises(ValueError):
@@ -335,7 +336,7 @@ def test_independent_approval(discussion, forge, source, author, stamp, current,
     s = discussion
     s.info["user"]["login"] = author
     s.reviews.append(dict(id=1, user=dict(login="reviewer"), dismissed=False,
-                          state="CHANGES_REQUESTED" if forge == "github" else "REQUEST_CHANGES",
+                          state="CHANGES_REQUESTED" if forge == GITHUB else "REQUEST_CHANGES",
                           commit_id="a" * 40, submitted_at=EARLY))
     commit = s.head if current else "a" * 40
     if source == "comment":

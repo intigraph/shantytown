@@ -169,6 +169,7 @@ comment, and in a repo whose whole thesis is the exact count, that is the bug.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 from .plate_capacity import PlateFull, CapacityUnknown
 import argparse
 import errno
@@ -433,7 +434,7 @@ def _raw_tracker(a, default="files"):
             or _default_bd_repo(a),
             extra_repos=beads_mod.parse_extra_repos(
                 _deployment_default(a, beads_mod.EXTRA_REPOS_KEY)))
-    if b == "forgejo":
+    if b == forgejo_mod.TRACKER_BACKEND:
         # --repo is owner/name here (the forge's coordinates), not a directory.
         from .forgejo import ForgejoTracker
         repo = getattr(a, "repo", None)
@@ -2465,7 +2466,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--draft-jobs", type=Path, default=None, metavar="JSON",
                          help="atomically write chaski's stale-draft draft_jobs snapshot for "
                               "one forge; needs --draft-jobs-forge and --draft-jobs-outbox")
-    sp.add_argument("--draft-jobs-forge", choices=("github", "forgejo"), default=None,
+    sp.add_argument("--draft-jobs-forge", choices=providers.SUPPORTED, default=None,
                     help="with --draft-jobs: the forge the snapshot describes")
     sp.add_argument("--draft-jobs-outbox", type=Path, default=None, metavar="JSONL",
                     help="with --draft-jobs: the pr-lifecycle JSONL outbox the drain reads")
@@ -4767,7 +4768,8 @@ def _spawn_api(rec, cfg):
     from . import forge_lifecycle
     from tempfile import TemporaryDirectory
 
-    rows = _spawn_forge_files(cfg) if rec.get('forge') == 'forgejo' else []
+    provider = providers.lookup(rec.get("forge", providers.DEFAULT))
+    rows = _spawn_forge_files(cfg) if provider and provider.job_token else []
     if not rows:
         return _lifecycle_api(rec)
 
@@ -4784,24 +4786,24 @@ def _spawn_api(rec, cfg):
 def _request_forge(req, policy=None, *, cfg=None):
     from .ephemeral import Refused
     configured = (policy.forge_by_repo if policy else {}).get(req.repo)
-    if req.forge not in ('github', 'forgejo') or configured is not None and configured not in ('github', 'forgejo'):
+    if req.forge not in providers.SUPPORTED or configured is not None and configured not in providers.SUPPORTED:
         raise Refused('unknown job forge')
     from .forgejo import parse_remote
     from .workspace import git_origin
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
+    origin = providers.from_host(remote[0]) if remote else None
     if configured:
         if remote:
-            actual = 'github' if remote[0].lower() in ('github.com', 'www.github.com') else 'forgejo'
-            if actual != configured or "/".join(remote[1:]).lower() != (req.repo or '').lower():
+            if origin.name != configured or "/".join(remote[1:]).lower() != (req.repo or '').lower():
                 raise Refused('configured forge does not match checkout repository')
         return configured
-    if remote and remote[0].lower() not in ("github.com", "www.github.com"):
+    if origin and origin.job_token:
         if "/".join(remote[1:]).lower() != (req.repo or "").lower():
             from .ephemeral import Refused
             raise Refused("forge checkout repository mismatch")
-        return "forgejo"
-    if not checkout and req.forge == "github" and req.repo:
+        return origin.name
+    if not checkout and providers.provider_for(req.forge).legacy_origin and req.repo:
         from .deployment_values import forge_value
         from .ephemeral import Refused, _REPO
         from .pr_preflight import ForgejoError, Refused as ForgeRefused, canonical_identity
@@ -4811,7 +4813,7 @@ def _request_forge(req, policy=None, *, cfg=None):
             # A repo-only launch has no origin to distinguish the two forges.
             # Only a confirmed missing repository permits the GitHub fallback.
             try:
-                canonical_identity(_spawn_api({"forge": "forgejo"}, cfg), req.repo)
+                canonical_identity(_spawn_api({"forge": providers.SELF_HOSTED}, cfg), req.repo)
             except ForgejoError as error:
                 if error.status != 404:
                     raise read_refusal(error) from error
@@ -4820,8 +4822,8 @@ def _request_forge(req, policy=None, *, cfg=None):
             except (RuntimeError, ValueError, OSError) as error:
                 raise read_refusal(error) from error
             else:
-                return "forgejo"
-    return "github" if remote else req.forge
+                return providers.SELF_HOSTED
+    return origin.name if origin else req.forge
 
 
 def _spawn_drop_landed_resume(rec, *, cfg=None):
@@ -4858,13 +4860,13 @@ def _spawn_task_approval(a, rec, info, api):
     import subprocess
     from .pr_events import approved_at_head
     repo, pr, head = rec['repo'], rec['pr'], info['head']['sha']
-    forgejo = rec.get('forge') == 'forgejo'
-    page = 'limit=50' if forgejo else 'per_page=100'
+    provider = providers.for_record(rec)
+    page = provider.page_query
 
     def history(path):
         try:
             rows = api(f"repos/{repo}/{path}?{page}")
-            if (isinstance(rows, list) and len(rows) < (50 if forgejo else 100)
+            if (isinstance(rows, list) and len(rows) < provider.page_size
                     and all(isinstance(row, dict) for row in rows)):
                 return rows
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
@@ -4924,7 +4926,7 @@ def _spawn_changes_requested_since(root, rec, api, since):
         if (row.get('repo') == repo and row.get('pr') == pr and isinstance(ended, (int, float))
                 and ended > since):
             return True
-    page = 'limit=50' if rec.get('forge') == 'forgejo' else 'per_page=100'
+    page = providers.for_record(rec).page_query
     try:
         rows = api(f"repos/{repo}/pulls/{pr}/reviews?{page}")
     except Exception:  # noqa: BLE001 - an unreadable history is not a new request
@@ -5161,7 +5163,7 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     import subprocess
     run = run or subprocess.run
     body = _public_review_body(rec, verdict, head, summary)
-    if rec.get("forge") == "forgejo":
+    if providers.for_record(rec).json_writes:
         try:
             result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
             url = result.get("html_url", "")
@@ -5188,7 +5190,8 @@ def _spawn_controller_posts_review(rec, policy):
 
     Posting from the report needs issue write on the job token, and on Forgejo
     issue write also opens the label routes: a job could take a hold off a PR."""
-    return rec.get("forge") == "forgejo" and bool(getattr(policy, "forge_review_token_ref", None))
+    provider = providers.lookup(rec.get("forge"))
+    return bool(provider and provider.job_token and getattr(policy, "forge_review_token_ref", None))
 
 
 def _spawn_queue_review_comment(root, name, verdict, head, summary):
@@ -5309,7 +5312,8 @@ def _spawn_review_entry_refusal(root, name, rec, entry):
         return "the record names another job", None
     if rec.get("job") != "review":
         return f"not a review job ({rec.get('job')!r})", None
-    if rec.get("forge") != "forgejo":
+    provider = providers.lookup(rec.get("forge"))
+    if not (provider and provider.job_token):
         return f"not a Forgejo job ({rec.get('forge')!r})", None
     if entry.get("verdict") not in ("approve", "request-changes"):
         return f"unknown verdict ({str(entry.get('verdict'))[:40]!r})", None
@@ -5607,7 +5611,7 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     account opened, so the review can fail where the disarm still holds: a
     failed review post never skips the disarm, and both outcomes are reported."""
     import subprocess
-    if rec.get("forge") == "forgejo":
+    if providers.for_record(rec).native_landing:
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run
@@ -5653,7 +5657,7 @@ def _spawn_disarm_changes(rec, *, gh=None, run=None, root=None, head=None):
     head; an unverified report falls back to the review job's pinned head."""
     import subprocess
     from . import pr_auto_merge, review_hold
-    if rec.get("forge") == "forgejo":
+    if providers.for_record(rec).native_landing:
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run
@@ -5692,7 +5696,7 @@ def _spawn_release_own_hold(root, rec, head, *, gh=None, run=None):
     """An approve at the current head removes only the hold st itself set."""
     import subprocess
     from . import review_hold
-    if rec.get("forge") == "forgejo":
+    if providers.for_record(rec).native_landing:
         return [], ""
     note, problem = review_hold.release(root, rec, head, gh=gh or _gh_json,
                                         run=run or subprocess.run)
@@ -5706,7 +5710,7 @@ def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
     every later approval. A human's review and one at this same head stand.
     Returns (notes, problem); a failure leaves the block in place."""
     import subprocess
-    if rec.get("forge") == "forgejo":
+    if providers.for_record(rec).native_landing:
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run
@@ -5762,10 +5766,7 @@ def _spawn_base_ci(req, *, cfg=None, api=None):
         branch = info.get("default_branch") or ""
         if not branch:
             raise ValueError("default branch unknown")
-        if req.forge == "forgejo":
-            head = ((api(f"repos/{req.repo}/branches/{branch}") or {}).get("commit") or {}).get("id")
-        else:
-            head = (api(f"repos/{req.repo}/commits/{branch}") or {}).get("sha")
+        head = providers.provider_for(req.forge).branch_head(api, req.repo, branch)
         if not _SHA.fullmatch(head or ""):
             raise ValueError("base head unproved")
         failing = ci_red_notify.checks({"repo": req.repo, "head": head, "forge": req.forge}, api)
@@ -6228,8 +6229,8 @@ def _spawn_code_change_review(a, job, verdict, head, landing, reason, *, reader=
             mode = eph.review_mode_from_rows(rows)
         except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a mode
             mode = None
-        ci_seen = job.get("forge") == "forgejo" and landing == "merged"
-        if not ci_seen and job.get("forge") != "forgejo" and head and head == job.get("head"):
+        ci_seen = providers.for_record(job).native_landing and landing == "merged"
+        if not ci_seen and not providers.for_record(job).native_landing and head and head == job.get("head"):
             try:
                 checks = (gh or _gh_json)(f"repos/{job['repo']}/commits/{head}/check-runs"
                                           "?per_page=100").get("check_runs")
@@ -7742,7 +7743,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                                    "receipt": REVIEW_ONLY_LANDING})
             elif landable:
                 try:
-                    if job.get("forge") == "forgejo":
+                    if providers.for_record(job).native_landing:
                         from .forge_lifecycle import land
                         _state, receipt = land(job["repo"], job["pr"], a.head)
                     else:
@@ -7800,7 +7801,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # aegis-n27d.8.2 C1: a job that created its own draft can read that
             # PR's CI before the supervisor merges its receipt into the ledger.
             record = task_publication.adopt_pending_pr(eph.read(a.root, inside))
-            options = {'root': a.root} if record.get('forge') == 'forgejo' or a.read == 'pr-delta' else {}
+            options = {'root': a.root} if providers.for_record(record).job_token or a.read == 'pr-delta' else {}
             output = job_reads.read(record, a.read, a.read_id, **options)
             if a.read == 'pr-status' and eph.attended_review(record):
                 # A reported verdict SHA can be unverified. Preserve the forge
@@ -8059,7 +8060,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused("event forge does not match checkout")
             if recruitment is None and recruiter_scope is None:
                 census = _spawn_start_census(a, req, cfg)
-            if req.forge == "github" and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
+            if providers.provider_for(req.forge).legacy_origin and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
                 req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo, read=repo_row))
         # Root comes from the flag of THIS spawn only: a retry or a brief that
@@ -8184,7 +8185,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused(refusal)
         if req.job == "merge":
             raise eph.Refused("merge jobs are retired; a successful review enables forge auto-merge")
-        if req.job == "review" and req.forge == "forgejo":
+        if req.job == "review" and providers.provider_for(req.forge).bound_review:
             binding = _spawn_task_publication_binding(
                 {"forge": req.forge, "repo": req.repo, "pr": req.pr}, cfg=cfg)
             if req.head and req.head != binding['head']:
@@ -8192,7 +8193,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
         a._review_head_pin = None
-        if req.job == "review" and req.forge != "forgejo" and req.pr and not req.head:
+        if req.job == "review" and not providers.provider_for(req.forge).bound_review and req.pr and not req.head:
             # Two tickets for one PR and head both launched into a full pool:
             # neither named --head, so the duplicate check had no head to match.
             # Read here, outside the ledger lock, for the check only: the job and
@@ -8202,7 +8203,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
         def preflight_api(path, *args, **kwargs):
             try:
-                if req.forge == "github" and not (args or kwargs) and path == f"repos/{req.repo}":
+                if providers.provider_for(req.forge).cli_transport and not (args or kwargs) and path == f"repos/{req.repo}":
                     return repo_row(path)
                 return _spawn_api({"forge": req.forge}, cfg)(path, *args, **kwargs)
             except Exhausted as error:
@@ -8241,7 +8242,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
                 req, api=preflight_api, root=a.root,
                 checkout=(_spawn_checkout({"checkout": req.checkout, "repo": req.repo})
-                          if req.forge == "forgejo" else None))
+                          if providers.provider_for(req.forge).job_token else None))
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
@@ -8865,7 +8866,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     return _spawn_enqueue(a, req, policy, actor, refusal, reservation=rec)
             raise eph.refused(refusal, **({"lane": rec["harness"]}
                                           if isinstance(refusal, eph.PassingText) else {}))
-        if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
+        if policy.review_enqueue_enabled and eph.attended_review(rec) and not providers.for_record(rec).native_landing:
             from . import review_enqueue
             try:
                 review_enqueue.attended_directory(policy)
@@ -8885,7 +8886,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if workflow is not None and head != req.head:
                 raise eph.Refused('workflow focus head moved during admission')
             rec['head'] = head
-        elif (eph.attended_review(rec) and rec.get("forge") != "forgejo"
+        elif (eph.attended_review(rec) and not providers.for_record(rec).bound_review
                 and rec.get("pr") and not rec.get("head")):
             rec['head'], rec['head_pin'] = (getattr(a, "_review_head_pin", None)
                                             or _spawn_pin_review_head(rec))
@@ -9121,7 +9122,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             check_launch()
             # Before the write: a refusal here must still find the record that
             # admission wrote, or nothing ends the launch and it keeps its slot.
-            if req.job == "review" and rec.get("forge") == "forgejo":
+            if req.job == "review" and providers.for_record(rec).bound_review:
                 eph.bind_review_target(a.root, rec)
             eph.write(a.root, rec)
             expected_launch = None
@@ -10428,7 +10429,7 @@ def _drain_events(a, discovery=None) -> int:
                 return rc
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
-                   and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
+                   and not pe.is_ready_work(e) and providers.for_record(e).queue]
         serial_first = False
         order = {}
         if discovery:
@@ -10509,7 +10510,7 @@ def _drain_events(a, discovery=None) -> int:
         repairs = [r for r in repairs if r["reason"] != "pr-old" or
                    (r["repo"], r["pr"]) not in triaged or r["event_id"] in settled]
         repairing = {(r["repo"], r["pr"]) for r in repairs
-                     if r.get("forge") != "forgejo" and (
+                     if not providers.for_record(r).native_landing and (
                          r["event_id"] not in settled or any(
                              j.get("job") == "triage" and (j.get("repo"), j.get("pr")) ==
                              (r["repo"], r["pr"]) for j in active))}
@@ -10519,7 +10520,7 @@ def _drain_events(a, discovery=None) -> int:
         # Recorded red observations can outlive a rerun. Only fresh discovery
         # may recruit CI triage; the stream still supplies repository coverage.
         events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or pe.is_ready_work(e) or
-                            (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
+                            (providers.for_record(e).native_landing or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         done = settled
         refused = pe.first_refused(a.root, after=again)
@@ -10568,7 +10569,7 @@ def _drain_events(a, discovery=None) -> int:
             if discovery:
                 # Native Forgejo actions consume no GitHub allowance. A busy
                 # earlier PR must not take every fresh tick from the next one.
-                ordered = sorted(ordered, key=lambda e: -1 if e.get("forge") == "forgejo"
+                ordered = sorted(ordered, key=lambda e: -1 if providers.for_record(e).native_landing
                                  else order.get(pe.scope(e), len(order)) if e.get("pr") else len(order))
             for event in ordered:
                 event_id = event["event_id"]
@@ -10591,7 +10592,7 @@ def _drain_events(a, discovery=None) -> int:
                     continue
                 del done[eid]
             if eid in done:
-                if ev.get("forge") == "forgejo" or ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
+                if providers.for_record(ev).native_landing or ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
                     continue
                 try:
                     from .pr_auto_merge import dropped_arm, held_arm
@@ -10672,13 +10673,13 @@ def _drain_events(a, discovery=None) -> int:
                                   lambda name: registry.get(name).role,
                                   require_verified=cfg.ephemeral.require_verified_identity,
                                   admit=eph.JOB_MANAGERS)
-                    if ev.get("forge") == "forgejo" and ev["reason"] == "ci-green":
+                    if providers.for_record(ev).native_landing and ev["reason"] == "ci-green":
                         from .forge_lifecycle import land_ci_green
                         _state, receipt = land_ci_green(
                             ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
                             checkout=_spawn_checkout({"repo": ev["repo"]}),
                             records=pe.ledger_path(a.root).parent / "pr-risk-records")
-                    elif ev.get("forge") == "forgejo":
+                    elif providers.for_record(ev).native_landing:
                         from .forge_lifecycle import land
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
                     else:
@@ -10766,7 +10767,7 @@ def _drain_events(a, discovery=None) -> int:
                 counts["superseded"] += 1
                 print(f"  superseded {label}: {why}; no second review")
                 continue
-            if ev["job"] == "review" and ev.get("forge", "github") == "github":
+            if ev["job"] == "review" and providers.for_record(ev).queue:
                 try:
                     from .pr_auto_merge import disarm
                     _state, receipt = disarm(
@@ -10915,7 +10916,7 @@ def _drain_events(a, discovery=None) -> int:
                         rc = CANNOT_TELL
                     continue
             if (ev["job"] == "triage" and ev["reason"] == "ci-red" and not thread
-                    and not main_red and ev.get("forge", "github") == "github"):
+                    and not main_red and providers.for_record(ev).title_recheck):
                 fixed = _drain_event_title_fixed(a, pe, ev, label, pr_info)
                 if fixed is not None:
                     if not fixed:
@@ -11098,7 +11099,7 @@ def _open_pr_heads(repo, forgejo, api=None):
     Any unreadable, possibly truncated or malformed answer is UNKNOWN: a row
     that is not an object, or a head without a non-empty string ref, could hide
     the open PR that should keep an item from being recruited."""
-    api = api or _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
+    api = api or _lifecycle_api({"forge": providers.for_repo(repo, forgejo).name})
     rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
     if not isinstance(rows, list) or len(rows) >= 100:
         return None
@@ -11136,7 +11137,7 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
         forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
-                            if forge == "forgejo")
+                            if providers.provider_for(forge).job_token)
         has_credential = _recruit_forge_token(policy, cfg)
         forge_of, pr_heads = _recruit_forge_reader(policy, cfg)
 
@@ -11182,7 +11183,7 @@ def _recheck_ready_haul(a, rec, ticket):
         raise eph.Refused(ctx["error"])
     policy = ctx["policy"]
     if (not policy.ready_hauls or ctx["unattended"] or not policy.task_publish_first
-            or (rec["repo"] in ctx["forgejo"]) != (rec["forge"] == "forgejo")):
+            or providers.for_repo(rec["repo"], ctx["forgejo"]).name != rec["forge"]):
         raise eph.Refused("ready haul launch policy changed")
     # The reservation itself is visible here. Exclude only this launch and
     # its claimed ticket, so a conflicting holder still prevents start.
@@ -11359,7 +11360,7 @@ def _drain_event_shared_item(a, ev, info):
     its item, so such a PR stayed without a review for ever. What st wrote on the
     item itself is readable everywhere. `info` is the PR as the forge gave it."""
     from . import pr_events as pe
-    if ev.get("forge", "github") != "github" or not ev.get("pr"):
+    if not providers.for_record(ev).result_urls or not ev.get("pr"):
         return None, pe.ITEMLESS
     if unread := getattr(a, "_shared_unread", ""):
         return None, unread
@@ -11399,7 +11400,7 @@ def _drain_event_job_item(root, ev, seen=None):
                 return True
             # A newer URL-only publication wins even over a direct match.
             # Older indexes lack URL evidence, so inspect those files too.
-            return ev.get("forge", "github") == "github" and (
+            return providers.for_record(ev).result_urls and (
                 "result_prs" not in row or url_key in row["result_prs"])
 
         item = pe.ledger_item(ev, eph.records(root, include_archive=True, where=candidate))
@@ -11495,7 +11496,7 @@ def _drain_event_held(a, pe, ev, info, *, retry=False) -> str:
             comments = pr_preflight.pages(
                 api, f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
                 maximum=max(3200, total + 1) if isinstance(total, int) else 3200)
-            if isinstance(api, pr_preflight.ForgejoAPI) and type(total) is int and len(comments) < total:
+            if providers.for_client(api).whole_comments and type(total) is int and len(comments) < total:
                 raise pr_preflight.Refused("fewer distinct comments than advertised")
         except pr_preflight.Refused as error:
             raise _HoldUnknown(f"verdict comments incomplete: {error}") from error
@@ -11545,7 +11546,7 @@ def _drain_event_blocked(a, ev, info) -> str:
         red = _drain_event_red_required(ev, info)
         why = f"red on required {', '.join(red)}" if red else ""
         from . import pr_events as pe
-        if not why and forge == "github" and pe.is_queue_failure(ev):
+        if not why and providers.provider_for(forge).queue and pe.is_queue_failure(ev):
             # Green own checks prove nothing for a merge-queue failure; the
             # queue's removals, read now at this head, are the proof.
             from .pr_auto_merge import QUEUE_FAILURE_LIMIT, queue_failures
@@ -11562,7 +11563,7 @@ def _drain_event_blocked(a, ev, info) -> str:
     if not pr_triage.eligible(info, ev["repo"], forge=forge):
         raise _HoldWaiting("repair needs an open internal in-repository PR without a draft or hold label")
     # Discovery read the queue for its own triage events in this drain.
-    if forge == "github" and (ev["job"] != "triage" or ev.get("backstop")):
+    if providers.provider_for(forge).queue and (ev["job"] != "triage" or ev.get("backstop")):
         try:
             queued = pr_triage.queue_state(ev["repo"], ev["pr"], ev["head"], gh=_lifecycle_api(ev))
         except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
@@ -11579,7 +11580,7 @@ def _drain_fresh_failing(ev) -> list[str]:
     an observation from before a possible rerun, so it proves nothing here."""
     from . import ci_red_notify, pr_triage
     api = _lifecycle_api(ev)
-    if ev.get("forge", "github") == "forgejo":
+    if not providers.for_record(ev).check_runs:
         return ["status:" + name for name in ci_red_notify.checks(ev, api)]
     failing, contested = pr_triage.failing_checks(ev["repo"], ev["pr"], ev["head"], gh=api)
     if contested:
@@ -11827,7 +11828,8 @@ def _drain_event_hold_seconds(ev, start, end) -> float | None:
     its label history cannot be read. Other events have no such history here."""
     from .pr_drain_budget import Exhausted
     from . import pr_events as pe, pr_preflight
-    if not ev.get("pr") or ev.get("forge", "github") != "github":
+    provider = providers.lookup(ev.get("forge", providers.DEFAULT))
+    if not ev.get("pr") or not (provider and provider.cli_transport):
         return 0.0
     try:
         rows = pr_preflight.pages(_gh_json, f"repos/{ev['repo']}/issues/{ev['pr']}/events")
@@ -11955,7 +11957,7 @@ def _recruit_forge_reader(policy, cfg):
         forge = forge_of(repo)
         if forge is None:
             return None
-        return _open_pr_heads(repo, frozenset({repo}) if forge == "forgejo" else frozenset(),
+        return _open_pr_heads(repo, frozenset({repo}) if providers.provider_for(forge).job_token else frozenset(),
                               api=_spawn_api({"forge": forge}, cfg))
 
     return forge_of, pr_heads
@@ -11993,7 +11995,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     admits = _spawn_admits(a, cfg, admin)
 
     forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
-                        if forge == "forgejo")
+                        if providers.provider_for(forge).job_token)
 
     forge_of, pr_heads = _recruit_forge_reader(policy, cfg)
 
@@ -12490,12 +12492,17 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                     from . import review_scope
                                     review_scope.validate(verdict, summary)
                                 spec, digest = job_launch.load(rec['name'])
-                                if rec['uid_binding'] == {'uid': spec['uid'], 'sha256': digest}:
-                                    verified = job_review.confirmed(spec, result)
-                                    if verified and verdict == "approve" and rec.get("forge") != "forgejo":
-                                        verified = (spec["principal"] == rec["name"] and all(
-                                            spec["review"][key] == rec.get(key)
-                                            for key in ("repo", "pr", "head")))
+                                provider = providers.lookup(rec.get("forge", providers.DEFAULT))
+                                if (provider is not None
+                                        and rec['uid_binding'] == {'uid': spec['uid'], 'sha256': digest}
+                                        and job_review.confirmed(spec, result)):
+                                    # Bound reviews check the launch target when posting the verdict.
+                                    verified = verdict != "approve" or (
+                                        spec.get("principal") == rec["name"]
+                                        and (provider.bound_review or all(
+                                            type(spec["review"][key]) is type(rec.get(key))
+                                            and spec["review"][key] == rec[key]
+                                            for key in ("repo", "pr", "head"))))
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
                         if verified:

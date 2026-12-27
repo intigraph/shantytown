@@ -76,6 +76,8 @@ class Provider:
     short_page_ends = False
     pulls_filter = ""
     pull_path = "pulls"
+    # (host, path prefix) of pull request API links, when they differ from web links.
+    api_link: tuple[str, str] | None = None
 
     def __init__(self, host: str, hosts: Iterable[str], get: Callable, budget: Budget):
         self.host, self.hosts = host, frozenset(h.lower() for h in hosts)
@@ -150,8 +152,8 @@ class Provider:
             link = row["pull_request_url"]
             url = urlsplit(link if isinstance(link, str) else "")
             hosts, root = self.hosts, ""
-            if self.forge == "github":
-                hosts, root = {"api.github.com"}, "/repos"
+            if self.api_link:
+                hosts, root = {self.api_link[0]}, self.api_link[1]
             expected = f"{root}/{repo}/pulls/{match[1]}"
             if url.hostname not in hosts or url.path.lower() != expected.lower():
                 raise Unknown(f"{self.host}/{repo}: pull request URL mismatch")
@@ -164,7 +166,7 @@ class Provider:
         self.bound(repo, info)
         self._identity[repo] = info
 
-    def work(self, repo, stamp, previous):
+    def work(self, repo, stamp, previous, *, hold_labels=()):
         raise NotImplementedError
 
     def inline_comments(self, repo: str, reviews: list, since: str) -> list[dict]:
@@ -394,6 +396,7 @@ def _work(stamp, frozen, pulls, previous, usual):
 
 class GitHub(Provider):
     forge = "github"
+    api_link = ("api.github.com", "/repos")
     pull_path = "pull"
     short_page_ends = True
 
@@ -430,7 +433,7 @@ class GitHub(Provider):
             durations.append(end - begin)
         return sorted(durations)[(95 * len(durations) - 1) // 100]
 
-    def work(self, repo, stamp, previous):
+    def work(self, repo, stamp, previous, *, hold_labels=()):
         if self.open_pulls is None:
             raise Unknown("no open pull request reader")
         info = self.open_pulls(repo, timeout=self.work_timeout())
@@ -608,10 +611,8 @@ class Forges:
 
     def repo_work(self, source: Source, cutoff: int, previous: dict, forge_hold_labels: dict):
         provider = self.provider(source.forge)
-        if source.forge == "forgejo":
-            return provider.work(source.repo, cutoff, previous,
-                                 hold_labels=forge_hold_labels.get(source.repo, ()))
-        return provider.work(source.repo, cutoff, previous)
+        return provider.work(source.repo, cutoff, previous,
+                             hold_labels=forge_hold_labels.get(source.repo, ()))
 
     def _commit(self, link):
         forge, repo, number = link

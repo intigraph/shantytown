@@ -1,4 +1,5 @@
 """Draft publication and durable recovery for source task jobs."""
+from . import publication_providers as providers
 import re
 from contextlib import nullcontext
 from pathlib import Path
@@ -131,7 +132,7 @@ def _draft_prefix(title):
 
 def _is_draft(info, forge):
     """Whether the PR is a draft. On Forgejo the title prefix IS the draft flag."""
-    return bool(info.get('draft')) or (forge == 'forgejo' and bool(_draft_prefix(info.get('title'))))
+    return bool(info.get('draft')) or (providers.provider_for(forge).title_drafts and bool(_draft_prefix(info.get('title'))))
 
 
 def _parked(info, forge):
@@ -162,7 +163,7 @@ def _draft_title(info, forge, title):
     A Forgejo instance may configure markers other than WIP:/[WIP]. Writing the
     bare title over such a marker un-drafted the PR before any read-back could
     refuse, so a marker this code cannot reproduce keeps the existing title."""
-    if forge != 'forgejo':
+    if not providers.provider_for(forge).title_drafts:
         return title
     prefix = _draft_prefix(info.get('title'))
     return prefix + title if prefix else None
@@ -659,7 +660,7 @@ def finalize(rec, receipt, title, body, *, api, public=None):
         patch['title'] = title
     if patch:
         api(path, patch, method='PATCH')
-    if forge != 'forgejo' and info.get('draft') and not parked:
+    if not providers.provider_for(forge).title_drafts and info.get('draft') and not parked:
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
             raise eph.Refused('PR node identity missing; draft state unchanged')
@@ -873,7 +874,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     reconcile_resumed_pr(rec, api)
     from . import pr_hold
     options = {'hold': True} if pr_hold.wanted(rec) else {}
-    if root and rec.get('forge') == 'forgejo':
+    if root and providers.for_record(rec).controller_hold:
         from . import config
         policy, _ = config.load_or_default(Path(root))
         if policy.ephemeral.forge_review_token_ref:
@@ -902,7 +903,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                        or policy['base_ref'] != info['base'].get('ref')
                        or policy['node_id'] != (info.get('node_id') or info.get('id'))):
             raise eph.Refused('publication hold target changed during read-back')
-        if result.get('hold') and rec.get('forge') == 'forgejo':
+        if result.get('hold') and providers.for_record(rec).title_drafts:
             result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
         if (result.get('hold') or {}).get('set') is False:

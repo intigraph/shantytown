@@ -6,6 +6,7 @@ own PR with the shared token, and GitHub merged it because branch protection
 saw no blocking review. Each check below is shown refusing, and each refusal
 has a control that shows the same fixture still arms or posts when it should.
 """
+from forge_fixtures import GITHUB
 import json
 from subprocess import CompletedProcess
 from types import SimpleNamespace
@@ -502,7 +503,7 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
     assert any(item == rec["item"] and "fixture-456" in body for item, body in pointers)
     assert any(item == rec["item"] and url in body and "private signing receipt" in body
                and "private diagnostic" in body for item, body in items)
-    if forge == "github" and verdict == "request-changes":
+    if forge == GITHUB and verdict == "request-changes":
         assert [p["body"] for p in posted] == [cli._CHANGES_REVIEW_MARK + "\n" + expected]
     else:
         assert not posted
