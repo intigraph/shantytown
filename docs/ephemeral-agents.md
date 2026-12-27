@@ -5350,6 +5350,24 @@ the administrator's standing authority exactly like a recruit) with
 comments on the item and kicks the queue drain. A failed ready read keeps every
 ready-work event pending: UNKNOWN never recruits.
 
+With [ready capacity enabled](configuration.md), a first offer at or after
+activation with a repository and positive revision can wait beyond the pending
+TTL. The pool must be full with an eligible harness, all other admission checks
+clear and a current `chaski.ready-work-decision/v1` response confirming the
+same item, revision, board, policy and repository. Chaski decides current focus.
+The task concurrency check honors reserved P0 slots both here and at release.
+Previously refused or settled events, hauls and blocker chases never enter this
+path. A retry that changes the repository or observation time recorded with
+the first refusal cannot queue under the same key.
+
+A slot release wakes the queue drain even with no tickets. It rechecks each
+wait under the event lock using fresh local state and a new producer nonce.
+Unknown evidence cannot queue a ticket. A successful admission moves the
+wait's single slot file into the queue under the pool lock. If the process
+stops before recording settlement, the next release cannot spend that slot
+again. Regular event drains leave these waits alone.
+
+
 With `[ephemeral.pool] ready_hauls = true`, a grouped action names the
 repository and includes an ordered `bound_members` list of objects containing
 only `id` and `revision`. Its producer hashes

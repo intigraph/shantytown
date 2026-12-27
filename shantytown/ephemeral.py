@@ -2538,24 +2538,46 @@ def hold_red_base(root, first: dict, reason: str, not_before: float) -> list[str
     return out
 
 
+def claim_pid_known(pid):
+    # os.kill converts to a signed pid_t even for a signal-zero probe.
+    return type(pid) is int and 0 <= pid <= 2**31 - 1
+
+
+def claim_time_known(value):
+    # Compare before coercion: math.isfinite overflows on large JSON integers.
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
 def claim_active(ticket, now, pid_alive):
-    return (now - (ticket.get("claimed_at") or 0) <= LAUNCH_GRACE_S
-            and pid_alive(ticket.get("claimed_by")))
+    since = ticket.get("claimed_at")
+    if not claim_time_known(since):
+        return True
+    if now - since > LAUNCH_GRACE_S:
+        return False
+    # An unreadable owner cannot prove death during the launch grace period.
+    pid = ticket.get("claimed_by")
+    return not claim_pid_known(pid) or pid_alive(pid)
 
 
 def recovery_exhausted(ticket):
     return (ticket.get("recoveries") or 0) >= MAX_RECOVERIES
 
 
-def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
+def starting(root, jobs, now: float, *, pid_alive=None, queue=None) -> list[dict]:
     """Claimed tickets whose launch has no job record yet. Caller holds lock().
 
     A claim reserves the slot it was made for. Drains that did not count each
     other's claims all claimed for the same free slot, and all but one of them
     were refused after their checks. A claimer that died reserves nothing."""
     alive = pid_alive or _pid_alive
-    return [t for t in tickets(root) if t.get("state") == CLAIMED
+    if queue is None:
+        queue = tickets(root)
+    return [t for t in queue if t.get("state") == CLAIMED
             and claim_record(t, jobs) is None and claim_active(t, now, alive)]
+
+
+def claims_ahead(reserved, ticket):
+    return [c for c in reserved if _order(c) < _order(ticket)]
 
 
 def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
@@ -2984,7 +3006,7 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
-        before = [c for c in reserved if _order(c) < _order(t)]
+        before = claims_ahead(reserved, t)
         if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out
@@ -3258,7 +3280,7 @@ def _recruits(root) -> bool:
     return not err and bool(getattr(cfg.ephemeral, "recruit", False))
 
 
-def kick_drain(root, *, source=None) -> bool:
+def kick_drain(root, *, source=None, slot_released=False) -> bool:
     """Start a drain in its own session if anything is queued. The end paths
     call this after a slot frees; it returns at once so an ending job (or a tend
     pass) never waits on the next launch. SHANTY_AGENT is dropped: the drain
@@ -3269,7 +3291,7 @@ def kick_drain(root, *, source=None) -> bool:
     work. Before, an empty queue returned here and the slot sat idle until a
     human spawned into it."""
     if (not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root)
-            and not abandoned_launches(root)):
+            and not slot_released and not abandoned_launches(root)):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
@@ -3285,7 +3307,7 @@ def kick_drain(root, *, source=None) -> bool:
         return False
     subprocess.Popen([sys.executable, "-c",
                       "import sys; from shantytown.cli import main; sys.exit(main(sys.argv[1:]))",
-                      "--root", str(root), "agent", "spawn", "--drain"],
+                      "--root", str(root), "agent", "spawn", *(["--slot-released"] if slot_released else []), "--drain"],
                      start_new_session=True, stdin=subprocess.DEVNULL, cwd=str(root),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     return True
@@ -3313,16 +3335,21 @@ def account_slot_released(root, *, source=None):
     if why := job_caller.drain_refusal(root, source=source):
         print(f"queue drain: {why}", file=sys.stderr)
         return
-    if source is None:
+    from . import ready_capacity
+    if ready_capacity.waiting(root):
+        kick_drain(root, source=source, slot_released=True)
+    elif source is None:
         kick_drain(root)
     else:
         kick_drain(root, source=source)
     cfg = config.load(root)
+    binding = getattr(getattr(cfg, "ephemeral", None), "ready_capacity", None)
     for peer in cfg.host_peers.values():
         if peer.name == cfg.host_name:
             continue
         command = ('PATH="$HOME/.local/bin:$PATH" st --root '
-                   + shlex.quote(peer.root) + ' agent spawn --drain')
+                   + shlex.quote(peer.root) + ' agent spawn --drain'
+                   + (' --slot-released' if binding else ''))
         subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
                           '--', peer.ssh, command], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

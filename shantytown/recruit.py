@@ -317,18 +317,18 @@ def target(policy) -> int:
                - eph.reserved_slots(policy.max_agents, policy.priority_slots))
 
 
-def free_slots(root, policy, live=None, queued=None) -> int:
+def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> int:
     """target - live - queued, where P0 work counts against the reserved slots
     first. A count that decides needs eph.lock(). Pass the live records
     and tickets already read under that lock to avoid reading them again."""
-    pool = eph.pool_state(root)
+    pool = eph.pool_state(root) if pool is None else pool
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
     # A ticket kept for a passing reason wants no slot until it is due. Counting
     # it let one red repository stop recruitment for all the others.
-    now = time.time()
+    now = time.time() if now is None else now
     used = [*eph.slot_holders(live), *(t for t in eph.taking_slots(queued) if not eph.on_hold(t, now))]
     return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
                target(policy) - sum(1 for job in used if not eph.urgent(job)))
@@ -716,7 +716,8 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
-                       now=None, bound=None, observed_at=0.0) -> tuple[dict | None, str]:
+                       now=None, bound=None, observed_at=0.0, capacity=False,
+                       allow_wait=False, releasing=False) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -727,7 +728,6 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     that enqueues; the governor and the disk floor are re-checked at launch.
     Nothing here overrides a cap, a governor or a priority."""
     from .priority_advisory import priority
-    now = time.time() if now is None else now
     repo = repo_of(row)
     if (("bound_members" in ev) != (bound is not None)
             or ("bound_members" in row or row.get("issue_type") == "haul") != (bound is not None)):
@@ -750,15 +750,56 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
     with eph.lock(root):
-        live_now, queued_now = occupancy(root, policy)
+        now = time.time() if now is None else now
+        if capacity:
+            from . import ready_capacity
+            pool = eph.pool_state(root, strict=True)
+            policy = eph.pooled(policy, pool)
+            if eph.pool_refusal(pool) or target(policy) <= 0:
+                return None, "pool unavailable"
+            history = eph.records(root, strict=True, include_archive=True,
+                                  where=lambda r: r.get("item") == ev["item"])
+            unreadable = []
+            kept = eph.kept_tickets(root, unreadable=unreadable)
+            if unreadable or any(r.get("request_id") == request_id for r in history) or any(
+                    t.get("request_id") == request_id for _, t in kept.values()):
+                return None, "prior admission or occupancy UNKNOWN"
+            # A job may have reported or been dropped during the producer call.
+            done, blocked = _latest_reports(history)
+            recent = [t for location, t in kept.values() if location == "dropped"
+                      and now - t["dropped_at"] <= eph.DROPPED_VISIBLE_S]
+            current = State(done=done, blocked_reports=blocked, pr_heads={repo: []},
+                            cooling=cooling(root, now, history, recent))
+            if why := skip_reason(dict(row, assignee=None), current):
+                return None, why
+            live_now, queued_now = eph.live_jobs(history), eph.tickets(root, strict=True)
+        else:
+            live_now, queued_now = occupancy(root, policy)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
             return None, "already queued or live for this event"
         keys = {ev["item"], *(req.bound_members if bound else ())}
         if keys & claimed(root, live_now, queued_now):
             return None, "claimed"
-        if free_slots(root, policy, live_now, queued_now) <= 0:
+        capacity_queue = queued_now
+        if capacity:
+            for t in queued_now:
+                if t.get("state") == eph.CLAIMED and (
+                        not eph.claim_pid_known(t.get("claimed_by"))
+                        or not eph.claim_time_known(t.get("claimed_at"))
+                        or not t.get("job")):
+                    return None, "claim occupancy UNKNOWN"
+            # Until settlement the same launch appears in both ledgers. Only
+            # discount its own claim, since a requeue keeps the ticket id.
+            holders = eph.slot_holders(live_now)
+            launches = [r for r in holders if r.get("ticket_claim")]
+            capacity_queue = [t for t in queued_now if t.get("state") != eph.CLAIMED
+                              or not t.get("claim_id") or eph.claim_record(t, launches) is None]
+            full = free_slots(root, policy, live_now, capacity_queue, pool=pool, now=now) <= 0
+        else:
+            full = free_slots(root, policy, live_now, queued_now) <= 0
+        if full and not (allow_wait or releasing):
             return None, "pool full"
-        rooms = eph.harness_rooms(policy, live_now, queued_now)
+        rooms = eph.harness_rooms(policy, live_now, capacity_queue)
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
@@ -769,6 +810,19 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             eph.ticket_for(req, harness=harness, priority=level, requester=REQUESTER, now=now),
             level, observed_at)
         ticket["rank"] = row.get("rank")
+        if capacity and (limit := eph.job_cap(policy, "task")) is not None:
+            # Use the strict snapshot and the actual ticket (including rank and
+            # tie-breaking id). A second, tolerant read could lose a reservation.
+            jobs = [r for r in history if r.get("ticket_claim")]
+            reserved = eph.starting(root, jobs, now, queue=capacity_queue)
+            ahead = eph.claims_ahead(reserved, ticket)
+            tasks = [r for r in (*holders, *ahead) if r.get("job") == "task"]
+            if eph.room(tasks, limit, policy.priority_slots, ticket) <= 0:
+                return None, "task concurrency cap"
+        if full:
+            if allow_wait:
+                ready_capacity.save(root, ev, policy.ready_capacity)
+            return None, "waiting for pool capacity"
         if bound:
             from .pr_events import ready_work_wire
             ticket["ready_haul"] = ready_work_wire(ev)
@@ -783,5 +837,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             ticket["source"] = SOURCE
             ticket["recruit"] = dict(source=SOURCE, requester="chaski", dependent=ev["dependent"],
                                      revision=ev["revision"])
-        eph.enqueue(root, ticket)
+        if releasing:
+            ready_capacity.enqueue(root, ev, ticket)
+        else:
+            eph.enqueue(root, ticket)
     return ticket, ""

@@ -556,7 +556,7 @@ def parse(line: str) -> dict:
     if is_thread(ev):
         return _parse_thread(ev)
     if is_ready_work(ev):
-        return _parse_ready_work(ev)
+        return _parse_ready_work(json.loads(line, object_pairs_hook=_unique_haul_fields))
     if is_stale_draft(ev):
         from . import stale_draft
         return stale_draft.parse(ev)
@@ -1205,6 +1205,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage
         rec["branch"] = ev["branch"]
     if is_ready_work(ev):
         rec["revision"] = ev["revision"]
+        if outcome == "refused" and ev["reason"] == READY_WORK:
+            rec["observed_at"] = ev["observed_at"]
         if ev["reason"] == "stale-blocker":
             rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):
