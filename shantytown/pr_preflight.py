@@ -794,6 +794,21 @@ def record_overlap(api, repo, number, review):
     return warnings
 
 
+def _advice_has_issue_reference(review, public):
+    # A filename or decision can close an issue from a PR description. Check
+    # the inputs before formatting adds our own PR numbers or escapes newlines.
+    def references_issue(text):
+        return re.search(r"#\d|/issues/\d|GH-\d", text, re.I)
+
+    for overlap in review["overlaps"]:
+        if any(map(references_issue, overlap["files"])):
+            return True
+        if not public and any(map(references_issue, overlap["families"])):
+            return True
+    return (any(map(references_issue, review["warnings"]))
+            or (not public and any(references_issue(d["reason"]) for d in review["dispositions"])))
+
+
 def item_trailer(body, bead, public):
     """The private item link a non-public PR body carries, unless it names it already."""
     primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
@@ -950,7 +965,10 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
             dispositions_text += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
     appendix += dispositions_text
     # Prefer decisions over paths, but neither may prevent a valid create.
-    if len(appendix) > budget:
+    if _advice_has_issue_reference(review, public):
+        review["warnings"].append("Overlap details withheld to avoid unintended issue links.")
+        appendix = required
+    elif len(appendix) > budget:
         review["warnings"].append("Overlap details withheld to fit the PR body limit.")
         appendix = required
         if len(required) + len(dispositions_text) <= budget:

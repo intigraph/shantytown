@@ -557,3 +557,89 @@ def test_private_body_budget(candidate, backend, size):
     elif len(expected + disposition) <= 65_536:
         expected += disposition
     assert world.writes[0]["body"] == expected
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("public", [True, False])
+@pytest.mark.parametrize("filename", [
+    "docs/notes fixes #42 today.md",
+    "docs/(ClOsEs: org/project#42).md",
+    "docs/notes\nReSoLvEd #42.md",
+    "src/shared.py",
+])
+def test_generated_advice(candidate, backend, public, filename):
+    from test_pr_preflight import pull
+
+    api = backend()
+    world = api.world if backend is Forgejo else api
+    candidate["files"] = [filename]
+    world.rows = [pull(files=[filename])]
+    description = "Intentional change. Fixes #17"
+    result = p.run(".", REPO, "main", "project-new", description, "Title",
+                   [], create=True, api=api, ending_public=public)
+    assert result["created"] and len(world.writes) == 1 and not world.comments
+    assert result["overlaps"][0]["files"] == [filename]
+    submitted = world.writes[0]["body"]
+    assert "#42" not in submitted
+    required = description
+    if not public:
+        required += "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    assert submitted.startswith(required)
+    if filename == "src/shared.py":
+        assert filename in submitted
+        assert "Overlap dispositions absent" in submitted
+    else:
+        assert submitted == required
+        assert any("withheld" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("size", [20, 65_300])
+def test_generated_advice_disposition(candidate, backend, size):
+    from test_pr_preflight import OTHER, pull
+
+    api = backend()
+    world = api.world if backend is Forgejo else api
+    world.rows = [pull()]
+    decision = {"number": 1, "head": OTHER, "action": "independent",
+                "reason": "Separate change.\nFiXeD: org/project#42!"}
+    description = "x" * size
+    result = p.run(".", REPO, "main", "project-new", description, "Title",
+                   [decision], create=True, api=api, ending_public=False)
+    assert result["created"] and len(world.writes) == 1 and not world.comments
+    assert result["dispositions"] == [decision]
+    assert world.writes[0]["body"] == (
+        description + "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    )
+    assert any("issue links" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("public", [True, False])
+def test_generated_advice_warning(public):
+    review = {"overlaps": [], "dispositions": [],
+              "warnings": ["See change (Resolves https://example.test/org/project/issues/42)."]}
+    assert p._advice_has_issue_reference(review, public)
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("public", [True, False])
+def test_generated_advice_withheld_still_checks_final_body(candidate, backend, public, monkeypatch):
+    from shantytown import publication_text
+    from test_pr_preflight import create, pull
+
+    api = backend()
+    world = api.world if backend is Forgejo else api
+    candidate["files"] = ["docs/notes fixes #42 today.md"]
+    world.rows = [pull(files=candidate["files"])]
+    scans = []
+
+    def veto(texts, **kwargs):
+        scans.append(dict(texts)["PR body"])
+        if len(scans) == 2:
+            raise publication_text.Refused("final scan veto")
+
+    monkeypatch.setattr(publication_text, "scan", veto)
+    with pytest.raises(p.Refused, match="final scan veto") as refused:
+        create(api, ending_public=public)
+    assert "#42" not in scans[-1]
+    assert refused.value.create_sent is False and not world.writes and not world.comments
