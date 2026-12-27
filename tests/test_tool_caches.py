@@ -543,3 +543,53 @@ def test_failed_cleanup_notifies_admin_once(tmp_path, monkeypatch):
     assert not cli._spawn_floor_reap(args, policy)
     assert len(notices) == 1 and notices[0][0] == "admin"
     assert "folder5" in notices[0][1] and "folder0" not in notices[0][1]
+
+
+@pytest.mark.parametrize("stage", ["clean", "report"])
+@pytest.mark.parametrize("elapsed, expected", [(0.75, [0.25]), (2, [])])
+def test_admission_deadline_after_safe(tmp_path, monkeypatch, stage, elapsed, expected):
+    clock = Clock(None, step=0)
+    scans = []
+
+    def safe(path):
+        clock.t += elapsed
+        return True
+
+    def run(cmd, timeout, **kwargs):
+        assert cmd[0] == "du"
+        scans.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    p = tc.Pass(tmp_path, run=run, usage=usage(22), log=lambda line: None,
+                now=0, clock=clock, deadline=1)
+    monkeypatch.setattr(p, "safe", safe)
+    if stage == "clean":
+        p.clean(tc.Cache("uv", tmp_path, "uv", ["uv"]), admission=True)
+    else:
+        p.report("uv", tmp_path, 100, "done")
+    assert scans == expected
+
+
+@pytest.mark.parametrize("claim_time, scan_time, expected", [
+    (2, 0, []), (0.75, 0.25, [0.25]), (0, 1, [1]),
+])
+def test_notice_deadline_after_claim_and_scan(tmp_path, monkeypatch, claim_time, scan_time, expected):
+    clock = Clock(None, step=0)
+    monkeypatch.setattr(tc.time, "monotonic", clock)
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    reading = tc.disk.read(policy, tmp_path, usage=usage(22))
+    scans, notices = [], []
+
+    def claim(*args):
+        clock.t += claim_time
+        return True
+
+    def run(cmd, timeout, **kwargs):
+        scans.append(timeout)
+        clock.t += scan_time
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(tc, "_claim", claim)
+    tc.low_notice(tmp_path, policy, reading, notices.append, run=run, deadline=1)
+    assert scans == expected
+    assert not notices
