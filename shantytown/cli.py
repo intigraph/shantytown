@@ -12767,7 +12767,11 @@ def _record_job_scope(a, card, panes, session) -> None:
     if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
         return
     try:
-        entry = job_scope.observe(panes.pane_pid(session))
+        if hasattr(panes, "pane_identity"):
+            pid, pane_id = panes.pane_identity(session)
+            entry = dict(job_scope.observe(pid), pane_id=pane_id)
+        else:
+            entry = job_scope.observe(panes.pane_pid(session))
     except (AttributeError, OSError, RuntimeError, ValueError) as error:
         entry = {"scope": None, "reason": type(error).__name__}
     # Reopening a lock already held by the launcher waits on our own descriptor.

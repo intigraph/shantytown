@@ -20,6 +20,7 @@ import signal
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from . import panemem
 
@@ -107,20 +108,33 @@ def _protected(pid: int, protected: set[int]) -> bool:
     raise ValueError("ancestry too deep")
 
 
-def _marked(pid: int, marks: tuple[bytes, bytes]) -> bool:
+class _Marks(NamedTuple):
+    agent: bytes
+    tmpdir: bytes
+    pane_id: str | None
+
+
+def _marked(pid: int, marks: _Marks) -> bool:
     proc = Path(f"/proc/{pid}")
     if proc.stat().st_uid != os.getuid():
         return False
     env = (proc / "environ").read_bytes().split(b"\0")
-    if not all(mark in env for mark in marks):
+    if marks.agent not in env or marks.tmpdir not in env:
         return False
     # A separately launched pane can inherit both marks. Its own scope or
     # pane identity takes precedence over the environment fallback.
     group = panemem._cgroup_path_of_pid(pid)
     if group is None:
         raise ValueError("unreadable membership")
-    return not (any(_SCOPE.fullmatch(part) for part in group.split("/"))
-                or any(item.startswith(b"TMUX_PANE=") for item in env))
+    if any(_SCOPE.fullmatch(part) for part in group.split("/")):
+        return False
+    panes = [item for item in env if item.startswith(b"TMUX_PANE=")]
+    if not panes:
+        return True
+    if (len(panes) != 1 or not re.fullmatch(rb"TMUX_PANE=%[0-9]+", panes[0])
+            or not isinstance(marks.pane_id, str) or not re.fullmatch(r"%[0-9]+", marks.pane_id)):
+        raise ValueError("ambiguous pane identity")
+    return panes[0] == b"TMUX_PANE=" + marks.pane_id.encode()
 
 
 def _candidates(path, unknown):
@@ -172,7 +186,10 @@ def _pin(pid: int):
 
 def _signal(pid, path, sig, start, fd, protected) -> bool:
     # A replacement in the very same scope has not had its TERM grace.
-    if started(pid) != start:
+    current_start = started(pid)
+    if not current_start:
+        raise ValueError("unreadable start time")
+    if current_start != start:
         return False
     if isinstance(path, str):
         current = panemem._cgroup_path_of_pid(pid)
@@ -216,7 +233,8 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
                 and isinstance(name, str) and is_ephemeral_name(name)
                 and "uid_binding" not in rec and (tmp := job_tmpdir(rec))):
             return dict(receipt, reason=why)
-        path = (b"SHANTY_AGENT=" + name.encode(), b"TMPDIR=" + os.fsencode(tmp))
+        path = _Marks(b"SHANTY_AGENT=" + name.encode(), b"TMPDIR=" + os.fsencode(tmp),
+                      entry.get("pane_id"))
         receipt.update(selector="environment", scope_reason=why)
     else:
         receipt["scope"], path = entry["scope"], entry["cgroup"]
