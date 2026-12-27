@@ -2493,7 +2493,8 @@ def on_hold(ticket: dict, now: float) -> bool:
 
 
 def give_back(root, ticket: dict, *, not_before: float | None = None,
-              held: str | None = None) -> bool:
+              held: str | None = None,
+              account_wait: tuple[str, str] | None = None) -> bool:
     """Return a claim that launched nothing. Caller holds lock().
 
     The caller, here or on another host, holds the only other copy, so a ticket
@@ -2502,7 +2503,7 @@ def give_back(root, ticket: dict, *, not_before: float | None = None,
     replaced returns nothing: queueing it would launch the work twice."""
     tid, since = ticket["id"], ticket.get("claimed_at") or 0
     if owns_claim(root, ticket):
-        release(root, tid, not_before=not_before, held=held)
+        release(root, tid, not_before=not_before, held=held, account_wait=account_wait)
         return True
     if (_ticket_path(root, tid).exists() or (removed_dir(root) / f"{tid}.json").exists()
             or (queue_dir(root) / "dropped" / f"{tid}.json").exists()
@@ -2514,7 +2515,7 @@ def give_back(root, ticket: dict, *, not_before: float | None = None,
             or unreadable_since(root, since)):
         return False
     _put(root, ticket)
-    release(root, tid, not_before=not_before, held=held)
+    release(root, tid, not_before=not_before, held=held, account_wait=account_wait)
     return True
 
 
@@ -2537,6 +2538,15 @@ def hold_red_base(root, first: dict, reason: str, not_before: float) -> list[str
     return out
 
 
+def claim_active(ticket, now, pid_alive):
+    return (now - (ticket.get("claimed_at") or 0) <= LAUNCH_GRACE_S
+            and pid_alive(ticket.get("claimed_by")))
+
+
+def recovery_exhausted(ticket):
+    return (ticket.get("recoveries") or 0) >= MAX_RECOVERIES
+
+
 def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
     """Claimed tickets whose launch has no job record yet. Caller holds lock().
 
@@ -2545,8 +2555,7 @@ def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
     were refused after their checks. A claimer that died reserves nothing."""
     alive = pid_alive or _pid_alive
     return [t for t in tickets(root) if t.get("state") == CLAIMED
-            and claim_record(t, jobs) is None and alive(t.get("claimed_by"))
-            and now - (t.get("claimed_at") or 0) <= LAUNCH_GRACE_S]
+            and claim_record(t, jobs) is None and claim_active(t, now, alive)]
 
 
 def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
@@ -2608,24 +2617,38 @@ def unreadable_tickets(root) -> list[str]:
     return sorted(out)
 
 
+def account_waiting(harness: str, why: str) -> dict:
+    """The ticket field that says an account had no room for it, and when."""
+    return {"account_wait": {"harness": harness, "why": why, "at": time.time()}}
+
+
 def release(root, tid: str, *, recovered: bool = False,
-            not_before: float | None = None, held: str | None = None) -> None:
+            not_before: float | None = None, held: str | None = None,
+            account_wait: tuple[str, str] | None = None) -> None:
     """Back to queued, keeping its age: the claimer found no slot after all.
     `recovered` counts a claimer that died or crashed, tolerated only once in a
     row: a return for any other reason proves st itself worked, and clears it.
     `held` is the passing reason the queue shows for it.
     `not_before` (a busy merge lane's spacing end) keeps the drain from
-    claiming it again before then."""
+    claiming it again before then. `account_wait` (harness, why) records that no
+    account had room: the stop gate took such a ticket for one about to launch."""
     t = read_ticket(root, tid)
     if t is not None:
-        t.pop("claim_id", None)
-        t.pop("unknown", None)
-        t.pop("held", None)
-        if held:
-            t["held"] = held
-        n = (t.get("recoveries") or 0) + 1 if recovered else 0
-        _put(root, dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
-                        not_before=not_before))
+        _put(root, released_ticket(t, recovered=recovered, not_before=not_before,
+                                   held=held, account_wait=account_wait))
+
+
+def released_ticket(ticket, *, recovered=False, not_before=None, held=None, account_wait=None):
+    """Project a release so a read-only caller can route a recovered claim."""
+    t = ticket.copy()
+    for key in ("account_wait", "claim_id", "unknown", "held"):
+        t.pop(key, None)
+    if held:
+        t["held"] = held
+    n = (t.get("recoveries") or 0) + 1 if recovered else 0
+    return dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
+                not_before=not_before,
+                **(account_waiting(*account_wait) if account_wait else {}))
 
 
 def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
@@ -3000,6 +3023,10 @@ def _waits_since(t: dict) -> float:
     return t.get("capacity_ready_at", t["enqueued_at"])
 
 
+def queue_expired(ticket, now, age_limit_s):
+    return bool(age_limit_s and now - _waits_since(ticket) - ticket.get("held_s", 0) >= age_limit_s)
+
+
 def _credit_hold(root, since: float, now: float) -> None:
     """Take the pause or drain that began at `since` out of each ticket's age.
     Caller holds lock()."""
@@ -3106,8 +3133,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         if job is not None:
             settle(root, t["id"])
             lines.append(f"{t['id']}: already launched; ticket settled, not relaunched")
-        elif (not pid_alive(t.get("claimed_by"))
-              or now - (t.get("claimed_at") or 0) > LAUNCH_GRACE_S):
+        elif not claim_active(t, now, pid_alive):
             # Once, not forever (aegis-za4f.16): q-ecb33cbe0cca's launch killed
             # every claimer, and each drain revived it, claimed it first and
             # died again, so nothing launched for ~4h behind one ticket.
@@ -3117,7 +3143,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                     _put(root, dict(t, unknown=why))
                 lines.append(f"{t['id']}: UNKNOWN: {why}")
                 continue
-            if (t.get("recoveries") or 0) >= MAX_RECOVERIES:
+            if recovery_exhausted(t):
                 lines.append(drop(root, t["id"], "claimer died before launch "
                                   f"{(t.get('recoveries') or 0) + 1} times; not retried", now,
                                   lost=True))
@@ -3134,7 +3160,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         # the spawn drain sweeps them (investigate_alert.stale_reason).
         if not age_limit_s or not selected(t) or alert_ids is not None:
             continue
-        if t.get("state") == QUEUED and now - _waits_since(t) - t.get("held_s", 0) >= age_limit_s:
+        if t.get("state") == QUEUED and queue_expired(t, now, age_limit_s):
             # Lost, not ended: nothing starts this work again, so the item must hear it.
             lines.append(drop(root, t["id"], f"queue age limit: waited {age_limit_s / 3600:g}h "
                               "without launching", now, lost=True))
@@ -3350,18 +3376,32 @@ def pool_path(root) -> Path:
     return ledger_dir(root) / "pool.json"
 
 
-def pool_state(root) -> dict:
-    return _with_halt(root, _pool_file_state(root))
+def pool_state(root, *, strict=False) -> dict:
+    return _with_halt(root, _pool_file_state(root, strict=strict))
 
 
-def _pool_file_state(root) -> dict:
+def _pool_file_state(root, *, strict=False) -> dict:
     out = {"size": None, "paused": False, "draining": False}
     try:
         raw = json.loads(pool_path(root).read_text())
+    except FileNotFoundError:
+        return out
     except (OSError, ValueError):
+        if strict:
+            raise
         return out
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("invalid pool state")
         return out
+    if strict:
+        for key in ("paused", "draining"):
+            if key in raw and not isinstance(raw[key], bool):
+                raise ValueError(key)
+        for key, minimum in (("size", 1), ("priority_slots", 0)):
+            value = raw.get(key)
+            if value is not None and (type(value) is not int or value < minimum):
+                raise ValueError(key)
     size = raw.get("size")
     out["size"] = size if isinstance(size, int) and not isinstance(size, bool) and size >= 1 else None
     slots = raw.get("priority_slots")

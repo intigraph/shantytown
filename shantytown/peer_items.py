@@ -48,7 +48,7 @@ def report_rows(recs, now):
     recruits it again; a blocked report holds it for the window the spawn guard
     refuses a fresh job in. A newer report of any other verdict releases it."""
     from . import ephemeral as eph
-    from . import recruit
+    from . import job_item_status, recruit
     newest = {}
     for rec, verdict, ended in recruit.finished_tasks(recs):
         if rec['item'] not in newest or ended > newest[rec['item']][2]:
@@ -60,9 +60,36 @@ def report_rows(recs, now):
         elif verdict != 'blocked' or not 0 <= now - ended <= eph.AFTER_REPORT_WINDOW_S:
             continue
         repo, pr, head = eph.reported_pr_head(rec)
+        # What the ending left on the board. A reader that sees the item open
+        # again since knows that it was reopened (report_holds).
+        settled = job_item_status.settled_status(rec)
         rows.append(dict(item=item, name=str(rec.get('name') or ''), verdict=verdict,
-                         ended_at=ended, repo=repo, pr=pr, head=head))
+                         ended_at=ended, repo=repo, pr=pr, head=head,
+                         **({'settled': list(settled)} if settled else {})))
     return rows
+
+
+def report_holds(row, board_row, now):
+    """Does this report still hold its item, by the clock and board of the reader?
+
+    A blocked report holds for the spawn guard's window from its own end. Its
+    census can be 15 minutes old, and judged when the census was taken it held
+    that much longer. A report that left the item in review or closed stops
+    holding it once the board shows it open and changed since: a pull request
+    closed unmerged and an item put back to open left ready work that nobody was
+    offered. `updated_at` guards against a cached board row from before the job."""
+    from . import ephemeral as eph
+    from .item_status import REVIEW_WAITS
+    if row['verdict'] == 'blocked':
+        return now - row['ended_at'] <= eph.AFTER_REPORT_WINDOW_S
+    settled = row.get('settled')
+    if (not isinstance(settled, list) or len(settled) != 2
+            or settled[0] not in (*REVIEW_WAITS, *eph.CLOSED_STATUSES)
+            or type(settled[1]) not in (int, float)
+            or not board_row or board_row.get('status') != 'open'):
+        return True
+    changed = eph._comment_time(board_row.get('updated_at'))
+    return changed is None or changed <= settled[1]
 
 
 def census_reports(root, *, now=None):
