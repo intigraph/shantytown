@@ -1447,9 +1447,28 @@ is dropped with that reason. aegis-8dda.12 and aegis-xjh each ran two task jobs
 at once because two leads filled from the ready list concurrently. For a
 deliberate parallel slice, pass `--despite-live REASON`. The reason, the
 requester and the jobs it overrode are recorded on the ledger record as
-`despite_live`, and a queued ticket carries the reason into the drain. Review,
-merge and triage jobs keep their own rules, and `--despite-live` is refused for
-them.
+`despite_live`, and a queued ticket carries the reason into the drain. Merge
+and triage jobs keep their own rules, and `--despite-live` is refused for them.
+
+One review per pull request head. A review spawn refuses, naming what it found,
+when the same forge repository, pull request and head already has a queued or
+claimed review ticket, a launching or live review job, or a finished review
+that reported approve or request-changes at that exact head. The item does not
+matter: two requesters once queued a review each for one PR at one head, and
+both launched into a full pool. A spawn without `--head` reads the PR's head
+first, for this check only; the ticket keeps that head as `seen_head` and still
+replays no `--head`, so the drain reviews the PR as it is then. A head that
+cannot be read is UNKNOWN: the spawn says so, the ticket records it as
+`head_pin`, and nothing is refused. A new head is always admitted, so delta
+reviews pass. If the drain cannot read the head, it prints UNKNOWN and
+starts the review, so two reviews of the same head can run during an outage.
+When the head is known, the drain checks again under the queue lock and
+drops an overtaken ticket with a line on its item naming the holder or verdict.
+
+For a deliberate second opinion, pass `--despite-live REASON`. The job records
+the reason, requester and holders in `despite_live`. A higher-priority second
+opinion can run first, in which case the drain drops the original ticket
+for that head and names the second opinion on the item.
 
 With declared `[host.peers]`, the check also covers the other hosts. Each
 host's governor census (`st crew --governor --json --local`, the census launch
@@ -1565,15 +1584,7 @@ A merge spawn does the same read first and launches nothing for such a PR
 Unreadable proceeds, since the guarded merge reads again before it acts.
 
 One per PR: a merge spawn refuses, naming the holder, when the same repo#PR
-already has a live merge job or a queued or claimed merge ticket. A review
-spawn refuses the same way for the same (item, repo#PR, head); a new head is a
-new review. A review requested without `--head` reviews whatever head the PR has
-at launch, so the spawn reads the PR's current head and matches a headless review
-or one pinned to that head: a queued headless ticket and a live review whose
-launch pinned the current head are the same review. A review pinned to an older
-head does not block it. A request with `--head` matches a queued headless ticket,
-which reviews the PR's head when it launches, but not a live review whose launch
-could not pin a head.
+already has a live merge job or a queued or claimed merge ticket.
 
 ## The spawn queue
 

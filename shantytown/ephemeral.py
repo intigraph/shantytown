@@ -1515,53 +1515,70 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
-def _same_review(r, item, repo, pr) -> bool:
-    return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
-            and str(r.get("pr")) == str(pr))
+def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = None,
+                   superseded: str | None = None) -> list[str]:
+    """Live or launching review jobs and queued or claimed review tickets for the
+    same forge repo#pr at the same head, whatever item they report on.
 
+    Keyed on the item until two tickets for one PR and head, queued by two
+    requesters, both launched while the pool was full. A new head is a new
+    review and does not coalesce, and an unknown head holds nothing: refusing
+    on a head nobody read would block the review it was meant to dedupe.
+    A ticket matches by the head read when it was queued (`seen_head`), since
+    its own `head` stays empty so that the drain reviews the PR as it is then.
+    Caller holds lock()."""
+    if not head:
+        return []
 
-def pinned_review_heads(root, item: str, repo, pr) -> set[str]:
-    """Heads that live reviews and queued review tickets of this PR are pinned to.
-
-    Read without lock(): it only decides whether a headless request needs the
-    PR's current head before review_holders runs under the lock."""
-    return {r["head"] for r in [*live(root), *tickets(root)]
-            if _same_review(r, item, repo, pr) and r.get("head")}
-
-
-def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None,
-                   superseded: str | None = None, current_head: str | None = None) -> list[str]:
-    """Live review jobs and queued or claimed review tickets for the same
-    (item, repo#pr, head) (aegis-1jtb, sattler 2026-11-28: five duplicate review
-    tickets queued for one item within two minutes). A new head is a new review
-    and does not coalesce. Caller holds lock().
-
-    A request without a head reviews whatever head the PR has at launch, and
-    the launch pins that head onto its record. So a headless request matches a
-    review pinned to `current_head`, the PR's head now: compared exactly, a
-    queued headless ticket and a live review pinned to the current head both
-    launched (two reviews of one PR head, measured 2026-12-25). It does not
-    match a review pinned to an older head, because after the PR moves that
-    review is not this one and the new head still needs its review. With the
-    current head unread, a headless request matches only headless reviews.
-
-    An explicit head matches a headless queued ticket, which will review the
-    PR's head when it launches, but not a headless live review: that launch
-    could not pin its head, so nothing shows it is reviewing this one."""
-    head = head or None
-
-    def same(r, queued):
-        theirs = r.get("head") or None
-        if head is None:
-            matches = theirs is None or (current_head is not None and theirs == current_head)
-        else:
-            matches = theirs == head or (queued and theirs is None)
-        return _same_review(r, item, repo, pr) and matches
+    def same(r):
+        return (r.get("job") == "review" and r.get("repo") == repo
+                and (r.get("forge") or "github") == (forge or "github")
+                and str(r.get("pr")) == str(pr) and (r.get("head") or r.get("seen_head")) == head)
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if same(r, False) and r.get("name") != superseded]
-    held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if same(t, True) and t.get("id") != ticket]
+            if same(r) and r.get("name") != superseded]
+    for other in tickets(root):
+        if not same(other):
+            continue
+        if ticket is not None:
+            if other["id"] == ticket["id"]:
+                continue
+            # A later second opinion must not displace the review it supplements.
+            if (other.get("despite_live") and not ticket.get("despite_live")
+                    and other["enqueued_at"] >= ticket["enqueued_at"]):
+                continue
+        held.append(f"{other['id']} ({other.get('state')} ticket)")
     return held
+
+
+def reported_review_head(rec: dict) -> str | None:
+    """The head a finished review reported its verdict at: the head named in
+    the report, else the head its approval armed, else the head it launched on."""
+    landing = rec.get("landing")
+    return (rec.get("reviewed_head")
+            or (landing.get("head") if isinstance(landing, dict) else None)
+            or rec.get("head"))
+
+
+def review_verdicts_at(root, repo, pr, head, *, forge=None,
+                       superseded: str | None = None) -> list[str]:
+    """Review jobs, archived ones included, that reported approve or
+    request-changes for repo#pr at exactly `head`. A second review of that head
+    would only repeat a verdict that already stands. Caller holds lock()."""
+    if not head:
+        return []
+
+    def candidate(r):
+        return (r.get("job") == "review" and r.get("repo") == repo
+                and str(r.get("pr")) == str(pr)
+                and (r.get("forge") or "github") == (forge or "github"))
+    out = []
+    for r in records(root, include_archive=True, where=candidate):
+        result = r.get("result")
+        if (candidate(r) and r.get("name") != superseded and isinstance(result, dict)
+                and result.get("verdict") in ("approve", "request-changes")
+                and reported_review_head(r) == head):
+            out.append(f"{r['name']} ({result['verdict']} verdict at {head[:12]})")
+    return out
 
 
 def apply_holders(root, req: Request, *, ticket: str | None = None) -> list[str]:

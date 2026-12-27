@@ -3855,12 +3855,15 @@ def test_despite_live_rides_a_queued_ticket_into_the_drain(store, monkeypatch, c
                for r in eph.live(root))
 
 
-@pytest.mark.parametrize("job", ["review", "triage"])
-def test_despite_live_is_for_task_jobs_only(store, capsys, job):
+def test_despite_live_is_for_task_and_review_jobs_only(store, capsys):
     root, _panes, _launched = store
-    assert _st(root, "--ephemeral", "--job", job, "--item", "it-1", "--harness", "claude",
+    assert _st(root, "--ephemeral", "--job", "triage", "--item", "it-1", "--harness", "claude",
                "--despite-live", "why", "-n") == cli.REFUSED
-    assert "task jobs only" in capsys.readouterr().err
+    assert "task and review jobs only" in capsys.readouterr().err
+    # A review takes it as a deliberate second opinion of a head already reviewed.
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
+               "--despite-live", "why", "-n") == cli.REFUSED
+    assert "jobs only" not in capsys.readouterr().err
 
 
 def test_a_refused_retry_leaves_the_original_running(store, monkeypatch, capsys):
@@ -3948,9 +3951,9 @@ def test_merge_and_review_holders_name_live_jobs_and_tickets_per_pr_and_head(tmp
     assert eph.merge_holders(tmp_path, "o/n", 8, ticket="q-00000000000a") == []
     assert eph.merge_holders(tmp_path, "o/other", 7) == []
     _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head="h1")
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000b (queued ticket)"]
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == []   # new head: new review
-    assert eph.review_holders(tmp_path, "it-8", "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == ["q-00000000000b (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == []   # new head: new review
+    assert eph.review_holders(tmp_path, "o/other", 9, "h1") == []
 
 
 def test_guarded_merge_of_an_already_queued_pr_reports_enqueued_and_never_merges(store, capsys):
@@ -4351,41 +4354,33 @@ def test_a_headless_review_matches_the_review_its_launch_pinned(tmp_path):
     # exactly, None != h1, so the queued ticket launched a second review of h1.
     live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
                 head_pin="pinned from the open PR at launch", state=eph.LIVE)
-    _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head=None)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, ticket="q-00000000000b",
-                              current_head="h1") == [f"{live['name']} (live)"]
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == [
+    ticket = _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9,
+                           head=None, seen_head="h1")
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1", ticket=ticket) == [f"{live['name']} (live)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == [
         f"{live['name']} (live)", "q-00000000000b (queued ticket)"]
-    # An explicit new head is still a new review of a pinned one.
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == ["q-00000000000b (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == []
 
 
 def test_a_headless_review_is_not_blocked_by_a_review_of_an_older_head(tmp_path):
-    # The PR moved from h1 to h2 while a review of h1 still ran. A headless
-    # request reviews h2, so the h1 review must not block it.
     live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
                 head_pin="pinned from the open PR at launch", state=eph.LIVE)
     _merge_ticket(tmp_path, "q-00000000000c", job="review", item="it-9", pr=9, head="h1")
-    assert eph.pinned_review_heads(tmp_path, "it-9", "o/n", 9) == {"h1"}
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == []
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h1") == [
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == []
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == [
         f"{live['name']} (live)", "q-00000000000c (queued ticket)"]
-    # The PR's head unread: no pinned review can be proved current, so none blocks.
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == []
-    _merge_ticket(tmp_path, "q-00000000000d", job="review", item="it-9", pr=9, head=None)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == [
-        "q-00000000000d (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, None) == []
+    _merge_ticket(tmp_path, "q-00000000000d", job="review", item="it-9", pr=9,
+                  head=None, seen_head="h2")
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == ["q-00000000000d (queued ticket)"]
 
 
 def test_an_explicit_head_is_not_blocked_by_a_live_review_whose_pin_failed(tmp_path):
-    # A live review with no head pinned may be reviewing any head, so it does
-    # not prove that this explicit head is covered. A queued headless ticket
-    # does: it has not launched, and it reviews the PR's head when it does.
-    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head=None, state=eph.LIVE)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == []
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == [f"{live['name']} (live)"]
+    _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head=None, state=eph.LIVE)
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "o/n", 9, None) == []
     _merge_ticket(tmp_path, "q-00000000000e", job="review", item="it-9", pr=9, head=None)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000e (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == []
 
 
 @pytest.mark.parametrize("now, blocked", [("h2", False), ("h1", True)])

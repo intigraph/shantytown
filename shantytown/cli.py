@@ -2543,8 +2543,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "is down; --list shows it")
     sp.add_argument("--despite-live", default=None, metavar="REASON",
                     help="launch a task job although the item already has a live or "
-                         "queued task job (a deliberate parallel slice); the reason is "
-                         "recorded on the job")
+                         "queued task job (a deliberate parallel slice), or a review "
+                         "although its PR head already has a review or a verdict (a "
+                         "deliberate second opinion); the reason is recorded on the job")
     sp.add_argument("--after-report", default=None, metavar="JOB",
                     help="launch a task job although JOB, the item's last task job, "
                          "reported blocked within 2 h and nobody has commented since "
@@ -8065,6 +8066,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused('review head moved; nothing launched')
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
+        a._review_head_pin = None
+        if req.job == "review" and req.forge != "forgejo" and req.pr and not req.head:
+            # Two tickets for one PR and head both launched into a full pool:
+            # neither named --head, so the duplicate check had no head to match.
+            # Read here, outside the ledger lock, for the check only: the job and
+            # its ticket keep an empty --head so a drain reviews the PR as it is.
+            a._review_head_pin = _spawn_pin_review_head(
+                {"repo": req.repo, "pr": req.pr, "forge": req.forge})
 
         def preflight_api(path, *args, **kwargs):
             try:
@@ -8174,8 +8183,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             despite = despite.strip()
             if not despite:
                 raise eph.Refused("--despite-live needs a nonempty REASON; it is recorded on the job")
-            if req.job != "task":
-                raise eph.Refused("--despite-live applies to task jobs only; "
+            if req.job not in ("task", "review"):
+                raise eph.Refused("--despite-live applies to task and review jobs only; "
                                   f"{req.job} jobs keep their own rules")
         elif a.retry:
             # A retried parallel slice is still that slice: the operator's
@@ -8440,13 +8449,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # still holds the item below unless the caller names it explicitly.
         if fresh_task and comments is None and eph.recent_blocked_end(a.root, req.item, time.time()):
             comments = read_comments()
-        # A headless review is compared with pinned reviews at the PR's head
-        # now, so a review of an older head cannot block the new head's review.
-        # Read outside the ledger lock, and only when some review is pinned.
-        review_head_now = None
-        if (req.job == "review" and req.pr and not req.head
-                and eph.pinned_review_heads(a.root, req.item, req.repo, req.pr)):
-            review_head_now = _spawn_pin_review_head(vars(req))[0]
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if ticket is not None and not eph.owns_claim(a.root, ticket):
@@ -8486,18 +8488,32 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # aegis-1jtb: one merge job per PR and one review per (item, PR,
             # head), live or queued. #753 got three merge jobs; aegis-1i5h1j.5
             # got five review tickets in two minutes.
+            # The review key has since dropped the item: two requesters'
+            # tickets for one head, on different items, both launched.
             own = ticket["id"] if ticket is not None else None
             if req.job == "merge" and (dup := eph.merge_holders(
                     a.root, req.repo, req.pr, ticket=own, superseded=retry_of)):
                 raise eph.Refused(
                     f"{req.repo}#{req.pr} already has a merge job: {', '.join(dup)}; "
                     "nothing was launched or queued")
-            if req.job == "review" and (dup := eph.review_holders(
-                    a.root, req.item, req.repo, req.pr, req.head, ticket=own,
-                    superseded=retry_of, current_head=review_head_now)):
-                raise eph.Refused(
-                    f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
-                    f"{', '.join(dup)}; nothing was launched or queued")
+            if req.job == "review":
+                head, note = req.head, None
+                if not head and a._review_head_pin is not None:
+                    head, note = a._review_head_pin
+                if not head and req.repo and req.pr:
+                    print(f"  review head UNKNOWN for {req.repo}#{req.pr} ({note or 'not read'}); "
+                          "the duplicate-review check was skipped", file=sys.stderr)
+                dup = eph.review_holders(a.root, req.repo, req.pr, head, forge=req.forge,
+                                         ticket=ticket, superseded=retry_of)
+                dup += eph.review_verdicts_at(a.root, req.repo, req.pr, head, forge=req.forge,
+                                              superseded=retry_of)
+                if dup and not despite:
+                    raise eph.Refused(
+                        f"{req.repo}#{req.pr} at head {head[:12]} already has a review: "
+                        f"{', '.join(dup)}; nothing was launched or queued. A new head is "
+                        "reviewed again; pass --despite-live REASON for a deliberate "
+                        "second opinion")
+                held = dup
             if req.job == "apply" and (dup := eph.apply_holders(a.root, req, ticket=own)):
                 raise eph.Refused(f"this exact apply is already live or queued: {', '.join(dup)}; "
                                   "nothing was launched or queued")
@@ -8629,7 +8645,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["despite_live"] = {"reason": despite, "by": actor or "operator",
                                        "held": held}
                 if held:
-                    print(f"  despite live task job(s) {', '.join(held)}: {despite}",
+                    print(f"  despite {req.job} holder(s) {', '.join(held)}: {despite}",
                           file=sys.stderr)
             if recruiter_scope is not None:
                 rec['recruiter'] = {'principal': recruiter_scope.principal,
@@ -8744,8 +8760,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if workflow is not None and head != req.head:
                 raise eph.Refused('workflow focus head moved during admission')
             rec['head'] = head
-        elif (eph.attended_review(rec) and rec.get("pr") and not rec.get("head")):
-            rec['head'], rec['head_pin'] = _spawn_pin_review_head(rec)
+        elif (eph.attended_review(rec) and rec.get("forge") != "forgejo"
+                and rec.get("pr") and not rec.get("head")):
+            rec['head'], rec['head_pin'] = (getattr(a, "_review_head_pin", None)
+                                            or _spawn_pin_review_head(rec))
         if policy.task_publish_first and not no_pr and not group:
             # --no-pr also refuses resuming a previous job's published PR.
             from .task_checkpoint import resume
@@ -9585,6 +9603,13 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
     ticket["rank"] = rank
+    if req.job == "review" and not req.head and getattr(a, "_review_head_pin", None):
+        # Matched by a later duplicate check; never replayed as --head.
+        seen, note = a._review_head_pin
+        if seen:
+            ticket["seen_head"] = seen
+        else:
+            ticket["head_pin"] = note
     if getattr(a, "_raised", None):
         ticket["raised"] = dict(a._raised)
     ticket = _spawn_stand(a, req, ticket, read=True)
@@ -10386,6 +10411,10 @@ def _drain_events(a, discovery=None) -> int:
         records = eph.review_records(a.root, items, targets) if targets else []
         history = pe.change_requests(records)
         completed_reviews = pe.completed_review_heads(records)
+        # A request for changes also settles review work. Offering it again
+        # would hit the duplicate guard and leave the event pending forever.
+        completed_reviews.update((target, eph.reported_review_head(rec))
+                                 for target in targets for rec in history.get(target, ()))
         del records
         # Every ready-work item in this file, so the one State built for the
         # drain reads a PR list for each repository they name.
@@ -10551,7 +10580,7 @@ def _drain_events(a, discovery=None) -> int:
                     if (pe.scope(ev), ev["head"]) in completed_reviews:
                         _drain_event_review_awaited(
                             a, pe, ev, label, refused, counts,
-                            f"{error}; review job already approved this head, check gate evidence")
+                            f"{error}; review job already reported on this head, check gate evidence")
                         continue
                     original_eid, merge_ev, merge_label = eid, ev, label
                     ev = {**ev, "job": "review", "reason": "new-head-unreviewed",
@@ -10602,7 +10631,7 @@ def _drain_events(a, discovery=None) -> int:
                 # A review started by hand can finish while this event waits, for
                 # example for its item. A second one of the same head decides nothing
                 # new, and disarming would undo the merge that the first one allowed.
-                why = "a finished review job already approved this head"
+                why = "a finished review job already reported on this head"
                 if not a.dry_run:
                     pe.settle(a.root, ev, "superseded", time.time(), why)
                 counts["superseded"] += 1
@@ -11733,7 +11762,7 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
-    if ticket.get("lost") or ticket["job"] == "apply" and not started:
+    if ticket.get("lost") or ticket["job"] in ("apply", "review") and not started:
         # No job record exists to carry this failure to the item. An apply that
         # waited and was then refused says so there too: the wake can be missed.
         try:
