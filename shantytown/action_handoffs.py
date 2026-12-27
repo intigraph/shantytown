@@ -139,8 +139,7 @@ class Handoffs:
             # Give missing rows the same idle, job and delivery gates, but
             # never manufacture a stall from absence.
             missing = {(r['requester'], r['item']) for r in data['pending'].values()
-                       if r['item'] not in active_ids and now - r['since'] >= STALL_AFTER
-                       and now >= r.get('check_after', 0)}
+                       if r['item'] not in active_ids and now - r['since'] >= STALL_AFTER}
             candidates.extend(
                 dict(assignee=name, id=ident, status='in_progress')
                 for name, ident in sorted(missing))
@@ -297,8 +296,7 @@ def reconcile(pending, due, tracker, pull, now):
     """Check due waits once across all recipients, including escalation."""
     rows = {key: row for key, row in pending.items()
             if (row['requester'], row['item']) in due
-            and now - row['since'] >= STALL_AFTER
-            and now >= row.get('check_after', 0)}
+            and now - row['since'] >= STALL_AFTER}
     if not rows or tracker is None:
         return set()
     ids = sorted({row['item'] for row in rows.values()})
@@ -327,8 +325,9 @@ def reconcile(pending, due, tracker, pull, now):
             dropped.add(pair)
         else:
             row['unknown'] = closed is not False
-            row['check_after'] = now + NOTICE_INTERVAL
-    return dropped - {(r['requester'], r['item']) for r in pending.values()}
+    # A younger survivor cannot inherit the closed request's wait time.
+    return dropped - {(r['requester'], r['item']) for r in pending.values()
+                      if now - r['since'] >= STALL_AFTER}
 
 
 def stall_line(name, item, pending, age):

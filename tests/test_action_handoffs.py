@@ -510,8 +510,8 @@ def due_waits(tmp_path, monkeypatch):
 
     tracker = NS(closed_statuses=statuses, get=lambda _: NS(**active[0]))
 
-    def add(ident):
-        store.observe(tracker, 'w0', f'review #12 {ident}', target='target', now=0)
+    def add(ident, number=12, target='target', now=0):
+        store.observe(tracker, 'w0', f'review #{number} {ident}', target=target, now=now)
 
     def tick(now):
         monkeypatch.setattr(action_handoffs, 'time', NS(time=lambda: now))
@@ -566,6 +566,32 @@ def test_open_or_unknown_wait_survives_until_next_notice(due_waits, failed):
     assert len(case.reads) == 2
 
 
+def test_escalation_rechecks_pull_before_lead_interval_expires(due_waits):
+    case = due_waits
+    [(recipient, body)] = case.tick(195 * 60)
+    assert recipient == 'lead' and 'review #12' in body
+    case.state = 'merged'
+    assert case.tick(210 * 60) == []
+    assert len(case.pulls) == 1
+    assert case.tick(240 * 60) == []
+    assert case.pulls == [('org/project', 12)] * 2
+    with case.store.state() as data:
+        assert not data['pending']
+
+
+def test_closing_old_pull_preserves_grace_for_surviving_wait(due_waits):
+    case = due_waits
+    case.add('work-0', number=13, target='other', now=840)
+    case.state = 'closed'
+    assert case.tick(900) == []
+    assert case.pulls == [('org/project', 12)]
+    case.state = 'open'
+    assert case.tick(1739) == []
+    [(recipient, body)] = case.tick(1740)
+    assert recipient == 'lead' and 'waiting on other: review #13' in body
+    assert case.pulls == [('org/project', 12), ('org/project', 13)]
+
+
 def test_thirty_waits_cost_nothing_until_due_then_share_reads(due_waits):
     case = due_waits
     for n in range(1, 30):
@@ -575,10 +601,11 @@ def test_thirty_waits_cost_nothing_until_due_then_share_reads(due_waits):
     assert case.tick(899) == []
     assert not case.reads and not case.pulls
     case.states['lead'].state = 'offline'
-    assert case.tick(900) == []
+    for at in (900, 901):
+        assert case.tick(at) == []
     assert not case.reads and not case.pulls
     case.states['lead'].state = 'busy'
-    assert len(case.tick(901)) == 1
+    assert len(case.tick(902)) == 1
     assert case.reads == [sorted(item['id'] for item in case.active)]
     assert case.pulls == [('org/project', 12)]
 

@@ -665,7 +665,9 @@ older saved requests. A request missing from the active list gets the same
 checks after the idle threshold, without generating a notice from absence.
 For a bare pull number, supply `--repo OWNER/REPO` or a unique `repo:OWNER/REPO`
 item label. An ambiguous or unavailable status keeps the request and marks
-its notice UNKNOWN. Tend waits at least an hour before checking it again.
+its notice UNKNOWN. Tend checks again before each eligible digest, including
+escalation to administrators within an hour of the lead's notice. If the
+oldest request clears, the next request keeps its own 15-minute grace period.
 
 The normal tend pass separately observes prompt-idle pane state. After 15
 minutes of observed idle time, a holder of in-progress work is reported in a
