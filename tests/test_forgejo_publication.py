@@ -457,3 +457,31 @@ def test_forge_aliases_do_not_authorize_github_origins(monkeypatch):
     monkeypatch.setattr(p, 'git', lambda *args: 'git@git.example:example/project.git')
     with pytest.raises(p.Refused, match='candidate origin'):
         p.verify_origin('.', REPO, p.github)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_overlap_handoff_without_comments_on_retry(candidate, failed):
+    from test_pr_preflight import pull, create, OTHER
+
+    class OverlapForge(Forgejo):
+        def __call__(self, path, body=None):
+            if path.startswith(f"repos/{REPO}/labels?"):
+                return [{"id": 7, "name": "overlap"}] if path.endswith("&page=1") else []
+            if path.endswith("/labels"):
+                assert body == {"labels": [7]}
+                if failed:
+                    raise p.Refused("label unavailable")
+                self.world.writes.append(body)
+                return {}
+            return super().__call__(path, body)
+
+    api = OverlapForge()
+    api.world.rows = [pull()]
+    api.lost = True
+    result = create(api)
+    assert result["overlaps"][0]["head"] == OTHER
+    assert f"PR #1 @ {OTHER}" in api.world.writes[0]["body"]
+    assert any("label unavailable" in w for w in result["warnings"]) == failed
+    with pytest.raises(p.Refused, match="already has an open PR"):
+        create(api)
+    assert api.world.writes[1:] == ([] if failed else [{"labels": [7]}])
