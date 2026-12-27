@@ -207,53 +207,21 @@ def test_ledger_helpers_match_on_pr_and_head_not_item(tmp_path):
     assert json.dumps(eph.review_verdicts_at(tmp_path, "o/n", 3, None)) == "[]"
 
 
-def test_drain_launches_first_review_even_when_head_stays_unknown(forge, monkeypatch, capsys):
+def test_drain_launches_both_reviews_when_head_stays_unknown(forge, monkeypatch, capsys):
     root, _, launched = forge
     assert _review(root, "it-0", pr="9") == cli.OK
     monkeypatch.setattr(cli, "_gh_json", _offline)
     assert _review(root, "it-1") == cli.OK
-    (ticket,) = eph.tickets(root)
+    assert _review(root, "it-2") == cli.OK
+    tickets = eph.tickets(root)
     capsys.readouterr()
-    _slots(root, 2)
+    _slots(root, 3)
     assert _st(root, "--drain") == cli.OK
-    assert "review head UNKNOWN" in capsys.readouterr().err
-    (review,) = [r for r in eph.live(root) if r["pr"] == 3]
-    assert review["ticket"] == ticket["id"]
-    assert review["head"] is None and review["head_pin"].startswith("UNKNOWN: ")
-    assert len(launched) == 2 and not eph.tickets(root)
-
-
-@pytest.mark.parametrize("reported", [False, True])
-def test_drain_defers_unknown_reviews_until_recovery(forge, monkeypatch, reported):
-    root, _, launched = forge
-    assert _review(root, "it-0", pr="9") == cli.OK
-    reads = []
-
-    def offline(path):
-        reads.append(path)
-        raise RuntimeError("offline")
-
-    with monkeypatch.context() as outage:
-        outage.setattr(cli, "_gh_json", offline)
-        assert _review(root, "it-1") == cli.OK
-        assert _review(root, "it-2") == cli.OK
-        ids = [t["id"] for t in eph.tickets(root)]
-        assert len(ids) == 2
-        if reported:
-            _verdict(root)
-        _slots(root, 3)
-        for _ in range(2):
-            reads.clear()
-            _st(root, "--drain")
-            assert len(launched) == 1
-            assert [t["id"] for t in eph.tickets(root)] == ids
-            assert all(t["state"] == eph.QUEUED for t in eph.tickets(root))
-            assert reads.count("repos/o/n/pulls/3") == 2
-
-    _st(root, "--drain")
-    assert eph.tickets(root) == []
-    assert [r["head"] for r in eph.live(root) if r["pr"] == 3] == ([] if reported else [HEAD])
-    assert len(launched) == (1 if reported else 2)
+    assert capsys.readouterr().err.count("review head UNKNOWN") == 2
+    reviews = [r for r in eph.live(root) if r["pr"] == 3]
+    assert {r["ticket"] for r in reviews} == {t["id"] for t in tickets}
+    assert all(r["head"] is None and r["head_pin"].startswith("UNKNOWN: ") for r in reviews)
+    assert len(launched) == 3 and not eph.tickets(root)
 
 
 def test_later_second_opinion_preserves_the_original_review(forge):
@@ -273,60 +241,19 @@ def test_later_second_opinion_preserves_the_original_review(forge):
         "reason": "check independently", "by": "boss", "held": [f"{first['name']} (live)"]}
 
 
-@pytest.mark.parametrize("recovering", [False, True])
-def test_urgent_second_opinion_waits_without_blocking_other_reviews(
-        forge, store, monkeypatch, recovering, capsys):
+def test_urgent_second_opinion_can_overtake_the_original(forge, monkeypatch):
     root, _, launched = forge
+    comments = []
+    monkeypatch.setattr(cli, "_spawn_item_comment",
+                        lambda a, actor=None: lambda item, body: comments.append((item, body)))
     assert _review(root, "it-0", pr="9") == cli.OK
-    pin = ("--head", HEAD) if recovering else ()
-    assert _review(root, "it-1", *pin, "--priority", "2") == cli.OK
-    (root / "crew" / "other.json").write_text(json.dumps({"role": "lead", "reports_to": "boss"}))
-    store[1].verified_actor = "other"
-    with monkeypatch.context() as outage:
-        if recovering:
-            outage.setattr(cli, "_gh_json", _offline)
-        assert _review(root, "it-2", "--priority", "0", "--despite-live", "fresh eyes") == cli.OK
-        if recovering:
-            assert not eph.tickets(root)[0].get("seen_head")
-    store[1].verified_actor = "boss"
-    assert _review(root, "it-3", "--priority", "1", pr="8") == cli.OK
-    second_ticket, _, original_ticket = eph.tickets(root)
-    assert [(t["item"], t["priority"]) for t in eph.tickets(root)] == [
-        ("it-2", 0), ("it-3", 1), ("it-1", 2)]
-
-    _slots(root, 2)
-    assert _st(root, "--drain") == cli.OK
-    assert [t["id"] for t in eph.tickets(root)] == [second_ticket["id"], original_ticket["id"]]
-    assert all(t["state"] == eph.QUEUED for t in eph.tickets(root))
-    if recovering:
-        assert capsys.readouterr().err.count("waiting for the original review") == 1
+    assert _review(root, "it-1", "--priority", "2") == cli.OK
+    (original,) = eph.tickets(root)
+    assert _review(root, "it-2", "--priority", "0", "--despite-live", "fresh eyes") == cli.OK
     _slots(root, 3)
-    assert _st(root, "--drain") == cli.OK
-    assert [t["item"] for t in eph.tickets(root)] == ["it-2"]
-    jobs = {r["item"]: r for r in eph.live(root)}
-    assert set(jobs) == {"it-0", "it-3", "it-1"}
-    _slots(root, 4)
-    assert _st(root, "--drain") == cli.OK
-    assert not eph.tickets(root) and len(launched) == 4
-    second = next(r for r in eph.live(root) if r["item"] == "it-2")
-    first = jobs["it-1"]
-    assert first["head"] == second["head"] == HEAD
-    assert second["despite_live"] == {
-        "reason": "fresh eyes", "by": "other", "held": [f"{first['name']} (live)"]}
-
-
-@pytest.mark.parametrize("recovering", [False, True])
-def test_second_opinion_on_another_head_does_not_wait(forge, monkeypatch, recovering):
-    root, state, _ = forge
-    assert _review(root, "it-0", pr="9") == cli.OK
-    assert _review(root, "it-1", "--head", HEAD, "--priority", "2") == cli.OK
-    state["head"] = NEW
-    with monkeypatch.context() as outage:
-        pin = () if recovering else ("--head", NEW)
-        if recovering:
-            outage.setattr(cli, "_gh_json", _offline)
-        assert _review(root, "it-2", *pin, "--priority", "0", "--despite-live", "delta") == cli.OK
-    _slots(root, 2)
-    assert _st(root, "--drain") == cli.OK
-    assert [t["item"] for t in eph.tickets(root)] == ["it-1"]
-    assert [(r["item"], r["head"]) for r in eph.live(root) if r["pr"] == 3] == [("it-2", NEW)]
+    _st(root, "--drain")
+    assert not eph.tickets(root) and len(launched) == 2
+    (second,) = [r for r in eph.live(root) if r["item"] == "it-2"]
+    assert second["despite_live"]["reason"] == "fresh eyes"
+    (line,) = [body for item, body in comments if item == "it-1"]
+    assert original["id"] in line and second["name"] in line

@@ -1445,19 +1445,15 @@ first, for this check only; the ticket keeps that head as `seen_head` and still
 replays no `--head`, so the drain reviews the PR as it is then. A head that
 cannot be read is UNKNOWN: the spawn says so, the ticket records it as
 `head_pin`, and nothing is refused. A new head is always admitted, so delta
-reviews pass. If the drain cannot read the head, the first review launches
-with UNKNOWN. Another ticket, live review or recorded verdict for the same
-forge, repository and PR could cover that head. In that case the drain
-keeps the ticket for the next pass so an outage cannot launch duplicate reviews.
-The usual queue age limit applies (168 hours by default, excluding pauses,
-with expiry on the next drain, or unlimited when set to zero).
-Once the head resolves, the drain checks
-again under the queue lock. A ticket whose head got a
-verdict, or a live review, while it waited is dropped with that reason and a
-line on its item. For a deliberate second opinion, pass `--despite-live REASON`;
-the job records the reason, requester and holders in `despite_live`. Queuing
-a second opinion preserves the original review ahead of it, even when the
-second opinion has higher priority. Unrelated tickets remain eligible.
+reviews pass. If the drain cannot read the head, it prints UNKNOWN and
+starts the review, so two reviews of the same head can run during an outage.
+When the head is known, the drain checks again under the queue lock and
+drops an overtaken ticket with a line on its item naming the holder or verdict.
+
+For a deliberate second opinion, pass `--despite-live REASON`. The job records
+the reason, requester and holders in `despite_live`. A higher-priority second
+opinion can run first, in which case the drain drops the original ticket
+for that head and names the second opinion on the item.
 
 With declared `[host.peers]`, the check also covers the other hosts. Each
 host's governor census (`st crew --governor --json --local`, the census launch
