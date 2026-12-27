@@ -696,6 +696,7 @@ class Holdings:
     unknown: str = ""
     unread: list = field(default_factory=list)
     peers: tuple = ()
+    reopened: set[str] = field(default_factory=set)
 
     def why_unworked(self) -> str:
         where = "this host" + (f" or {', '.join(self.peers)}" if self.peers else "")
@@ -773,16 +774,19 @@ def job_holdings(records: JobRecords, board=(), *, now=None) -> Holdings:
     for host, r in records.reports:
         if r["item"] not in newest or r["ended_at"] > newest[r["item"]][1]["ended_at"]:
             newest[r["item"]] = (host, r)
+    reopened = set()
     for item, (host, r) in newest.items():
         if report_holds(r, board.get(item), now):
             held.setdefault(item, _report_why(host, r))
+        elif r["verdict"] != "blocked":
+            reopened.add(item)
     for child, why in list(held.items()):
         seen, up = {child}, parents.get(child)
         while up and up not in seen:
             held.setdefault(up, f"child {child}: {why}")
             seen.add(up)
             up = parents.get(up)
-    return Holdings(held=held, unknown=records.unknown, unread=records.unread,
+    return Holdings(held=held, reopened=reopened, unknown=records.unknown, unread=records.unread,
                     peers=records.peers)
 
 
@@ -1003,6 +1007,7 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
                 board[r["id"]] = {**r, **board.get(r["id"], {})}
         return job_holdings(records, board.values(), now=now)
 
+    recruiting = pool is not None and pool.recruits
     inp.zero_last = (zero_ledger or ZeroLedger(root)).last(me)
     try:
         if pool is None:
@@ -1017,6 +1022,12 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
                 rows = queue_reader(owners=[me])[0]
                 if not pool.ordinary:
                     rows = [row for row in rows if _plate_order(row)[0] == 0]
+                if recruiting:
+                    # The recruiter skips finished items even after reopening.
+                    # Only those exceptions need a hand start.
+                    h = read_holdings([*queue[0], *queue[1]])
+                    rows = [r for r in rows if r.get("id") in h.reopened
+                            and r["id"] not in h.held]
                 ready, held = feed_mod.pool_inputs(root, reg, rows)
         count = ready if isinstance(ready, int) else None  # a bare count names nothing
         ready = [] if count is not None else list(ready)
@@ -1024,7 +1035,7 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
             # A scoped board read is in no order, and only the first are named.
             place = {str(r.get("id")): _plate_order(r) for r in queue[0]}
             ready.sort(key=lambda item: place.get(str(item[0]), (UNRANKED,)))
-        if idle and ready:
+        if idle and ready and not recruiting:
             # The same holdings rank 2a reads: an item a job, ticket or
             # finished job's report holds is not dispatchable work. Measured:
             # of six items this rank offered, none could start (merged pull

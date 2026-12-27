@@ -48,7 +48,7 @@ class Pool:
     @property
     def startable(self) -> int:
         """Task openings including those only a P0 may use."""
-        return 0 if not self.free or self.recruits or self.launchable else self.p0
+        return 0 if not self.free or self.launchable else self.p0
 
     def stuck(self) -> str:
         """The queued tickets that leave a free slot empty, and why, or ''."""
@@ -108,8 +108,8 @@ def _account_waits(tickets, jobs) -> set:
             if not any(j.get("harness") == h and (j.get("spawned_at") or 0) > at for j in jobs)}
 
 
-def queue(root, jobs, policy, now) -> tuple[int, int, dict]:
-    """(tickets without a job, how many can take a slot now, {why not: count}).
+def queue(root, jobs, policy, now) -> tuple[int, int, dict, set]:
+    """(tickets without a job, launchable count, wait counts, account-blocked harnesses).
 
     A claimed ticket whose job record is not written yet takes a slot; one with a
     record is already among the jobs. What only the launch itself finds out, such
@@ -164,16 +164,16 @@ def queue(root, jobs, policy, now) -> tuple[int, int, dict]:
             waiting[NO_SLOT] += 1
         else:
             waiting[NO_ACCOUNT if t.get("harness") in no_account else AT_LIMIT] += 1
-    return queued, launchable, dict(waiting)
+    return queued, launchable, dict(waiting), no_account
 
 
-def _task_room(policy, running, priority):
+def _task_room(policy, running, priority, no_account):
     """A hand start needs room under all three caps, just like a routed ticket."""
     job = {"priority": priority}
     reserve = policy.priority_slots
     lanes = eph.harness_rooms(policy, running, [], job)
     room = min(eph.room(running, policy.max_agents, reserve, job),
-               sum(max(0, n) for n in lanes.values()))
+               sum(max(0, n) for h, n in lanes.items() if h not in no_account))
     if (limit := eph.job_cap(policy, "task")) is not None:
         tasks = [r for r in running if r.get("job") == "task"]
         room = min(room, eph.room(tasks, limit, reserve, job))
@@ -196,9 +196,9 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
         policy = eph.pooled(cfg.ephemeral, state)
         running = eph.slot_holders(eph.live_jobs(jobs))
         used = len(running)
-        ordinary = _task_room(policy, running, 2)
-        p0 = _task_room(policy, running, 0)
-        queued, launchable, waiting = queue(root, jobs, policy, now)
+        queued, launchable, waiting, no_account = queue(root, jobs, policy, now)
+        ordinary = _task_room(policy, running, 2, no_account)
+        p0 = _task_room(policy, running, 0, no_account)
         hold = launch_gate(root, cfg) or eph.pool_refusal(state)
         if not hold and used < policy.max_agents:
             hold = disk.read(policy, root).refusal() or host_admission.read(cfg).refusal

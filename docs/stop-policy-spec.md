@@ -150,14 +150,16 @@ their own lane. A free crew agent is then no reason to block a stop. Ranks 2 and
 | every slot is in use | allow: `Job pool full: 8 of 8 slot(s) in use, 12 ticket(s) queued` |
 | a queued ticket can launch now | allow, with the number of free slots and tickets |
 | no job can start here: paused, draining, halted, below the disk floor, host pressure, no administrator card, no ready account for unattended jobs | allow, naming the hold and the number of tickets |
-| it fills its own slots (`recruit = true`) | allow, naming the free slots |
+| it fills its own slots (`recruit = true`) | allow, except for reopened work the recruiter skips |
 | its configuration, pool state file, a job record or a ticket cannot be read | allow: `Job pool UNKNOWN (<why>)` |
 
 One launchable ticket allows a stop even with two free slots. The queue is
 already starting work, so the administrator need not race the drain to fill
 the other slot. The gate asks for a hand start only when the queue cannot
 make progress. Both queued tickets and ready tasks must fit the pool, harness
-and job limits at their priority. With two slots, one reserved for P0
+and job limits at their priority. A harness waiting for an account is unavailable
+for hand starts as well as queued tickets until a later start clears the wait.
+With two slots, one reserved for P0
 (`priority_slots = 1`) and one ordinary job running, a P2 ticket cannot
 launch and a ready P2 cannot trigger a prompt. A ready P0 still can.
 
@@ -245,7 +247,7 @@ number rather than as a new rank:
 | source | starts | measured as |
 |---|---|---|
 | free crew | unassigned items | Rule Zero's free feedable workers (idle, unhauled); none where a job pool is declared (§3.4) |
-| ephemeral slots | unassigned items | In a declared pool, all P0 openings including reserved slots. Without a pool, `shantytown.ephemeral.free_slots(root)` minus this host's queued tickets that can launch now (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; with a declared pool, one such ticket is enough to ask for nothing (§3.4); counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and the administrator is not asked to hand-spawn into them. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
+| ephemeral slots | unassigned items | In a declared pool, all P0 openings including reserved slots. Without a pool, `shantytown.ephemeral.free_slots(root)` minus this host's queued tickets that can launch now (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; with a declared pool, one such ticket is enough to ask for nothing (§3.4); counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and rank 2a leaves reopened work to Rule Zero. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
 | self slots | the administrator's own items | `[fleet] admin_self_slots` (default 1) minus the administrator's own `in_progress` items — its in-flight (subagent) work is counted HERE, as occupancy |
 
 A coordinator is never told to execute unassigned work itself: a self slot
@@ -300,7 +302,8 @@ review or closed, and the board now shows the item open with a later
 proof it does: a job from before statuses were recorded, a census from an older
 `st`, a board row without a time, or an item that the job itself left open. The
 pool's own recruiter does not read this and still skips the item, so a reopened
-item is started by hand.
+item is started by hand. Rule Zero offers it even with recruitment enabled
+when a suitable slot is free and no queued ticket can launch.
 
 **Why unworked.** The block names what was read and found holding nothing for
 the listed items, and what could not be read, so the reader need not prove it
