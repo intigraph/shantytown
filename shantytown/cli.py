@@ -5978,6 +5978,36 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
     return mode
 
 
+def _spawn_claim_review_landing(root, job, head, *, posted, comment_note):
+    """A mailbox result can be replayed between the forge write and teardown."""
+    from . import ephemeral as eph
+    with eph.lock(root):
+        current = eph.read(root, job["name"])
+        if (not current or current.get("state") not in (eph.LAUNCHING, eph.LIVE)
+                or any(current.get(key) != job.get(key)
+                       for key in ("job", "uid_binding", "repo", "pr", "head", "forge"))):
+            raise eph.Refused("review binding changed before landing")
+        if "landing" in current:
+            prior = current["landing"]
+            if not isinstance(prior, dict) or prior.get("head") != head:
+                raise eph.Refused("prior review landing identity UNKNOWN")
+            return (prior.get("notes") or prior.get("receipt") or prior.get("error")
+                    or "prior landing UNKNOWN")
+        # A replay can lose confirmation of a previously posted comment.
+        # Only the first pass may record that landing was held.
+        if not posted:
+            notes = REVIEW_COMMENT_LANDING_HELD + "\n\n" + comment_note
+            current["landing"] = {"state": "unproved", "head": head,
+                                  "error": REVIEW_COMMENT_LANDING_HELD, "notes": notes}
+            eph.write(root, current)
+            return notes
+        # A crash after this point cannot prove whether the forge acted.
+        current["landing"] = {"state": "unproved", "head": head,
+                              "error": "review landing acknowledgement UNKNOWN, not retried"}
+        eph.write(root, current)
+        return ""
+
+
 def _spawn_record_landing(root, name, outcome, *, field="landing"):
     """Keep the APPROVE's arm outcome (or a refused fix round, under `field`)
     in the job record. Never raises.
@@ -12460,6 +12490,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 spec, digest = job_launch.load(rec['name'])
                                 if rec['uid_binding'] == {'uid': spec['uid'], 'sha256': digest}:
                                     verified = job_review.confirmed(spec, result)
+                                    if verified and verdict == "approve" and rec.get("forge") != "forgejo":
+                                        verified = (spec["principal"] == rec["name"] and all(
+                                            spec["review"][key] == rec.get(key)
+                                            for key in ("repo", "pr", "head")))
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
                         if verified:
@@ -12488,12 +12522,15 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 problems.append(f"{rec['name']}: {refused}")
                                 _spawn_record_landing(a.root, rec['name'], refused[:300],
                                                       field="lifecycle_refusal")
-                        if verified and verdict == 'approve' and not posted:
-                            summary += "\n\n" + REVIEW_COMMENT_LANDING_HELD
-                            _spawn_record_landing(a.root, rec['name'], {
-                                "state": "unproved", "head": result["review"]["head"],
-                                "error": REVIEW_COMMENT_LANDING_HELD})
-                        elif verified and verdict == 'approve':
+                        prior = ""
+                        if verified and verdict == "approve":
+                            prior = _spawn_claim_review_landing(
+                                a.root, rec, result["review"]["head"], posted=posted,
+                                comment_note=comment_note if comment is not None else "")
+                        if prior:
+                            summary += "\n\n" + prior
+                        elif verified and verdict == "approve":
+                            notes = []
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
                             released, unreleased = _spawn_release_own_hold(
@@ -12501,24 +12538,26 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             cleared, uncleared = cleared + released, "; ".join(
                                 p for p in (uncleared, unreleased) if p)
                             if cleared or uncleared:
-                                summary += "\n\n" + "\n".join(
-                                    cleared + ([uncleared] if uncleared else []))
+                                notes.append("\n".join(cleared + ([uncleared] if uncleared else [])))
+                            head = result["review"]["head"]
                             try:
-                                _state, receipt = _spawn_auto_merge(
-                                    a, rec["repo"], rec["pr"], result["review"]["head"])
-                                summary += "\n\n" + receipt
+                                state, receipt = _spawn_auto_merge(a, rec["repo"], rec["pr"], head)
+                                landing = {"state": state, "head": head, "receipt": str(receipt)[:600]}
+                                notes.append(landing["receipt"])
                             except Exception as error:  # preserve reporting and teardown
                                 detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
-                                summary += "\n\n" + detail
+                                notes.append(detail)
                                 problems.append(f"{rec['name']}: {detail}")
-                                # A refused landing needs a lead's decision.
-                                _spawn_record_landing(a.root, rec['name'], {
-                                    "state": "unproved", "head": result["review"]["head"],
-                                    "error": detail})
+                                landing = {"state": "unproved", "head": head, "error": detail}
+                            if comment is not None:
+                                notes.append(comment_note)
+                            landing["notes"] = "\n\n".join(notes)
+                            _spawn_record_landing(a.root, rec["name"], landing)
+                            summary += "\n\n" + landing["notes"]
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
-                        elif comment is not None:
+                        elif verdict == "request-changes" and comment is not None:
                             summary = summary.rstrip() + "\n\n" + comment_note
                     _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False,
                                statement=result.get('item'))

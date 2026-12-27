@@ -199,3 +199,15 @@ def test_an_unreadable_own_login_at_approve_keeps_the_hold(tmp_path):
     _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
     assert problem.startswith("hold release UNKNOWN") and labels(f) == ["hold"]
     assert review_hold.read_record(tmp_path, "o/n", 7) is not None
+
+
+@pytest.mark.parametrize("change", [{"draft": True}, {"draft": None},
+                                    {"labels": [{"name": "hold"}, {"name": "do-not-merge"}]}])
+def test_approval_does_not_release_an_ambiguous_hold(tmp_path, change):
+    f = ReviewForge()
+    refuse(f, tmp_path)
+    f.info.update(change)
+    for _ in range(2):
+        cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    assert "hold" in labels(f)
+    assert not any(kind == "remove" for kind, _ in f.label_writes)

@@ -13,19 +13,27 @@ from shantytown import cli, config, ephemeral as eph, job_launch, review_enqueue
 LINUX_ONLY = pytest.mark.linux_only('enqueue custody on directory FDs')
 
 
-def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatch):
+@pytest.mark.parametrize("fault", [None, "lost", "head", "repo", "pr"])
+def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatch, fault):
     root, directory, spec, q, message = custody
     spec.update(controller_root=str(root.resolve()), controller_uid=review_enqueue.os.geteuid())
     rec = dict(name=spec['principal'], job='review', state=eph.LIVE,
                repo=spec['review']['repo'], pr=spec['review']['pr'], head=spec['review']['head'],
                uid_binding={'uid': spec['uid'], 'sha256': 'a' * 64})
-    from test_pr_auto_merge import Forge, HEAD
+    if fault in ("head", "repo", "pr"):
+        rec[fault] = {"head": "b" * 40, "repo": "other/project", "pr": 99}[fault]
+    eph.write(root, rec)
+    from test_pr_auto_merge import Forge
     forge = Forge()
     forge.info["head"]["sha"] = spec["review"]["head"]
     forge.node["headRefOid"] = spec["review"]["head"]
     # Scope and signature are checked by the real job_review.confirmed above;
     # the controller path's native effect is exercised through a local forge.
+    attempts = []
     def arm(a, repo, pr, head):
+        attempts.append((repo, pr, head))
+        if fault == "lost":
+            raise TimeoutError("lost acknowledgement")
         from shantytown import pr_auto_merge
         return pr_auto_merge.arm("o/n", 7, head, gh=forge.gh, run=forge.run,
                                  verdict={"approved": True})
@@ -43,7 +51,20 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
     endings = []
     monkeypatch.setattr(cli, '_spawn_end', lambda *a, **kw: endings.append(a))
     for _ in range(2):
-        assert cli._spawn_reap(SimpleNamespace(root=root), quiet=True) == cli.OK
+        status = cli._spawn_reap(SimpleNamespace(root=root), quiet=True)
+        if fault != "lost":
+            assert status == cli.OK
+    if fault in ("head", "repo", "pr"):
+        assert not attempts and all(end[2] == "blocked" for end in endings)
+        assert len(endings) == 2
+        return
+    assert attempts == [(rec["repo"], rec["pr"], rec["head"])]
+    landing = eph.read(root, rec["name"])["landing"]
+    assert landing["head"] == rec["head"]
+    if fault == "lost":
+        assert landing["state"] == "unproved" and "TimeoutError" in landing["error"]
+        return
+    assert landing["state"] == "auto-merge"
     assert len(forge.calls) == 1
     assert "--auto" in forge.calls[0]
     assert forge.node["autoMergeRequest"]

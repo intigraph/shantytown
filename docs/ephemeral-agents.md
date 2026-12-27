@@ -283,7 +283,10 @@ result. The result never says held without a label that was read back. This
 applies wherever the review reports, the Mac included.
 
 An approve at the PR's current head removes the `hold` label only when `st`
-set it. The newest `labeled hold` event must still be the one `st` recorded,
+set it and the PR is confirmed ready without a `do-not-merge` label.
+A draft's `hold-v1` review explanation cannot establish exclusive ownership.
+The same explanation can accompany a change to a held path.
+The newest `labeled hold` event must still be the one `st` recorded,
 and its actor must be the login `st`'s own credentials act as. A hold
 that a person or anything else set, or set again after `st` set it, stays.
 So does a hold whose ownership `st` cannot prove, and a hold that a task job
