@@ -57,6 +57,26 @@ def projected_hooks(settings_path):
     return events
 
 
+def check_workspace_controls(workspace):
+    """Check both destinations before conversion projects either of them."""
+    from .provision import ProvisionError
+    directory = Path(workspace).resolve() / '.agents'
+    if directory.is_symlink():
+        raise ProvisionError('agy controls must stay in the workspace')
+    for name in ('hooks.json', 'mcp_config.json'):
+        path = directory / name
+        if path.is_symlink():
+            raise ProvisionError('agy controls cannot be symlinks')
+        if path.exists():
+            try:
+                data = json.loads(path.read_text())
+                if not isinstance(data, dict) or (name == 'mcp_config.json'
+                        and not isinstance(data.get('mcpServers', {}), dict)):
+                    raise ValueError()
+            except (OSError, ValueError):
+                raise ProvisionError(f'agy {name} is unreadable; preserved') from None
+
+
 def project_hooks(workspace, settings_path):
     """Merge st's hook group into the workspace hooks.json. Returns the bytes
     written when the file now holds ONLY st's group, else None: the caller hashes

@@ -239,3 +239,34 @@ def test_lead_read_route_survives_normal_provision_and_rolls_back(rig, monkeypat
         assert route["visible"] and route["always_main"] == ["semantic", "hybrid"]
         assert "unknown_staleness" in route["fallback"]
     assert "private-fixture-value" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", ["claude", "codex", "opencode", "agy"])
+def test_conversion_projects_and_verifies_canonical_kit(rig, harness_home, monkeypatch, capsys, target):
+    root, ws, data = rig
+    data["skills"] = {"sample": "canonical/sample"}
+    source = ws / "canonical/sample"
+    source.mkdir(parents=True)
+    (source / "SKILL.md").write_text("# Sample")
+    reg = FilesRegistry(root / "crew")
+    reg.set(Agent(name="sample", workspace=str(ws), chrome=True,
+                  harness="codex" if target == "claude" else "claude"))
+    monkeypatch.setattr(cli, "_harness_lane_held", lambda *args: False)
+    assert cli.main(["--root", str(root), "agent", "harness", "sample", target]) == cli.OK
+    capsys.readouterr()
+    assert run(root, "sample") == cli.OK
+    receipt = json.loads(capsys.readouterr().out)["agents"][0]
+    assert receipt["servers"] == sorted(data["mcpServers"])
+    assert ("Claude Chrome" in receipt.get("unavailable", [])) == (target != "claude")
+    assert ("named accounts" in receipt.get("unavailable", [])) == (target in ("agy", "opencode"))
+    card = reg.get("sample")
+    report, broken = provision.uniformity_report([card], root)
+    assert not broken, report
+    assert ("Claude Chrome" in report) == (target != "claude")
+    assert ("named accounts" in report) == (target in ("agy", "opencode"))
+    assert data["instructions"] in (ws / "AGENTS.md").read_text()
+    link = ws / (".claude" if target == "claude" else ".agents") / "skills/sample"
+    assert link.resolve() == source
+    link.unlink()
+    report, broken = provision.uniformity_report([card], root)
+    assert broken and "skills(sample)" in report

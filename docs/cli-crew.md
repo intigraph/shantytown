@@ -264,8 +264,12 @@ backs up the card and takes effect on the next relaunch unless `--now` is chosen
 Before saving, conversion checks the executable, prepares missing role settings,
 validates the selected hooks and composes the target launch. With `--now`,
 launch admission and workspace provisioning also precede the card write and
-pane replacement. Repeat the target with `--now` to finish a deferred or interrupted
+pane replacement. For agy, preflight also checks the workspace hook and MCP destinations.
+Repeat the target with `--now` to finish a deferred or interrupted
 conversion, even when the card already names it. This restarts a live pane.
+`st ops provision` and `st ops doctor` list unavailable capabilities separately
+from kit verification, including a saved Claude Chrome preference on another
+harness and named accounts on agy or OpenCode.
 See [harness preferences](harnesses.md#and-which-model-that-program-runs) for the
 card schema and named-account behavior.
 

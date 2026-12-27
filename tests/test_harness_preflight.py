@@ -115,3 +115,17 @@ def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
     monkeypatch.setattr(panes, "respawn", replace_pane)
     assert switch("codex", "--now") == cli.REFUSED
     assert replaced == ["original"]
+
+
+def test_invalid_native_mcp_preserves_hooks(conversion):
+    root, reg, switch = conversion
+    directory = Path(reg.get("scratch").workspace) / ".agents"
+    directory.mkdir()
+    hooks = directory / "hooks.json"
+    hooks.write_text('{"personal": {}}')
+    mcp = directory / "mcp_config.json"
+    mcp.write_text('{"mcpServers": []}')
+    assert switch("agy", "--now") == cli.REFUSED
+    assert reg.get("scratch").harness == "claude"
+    assert hooks.read_text() == '{"personal": {}}'
+    assert mcp.read_text() == '{"mcpServers": []}'

@@ -4041,7 +4041,7 @@ def _run_command(a) -> int:
     return _not_yet(a.cmd)
 
 
-def _default_settings(root: Path, agents=()):
+def _default_settings(root: Path, agents=(), *, prepare_missing=False):
     """Resolve a card -> the settings file that wires its graph role's hooks.
 
     The file is EMITTED by `role set` / #6; #5 owns the launch seam,
@@ -4083,6 +4083,12 @@ def _default_settings(root: Path, agents=()):
             p = Path(root) / "settings" / name
             if p.is_file():
                 return str(p)
+        if prepare_missing:
+            # New harnesses may have no agents in this role yet. Never
+            # regenerate a shared role file under its live users.
+            if p.is_symlink():
+                raise SettingsError("target settings link is broken")
+            return str(_emit_role_settings(root, {profile}, harness_name=program.name)[0])
         return None
     return resolve
 
@@ -12848,19 +12854,22 @@ def _prepare_harness_switch(a, card, agents):
     if not shutil.which(program.name):
         raise SettingsError(f"{program.name} executable unavailable on PATH")
     prov_mod.preflight_credentials(card, root, check_transport=True)
-    resolve = _default_settings(root, agents)
+    if program.name == "agy" and card.workspace:
+        from .agy import check_workspace_controls
+        check_workspace_controls(card.workspace)
+    resolve = _default_settings(root, agents, prepare_missing=True)
     selected = resolve(card)
-    if not selected:
-        # A new harness may have no agents in this role yet. Never regenerate
-        # an existing file shared with a running agent.
-        receiver = any(other.reports_to == card.name for other in agents)
-        role = "lead" if receiver and card.role == "worker" else card.role
-        _emit_role_settings(root, {role}, harness_name=program.name)
-        selected = resolve(card)
-    if not selected or not hook_bundles._read_hooks(program.name, Path(selected)):
-        raise SettingsError(f"{program.name} settings unreadable or missing hooks")
+    hooks = hook_bundles._read_hooks(program.name, Path(selected))
+    if not isinstance(hooks, dict) or not all(
+            isinstance(hooks.get(event), list) and hook_bundles._commands_in(hooks[event])
+            for event in ("SessionStart", "Stop")):
+        raise SettingsError(f"{program.name} settings unreadable or missing lifecycle hooks")
     # Compose checks role capabilities and provider options without a pane.
     ClaudeRuntime(None, resolve, root=root).compose(card)
+    # A previously provisioned home may have an independent login. Do not
+    # replace it with the invoking operator's credentials during a switch.
+    if program.name == "codex" and (Path(selected).parent / "auth.json").exists():
+        return
     for note in program.provision(selected, root=root, workspaces=()):
         print(f"  ⚠ {note}", file=sys.stderr)
 
@@ -12958,7 +12967,8 @@ def _cmd_harness(a) -> int:
         _prepare_harness_switch(a, updated, reg.all().exact())
         if not plan.restart_now:
             _save_harness_switch(a, reg, card, updated)
-    except (OSError, ValueError, LookupError, CapabilityError, SettingsError,
+    except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer, QuipuQueryRejected,
+            CapabilityError, SettingsError,
             IdentityError, ProvisionError, harness_mod.Unsupported, harness_mod.UnknownHarness) as e:
         return _launch_refused(a, e)
     if plan.to_harness != "claude" and harness_options.chrome(updated):
@@ -15202,7 +15212,11 @@ def _cmd_provision(a) -> int:
                 skip(card, reason)
                 current = None
                 continue
-            results.append({"name": card.name, "harness": card.harness,
+            program = harness_mod.name_for(card, a.root)
+            unavailable = prov_mod.unavailable_capabilities(card, program)
+            if unavailable:
+                extra["unavailable"] = unavailable
+            results.append({"name": card.name, "harness": program,
                             "servers": servers, **extra})
             current = None
         if not results:
@@ -15226,6 +15240,8 @@ def _cmd_provision(a) -> int:
     else:
         for result in results:
             print(f"  {result['name']}: registered " + ", ".join(result["servers"]))
+            if "unavailable" in result:
+                print("    unavailable: " + ", ".join(result["unavailable"]))
             if "mini" in result:
                 print("  Lead mini", json.dumps(result["mini"]))
         print("  Existing sessions read this configuration on their next start.")

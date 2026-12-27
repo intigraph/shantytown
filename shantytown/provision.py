@@ -558,6 +558,8 @@ def preflight_credentials(card: Agent, root, *, check_transport=False) -> None:
         else:
             path = provision_dir(root) / MCP_TEMPLATE
             if not path.is_file():
+                if check_transport and path.parent.is_dir() and any(path.parent.iterdir()):
+                    raise ProvisionError(f"missing {MCP_TEMPLATE} in configured kit")
                 return
             template = path.read_text()
             rendered = render(template, load_secrets(root, template, agent=card.name))
@@ -567,14 +569,19 @@ def preflight_credentials(card: Agent, root, *, check_transport=False) -> None:
         if check_transport:
             # Reject untranslatable entries before provisioning writes workspace
             # hooks or replaces the previous harness's MCP file.
+            servers = data.get("mcpServers", data) if isinstance(data, dict) else None
+            if not isinstance(servers, dict) or not all(isinstance(x, dict) for x in servers.values()):
+                raise ProvisionError("invalid MCP server configuration")
+            if headerless_quipu(servers):
+                raise ProvisionError("direct Quipu MCP entry requires headersHelper")
             if card.harness == "agy":
                 from .agy import translate_servers
-                translate_servers(json.dumps(data))
+                translate_servers(json.dumps({"mcpServers": servers}))
             elif card.harness == "opencode":
                 from .opencode import translate_servers
                 translate_servers(data)
             elif card.harness == "codex":
-                _codex_servers(data.get("mcpServers", data))
+                _codex_servers(servers)
     except (tooling.ToolingError, config_mod.ConfigError, OSError, ValueError) as exc:
         raise ProvisionError(str(exc)) from None
 
@@ -736,6 +743,16 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
     return gaps
 
 
+def unavailable_capabilities(card, program):
+    from .harness_options import chrome
+    unavailable = []
+    if program != "claude" and chrome(card):
+        unavailable.append("Claude Chrome")
+    if program in ("agy", "opencode"):
+        unavailable.append("named accounts")
+    return unavailable
+
+
 def uniformity_report(cards, root) -> tuple[str, bool]:
     """Doctor's harness-neutral realization check; manifest data is discovered."""
     rows = []
@@ -748,7 +765,11 @@ def uniformity_report(cards, root) -> tuple[str, bool]:
         if card.retired or not card.workspace:
             continue
         gaps = missing_kit(card, root, manifest=manifest)
-        harness = card.harness or "claude"
+        from .harness import name_for
+        harness = name_for(card, root)
+        unavailable = unavailable_capabilities(card, harness)
+        if unavailable:
+            rows.append(f"    {card.name} ({harness}) unavailable: {', '.join(unavailable)}")
         if gaps:
             broken = True
             rows.append(f"  ! {card.name:<12} {harness:<7} {', '.join(gaps)}")
