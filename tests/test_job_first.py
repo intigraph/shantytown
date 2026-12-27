@@ -368,7 +368,6 @@ def test_stop_advice_tracks_decision_item_and_pool(tmp_path, capsys, monkeypatch
     assert decision.read_bytes() == saved
     del row["priority"]
     drain(False)
-    row["priority"] = 1
     clock = stop_event.time.time()
     monkeypatch.setattr(stop_event.time, "time", lambda: clock)
     assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
