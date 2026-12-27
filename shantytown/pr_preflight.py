@@ -778,24 +778,9 @@ def _read_back_created(api, repo, candidate, checkout=None):
     return detail if _created_matches(detail, repo, candidate, api) else None
 
 
-def record_overlap(api, repo, number, review, *, item_exists):
-    """Keep advisory failures separate from the already verified PR creation."""
-    if not review["overlaps"] and not review["warnings"]:
-        return []
-    from . import publication_text
+def record_overlap(api, repo, number, review):
+    """Label verified overlaps. The creation body already carries the advice."""
     warnings = []
-    text = "Overlap preflight (advisory):"
-    for overlap in review["overlaps"]:
-        text += (f"\n- PR #{overlap['number']} @ {overlap['head']}; files: "
-                 + (", ".join(overlap["files"]) or "(none)"))
-    for warning in review["warnings"]:
-        text += "\n- " + warning
-    try:
-        # Comments are a separate publication surface, including file names.
-        publication_text.scan([("PR overlap comment", text)], item_exists=item_exists)
-        api(f"repos/{repo}/issues/{number}/comments", {"body": text})
-    except Exception as error:
-        warnings.append("Overlap comment not recorded: " + str(error))
     if review["overlaps"]:
         try:
             labels = pages(api, f"repos/{repo}/labels")
@@ -808,6 +793,21 @@ def record_overlap(api, repo, number, review, *, item_exists):
         except Exception as error:
             warnings.append("Overlap label not applied: " + str(error))
     return warnings
+
+
+def _advice_has_issue_reference(review, public):
+    # A filename or decision can close an issue from a PR description. Check
+    # the inputs before formatting adds our own PR numbers or escapes newlines.
+    def references_issue(text):
+        return re.search(r"#\d|/issues/\d|GH-\d", text, re.I)
+
+    for overlap in review["overlaps"]:
+        if any(map(references_issue, overlap["files"])):
+            return True
+        if not public and any(map(references_issue, overlap["families"])):
+            return True
+    return (any(map(references_issue, review["warnings"]))
+            or (not public and any(references_issue(d["reason"]) for d in review["dispositions"])))
 
 
 def item_trailer(body, bead, public):
@@ -939,20 +939,58 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
                                      final_candidate["base"], final_candidate["head"], item_exists=item_exists, public=public)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
-    appendix = item_trailer(body, bead, public)
-    appendix += "\n\nOverlap preflight: " + review["inventory_digest"]
+    review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft,
+              "dispositions": chosen}
+    trailer = item_trailer(body, bead, public)
+    required = trailer
+    if not public:
+        required += "\n\nOverlap preflight: " + review["inventory_digest"]
+    budget = 65_536 - len(body)
+    if len(required) > budget:
+        raise Refused("Description and required trailers exceed the PR body limit.")
+    appendix = required
+    if public and (review["overlaps"] or review["warnings"]):
+        appendix += "\n\nOverlap preflight (advisory):"
+    headings = []
     for overlap in review["overlaps"]:
-        appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
-                     f"; files: {', '.join(overlap['files']) or '(none)'}"
-                     f"; item families: {', '.join(overlap['families']) or '(none)'}")
-    for warning in dict.fromkeys(warnings):
+        # A path with a newline must not introduce a PR body trailer.
+        files = ", ".join(name if name.splitlines() == [name]
+                          else json.dumps(name) for name in overlap["files"])
+        heading = f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
+        headings.append(heading)
+        appendix += heading + f"; files: {files or '(none)'}"
+        if not public:
+            appendix += f"; item families: {', '.join(overlap['families']) or '(none)'}"
+    for warning in review["warnings"]:
         appendix += "\n- Advisory: " + warning
-    review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft}
-    for d in chosen:
-        appendix += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
-    if public:
-        # Generated inventory evidence belongs in the private result, not the PR.
-        appendix = ""
+    dispositions_text = ""
+    if not public:
+        for d in chosen:
+            dispositions_text += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
+    appendix += dispositions_text
+    # Prefer decisions over paths, but neither may prevent a valid create.
+    if _advice_has_issue_reference(review, public):
+        review["warnings"].append("Overlap details withheld to avoid unintended issue links.")
+        # Only inventory identities survive. Even a head can match a privacy rule.
+        compact = "".join(headings)
+        appendix = required
+        if len(required) + len(compact) <= budget and not publication_text.findings(
+                [("PR body", body + trailer + compact)],
+                item_exists=item_exists, public=public):
+            appendix += compact
+    elif len(appendix) > budget:
+        review["warnings"].append("Overlap details withheld to fit the PR body limit.")
+        appendix = required
+        if len(required) + len(dispositions_text) <= budget:
+            appendix += dispositions_text
+    elif public and appendix:
+        # An unsafe filename used to suppress the separate advisory comment.
+        # Keep that failure advisory without exempting the final body from scanning.
+        try:
+            publication_text.scan([("PR body", body + appendix)], item_exists=item_exists, public=True)
+        except publication_text.Refused as error:
+            review["warnings"].append("Overlap details withheld: " + str(error))
+            appendix = ""
     because = ""
     if hold_paths and not hold:
         from . import pr_hold
@@ -972,7 +1010,8 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     try:
         if ending_public is None and publication_text.public_target(api, repo, forge=forge) != public:
             raise publication_text.Refused("publication refused: target visibility changed")
-        publication_text.scan([("PR title", title), ("PR body", body + appendix.replace(review["inventory_digest"], ""))],
+        scanned = appendix if public else appendix.replace(review["inventory_digest"], "")
+        publication_text.scan([("PR title", title), ("PR body", body + scanned)],
                               item_exists=item_exists, public=public)
         publication_text.commits(lambda *args: git(checkout, *args),
                                  final_candidate["base"], final_candidate["head"],
@@ -1033,8 +1072,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     except (pr_lineage.LineageError, Refused, OSError, subprocess.SubprocessError) as error:
         raise Indeterminate(f"successor #{result['number']} exists; predecessor retirement "
                             "unverified; inspect lineage before retrying" + held_note) from error
-    review["warnings"].extend(record_overlap(api, repo, result["number"], review,
-                                             item_exists=item_exists))
+    review["warnings"].extend(record_overlap(api, repo, result["number"], review))
     return {**review, "created": result["html_url"], "number": result["number"],
             "lineage": lineage_receipts,
             "node_id": created_node(api, repo, result)}
