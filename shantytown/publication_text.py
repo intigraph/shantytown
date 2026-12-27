@@ -581,9 +581,19 @@ _RELEASE = rf"{_NUMBER}(?:\.{_NUMBER})*"
 _SCRIPT_VERSION = re.compile(
     rf"(?:{_NUMBER}!)?{_RELEASE}(?:(?:a|b|rc){_NUMBER})?(?:\.post{_NUMBER})?(?:\.dev{_NUMBER})?"
 )
-_PYTHON_SPECIFIER = re.compile(
+_RELEASE_SPECIFIER = re.compile(
     rf"(?:(?:<=?|>=?){_RELEASE}|(?:==|!=){_RELEASE}(?:\.\*)?|~={_NUMBER}\.{_RELEASE})"
 )
+
+
+_SCRIPT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_SCRIPT_MARKER = re.compile(rf"python_(?:full_)?version (?:==|!=|<=?|>=?) '{_RELEASE}'")
+
+
+def _script_specifiers(value):
+    return isinstance(value, str) and all(
+        _RELEASE_SPECIFIER.fullmatch(part.strip(" ")) for part in value.split(",")
+    )
 
 
 def _script_dependencies(entries, allowed):
@@ -591,26 +601,29 @@ def _script_dependencies(entries, allowed):
         raise ValueError
     for dep in entries:
         if (not isinstance(dep, dict) or dep.keys() - allowed
-                or not isinstance(dep.get("name"), str) or not dep["name"]):
+                or not _SCRIPT_NAME.fullmatch(dep["name"])):
             raise ValueError
-        for key, value in dep.items():
-            if key == "extra":
-                if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-                    raise ValueError
-            elif not isinstance(value, str):
+        if "specifier" in dep and not _script_specifiers(dep["specifier"]):
+            raise ValueError
+        if "marker" in dep and not _SCRIPT_MARKER.fullmatch(dep["marker"]):
+            raise ValueError
+        if "extra" in dep:
+            extras = dep["extra"]
+            if (not isinstance(extras, list) or not extras
+                    or not all(_SCRIPT_NAME.fullmatch(name) for name in extras)):
                 raise ValueError
 
 
 def _script_hash_spans(text):
     """Prove literal positions against the parsed document, even for repeated hashes."""
     lock = tomllib.loads(text)
-    if ("#" in text or "\\" in text or '"""' in text or "'" in text
+    # Only supported marker comparisons need apostrophes inside a TOML string.
+    outside_markers = re.sub(rf'\bmarker[ \t]*=[ \t]*"{_SCRIPT_MARKER.pattern}"', "", text)
+    if ("#" in text or "\\" in text or '"""' in text or "'" in outside_markers
             or lock.keys() - {"version", "revision", "requires-python", "manifest", "package"}
             or type(lock["version"]) is not int or lock["version"] != 1
             or type(lock["revision"]) is not int or lock["revision"] < 1
-            or not isinstance(lock["requires-python"], str)
-            or not all(_PYTHON_SPECIFIER.fullmatch(part.strip(" "))
-                       for part in lock["requires-python"].split(","))
+            or not _script_specifiers(lock["requires-python"])
             or lock["manifest"].keys() != {"requirements"}
             or not isinstance(lock["package"], list) or not lock["package"]):
         raise ValueError
@@ -618,12 +631,16 @@ def _script_hash_spans(text):
     for package in lock["package"]:
         if (package.keys() - {"name", "version", "source", "dependencies", "optional-dependencies",
                               "sdist", "wheels"}
-                or not isinstance(package["name"], str) or not package["name"]
+                or not _SCRIPT_NAME.fullmatch(package["name"])
                 or not _SCRIPT_VERSION.fullmatch(package["version"])
                 or package["source"] != {"registry": "https://pypi.org/simple"}):
             raise ValueError
-        for deps in [package.get("dependencies", []), *package.get("optional-dependencies", {}).values()]:
-            _script_dependencies(deps, {"name", "extra", "marker"})
+        allowed = {"name", "extra", "marker"}
+        _script_dependencies(package.get("dependencies", []), allowed)
+        for name, deps in package.get("optional-dependencies", {}).items():
+            if not _SCRIPT_NAME.fullmatch(name):
+                raise ValueError
+            _script_dependencies(deps, allowed)
         wheels = package.get("wheels", [])
         if not isinstance(wheels, list) or not (wheels or "sdist" in package):
             raise ValueError

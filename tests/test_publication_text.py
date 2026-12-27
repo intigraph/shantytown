@@ -1401,7 +1401,51 @@ def test_script_lock_public_artifacts(script_repo, requires, version):
     guard.commits(read, read("rev-parse", "HEAD^"), read("rev-parse", "HEAD"))
 
 
+@pytest.mark.parametrize("location", ["manifest", "dependencies", "optional"])
+@pytest.mark.parametrize("entry,valid", [
+    ('name = "demo", specifier = ">>>"', False),
+    ('name = "demo", marker = "!"', False),
+    ('name = "!"', False),
+    ('name = "demo", extra = ["html", "!"]', False),
+    ('name = "demo", extra = []', False),
+    ('name = "demo", extra = ["html"]', True),
+    ('name = "demo", marker = "python_full_version >= \'3.12\'"', True),
+    ('name = "demo", marker = "python_full_version >= \'3..2\'"', False),
+    ('name = "demo", marker = "unknown == \'3.12\'"', False),
+])
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_requirements(script_repo, location, entry, valid, stage):
+    read, _, lock, check = script_repo
+    requirement = "{ " + entry + " }"
+    if location == "manifest":
+        content = _SCRIPT_LOCK.replace('{ name = "demo" }', requirement)
+    elif location == "dependencies":
+        content = _SCRIPT_LOCK + f"dependencies = [{requirement}]\n"
+    else:
+        content = _SCRIPT_LOCK + f"[package.optional-dependencies]\nhtml = [{requirement}]\n"
+    lock.write_text(content)
+    read("add", ".")
+    if valid:
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("specifier", ["==0.30.1", ">=1.0, !=1.1.*, <2"])
+def test_script_lock_manifest_specifier(script_repo, specifier):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace('{ name = "demo" }',
+                                         f'{{ name = "demo", specifier = "{specifier}" }}'))
+    read("add", ".")
+    check(True)
+    check(False)
+
+
 @pytest.mark.parametrize("old,new", [
+    ('[[package]]\nname = "demo"', '[[package]]\nname = "!"'),
+    ('[[package]]', '[[package]]\noptional-dependencies = { "!" = [] }'),
+    ('{ name = "demo" }', '{ name = "demo", specifier = "==1.0,>>>" }'),
     (">=3.12", ">>>"),
     (">=3.12", ">=3.12,"),
     (">=3.12", "~=3"),
