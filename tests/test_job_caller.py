@@ -548,7 +548,8 @@ def test_no_command_called_harmless_leads_to_a_stop_or_a_start():
     assert changed != source and "log" in _reaching(changed) - checked
 
 
-def test_a_job_cannot_restart_another_agent_through_its_harness(tmp_path, inside, monkeypatch, capsys):
+def test_a_job_cannot_restart_another_agent_through_its_harness(
+        tmp_path, inside, monkeypatch, capsys, harness_home):
     from shantytown.protocols import Agent
     crew = cli.FilesRegistry(tmp_path / "crew")
     crew.set(Agent(name="crewone", role="worker", pane="st-crewone", harness="claude"))
@@ -557,14 +558,26 @@ def test_a_job_cannot_restart_another_agent_through_its_harness(tmp_path, inside
     panes = types.SimpleNamespace(kill_session=killed.append, exists=lambda pane: True)
     monkeypatch.setattr(cli, "_panes", lambda a: panes)
     monkeypatch.setattr(cli, "_runtime", lambda *a: None)
-    monkeypatch.setattr(cli, "_launch", lambda *a, **k: cli.OK)
+    restarts = []
+
+    def launch(args, updated, panes, runtime, *, reuse_session):
+        assert reuse_session and not killed
+        assert (tmp_path / "crew" / "crewone.json").read_bytes() == card
+        args._commit_harness_switch()
+        restarts.append(updated.pane)
+        return cli.OK
+
+    monkeypatch.setattr(cli, "_launch", launch)
+    monkeypatch.setattr(cli, "_harness_lane_held", lambda *args: False)
     command = ["--root", str(tmp_path), "--registry", "files", "agent", "harness", "crewone", "codex",
                "--model", "gpt-5", "--now", "--force"]
     assert cli.main(command) == cli.REFUSED
-    assert killed == [] and (tmp_path / "crew" / "crewone.json").read_bytes() == card
+    assert not restarts and not killed and (tmp_path / "crew" / "crewone.json").read_bytes() == card
     assert f"{JOB} is a running job and may not restart an agent" in capsys.readouterr().err
     monkeypatch.setattr(job_caller, "current", lambda **_kw: None)      # the crew still can
-    assert cli.main(command) == cli.OK and killed == ["st-crewone"]
+    assert cli.main(command) == cli.OK
+    assert restarts == ["st-crewone"] and not killed
+    assert crew.get("crewone").harness == "codex"
 
 
 @pytest.mark.parametrize("command", COMMANDS, ids=" ".join)
