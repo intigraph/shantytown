@@ -452,7 +452,12 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
     # Carry WHY the rise happened, not just that it did (aegis-jms5s8). route_stop
     # already computed it from tier.LeadStatus; dropping it here is what made five
     # rises in one evening indistinguishable from each other and from a real one.
+    bundled = False
+    if root is not None and not reason and not detail and not routing.rose:
+        from . import notice_bundle
+        bundled = notice_bundle.lead_stop(root, reg, panes, me, routing.to, item)
     ev = events.persist(to=routing.to, frm=me, reason=reason, rose=routing.rose,
+                        **({"kind": "bundled-stop"} if bundled else {}),
                         shells=shells, item=item, item_status=item_status,
                         context_k=context_k, detail=detail)
     if root is not None:
@@ -501,7 +506,8 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
             # The normal event is already durable. Evidence failure must neither
             # block delivery nor echo the pane text in an exception message.
             print(f"stop samples unavailable: {type(exc).__name__}", file=sys.stderr)
-    _offhost_durable(reg, root, routing.to, me, item, ev.id)
+    if not bundled:
+        _offhost_durable(reg, root, routing.to, me, item, ev.id)
     over = context_k is not None and context_k >= CYCLE_THRESHOLD_K
     # Silent on stdout (a non-blocking Stop hook's stdout is discarded anyway);
     # a terse stderr line is useful when a human runs it by hand.
@@ -1688,6 +1694,9 @@ def _main(argv: list[str] | None = None) -> int:
     # unreadable plate is UNKNOWN, never a retry loop. Claims stay exact.
     from .owner_display_cache import hook_reads
     with hook_reads():
+        from . import notice_bundle
+        if mode in ("drain", "haul") and notice_bundle.database(root).exists():
+            return notice_bundle.stop_turn(root, me, lambda: _dispatch(mode, reg, events, panes, me, root))
         return _dispatch(mode, reg, events, panes, me, root)
 
 

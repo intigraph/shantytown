@@ -52,6 +52,7 @@ loses work, so the default is the other one.
 from __future__ import annotations
 
 from .operator_policy import QUIPU_REPO, normalize_label
+from .notice_bundle import Policy as NoticeBundle, parse as parse_notice_bundle
 from .admin_wake_budget import Policy as AdminWakeBudget, parse as parse_admin_wake_budget
 
 import math
@@ -530,6 +531,7 @@ class Config:
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
     triage_recipient_role: str = "administrator"
+    notice_bundle: NoticeBundle = field(default_factory=NoticeBundle)
     admin_wake_budget: AdminWakeBudget = field(default_factory=AdminWakeBudget)
     # [directives.<key>] — operator directives bound to a compliance check. A
     # directive declared without `check` reports UNCHECKED, never PASS.
@@ -801,7 +803,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 
 # --- parsing ----------------------------------------------------------------
 
-_TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
+_TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "notice_bundle", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
              "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "hostio", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
@@ -1016,6 +1018,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   model_fallback_by_role=model_fallback_by_role,
                   hibernate=_hibernate(path, _table(path, data, "hibernate")),
                   triage_recipient_role=recipient,
+                  notice_bundle=parse_notice_bundle(path, _table(path, data, "notice_bundle")),
                   admin_wake_budget=_admin_wake_budget(path, _table(path, data, "admin_wake_budget")),
                   directives=_directives(path, _table(path, data, "directives")),
                   local_checks=_local_checks(path, data.get("doctor", {})),

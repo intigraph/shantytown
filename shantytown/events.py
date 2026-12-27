@@ -342,7 +342,8 @@ class FilesEvents:
             except _FILE_ERRORS as exc:
                 _warn_event(p, exc)
                 continue
-            if ev.to == me and not ev.delivered:
+            # The notice queue owns delivery, but activity readers still need the stop.
+            if ev.to == me and not ev.delivered and ev.kind != "bundled-stop":
                 mine.append(ev)
         return mine
 

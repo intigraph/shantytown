@@ -1260,6 +1260,29 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     return pre_tool
 
 
+def notice_prompt_hooks(groups, agent, root):
+    """Refresh only the workspace hook owned by this deployment."""
+    import shlex
+    from .config import load_or_default
+    if root is None:
+        return groups
+    cfg, error = load_or_default(root)
+    enabled = not error and agent in cfg.notice_bundle.agents
+    if not enabled and not any(" -m shantytown.notice_bundle " in h.get("command", "")
+                               for g in groups for h in g.get("hooks", [])):
+        return groups
+    command = (f"{_hook_interpreter()} -m shantytown.notice_bundle --root "
+               + shlex.quote(str(Path(root).resolve())))
+    kept = []
+    for group in groups:
+        hooks = [h for h in group.get("hooks", []) if h.get("command") != command]
+        if hooks:
+            kept.append({**group, "hooks": hooks})
+    if enabled:
+        kept.append({"hooks": [{"type": "command", "command": command, "timeout": 5}]})
+    return kept
+
+
 def admin_budget_prompt_hooks(role: str, root=None) -> list:
     """An explicit advise/enforce deployment counts external prompt bypasses.
 

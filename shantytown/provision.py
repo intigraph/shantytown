@@ -1157,7 +1157,8 @@ def _workspace_capture(text: str, root, settings_path=None, *, card=None) -> str
                                 and hook.get("command") == owned_budget_command)]
             if commands:
                 kept.append({**group, "hooks": commands})
-        cfg["hooks"]["UserPromptSubmit"] = kept + budget
+        from .runtime import notice_prompt_hooks
+        cfg["hooks"]["UserPromptSubmit"] = notice_prompt_hooks(kept + budget, card.name, root)
     command = _capture_cmd(root)["command"]
     for event, groups in role_hooks.items():
         if not isinstance(groups, list):
@@ -1650,7 +1651,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         config = _codex_config(card, root)
         if config is not None:
             before = config.read_text()
-            after = codex_mod.with_workspace_hooks(before, card.role, root)
+            after = codex_mod.with_workspace_hooks(before, card.role, root, agent=card.name)
             if after != before:
                 config.write_text(after)
 

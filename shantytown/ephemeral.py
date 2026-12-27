@@ -7082,7 +7082,7 @@ def failure_recipient(name, card_of, administrator):
 
 
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
-           wake=None, assignee_of=None, paused=(), legacy=False) -> list[str]:
+           wake=None, assignee_of=None, paused=(), legacy=False, bundle=None) -> list[str]:
     """Tell whoever is waiting on the job (result_recipient) and the item. Each
     leg is best-effort and named when it fails: one lost leg must not hide the
     other, and none may block teardown (an agent that cannot report must still
@@ -7128,6 +7128,17 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         route = TO_LEAD
     elif route is not None and queued_by_crew(rec, card_of, is_up):
         route = TO_LEAD     # result_recipient below names the spawner
+    def bundled(to, recorded):
+        if bundle is None or to not in bundle[1].agents:
+            return False
+        from . import notice_bundle
+        try:
+            notice_bundle.result(*bundle, to, rec, recorded)
+            return True
+        except Exception as exc:
+            problems.append(f"notice bundle for {to} UNKNOWN ({type(exc).__name__})")
+            return False
+
     if route == LIFECYCLE:
         # The item comment (or the posted evidence item) and the ledger are the
         # record; no stop event and no wake. Only when that record could not be
@@ -7142,6 +7153,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         if recorded:
             return problems
         to, why = rec["administrator"], "PR lifecycle result with no item record"
+        if bundled(to, False):
+            return problems
         try:
             persist_event(to=to, frm=rec["name"], reason=RESULT_REASON, rose=True,
                           item=rec["item"], item_status=None, detail=f"({why}) {text}"[:600],
@@ -7175,6 +7188,18 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     if rec.get("report_evidence") and len(detail) > 600:
         # The routing note is optional. The evidence ID at the end is essential.
         detail = text
+    commented = False
+    if bundle is not None and to in bundle[1].agents:
+        recorded = receipt.get("state") == "posted"
+        if not alert and not receipt:
+            commented = True
+            try:
+                comment(rec["item"], text)
+                recorded = True
+            except Exception as exc:
+                problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
+        if bundled(to, recorded):
+            return problems
     event = None
     try:
         event = persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
@@ -7211,7 +7236,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:
-        if not alert and not receipt:
+        if not commented and not alert and not receipt:
             comment(rec["item"], text)
     except Exception as exc:  # noqa: BLE001
         problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
@@ -8056,7 +8081,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     problems = group_problems + evidence_problems + notify(
         rec, persist_event=persist_event, comment=comment, card_of=card_of,
         is_up=is_up, wake=wake, assignee_of=assignee_of,
-        paused=cfg.ephemeral.paused_agents, legacy=cfg.ephemeral.legacy_job_wakes)
+        paused=cfg.ephemeral.paused_agents, legacy=cfg.ephemeral.legacy_job_wakes,
+        bundle=(root, cfg.notice_bundle, (card_of, is_up, wake)) if cfg.notice_bundle.agents else None)
     if create_evidence is None:
         from .job_evidence import requires_alert_evidence
         if requires_alert_evidence(rec):
