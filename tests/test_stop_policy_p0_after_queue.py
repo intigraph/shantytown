@@ -34,7 +34,7 @@ def _two_hosts(root):
 
 def _ticket(root, ident, item, state=eph.QUEUED):
     eph.enqueue(root, dict(id=ident, item=item, job="task", repo="example/repo",
-                           state=state, enqueued_at=1))
+                           state=state, enqueued_at=time.time()))
 
 
 def _ended(root, name, item, verdict="done", *, ago=600, pr=12):

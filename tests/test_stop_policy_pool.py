@@ -416,3 +416,73 @@ def test_a_child_only_in_the_p0_rows_holds_its_parent(tmp_path, monkeypatch):
     inp = _gather(tmp_path, p0_reader=lambda: ([_row(1), _row(2), child], []))
     assert inp.dispatchable == 1
     assert [i.id for i in inp.p0_plate] == ["item-2"]
+
+
+@pytest.mark.parametrize("case", ["expired", "exhausted", "malformed"])
+def test_ready_work_with_unusable_queue_or_pool(tmp_path, monkeypatch, capsys, case):
+    _deployment(tmp_path)
+    _board(monkeypatch, [_row(1), dict(_row(2), priority=1)], free=())
+    if case == "malformed":
+        path = eph.pool_path(tmp_path)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{")
+    elif case == "expired":
+        _ticket(tmp_path, 1, enqueued_at=time.time() - 169 * 3600)
+    else:
+        _ticket(tmp_path, 1, state=eph.CLAIMED, claimed_by=0,
+                claimed_at=time.time() - eph.LAUNCH_GRACE_S - 1, recoveries=eph.MAX_RECOVERIES)
+    before = eph.tickets(tmp_path)
+    reason, err = _stop(tmp_path, capsys)
+    assert eph.tickets(tmp_path) == before
+    if case == "malformed":
+        assert not reason and "Job pool UNKNOWN" in err
+    else:
+        assert "item-1" in reason and "item-2" in reason
+
+
+@pytest.mark.parametrize("raw", [None, "[]", '{"paused":"false"}', '{"size":0}',
+                                 '{"priority_slots":true}'])
+def test_invalid_pool_overrides_allow_with_unknown(tmp_path, monkeypatch, capsys, raw):
+    _deployment(tmp_path)
+    _board(monkeypatch, [_row(1), dict(_row(2), priority=1)])
+    path = eph.pool_path(tmp_path)
+    path.parent.mkdir(exist_ok=True)
+    if raw is None:
+        path.mkdir()
+    else:
+        path.write_text(raw)
+    reason, err = _stop(tmp_path, capsys)
+    assert not reason and "Job pool UNKNOWN" in err
+
+
+@pytest.mark.parametrize("fields, expected", [
+    (dict(held_s=7200), True),
+    (dict(capacity_ready_at=168 * 3600), True),
+    (dict(held_s=3600), False),
+    (dict(state=eph.CLAIMED, claimed_by=0, claimed_at=169 * 3600), False),
+    (dict(state=eph.CLAIMED, claimed_by=0, claimed_at=169 * 3600, held_s=7200), True),
+])
+def test_stop_predicts_drain_without_releasing_or_dropping(tmp_path, fields, expected):
+    from shantytown import stop_pool
+    _deployment(tmp_path)
+    policy = config.load_or_default(tmp_path)[0].ephemeral
+    now = 169 * 3600 + 1
+    _ticket(tmp_path, 1, enqueued_at=1, **fields)
+    before = eph.tickets(tmp_path)
+    assert bool(stop_pool.queue(tmp_path, [], policy, now)[1]) is expected
+    assert eph.tickets(tmp_path) == before
+    with eph.lock(tmp_path):
+        ticket, _ = eph.claim_next(tmp_path, cap=2, item_state=lambda _: "open", now=now)
+    assert bool(ticket) is expected
+
+
+@pytest.mark.parametrize("overdue", [False, True])
+def test_live_claim_reserves_only_through_launch_grace(tmp_path, overdue):
+    import os
+    from shantytown import stop_pool
+    _deployment(tmp_path)
+    policy = config.load_or_default(tmp_path)[0].ephemeral
+    now = time.time()
+    _ticket(tmp_path, 1, state=eph.CLAIMED, claimed_by=os.getpid(),
+            claimed_at=now - eph.LAUNCH_GRACE_S - int(overdue), recoveries=eph.MAX_RECOVERIES)
+    assert stop_pool.queue(tmp_path, [], policy, now)[1] == int(not overdue)

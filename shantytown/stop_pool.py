@@ -117,32 +117,48 @@ def queue(root, jobs, policy, now) -> tuple[int, int, dict]:
     ticket cannot be read."""
     from .investigate_alert import alert_ticket
     tickets = eph.tickets(root, strict=True)
-    eph.release_usage_holds(tickets, jobs, now)      # in this copy; the drain writes it
-    no_account = _account_waits(tickets, jobs)
-    routes = eph.routing(policy)
-    routes["harness_caps"].update(dict.fromkeys(no_account, 0))
-    claimed = [t for t in tickets if t.get("state") == eph.CLAIMED
-               and eph.claim_record(t, jobs) is None]
-    starting = [t for t in claimed if not t.get("unknown")]
-    running = [*eph.live_jobs(jobs), *starting]
-    full = len(eph.slot_holders(running)) >= policy.max_agents
     waiting: Counter = Counter()
-    if lost := len(claimed) - len(starting):
-        waiting[LOST] = lost
-    launchable, queued = len(starting), len(claimed)
+    starting, candidates = [], []
+    queued = 0
     for t in tickets:
-        if t.get("state", eph.QUEUED) != eph.QUEUED:
+        claimed = t.get("state") == eph.CLAIMED
+        if claimed and eph.claim_record(t, jobs) is not None:
             continue
         queued += 1
+        if claimed and t.get("unknown"):
+            waiting[LOST] += 1
+            continue
+        if claimed and eph.claim_active(t, now, eph._pid_alive):
+            starting.append(t)
+            continue
         if alert_ticket(t):
             waiting[ALERT] += 1
-        elif max(t.get("not_before") or 0, (t.get("waits_on") or {}).get("until") or 0) > now:
+            continue
+        if claimed:
+            if eph.recovery_exhausted(t):
+                waiting["claim retries exhausted"] += 1
+                continue
+            t = eph.released_ticket(t, recovered=True)
+        if eph.queue_expired(t, now, policy.queue_age_limit_hours * 3600):
+            waiting["queue age limit reached"] += 1
+            continue
+        candidates.append(t)
+
+    eph.release_usage_holds(candidates, jobs, now)  # only the drain writes these changes
+    no_account = _account_waits(candidates, jobs)
+    routes = eph.routing(policy)
+    routes["harness_caps"].update(dict.fromkeys(no_account, 0))
+    running = eph.live_jobs(jobs)
+    full = len(eph.slot_holders([*running, *starting])) >= policy.max_agents
+    launchable = len(starting)
+    for t in candidates:
+        if max(t.get("not_before") or 0, (t.get("waits_on") or {}).get("until") or 0) > now:
             waiting[NOT_DUE] += 1
         elif (t.get("account_wait") or {}).get("harness") in no_account:
             # Tried itself. One that may use either harness was refused the other
             # one too, by its priority, which the caps below do not show.
             waiting[NO_ACCOUNT] += 1
-        elif eph.route([dict(t, state=eph.QUEUED)], running, now=now, **routes):
+        elif eph.claimable([dict(t, state=eph.QUEUED)], running, starting, now, **routes):
             launchable += 1
         elif full:
             waiting[NO_SLOT] += 1
@@ -176,7 +192,7 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
         for directory in (eph.ledger_dir(root), eph.queue_dir(root)):
             eph._listed(directory, lambda name: False)      # a refused listing raises
         jobs = eph.records(root, strict=True)
-        state = eph.pool_state(root)
+        state = eph.pool_state(root, strict=True)
         policy = eph.pooled(cfg.ephemeral, state)
         running = eph.slot_holders(eph.live_jobs(jobs))
         used = len(running)

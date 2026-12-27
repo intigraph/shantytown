@@ -151,7 +151,7 @@ their own lane. A free crew agent is then no reason to block a stop. Ranks 2 and
 | a queued ticket can launch now | allow, with the number of free slots and tickets |
 | no job can start here: paused, draining, halted, below the disk floor, host pressure, no administrator card, no ready account for unattended jobs | allow, naming the hold and the number of tickets |
 | it fills its own slots (`recruit = true`) | allow, naming the free slots |
-| its configuration, a job record or a ticket cannot be read | allow: `Job pool UNKNOWN (<why>)` |
+| its configuration, pool state file, a job record or a ticket cannot be read | allow: `Job pool UNKNOWN (<why>)` |
 
 One launchable ticket allows a stop even with two free slots. The queue is
 already starting work, so the administrator need not race the drain to fill
@@ -176,12 +176,19 @@ longer among the first five.
 and the gate allowed a stop beside a slot that then stayed empty. A ticket counts
 only when the drain could launch it now. It does not count when it
 
+- has reached the configured queue age limit after credit for holds and time
+  before capacity became available,
+- has exhausted recovery after the claimer died or launch grace elapsed,
 - is not due yet (`not_before`: a usage limit, the spacing of a merge lane);
 - waits for an account: the drain found no room on that harness, which the ticket
   records as `account_wait`, and no job has started there since;
 - is over a harness or job limit that other jobs fill;
 - is an alert ticket, which only its own check launches; or
 - was claimed by a launch whose outcome is UNKNOWN.
+
+Stop checks a recoverable claim as if the drain had returned it to the queue.
+Only the drain releases or drops tickets. An absent pool state file leaves the
+configured limits in force. An unreadable or malformed file makes the pool UNKNOWN.
 
 The block names how many tickets wait and for what. This holds without a declared
 pool too. What only the launch itself finds out, such as an item closed since, is
