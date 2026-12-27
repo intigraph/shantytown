@@ -693,7 +693,8 @@ def _script_hash_spans(text):
             or not isinstance(lock["package"], list) or not lock["package"]):
         raise ValueError
     _script_dependencies(lock["manifest"]["requirements"], {"name", "specifier", "marker", "extra"})
-    identities = set()
+    versions_by_name = {}
+    targets = set()
     for package in lock["package"]:
         if (package.keys() - {"name", "version", "source", "dependencies", "optional-dependencies",
                               "sdist", "wheels"}
@@ -702,16 +703,20 @@ def _script_hash_spans(text):
             raise ValueError
         # uv keys packages by normalized name, version and source. Names
         # are already canonical here and only one registry is admitted.
-        identity = package["name"], _script_version_key(package["version"])
-        if identity in identities:
+        versions = versions_by_name.setdefault(package["name"], set())
+        version = _script_version_key(package["version"])
+        if version in versions:
             raise ValueError
-        identities.add(identity)
+        versions.add(version)
         allowed = {"name", "extra", "marker"}
-        _script_dependencies(package.get("dependencies", []), allowed)
+        dependencies = package.get("dependencies", [])
+        _script_dependencies(dependencies, allowed)
+        targets.update(dep["name"] for dep in dependencies)
         for name, deps in package.get("optional-dependencies", {}).items():
             if not _SCRIPT_NAME.fullmatch(name):
                 raise ValueError
             _script_dependencies(deps, allowed)
+            targets.update(dep["name"] for dep in deps)
         wheels = package.get("wheels", [])
         if not isinstance(wheels, list) or not (wheels or "sdist" in package):
             raise ValueError
@@ -720,6 +725,11 @@ def _script_hash_spans(text):
             _script_artifact(artifact, stem, wheel=True)
         if "sdist" in package:
             _script_artifact(package["sdist"], stem, wheel=False)
+
+    # Manifest requirements describe resolver inputs. Package edges omit
+    # version and source, so even a later record can make a target ambiguous.
+    if any(len(versions_by_name.get(name, ())) != 1 for name in targets):
+        raise ValueError
 
     # tomllib has no source locations. Replacing just the candidate assignments
     # must change exactly the validated leaves and nothing else in the tree.

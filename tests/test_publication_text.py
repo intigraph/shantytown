@@ -1409,6 +1409,37 @@ def test_script_lock_package_identity(script_repo, stage, name, version, size, d
         check(stage)
 
 
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("field", ["dependencies", "optional-dependencies.html"])
+@pytest.mark.parametrize("targets", [0, 1, 2])
+def test_script_lock_dependency_resolution(script_repo, stage, field, targets):
+    read, _, lock, check = script_repo
+    package = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):]
+    target = package.replace("demo", "other")
+    content = _SCRIPT_LOCK + f'{field} = [{{ name = "other" }}]\n'
+    if targets:
+        content += target
+    if targets == 2:
+        content += target.replace("1.0", "1.1")
+    lock.write_text(content)
+    read("add", ".")
+    if targets == 1:
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_manifest_is_unresolved(script_repo, stage):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(
+        '{ name = "demo" }', """{ name = "other", marker = "python_version < '3.10'" }"""
+    ))
+    read("add", ".")
+    check(stage)
+
+
 def test_script_lock_equivalent_version_suffixes():
     version = guard._script_version_key
     assert version("1!2.0rc01.post02.dev03") == version("01!2rc1.post2.dev3")
