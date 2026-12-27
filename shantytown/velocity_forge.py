@@ -81,10 +81,13 @@ class Provider:
         self.host, self.hosts = host, frozenset(h.lower() for h in hosts)
         self._get, self.budget = get, budget
 
+    def _request(self, path, timeout):
+        return self._get(path, timeout=timeout)
+
     def read(self, repo: str, tail: str = ""):
         timeout = self.budget.timeout()
         try:
-            result = self._get(f"repos/{repo}{tail}", timeout=timeout)
+            result = self._request(f"repos/{repo}{tail}", timeout)
         except Exception as exc:  # noqa: BLE001 — never echo a forge error body
             self.budget.timeout()  # a request cut short by the deadline says so
             status = getattr(exc, "status", None)
@@ -216,6 +219,20 @@ class GitHub(Provider):
     forge = "github"
     pull_path = "pull"
     short_page_ends = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # One shared provider per sweep. A widespread outage must not double
+        # the request count across all the repository workers.
+        self._retry = threading.Lock()
+
+    def _request(self, path, timeout):
+        try:
+            return self._get(path, timeout=timeout)
+        except (subprocess.TimeoutExpired, TimeoutError):
+            if not self._retry.acquire(blocking=False):
+                raise
+            return self._get(path, timeout=self.budget.timeout())
 
     def inline_comments(self, repo, reviews, since):
         rows = self.pages(repo, f"/pulls/comments?sort=created&direction=asc&since={since}")
