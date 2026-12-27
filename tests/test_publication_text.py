@@ -1401,12 +1401,13 @@ def test_script_lock_public_artifacts(script_repo, requires, version):
     guard.commits(read, read("rev-parse", "HEAD^"), read("rev-parse", "HEAD"))
 
 
-def test_script_lock_normalized_artifacts(script_repo):
+@pytest.mark.parametrize("timestamp", ["2024-02-29T23:59:59.123Z", "2024-02-29T23:59:59.999Z"])
+def test_script_lock_normalized_artifacts(script_repo, timestamp):
     read, _, lock, check = script_repo
     content = _SCRIPT_LOCK.replace('"demo"', '"demo-lib"').replace("demo-1.0", "demo_lib-1.0")
     content = content.replace("py3-none-any", "cp310-abi3-manylinux1_i686.manylinux2014_i686")
     content = content.replace("size = 1", "size = 0").replace("size = 2", "size = 9223372036854775807")
-    lock.write_text(content.replace("2024-01-01T00:00:00Z", "2024-02-29T23:59:59.123Z"))
+    lock.write_text(content.replace("2024-01-01T00:00:00Z", timestamp))
     read("add", ".")
     check(True)
     check(False)

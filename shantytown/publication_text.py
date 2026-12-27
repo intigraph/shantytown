@@ -619,7 +619,10 @@ _SCRIPT_URL = re.compile(
     r"https://files\.pythonhosted\.org/packages/"
     r"(?:[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/)*([^/]+)"
 )
-_SCRIPT_UPLOAD = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z", re.ASCII)
+# Python 3.14 can normalize 24:00:00 to midnight on the following day.
+_SCRIPT_UPLOAD = re.compile(
+    r"\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d(?:\.\d{1,3})?Z", re.ASCII
+)
 _PLATFORM = (
     r"(?:win32|win_(?:amd64|arm64)|macosx_[0-9]{1,2}_[0-9]{1,2}_(?:x86_64|arm64)"
     r"|(?:manylinux(?:1|2010|2014)|(?:manylinux|musllinux)_[0-9]{1,2}_[0-9]{1,2})"
