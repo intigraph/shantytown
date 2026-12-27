@@ -344,6 +344,33 @@ def test_only_a_reopened_item_is_released_by_a_done_report(
     assert [i.id for i in inp.p0_plate] == ([] if held else ["item-1"])
 
 
+@pytest.mark.parametrize("recruit", [False, True])
+def test_each_reopening_blocks_once_across_full_pool_stops(tmp_path, monkeypatch, capsys, recruit):
+    _deployment(tmp_path, POOL.format(size=1) + f"recruit = {str(recruit).lower()}\n")
+    row = _row(1, prio=1, owner="")
+    _board(monkeypatch, [row])
+    prompt = "1 dispatchable item(s) (item-1)"
+    first, _ = _stop(tmp_path, capsys)
+    assert first == "" if recruit else prompt in first
+
+    for n, ago in enumerate((1200, 600), start=1):
+        name = f"eph-task-00000{n}"
+        eph.write(tmp_path, dict(name=name, item="item-1", state=eph.LIVE, job="task",
+                                 repo="example/repo", harness="claude"))
+        reason, err = _stop(tmp_path, capsys)
+        assert not reason and f"ALLOW ({sp.BY_POOL})" in err
+
+        # No idle stop sees the item in review, so the previous prompt persists.
+        settled = time.time() - ago
+        _ended(tmp_path, name, "item-1", ago=ago + 10)
+        _settle(tmp_path, name, "in_review", at=settled)
+        row["updated_at"] = _iso(settled + 60)
+        assert prompt in _stop(tmp_path, capsys)[0], n
+        assert not _stop(tmp_path, capsys)[0]
+        row["updated_at"] = _iso(settled + 90)
+        assert not _stop(tmp_path, capsys)[0]
+
+
 def test_rule_zero_offers_a_reopened_item(tmp_path, monkeypatch, capsys):
     _deployment(tmp_path)
     settled = time.time() - 600
