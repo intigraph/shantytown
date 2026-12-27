@@ -94,7 +94,8 @@ def _held_job(root, repo, pr, since) -> str:
     from .ephemeral_archive import _ended
     for job in eph.records(root):
         bound = job.get("pr") or (job.get("publication") or {}).get("pr")
-        if (job.get("hold") is True and bound == pr
+        publication = job.get("publication") or {}
+        if ((job.get("hold") is True or publication.get("hold")) and bound == pr
                 and str(job.get("repo") or "").casefold() == repo.casefold()
                 and ((ended := _ended(job)) is None or ended >= since)):
             return job["name"]

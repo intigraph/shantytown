@@ -953,11 +953,12 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         # Generated inventory evidence belongs in the private result, not the PR.
         appendix = ""
     because = ""
-    if hold_paths and not hold:
+    if hold_paths:
         from . import pr_hold
         because = pr_hold.path_reason(lambda *args: git(checkout, *args),
                                       final_candidate["base"], final_candidate["files"])
-        hold = bool(because)
+        review["hold_policy"] = pr_hold.policy(hold, hold_details, because)
+        hold = hold or bool(because)
     # GitHub lacks an atomic expected-head create API. Reconcile the result; do
     # not turn a lost response or raced head into a blind retry/new duplicate.
     if dry_run:
@@ -1013,6 +1014,11 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     if not _created_matches(result, repo, first_candidate, api):
         raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying"
                             + ("; the hold label is not set" if hold else ""))
+    if hold_paths:
+        review["hold_policy"].update(
+            forge=forge, repo=repo, repository_id=repository_id, pr=result["number"],
+            node_id=result.get("node_id") or result.get("id"),
+            head=final_candidate["head"], base=final_candidate["base"], base_ref=base)
     held_note = ""
     if hold:
         from . import pr_hold
@@ -1022,7 +1028,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
                               **({"because": because} if because else {})}
         else:
             review["hold"] = pr_hold.settle_new(api, repo, result["number"], forge=forge,
-                                                because=because, details=hold_details)
+                                                because=because, details=pr_hold.explanation(hold_details, because))
         held_note = "; " + pr_hold.line(review["hold"])
         if review["hold"]["draft"] is not None:
             review["draft"] = review["hold"]["draft"]

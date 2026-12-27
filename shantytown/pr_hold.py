@@ -31,6 +31,30 @@ def wanted(rec):
     return bool(rec) and rec.get("hold") is True
 
 
+def policy(explicit, details, because):
+    """Record independent vetoes. Ordinary review belongs to the merge gate.
+
+    A review-labelled explanation is never proof of controller ownership.
+    Even an unreadable path list must survive a simultaneous launch hold.
+    """
+    sources = []
+    if explicit:
+        sources.append("decision" if (details or {}).get("kind") == "decision" else "manual")
+    if because:
+        sources.append("protected")
+    return {"sources": sources, "review_only": not sources,
+            **({"because": because} if because else {})}
+
+
+def explanation(details, because):
+    from .hold_comment import DEFAULT
+    if details and details != DEFAULT:
+        return details
+    if because:
+        return dict(DEFAULT, kind="security", reason="protected path policy requires manual clearance")
+    return dict(DEFAULT, reason="requires manual clearance after review")
+
+
 def asked(*texts):
     """Whether a work item or a brief says that its pull request opens with hold."""
     return any(isinstance(text, str) and _ASKED.search(text) for text in texts)

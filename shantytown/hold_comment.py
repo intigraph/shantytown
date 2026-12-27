@@ -162,11 +162,12 @@ def explain(api, repo, number, comment, *, forge):
         return comment
     rec = {"repo": repo, "forge": forge, "end_publication": {"pr": number}}
     try:
-        result = retry_one(api, rec, comment["pending"])
+        evidence = {}
+        result = retry_one(api, rec, comment["pending"], evidence=evidence)
     except Exception:
         return comment
     if result == "verified":
-        return {}
+        return evidence
     return {"comment": result, "comment_reason": "hold-v1 comment missing, " + result}
 
 
@@ -204,7 +205,7 @@ def expired(rec, pending):
     return deadline.endswith("Z") and datetime.fromisoformat(deadline) <= now
 
 
-def retry_one(api, rec, pending):
+def retry_one(api, rec, pending, *, evidence=None):
     """Never replay a comment onto a replacement hold, even by the same login."""
     from .pr_hold import labelled
     from .review_hold import _own_login
@@ -238,6 +239,8 @@ def retry_one(api, rec, pending):
             return "superseded"
     else:
         write(api, repo, number, body, forge=forge, start=at, login=login, permissions=permissions)
+    if evidence is not None and type(event["id"]) is int and event["id"] > 0:
+        evidence.update(event=event["id"], actor=login)
     return "verified"
 
 

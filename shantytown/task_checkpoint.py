@@ -909,6 +909,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
+    if result.get('hold_policy'):
+        receipt['hold_policy'] = result['hold_policy']
     if pr_hold.wanted(rec) or result.get('hold'):
         receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
@@ -1049,6 +1051,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 outcome['draft'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
+            if receipt.get('hold_policy'):
+                outcome['hold_policy'] = receipt['hold_policy']
             if receipt.get('hold'):
                 outcome['hold'] = receipt['hold']
         if receipt.get('authorship'):
