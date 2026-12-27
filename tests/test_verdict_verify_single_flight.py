@@ -233,17 +233,20 @@ def test_identical_in_flight_verifies_coalesce(tmp_path, follower_waiting):
     out = {}
     first = threading.Thread(target=lambda: out.setdefault(
         "a", gv.single_flight_verify(payload, slow, state=state, wait=5)))
-    first.start()
-    assert started.wait(5)
     second = threading.Thread(target=lambda: out.setdefault(
         "b", gv.single_flight_verify(dict(payload), must_not_run, state=state, wait=5)))
-    second.start()
     try:
+        first.start()
+        assert started.wait(5)
+        second.start()
         assert follower_waiting.wait(5)
     finally:
         release.set()
-        first.join(5)
-        second.join(5)
+        for thread in (first, second):
+            if thread.ident is not None:
+                thread.join(5)
+        assert not first.is_alive()
+        assert not second.is_alive()
     assert out == {"a": {"trusted": True, "n": 1}, "b": {"trusted": True, "n": 1}}
     assert calls == ["first"]
     outcomes = [json.loads(x)["outcome"] for x in
@@ -296,16 +299,19 @@ def test_a_follower_of_a_failed_verify_asks_quipu_itself(tmp_path, follower_wait
             out["a"] = str(exc)
 
     first = threading.Thread(target=lead)
-    first.start()
-    assert started.wait(5)
     second = threading.Thread(target=lambda: out.setdefault("b", gv.single_flight_verify(
         dict(payload), lambda: calls.append("follower") or {"trusted": False}, state=state, wait=5)))
-    second.start()
     try:
+        first.start()
+        assert started.wait(5)
+        second.start()
         assert follower_waiting.wait(5)
     finally:
         release.set()
-        first.join(5)
-        second.join(5)
+        for thread in (first, second):
+            if thread.ident is not None:
+                thread.join(5)
+        assert not first.is_alive()
+        assert not second.is_alive()
     assert "boom" in out["a"] and out["b"] == {"trusted": False}
     assert calls == ["leader", "follower"]
