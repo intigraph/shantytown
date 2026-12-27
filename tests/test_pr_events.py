@@ -2539,7 +2539,7 @@ rest_reserve = 100
     case.offer = lambda: _st(root, "--drain-events", str(path))
     case.release = lambda: cli._release_ready_capacity(case.args, binding)
     _ready_ctx(monkeypatch, root, case.rows)
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda *args: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor=None: lambda *args: None)
     case.real_free_slots = recruit.free_slots
     monkeypatch.setattr(recruit, "free_slots", lambda *args: case.free)
     monkeypatch.setattr(cli.time, "time", lambda: 1800000000 + case.offset)
