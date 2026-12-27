@@ -310,7 +310,7 @@ def _command(args, tracker):
         from .sd import SdTracker
         if isinstance(tracker, SdTracker) and getattr(tracker, "quipu", None):
             from .seeds_item import read_item
-            item = read_item(tracker, args.item, display=True)
+            item = read_item(tracker, args.item, display=True, root=getattr(args, "root", None))
         else:
             item = exact(tracker, args.item)
         if isinstance(tracker, SdTracker):

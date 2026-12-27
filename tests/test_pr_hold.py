@@ -1061,7 +1061,8 @@ def test_failed_publication_keeps_explanation(existing, monkeypatch, tmp_path, f
 
     publish = pub.publish
     monkeypatch.setattr(pub, "publish",
-                        lambda rec, head, gh, git: publish(rec, head, gh=gh, git=git_call))
+                        lambda rec, head, gh, git, ending_public: publish(
+                            rec, head, gh=gh, git=git_call, ending_public=ending_public))
     rec = {**existing.rec, "item": "it-1", "spawned_at": 1}
     eph.write(tmp_path, rec)
     task_checkpoint.preserve(tmp_path, rec, api=existing.gh, verdict="done")

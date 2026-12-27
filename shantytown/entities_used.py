@@ -107,15 +107,53 @@ def strip(summary: str) -> str:
 
     A review_scope report reads every line after its follow-ups heading as a
     finding, so a briefed block there turned a valid review into a refusal."""
-    kept, inside = [], False
-    for line in (summary or "").splitlines():
+    return "\n".join(_without_blocks((summary or "").splitlines()))
+
+
+_MARKDOWN_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+
+
+def markdown_fence_after(line: str, fence: str | None) -> str | None:
+    """A shorter run or a different delimiter cannot end an example."""
+    match = _MARKDOWN_FENCE.match(line)
+    if not match:
+        return fence
+    delimiter = match.group(1)
+    if fence is None:
+        return None if delimiter[0] == "`" and "`" in line[match.end():] else delimiter
+    if delimiter.startswith(fence) and not line[match.end():].strip():
+        return None
+    return fence
+
+
+def _without_blocks(lines, *, public=False):
+    fence = None
+    inside = False
+    for line in lines:
         if inside:
             inside = not _CLOSE.match(line)
-        elif _OPEN.match(line):
+        elif fence is None and _OPEN.match(line):
             inside = True
         else:
-            kept.append(line)
-    return "\n".join(kept)
+            if public:
+                fence = markdown_fence_after(line, fence)
+            yield line
+
+
+# Match publication_receipt.merge and its optional delta, never prose about it.
+_RECEIPT = re.compile(
+    r"publication recorded(?:; tested head [0-9a-f]{40}, published head [0-9a-f]{40}: "
+    r"[0-9]+ commit\(s\) after the tested head, (?:docs-only|UNTESTED code) delta: .+)?"
+)
+
+
+def public_text(text: str) -> str:
+    """Keep report bookkeeping off the forge, including a final receipt."""
+    lines = text.splitlines(keepends=True)
+    if lines and _RECEIPT.fullmatch(lines[-1].rstrip("\r\n")):
+        lines.pop()
+    cleaned = "".join(_without_blocks(lines, public=True))
+    return cleaned.rstrip() if cleaned != text else text
 
 
 def briefed(rec: dict) -> bool:

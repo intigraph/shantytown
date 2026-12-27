@@ -382,6 +382,7 @@ def test_a_refused_drain_leaves_one_line_in_the_drain_log(tmp_path, inside, monk
 
 #: One refused use of each command in job_caller.FLEET_WRITES, at the least.
 COMMANDS = [
+    ["agent", "spawn", "--requeue", "q-000000000000"],
     ["agent", "spawn", "--reap"], ["agent", "spawn", "--drain"], ["agent", "spawn", "--recruit"],
     ["agent", "spawn", "--stop", OTHER], ["agent", "spawn", "--retry", OTHER],
     ["agent", "spawn", "--pool", "pause"], ["agent", "spawn", "--drain-events", "x.jsonl"],

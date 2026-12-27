@@ -1398,3 +1398,49 @@ to the composed endpoint. Split reads bypass the local projection, cache,
 watermark and change feed. Multi-query owner projections repeat their queries
 to detect changed results. This costs additional requests and does not provide
 a pinned historical snapshot.
+
+## Bundling crew notices
+
+By default the usual stop events and live job wakes are unchanged. To opt in,
+name the recipients in `shantytown.toml` and refresh their workspaces on launch.
+Any role can opt in. Removing a name removes its hook on the next workspace refresh.
+
+```toml
+[notice_bundle]
+agents = ["coordinator", "team_lead"]
+minutes = 30
+count = 10
+```
+
+Both thresholds are positive integers. Claude and Codex prompt hooks attach
+pending notices to an existing turn. Otherwise the count threshold sends one
+pane message, and the first non-dry-run job reap at or after the age threshold
+does the same. A regular `st fleet tend` pass counts as a reap. With a pass every
+12 minutes, delivery can run up to 12 minutes past the threshold (up to 42
+minutes total at the default), assuming successful passes and an available
+pane. Run the reaper regularly on each host. Stopped recipients route
+to their supervisor. The existing remote stop relay remains in use across hosts.
+
+Job records remain immediate. Routine results, lead stops and dropped starts
+share a recipient queue. The first section, “Needs a decision”, includes change
+requests and blocked or failed jobs. A passed deadline or a known empty due
+date does not make a notice urgent.
+
+P0, deadlines in the next two hours, unreadable priority or deadline, missing
+records, unproven authorship, review caps and first alerts bypass the wait.
+A blocked job, failed job or lost start on P1 also bypasses it unless a live or
+queued job covers the same target. Governance events and human questions retain
+their usual path.
+If a queue insert fails, the usual immediate path can deliver a notice twice
+because suppressing it could lose the notice.
+
+Inspect `notice-bundles.sqlite3` under the state root with
+`SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
+wake counts once per represented kind. Count distinct sent pane batches in
+`notices` for a combined total. Compare result IDs against the job ledger.
+A delivery interrupted after claim stays `UNKNOWN`. After two minutes, subsequent
+bundles for that recipient list the count, attempt time and items until one
+is confirmed, without resending the entries. Check its destination and
+attempt time against the pane transcript before intervening. A confirmed
+non-send remains pending. The reaper warns once after twice the age threshold.
+Remove the table to disable batching and reap to flush remaining notices.

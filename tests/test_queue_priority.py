@@ -426,6 +426,36 @@ def test_a_number_below_the_item_is_refused_in_one_line(board, capsys):
     assert "raised" not in eph.tickets(board.root)[0]
 
 
+@pytest.mark.parametrize("old,current", [(2, 1), (1, 2), (1, 1)])
+def test_requeue_follows_the_item_priority(board, old, current):
+    board.put("it-1", old)
+    assert _st(board.root, *TASK, "it-1") == cli.OK
+    (ticket,) = eph.tickets(board.root)
+    assert ticket["priority"] == old
+    with eph.lock(board.root):
+        eph.drop(board.root, ticket["id"], "fixture", cli.time.time())
+    board.put("it-1", current)
+    assert _st(board.root, "--requeue", ticket["id"]) == cli.OK
+    (new,) = eph.tickets(board.root)
+    assert new["priority"] == current and "raised" not in new
+
+
+def test_requeue_revalidates_the_original_raise(board):
+    board.put("it-1", 2)
+    assert _st(board.root, *TASK, "it-1", "--priority", "1", *WHY) == cli.OK
+    # The item briefly outranked the raise before the ticket was dropped.
+    qp.listed(board.root, [_row("it-1", 0)], cli.time.time())
+    (ticket,) = eph.tickets(board.root)
+    assert ticket["priority"] == 0
+    with eph.lock(board.root):
+        eph.drop(board.root, ticket["id"], "fixture", cli.time.time())
+    board.put("it-1", 3)
+    assert _st(board.root, "--requeue", ticket["id"]) == cli.OK
+    (new,) = eph.tickets(board.root)
+    assert new["priority"] == 1
+    assert new["raised"]["from"] == 3 and new["raised"]["reason"] == WHY[1]
+
+
 def test_an_automatic_review_without_a_number_takes_the_items(board):
     board.put("it-1", 1)
     assert _st(board.root, "--ephemeral", "--job", "review", "--repo", "o/n", "--pr", "7",
@@ -494,6 +524,9 @@ def test_launch_rechecks_order_and_keeps_demoted_ticket(board, monkeypatch, comp
     assert kept["state"] == eph.QUEUED and kept["enqueued_at"] == first["enqueued_at"]
     assert checked == ([("it-b", 1, 1)] if competitor else [("it-a", 2, 2)])
     if not competitor:
+        assert kept["not_before"] > cli.time.time()
+        monkeypatch.setattr(cli.time, "time", lambda: kept["not_before"] + 1)
+        qp.listed(root, [vars(i) for i in board.items.values()], cli.time.time())
         assert _st(root, "--drain") == cli.OK
         assert _order(root) == [("it-a", 2)]
         assert checked == [("it-a", 2, 2)] * 2

@@ -255,7 +255,7 @@ class ForgejoAPI:
             raise Refused("forge response unverified: " + type(error).__name__) from None
 
 
-def canonical_identity(api, repo):
+def canonical_identity(api, repo, *, require_private=None):
     """Refuse aliases before POST: a redirect can create under another slug."""
     identity = api(f"repos/{repo}")
     if (not isinstance(identity, dict) or type(identity.get("id")) is not int
@@ -266,6 +266,13 @@ def canonical_identity(api, repo):
     if canonical != repo:
         raise Refused(f"repository {repo} now resolves to {canonical}; use the canonical "
                       "slug and matching origin; no PR creation attempted")
+    if require_private:
+        from . import publication_text
+        try:
+            if publication_text.target_visibility(identity, repo, forge=require_private):
+                raise Refused("publication refused: target visibility changed")
+        except publication_text.Refused as error:
+            raise Refused(str(error)) from None
     return identity["id"]
 
 
@@ -827,7 +834,7 @@ def run(*args, **kwargs):
 
 def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
          create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False, hold_details=None,
-         hold_paths=False, queue_hold=False, progress):
+         hold_paths=False, queue_hold=False, progress, ending_public=None):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -847,7 +854,9 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     from . import publication_text
     forge = "forgejo" if isinstance(api, ForgejoAPI) else "github"
     try:
-        public = publication_text.public_target(api, repo, forge=forge)
+        public = ending_public
+        if public is None:
+            public = publication_text.public_target(api, repo, forge=forge)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
     try:
@@ -955,10 +964,12 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         return {**review, "would_create": True, "would_hold": hold, "body": body + appendix,
                 "lineage": [{k: v for k, v in old.items() if k != "body"}
                             for old in lineage]}
-    if canonical_identity(api, repo) != repository_id:
+    # Recheck private exemptions on the mandatory identity read before POST.
+    private_forge = forge if ending_public is False else None
+    if canonical_identity(api, repo, require_private=private_forge) != repository_id:
         raise Refused("repository identity changed; no PR creation attempted")
     try:
-        if publication_text.public_target(api, repo, forge=forge) != public:
+        if ending_public is None and publication_text.public_target(api, repo, forge=forge) != public:
             raise publication_text.Refused("publication refused: target visibility changed")
         publication_text.scan([("PR title", title), ("PR body", body + appendix.replace(review["inventory_digest"], ""))],
                               item_exists=item_exists, public=public)

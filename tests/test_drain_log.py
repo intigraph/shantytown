@@ -61,6 +61,8 @@ def test_a_failed_queued_launch_names_the_log_that_holds_its_lines(queued, rc, c
 
 def test_a_dropped_ticket_names_the_log(queued, monkeypatch):
     root, _panes, notices = queued
+    (ticket,) = eph.tickets(root)
+    eph.enqueue(root, dict(ticket, recoveries=1))     # it crashed once already
     real = cli._cmd_spawn
 
     def crash(a, **k):
@@ -70,7 +72,7 @@ def test_a_dropped_ticket_names_the_log(queued, monkeypatch):
     monkeypatch.setattr(cli, "_cmd_spawn", crash)
     _st(root, "--drain")
     assert "launch crashed: RuntimeError: fixture crash" in notices[0]
-    assert notices[0].endswith(f"; launcher log: {drain_log.path(root)}")
+    assert f"; launcher log: {drain_log.path(root)}. Kept at " in notices[0]
     assert "fixture crash" in drain_log.path(root).read_text()
 
 

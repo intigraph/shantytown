@@ -918,6 +918,8 @@ def test_drain_rechecks_priority_before_reservation(store, monkeypatch, pin, oth
         assert held["id"] == ticket["id"]
         assert held["enqueued_at"] == ticket["enqueued_at"]
         assert held["priority"] == 1
+        assert "Dispatch it when usage falls" in held["held"]
+        monkeypatch.setattr(cli.time, "time", lambda: held["not_before"] + 1)
         floors["codex"] = 1
         assert _st(root, "--drain") == cli.OK
         assert [card.harness for card in launched[1:]] == ["codex"]

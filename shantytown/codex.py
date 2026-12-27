@@ -341,7 +341,7 @@ def render(settings: dict, existing: str = "", root=None) -> str:
     return dumps(merged, existing=existing)
 
 
-def with_workspace_hooks(existing: str, role: str, root=None) -> str:
+def with_workspace_hooks(existing: str, role: str, root=None, *, agent=None) -> str:
     """Add the launch-time workspace hooks to an existing Codex config.
 
     These are deliberately not part of :func:`settings_for_role`: role settings
@@ -405,7 +405,8 @@ def with_workspace_hooks(existing: str, role: str, root=None) -> str:
                     if "shantytown.incident_recall" not in h.get("command", "")]
         if commands:
             prompt.append({**group, "hooks": commands})
-    hooks["UserPromptSubmit"] = prompt + incident_recall_hooks("codex")
+    from .runtime import notice_prompt_hooks
+    hooks["UserPromptSubmit"] = notice_prompt_hooks(prompt + incident_recall_hooks("codex"), agent, root)
     return dumps(cfg, existing=existing)
 
 
