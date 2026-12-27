@@ -580,7 +580,8 @@ _SCRIPT_HASH = re.compile(r'\bhash[ \t]*=[ \t]*"sha256:([a-fA-F0-9]{64})"')
 _NUMBER = r"[0-9]{1,18}"
 _RELEASE = rf"{_NUMBER}(?:\.{_NUMBER})*"
 _SCRIPT_VERSION = re.compile(
-    rf"(?:{_NUMBER}!)?{_RELEASE}(?:(?:a|b|rc){_NUMBER})?(?:\.post{_NUMBER})?(?:\.dev{_NUMBER})?"
+    rf"(?:({_NUMBER})!)?({_RELEASE})"
+    rf"((?:(?:a|b|rc){_NUMBER})?(?:\.post{_NUMBER})?(?:\.dev{_NUMBER})?)"
 )
 _RELEASE_SPECIFIER = re.compile(
     rf"(?:(?:<=?|>=?){_RELEASE}|(?:==|!=){_RELEASE}(?:\.\*)?|~={_NUMBER}\.{_RELEASE})"
@@ -660,6 +661,19 @@ def _script_artifact(artifact, stem, *, wheel):
     artifact["hash"] = False
 
 
+def _script_version_key(version):
+    """Compare the supported PEP 440 subset as uv does, excluding local versions."""
+    match = _SCRIPT_VERSION.fullmatch(version)
+    if not match:
+        raise ValueError
+    epoch, release, suffix = match.groups()
+    parts = [int(part) for part in release.split(".")]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    suffix = re.sub(r"[0-9]+", lambda m: str(int(m[0])), suffix)
+    return int(epoch or 0), tuple(parts), suffix
+
+
 def _script_hash_spans(text):
     """Prove literal positions for the supported uv v1 revision 3 subset.
 
@@ -679,13 +693,19 @@ def _script_hash_spans(text):
             or not isinstance(lock["package"], list) or not lock["package"]):
         raise ValueError
     _script_dependencies(lock["manifest"]["requirements"], {"name", "specifier", "marker", "extra"})
+    identities = set()
     for package in lock["package"]:
         if (package.keys() - {"name", "version", "source", "dependencies", "optional-dependencies",
                               "sdist", "wheels"}
                 or not _SCRIPT_NAME.fullmatch(package["name"])
-                or not _SCRIPT_VERSION.fullmatch(package["version"])
                 or package["source"] != {"registry": "https://pypi.org/simple"}):
             raise ValueError
+        # uv keys packages by normalized name, version and source. Names
+        # are already canonical here and only one registry is admitted.
+        identity = package["name"], _script_version_key(package["version"])
+        if identity in identities:
+            raise ValueError
+        identities.add(identity)
         allowed = {"name", "extra", "marker"}
         _script_dependencies(package.get("dependencies", []), allowed)
         for name, deps in package.get("optional-dependencies", {}).items():

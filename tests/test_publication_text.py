@@ -1386,6 +1386,35 @@ def script_repo(tmp_path, monkeypatch):
     return read, script, lock, check
 
 
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("name,version,size,duplicate", [
+    ("demo", "1.0", 1, True),
+    ("demo", "1.0", 7, True),
+    ("demo", "0!01.0.0", 1, True),
+    ("other", "1.0", 1, False),
+    ("demo", "1.1", 1, False),
+    ("demo", "1!1.0", 1, False),
+    ("demo", "1.0rc1", 1, False),
+])
+def test_script_lock_package_identity(script_repo, stage, name, version, size, duplicate):
+    read, _, lock, check = script_repo
+    package = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):]
+    second = package.replace("demo", name).replace("1.0", version)
+    lock.write_text(_SCRIPT_LOCK + second.replace("size = 1", f"size = {size}"))
+    read("add", ".")
+    if duplicate:
+        with pytest.raises(guard.Refused):
+            check(stage)
+    else:
+        check(stage)
+
+
+def test_script_lock_equivalent_version_suffixes():
+    version = guard._script_version_key
+    assert version("1!2.0rc01.post02.dev03") == version("01!2rc1.post2.dev3")
+    assert version("1.0.post0") != version("1.0.dev0")
+
+
 @pytest.mark.parametrize("requires,version", [
     (">=3.12", "1.0"),
     ("~=3.11, !=3.12.*, <4", "1!2.0rc1.post2.dev3"),
