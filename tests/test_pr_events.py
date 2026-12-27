@@ -2759,14 +2759,48 @@ def test_capacity_incomplete_ready_read(capacity_case, monkeypatch):
     assert case.marker.exists()
 
 
-def test_capacity_producer_refusal_cannot_fall_through_on_second_offer(capacity_case):
+@pytest.mark.parametrize("changes", [{}, {"repo": None}, {"observed_at": "2026-11-30T23:59:59Z"}])
+def test_capacity_producer_refusal_cannot_fall_through_on_second_offer(capacity_case, tmp_path, changes):
     case = capacity_case
     case.change = lambda r: r.update(decision="unknown")
     case.offer()
     assert not case.marker.exists()
     case.free = 1
-    case.offer()
+    path = _write(tmp_path / "second.jsonl", _ready(item="demo-1", **changes))
+    _st(case.root, "--drain-events", str(path))
     assert not eph.tickets(case.root)
+    assert not case.marker.exists()
+
+
+@pytest.mark.parametrize("at_release", [False, True])
+@pytest.mark.parametrize("priority", [1, 0])
+def test_capacity_task_reservation(capacity_case, monkeypatch, at_release, priority):
+    from dataclasses import replace
+
+    case = capacity_case
+    case.rows[0]["priority"] = priority
+    context = cli._drain_ready_context
+
+    def reserved(a, ctx):
+        ctx = context(a, ctx)
+        ctx["policy"] = replace(ctx["policy"], max_agents=4, priority_slots=1,
+                                limits={"task": {"max_concurrent": 2}})
+        return ctx
+
+    monkeypatch.setattr(cli, "_drain_ready_context", reserved)
+    if at_release:
+        case.offer()
+        assert case.marker.exists()
+        case.free = 1
+    live = dict(job="task", item="demo-2", priority=1, harness="claude")
+    monkeypatch.setattr(eph, "live_jobs", lambda jobs: [live])
+    if at_release:
+        case.release()
+        assert bool(eph.tickets(case.root)) == (priority == 0)
+    else:
+        case.offer()
+        assert case.marker.exists() == (priority == 0)
+        assert not eph.tickets(case.root)
 
 
 def test_capacity_missing_slot_is_not_admission(capacity_case):

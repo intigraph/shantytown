@@ -11174,7 +11174,7 @@ def _release_ready_capacity(a, binding):
 
     with pe.lock(a.root):
         try:
-            prior = capacity.prior_keys(a.root)
+            prior = capacity.prior_offers(a.root)
         except (ValueError, OSError, AttributeError, TypeError):
             print("  capacity wait history UNKNOWN", file=sys.stderr)
             return
@@ -11275,20 +11275,26 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         return True
     binding = ctx["policy"].ready_capacity
     scoped = capacity.scoped(binding, ev)
-    guarded = scoped
-    if scoped and not releasing:
+    allow_wait = False
+    if binding and reason == pe.READY_WORK and not grouped and not releasing:
         limits = getattr(a, "github_rest_budget", None)
-        if limits and (binding["rest_limit"] > limits[0] or binding["rest_reserve"] < limits[1]):
+        if scoped and limits and (binding["rest_limit"] > limits[0] or binding["rest_reserve"] < limits[1]):
             _drain_event_pending(a, pe, ev, label, refused, counts, "release REST budget exceeds event limits")
             return False
         try:
-            if "_prior_keys" not in ctx:
-                ctx["_prior_keys"] = capacity.prior_keys(a.root)
-            guarded = ev["event_id"] not in ctx["_prior_keys"] and ev["event_id"] not in refused
+            if "_prior_offers" not in ctx:
+                ctx["_prior_offers"] = capacity.prior_offers(a.root)
+            prior = ctx["_prior_offers"]
+            key = ev["event_id"]
+            # The producer key omits both fields that determine activation.
+            if prior.get(key) is not None and prior[key] != (ev["repo"], ev["observed_at"]):
+                _drain_event_pending(a, pe, ev, label, refused, counts, "changed ready-work offer")
+                return False
+            allow_wait = scoped and key not in prior and key not in refused
         except (ValueError, OSError, AttributeError, TypeError):
             _drain_event_pending(a, pe, ev, label, refused, counts, "event history UNKNOWN")
             return False
-    if releasing and (not guarded or binding != releasing):
+    if releasing and (not scoped or binding != releasing):
         return False
     if scoped and (not capacity.matches(ev, ctx["rows"], recruit_mod.repo_of(row))
                     or not capacity.eligible(binding, ev)):
@@ -11298,7 +11304,7 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         ticket, why = recruit_mod.enqueue_ready_work(
             a.root, ctx["policy"], ev, row, admits=ctx["admits"], balance=ctx.get("balance"),
             forgejo=ctx["forgejo"], bound=bound, observed_at=observed_at,
-            capacity=guarded, releasing=bool(releasing))
+            capacity=scoped, allow_wait=allow_wait, releasing=bool(releasing))
     except (eph.Refused, OSError, ValueError) as error:
         ticket, why = None, str(error)
     if ticket is None:

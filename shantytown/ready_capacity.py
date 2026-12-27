@@ -96,15 +96,22 @@ def matches(ev, rows, repo):
             and row.get("stale", False) is False)
 
 
-def prior_keys(root):
+def prior_offers(root):
     # The ordinary event reader tolerates torn lines. Extending the lifetime
     # of a refusal needs positive evidence that this key has no such history.
     try:
         stream = pe.ledger_path(root).open()
     except FileNotFoundError:
-        return set()
+        return {}
+    offers = {}
     with stream:
-        return {json.loads(line, object_pairs_hook=unique).get("event_id") for line in stream}
+        for line in stream:
+            record = json.loads(line, object_pairs_hook=unique)
+            # Older refusals lack an observation time and cannot become waits.
+            identity = ((record.get("repo"), record["observed_at"])
+                        if "observed_at" in record else None)
+            offers.setdefault(record.get("event_id"), identity)
+    return offers
 
 
 def save(root, ev, binding):

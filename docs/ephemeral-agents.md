@@ -5318,8 +5318,10 @@ activation with a repository and positive revision can wait beyond the pending
 TTL. The pool must be full with an eligible harness, all other admission checks
 clear and a current `chaski.ready-work-decision/v1` response confirming the
 same item, revision, board, policy and repository. Chaski decides current focus.
+The task concurrency check honors reserved P0 slots both here and at release.
 Previously refused or settled events, hauls and blocker chases never enter this
-path.
+path. A retry that changes the repository or observation time recorded with
+the first refusal cannot queue under the same key.
 
 A slot release wakes the queue drain even with no tickets. It rechecks each
 wait under the event lock using fresh local state and a new producer nonce.

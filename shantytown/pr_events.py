@@ -1199,6 +1199,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage
         rec["branch"] = ev["branch"]
     if is_ready_work(ev):
         rec["revision"] = ev["revision"]
+        if outcome == "refused" and ev["reason"] == READY_WORK:
+            rec["observed_at"] = ev["observed_at"]
         if ev["reason"] == "stale-blocker":
             rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):

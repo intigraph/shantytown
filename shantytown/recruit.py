@@ -716,7 +716,7 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
                        now=None, bound=None, observed_at=0.0, capacity=False,
-                       releasing=False) -> tuple[dict | None, str]:
+                       allow_wait=False, releasing=False) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -773,9 +773,10 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
                 return None, why
             live_now, queued_now = eph.live_jobs(history), eph.tickets(root, strict=True)
             limit = eph.job_cap(policy, "task")
-            if limit is not None and sum(r.get("job") == "task" for r in
-                                         eph.slot_holders(live_now)) >= limit:
-                return None, "task concurrency cap"
+            if limit is not None:
+                tasks = [r for r in eph.slot_holders(live_now) if r.get("job") == "task"]
+                if eph.room(tasks, limit, policy.priority_slots, {"priority": level}) <= 0:
+                    return None, "task concurrency cap"
         else:
             live_now, queued_now = occupancy(root, policy)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
@@ -784,14 +785,14 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         if keys & claimed(root, live_now, queued_now):
             return None, "claimed"
         full = free_slots(root, policy, live_now, queued_now) <= 0
-        if full and not capacity:
+        if full and not (allow_wait or releasing):
             return None, "pool full"
         rooms = eph.harness_rooms(policy, live_now, queued_now)
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
         if full:
-            if not releasing:
+            if allow_wait:
                 ready_capacity.save(root, ev, policy.ready_capacity)
             return None, "waiting for pool capacity"
         if not bound:
