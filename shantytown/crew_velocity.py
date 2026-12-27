@@ -302,12 +302,28 @@ def _item_state(row, running, queued, now):
     return "runnable"
 
 
+def _queue_tickets(root):
+    from . import ephemeral as eph
+    directory = None
+    tickets = []
+    try:
+        with eph._ledger_directory(root, eph.queue_dir(root)) as directory:
+            for name in os.listdir(directory):
+                if eph.is_ticket_file(name):
+                    with eph._open_record_at(directory, name) as (stream, _):
+                        tickets.append(json.load(stream))
+    except FileNotFoundError:
+        # A never-created queue is empty. A vanished ticket makes the scan uncertain.
+        if directory is not None:
+            raise
+    return tickets
+
+
 def lead_work(root, leads, rows, live, stamp, previous):
     """Use the same ready and live inventories as raw idle, plus one queue scan."""
     from . import ephemeral as eph, feed_hold
     now = datetime.fromtimestamp(stamp, timezone.utc)
-    tickets = [eph._read_record(root, path) for path in
-               eph._listed(eph.queue_dir(root), eph.is_ticket_file)]
+    tickets = _queue_tickets(root)
     if any(t["state"] not in (eph.QUEUED, eph.CLAIMED) or "item" not in t
            for t in tickets):
         raise ValueError("unknown ticket state")

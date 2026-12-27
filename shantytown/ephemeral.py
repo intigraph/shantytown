@@ -389,12 +389,18 @@ def _validate_ended(path, rec):
 @contextmanager
 def _open_record(root, path):
     with _ledger_directory(root, path.parent) as directory:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd) as stream:
-            meta = os.fstat(fd)
-            if not stat.S_ISREG(meta.st_mode):
-                raise OSError("not a ledger file")
-            yield stream, meta
+        with _open_record_at(directory, path.name) as record:
+            yield record
+
+
+@contextmanager
+def _open_record_at(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd) as stream:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode):
+            raise OSError("not a ledger file")
+        yield stream, meta
 
 
 def _read_record(root, path, *, trusted=False):

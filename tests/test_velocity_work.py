@@ -263,6 +263,34 @@ def test_request_delta_for_seventeen_repositories(tmp_path):
             assert all(len(row["work"]["changes"]) == 8 for row in data["repos"].values())
 
 
+@pytest.mark.parametrize("target", ["dangling", "empty", "real"])
+def test_queue_directory_evidence_after_queued_work(tmp_path, target):
+    provider = reader(inventory())
+    queue = ephemeral.queue_dir(tmp_path)
+    queue.mkdir(parents=True)
+    ticket = queue / "q-000000000000.json"
+    ticket.write_text(json.dumps(dict(state="queued", item="a")))
+    for offset in (0, 720, 1440):
+        data = sweep(tmp_path, provider, NOW+offset)
+        assert data["lead_work"]["owen"]["items"] == [dict(state="queued")]
+
+    if target == "real":
+        ticket.unlink()
+    else:
+        queue.rename(tmp_path / "old-queue")
+        destination = tmp_path / "target"
+        if target == "empty":
+            destination.mkdir()
+        queue.symlink_to(destination, target_is_directory=True)
+
+    data = sweep(tmp_path, provider, NOW+2160)
+    assert data["complete"] and data["idle_with_ready_seconds"]["owen"] == 2160
+    if target == "real":
+        assert data["lead_work"]["owen"]["items"] == [dict(state="runnable", since=NOW+2160)]
+    else:
+        assert "lead_work" not in data
+
+
 def test_symlink_ticket_cannot_suppress_idle(tmp_path):
     provider = reader(inventory())
     sweep(tmp_path, provider)
