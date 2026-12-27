@@ -295,6 +295,28 @@ def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt
     assert stored["review_comment"]["state"] == "posted" and stored["reviewed_head"] == HEAD
 
 
+@pytest.mark.parametrize("lost", [False, True])
+def test_unconfirmed_comment_replay_preserves_landing(tmp_path, monkeypatch, quiet_items, lost):
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    if lost:
+        def timeout(*args):
+            reap.order.append("_spawn_auto_merge")
+            raise TimeoutError("lost acknowledgement")
+        monkeypatch.setattr(cli, "_spawn_auto_merge", timeout)
+
+    first = reap.run()
+    landing = eph.read(tmp_path, reap.rec["name"])["landing"]
+    assert landing["state"] == ("unproved" if lost else "armed")
+    assert ("lost acknowledgement" if lost else "auto-merge armed") in first[3]
+
+    reap.endings.clear()
+    monkeypatch.setattr(cli, "_spawn_controller_review_comment", lambda *a: ("unknown", "unconfirmed"))
+    replay = reap.run()
+    assert reap.order.count("_spawn_auto_merge") == 1
+    assert eph.read(tmp_path, reap.rec["name"])["landing"] == landing
+    assert replay[3] == first[3]
+
+
 @pytest.mark.parametrize("failure", ["credential", "unacknowledged"])
 def test_an_approve_whose_comment_is_not_posted_runs_no_landing_step(
         tmp_path, monkeypatch, quiet_items, failure):
