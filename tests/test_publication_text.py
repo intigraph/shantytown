@@ -1,4 +1,5 @@
 """Publication guards fail before external writes and do not echo private tokens."""
+from forge_fixtures import GITHUB, FORGEJO
 import hashlib
 import subprocess
 from pathlib import Path
@@ -545,20 +546,20 @@ def test_internal_forgejo_commit_with_tracker_id_publishes_but_public_github_ref
     assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m',
                'fix: close example-ticket123').returncode == 0
     head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
-    origin = 'https://git.example.test/o/n.git\n' if forge == 'forgejo' else 'https://github.com/o/n.git\n'
+    origin = 'https://git.example.test/o/n.git\n' if forge == FORGEJO else 'https://github.com/o/n.git\n'
     def run(*args):
         calls.append(args)
         if args[2:4] == ('remote', 'get-url'):
             return subprocess.CompletedProcess(args, 0, origin, '')
         return git(*args)
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         rec['forge'] = 'forgejo'
         visibility = dict(full_name='o/n', private=False, internal=False)
     else:
         visibility = dict(full_name='o/n', visibility='public')
     def api(path):
         return visibility if path == 'repos/o/n' else info
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         assert pub.publish(rec, head, gh=api, git=run)['verified']
     else:
         with pytest.raises(eph.Refused, match='configured-item-id'):
@@ -1335,6 +1336,6 @@ def test_forge_mismatch_refuses_before_repository_read(monkeypatch, forge):
 
     monkeypatch.setattr(p, "github", unexpected)
     monkeypatch.setattr(p.ForgejoAPI, "__call__", unexpected)
-    api = p.ForgejoAPI("forge.example.test", environ={}) if forge == "github" else p.github
+    api = p.ForgejoAPI("forge.example.test", environ={}) if forge == GITHUB else p.github
     with pytest.raises(guard.Refused, match="target forge mismatch"):
         guard.public_target(api, "owner/hidden", forge=forge)

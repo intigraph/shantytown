@@ -13,7 +13,8 @@ from shantytown import cli, config, ephemeral as eph, job_launch, review_enqueue
 LINUX_ONLY = pytest.mark.linux_only('enqueue custody on directory FDs')
 
 
-@pytest.mark.parametrize("fault", [None, "lost", "head", "repo", "pr"])
+@pytest.mark.parametrize("fault", [None, "lost", "head", "repo", "pr", "principal", "uid",
+                                   "unknown", "null", "malformed", "legacy"])
 def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatch, fault):
     root, directory, spec, q, message = custody
     spec.update(controller_root=str(root.resolve()), controller_uid=review_enqueue.os.geteuid())
@@ -22,6 +23,12 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
                uid_binding={'uid': spec['uid'], 'sha256': 'a' * 64})
     if fault in ("head", "repo", "pr"):
         rec[fault] = {"head": "b" * 40, "repo": "other/project", "pr": 99}[fault]
+    if fault != "legacy":
+        rec["forge"] = {"unknown": "unsupported", "null": None, "malformed": []}.get(fault, "github")
+    if fault == "principal":
+        rec["name"] = "eph-review-ffffff"
+    if fault == "uid":
+        rec["uid_binding"]["uid"] += 1
     eph.write(root, rec)
     from test_pr_auto_merge import Forge
     forge = Forge()
@@ -54,7 +61,7 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
         status = cli._spawn_reap(SimpleNamespace(root=root), quiet=True)
         if fault != "lost":
             assert status == cli.OK
-    if fault in ("head", "repo", "pr"):
+    if fault not in (None, "lost", "legacy"):
         assert not attempts and all(end[2] == "blocked" for end in endings)
         assert len(endings) == 2
         return

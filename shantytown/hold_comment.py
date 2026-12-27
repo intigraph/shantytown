@@ -7,7 +7,7 @@ import json
 import re
 from urllib.parse import quote
 
-from . import ephemeral as eph, publication_text
+from . import ephemeral as eph, publication_providers as providers, publication_text
 
 DEFAULT = dict(kind="review", reason="waits for an independent review", until=None)
 KINDS = {"order", "window", "review", "security", "permissions", "credentials", "workflow", "decision"}
@@ -72,7 +72,7 @@ def _trusted(api, path, row, login, forge, permissions):
     key = author.casefold()
     if key == login.casefold():
         return True
-    if forge != "forgejo":
+    if providers.provider_for(forge).associations:
         return row.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
     if key not in permissions:
         repo = path.partition("/issues/")[0]
@@ -106,12 +106,12 @@ def matches(row, login, body):
 
 def label_history(api, repo, number, forge):
     from .pr_preflight import pages
-    endpoint = "timeline" if forge == "forgejo" else "events"
+    endpoint = "timeline" if providers.provider_for(forge).timeline_labels else "events"
     changes = []
     for row in pages(api, f"repos/{repo}/issues/{number}/{endpoint}"):
         if (row.get("label") or {}).get("name", "").casefold() != "hold":
             continue
-        if forge == "forgejo":
+        if providers.provider_for(forge).timeline_labels:
             if row.get("type") != "label":
                 continue
             added = row.get("body", "1") == "1"
@@ -226,7 +226,7 @@ def retry_one(api, rec, pending):
             or any(set_label and since <= when <= through for _, when, set_label, _ in changes[:-1])):
         return "superseded"
     login = _own_login(api)
-    if event["user" if forge == "forgejo" else "actor"]["login"].casefold() != login.casefold():
+    if event["user" if providers.provider_for(forge).timeline_labels else "actor"]["login"].casefold() != login.casefold():
         return "superseded"
     if datetime.now(timezone.utc) >= at + DAY:
         return "expired"

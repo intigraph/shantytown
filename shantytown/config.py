@@ -51,6 +51,7 @@ loses work, so the default is the other one.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 from .operator_policy import QUIPU_REPO, normalize_label
 from .notice_bundle import Policy as NoticeBundle, parse as parse_notice_bundle
 from .admin_wake_budget import Policy as AdminWakeBudget, parse as parse_admin_wake_budget
@@ -2022,7 +2023,7 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     forges = tbl.get('forge_by_repo', {})
     if (not isinstance(forges, dict) or any(
             not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
-            or kind not in ('github', 'forgejo') for repo, kind in forges.items())):
+            or kind not in providers.SUPPORTED for repo, kind in forges.items())):
         raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
     values['forge_by_repo'] = dict(forges)
     holds = tbl.get('forge_hold_labels', {})
