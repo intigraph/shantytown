@@ -573,6 +573,19 @@ def _common_additions(patches):
 _SCRIPT_HASH = re.compile(r'\bhash[ \t]*=[ \t]*"sha256:([a-fA-F0-9]{64})"')
 
 
+# Only grant the exception for canonical PEP 440 forms we can prove.
+# Bound components below uv's integer limit and keep wildcards confined
+# to equality comparisons. Compatible releases need at least two parts.
+_NUMBER = r"[0-9]{1,18}"
+_RELEASE = rf"{_NUMBER}(?:\.{_NUMBER})*"
+_SCRIPT_VERSION = re.compile(
+    rf"(?:{_NUMBER}!)?{_RELEASE}(?:(?:a|b|rc){_NUMBER})?(?:\.post{_NUMBER})?(?:\.dev{_NUMBER})?"
+)
+_PYTHON_SPECIFIER = re.compile(
+    rf"(?:(?:<=?|>=?){_RELEASE}|(?:==|!=){_RELEASE}(?:\.\*)?|~={_NUMBER}\.{_RELEASE})"
+)
+
+
 def _script_dependencies(entries, allowed):
     if not isinstance(entries, list):
         raise ValueError
@@ -595,7 +608,9 @@ def _script_hash_spans(text):
             or lock.keys() - {"version", "revision", "requires-python", "manifest", "package"}
             or type(lock["version"]) is not int or lock["version"] != 1
             or type(lock["revision"]) is not int or lock["revision"] < 1
-            or not isinstance(lock["requires-python"], str) or not lock["requires-python"]
+            or not isinstance(lock["requires-python"], str)
+            or not all(_PYTHON_SPECIFIER.fullmatch(part.strip(" "))
+                       for part in lock["requires-python"].split(","))
             or lock["manifest"].keys() != {"requirements"}
             or not isinstance(lock["package"], list) or not lock["package"]):
         raise ValueError
@@ -603,7 +618,8 @@ def _script_hash_spans(text):
     for package in lock["package"]:
         if (package.keys() - {"name", "version", "source", "dependencies", "optional-dependencies",
                               "sdist", "wheels"}
-                or not all(isinstance(package[k], str) and package[k] for k in ("name", "version"))
+                or not isinstance(package["name"], str) or not package["name"]
+                or not _SCRIPT_VERSION.fullmatch(package["version"])
                 or package["source"] != {"registry": "https://pypi.org/simple"}):
             raise ValueError
         for deps in [package.get("dependencies", []), *package.get("optional-dependencies", {}).values()]:

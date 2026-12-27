@@ -1368,7 +1368,6 @@ def script_repo(tmp_path, monkeypatch):
     read("config", "user.name", "Author")
     read("config", "user.email", "author@example.org")
     read("commit", "--allow-empty", "-qm", "base")
-    base = read("rev-parse", "HEAD")
     folder = tmp_path / "tools"
     folder.mkdir()
     script = folder / "demo.py"
@@ -1380,14 +1379,20 @@ def script_repo(tmp_path, monkeypatch):
         if stage:
             guard.staged(read, "lock", public=True)
         else:
+            base = read("rev-parse", "HEAD")
             read("commit", "-qm", "lock")
             guard.commits(read, base, read("rev-parse", "HEAD"))
 
     return read, script, lock, check
 
 
-def test_script_lock_public_artifacts(script_repo):
+@pytest.mark.parametrize("requires,version", [
+    (">=3.12", "1.0"),
+    ("~=3.11, !=3.12.*, <4", "1!2.0rc1.post2.dev3"),
+])
+def test_script_lock_public_artifacts(script_repo, requires, version):
     read, script, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(">=3.12", requires).replace("1.0", version))
     read("add", ".")
     check(True)
     check(False)
@@ -1397,6 +1402,11 @@ def test_script_lock_public_artifacts(script_repo):
 
 
 @pytest.mark.parametrize("old,new", [
+    (">=3.12", ">>>"),
+    (">=3.12", ">=3.12,"),
+    (">=3.12", "~=3"),
+    (">=3.12", ">=3.*"),
+    ('version = "1.0"', 'version = "1..0"'),
     ("pypi.org", "private.invalid"),
     ('registry = "https://pypi.org/simple"', 'git = "https://code.invalid/demo"'),
     ('registry = "https://pypi.org/simple"', 'path = "."'),
@@ -1453,6 +1463,31 @@ def test_script_lock_scans_unchanged_artifact(script_repo, word, kind):
     read("add", ".")
     with pytest.raises(guard.Refused, match=kind):
         check(True)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("present", [False, True])
+def test_script_lock_checks_tracker_on_unchanged_artifact(script_repo, monkeypatch, stage, present):
+    read, _, lock, check = script_repo
+    seen = []
+
+    def exists(candidate):
+        seen.append(candidate)
+        return present and candidate == "r1ab"
+
+    monkeypatch.setattr(guard, "item_checker", lambda: exists)
+    lock.write_text(_SCRIPT_LOCK.replace("demo.whl", "r1ab.whl"))
+    read("add", ".")
+    read("commit", "-qm", "existing")
+    lock.write_text(lock.read_text().replace("size = 1", "size = 7"))
+    read("add", ".")
+
+    if present:
+        with pytest.raises(guard.Refused, match="script lock: item-id"):
+            check(stage)
+    else:
+        check(stage)
+    assert "r1ab" in seen
 
 
 @pytest.mark.parametrize("content", ["", "broken", "binary\0data"])
