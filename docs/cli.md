@@ -126,8 +126,9 @@ st agent                      one agent
                               Admission pins the proven board graph. Dequeue, the evidence
                               child and the summary must reach that same board.
                               Recheck the alert and its owner after governor admission before
-                              reserving the episode, and again just before launch. Changed or
-                              unknown eligibility stops launch. Once reserved, the episode
+                              reserving the episode, before launch setup, and after pane setup
+                              immediately before runtime start. Changed or unknown eligibility
+                              stops launch and any new pane is torn down. The episode
                               stays reserved even if launch fails or the controller crashes.
                               A queued alert is dropped, releasing its intent, when its item
                               closes or goes missing or no replay passes a recheck for 24h.

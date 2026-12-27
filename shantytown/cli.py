@@ -9153,10 +9153,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if alert_bound:
             # Provisioning can also take time. A refusal here ends the
             # launching record but leaves the once-only job fence intact.
-            investigate_alert.check_job(a.root, rec)
-            check_alert_intent()
+            def recheck_alert(name):
+                current = eph.read(a.root, rec["name"])
+                if (name != rec["name"] or not current or current.get("state") != eph.LAUNCHING
+                        or any(current.get(k) != rec[k] for k in
+                               ("name", "request_id", "ticket", "ticket_claim", "harness"))):
+                    raise eph.Refused("alert launch binding changed")
+                investigate_alert.check_job(a.root, current)
+                check_alert_intent()
+
+            recheck_alert(card.name)
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
+        a._recheck_alert = recheck_alert if alert_bound else None
         # Only a direct spawn reports its busy requeue as the one "queued"
         # outcome; a ticket the drain launched keeps its "refused:" line.
         a._admission_requeues = ticket is None and "terminal_scope" not in rec
@@ -9164,6 +9173,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rc = _launch(a, card, panes, _runtime(a, panes))
         finally:
             a._bound_launch = None
+            a._recheck_alert = None
             a._job_memory = None
             a._admission_requeues = False
         started = rec.get("bound_haul", {}).get("started")
@@ -13752,6 +13762,15 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     _check_admission(a)
     from .roster_events import mutation
     with mutation(a.root, launched=card.name):
+        # The lifecycle, admission and roster locks and pane setup can all
+        # outlast eligibility. Refuse normally so the journal can settle
+        # and spawn tears down the empty pane without releasing the episode.
+        if recheck := getattr(a, "_recheck_alert", None):
+            try:
+                recheck(card.name)
+                _check_admission(a)
+            except eph.Refused as exc:
+                return _launch_refused(a, exc)
         runtime.start(card, session)
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
