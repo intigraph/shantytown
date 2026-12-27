@@ -49,7 +49,7 @@ def test_prepare_each_target(conversion, target):
 
 @pytest.mark.parametrize("failure", ["binary", "settings", "effort", "transport"])
 @pytest.mark.parametrize("now", [(), ("--now",)])
-def test_refusal_preserves_card_and_workspace(conversion, harness_home, failure, now):
+def test_refusal_preserves_card_and_workspace(conversion, harness_home, failure, now, capsys):
     root, reg, switch = conversion
     card = reg.get("scratch")
     directory = Path(card.workspace) / ".agents"
@@ -73,6 +73,9 @@ def test_refusal_preserves_card_and_workspace(conversion, harness_home, failure,
             "sample": {"url": "https://example.invalid", "headersHelper": "helper"}}}))
     original = (root / "crew/scratch.json").read_bytes()
     assert switch("agy", *now) == cli.REFUSED
+    expected = {"binary": "executable unavailable", "settings": "missing lifecycle hooks",
+                "effort": "invalid agy effort", "transport": "dynamic MCP header helper"}
+    assert expected[failure] in capsys.readouterr().err
     assert (root / "crew/scratch.json").read_bytes() == original
     assert not list((root / "crew").glob("*.bak*"))
     assert all(path.read_text() == '{"personal": {}}' for path in controls)
@@ -81,8 +84,8 @@ def test_refusal_preserves_card_and_workspace(conversion, harness_home, failure,
 @pytest.mark.parametrize("current", ["claude", "codex"])
 def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
     root, reg, switch = conversion
-    reg.set(Agent(name="scratch", role="administrator", harness=current,
-                  pane="original", chrome=True))
+    reg.set(replace(reg.get("scratch"), role="administrator", harness=current))
+    monkeypatch.setattr(cli, "_refresh_clone", lambda *_: pytest.fail("live checkout"))
     panes = NullPanes(live={"original"})
     monkeypatch.setattr(cli, "_panes", lambda *_: panes)
     monkeypatch.setattr(cli, "_window_launch_gate", lambda *_: None)

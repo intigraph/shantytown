@@ -891,11 +891,13 @@ def _neutral_operator_policy(monkeypatch):
 @pytest.fixture
 def harness_home(tmp_path, monkeypatch):
     """Keep settings emission away from operator logins and real CLIs."""
+    import shutil
     home = tmp_path / "home"
     binaries = home / "bin"
     binaries.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    (binaries / "git").symlink_to(shutil.which("git"))
     monkeypatch.setenv("PATH", str(binaries))
     for name in ("claude", "codex", "opencode", "agy"):
         path = binaries / name

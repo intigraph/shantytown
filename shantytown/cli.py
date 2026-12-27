@@ -4083,11 +4083,11 @@ def _default_settings(root: Path, agents=(), *, prepare_missing=False):
             p = Path(root) / "settings" / name
             if p.is_file():
                 return str(p)
+            if prepare_missing and p.is_symlink():
+                raise SettingsError("target settings link is broken")
         if prepare_missing:
             # New harnesses may have no agents in this role yet. Never
             # regenerate a shared role file under its live users.
-            if p.is_symlink():
-                raise SettingsError("target settings link is broken")
             return str(_emit_role_settings(root, {profile}, harness_name=program.name)[0])
         return None
     return resolve
@@ -12860,12 +12860,16 @@ def _prepare_harness_switch(a, card, agents):
     resolve = _default_settings(root, agents, prepare_missing=True)
     selected = resolve(card)
     hooks = hook_bundles._read_hooks(program.name, Path(selected))
-    if not isinstance(hooks, dict) or not all(
+    try:
+        valid = isinstance(hooks, dict) and all(
             isinstance(hooks.get(event), list) and hook_bundles._commands_in(hooks[event])
-            for event in ("SessionStart", "Stop")):
+            for event in ("SessionStart", "Stop"))
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
         raise SettingsError(f"{program.name} settings unreadable or missing lifecycle hooks")
     # Compose checks role capabilities and provider options without a pane.
-    ClaudeRuntime(None, resolve, root=root).compose(card)
+    ClaudeRuntime(None, lambda _: selected, root=root).compose(card)
     # A previously provisioned home may have an independent login. Do not
     # replace it with the invoking operator's credentials during a switch.
     if program.name == "codex" and (Path(selected).parent / "auth.json").exists():
@@ -13615,7 +13619,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         # current tree — launch is the other safe pull moment (nothing is running
         # in the workspace yet). ff-only + kit-preserving; a refused pull is LOUD
         # and never blocks the launch (stale-but-working beats no agent).
-        if card.workspace:
+        # A conversion still has a live process using this checkout.
+        if card.workspace and not (reuse_session and hasattr(a, "_commit_harness_switch")):
             if err := _refresh_clone(card.workspace):
                 # SECOND SITE OF aegis-ghedod, found by running `st agent new` during the
                 # forge outage right after fixing the first one. "ff-only pull
