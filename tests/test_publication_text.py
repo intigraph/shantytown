@@ -1431,6 +1431,50 @@ def test_script_lock_dependency_resolution(script_repo, stage, field, targets):
 
 
 @pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("change", ["identical", "size", "hash", "time", "distinct"])
+def test_script_lock_wheel_urls(script_repo, stage, change):
+    read, _, lock, check = script_repo
+    wheel = next(line for line in _SCRIPT_LOCK.splitlines() if ".whl" in line)
+    second = {
+        "identical": wheel,
+        "size": wheel.replace("size = 2", "size = 7"),
+        "hash": wheel.replace(LOCK_SUM, "b" * 64),
+        "time": wheel.replace("2024-", "2025-"),
+        "distinct": wheel.replace("py3-none", "py2.py3-none"),
+    }[change]
+    lock.write_text(_SCRIPT_LOCK.replace(wheel, wheel + "\n" + second))
+    read("add", ".")
+    if change == "distinct":
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("field", ["dependencies", "optional-dependencies.html"])
+@pytest.mark.parametrize("case", ["duplicate", "different-extra", "self", "undeclared-extra"])
+def test_script_lock_edge_forms(script_repo, stage, field, case):
+    read, _, lock, check = script_repo
+    other = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):].replace("demo", "other")
+    edge = '{ name = "other" }'
+    extra = '{ name = "other", extra = ["html"] }'
+    entries = {
+        "duplicate": f"{edge}, {edge}",
+        "different-extra": f"{edge}, {extra}",
+        "self": '{ name = "demo" }',
+        "undeclared-extra": extra,
+    }[case]
+    lock.write_text(_SCRIPT_LOCK + f"{field} = [{entries}]\n" + other)
+    read("add", ".")
+    if case in ("self", "undeclared-extra"):
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
 def test_script_lock_manifest_is_unresolved(script_repo, stage):
     read, _, lock, check = script_repo
     lock.write_text(_SCRIPT_LOCK.replace(

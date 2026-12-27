@@ -616,6 +616,16 @@ def _script_dependencies(entries, allowed):
                 raise ValueError
 
 
+def _script_targets(entries):
+    _script_dependencies(entries, {"name", "extra", "marker"})
+    names = {dep["name"] for dep in entries}
+    # uv rejects duplicate edges within a group. Leave repeated targets
+    # with different markers or extras outside this subset too.
+    if len(names) != len(entries):
+        raise ValueError
+    return names
+
+
 _SCRIPT_URL = re.compile(
     r"https://files\.pythonhosted\.org/packages/"
     r"(?:[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/)*([^/]+)"
@@ -635,7 +645,7 @@ _SCRIPT_WHEEL = re.compile(
 )
 
 
-def _script_artifact(artifact, stem, *, wheel):
+def _script_artifact(artifact, stem, urls, *, wheel):
     """Accept normalized tarballs and pure Python or CPython wheels without build tags."""
     if (artifact.keys() - {"url", "hash", "size", "upload-time"}
             or not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", artifact["hash"])
@@ -650,8 +660,9 @@ def _script_artifact(artifact, stem, *, wheel):
     # Check raw path components before any URL normalization can hide empty
     # segments, traversal or encoded separators.
     match = _SCRIPT_URL.fullmatch(artifact["url"])
-    if not match or not match[1].startswith(stem):
+    if not match or not match[1].startswith(stem) or artifact["url"] in urls:
         raise ValueError
+    urls.add(artifact["url"])
     suffix = match[1][len(stem):]
     if wheel:
         if not _SCRIPT_WHEEL.fullmatch(suffix):
@@ -680,6 +691,12 @@ def _script_hash_spans(text):
     Require a manifest, release constraints, registry packages and at least
     one artifact per package. Only allow signed TOML nonnegative sizes and
     optional UTC timestamps with second or millisecond precision.
+
+    Require unique artifact URLs across the lock, even for identical records,
+    so no metadata conflict can be hidden by choosing one occurrence. Like
+    the uv 0.12.0 frozen reader, accept self references and requests for
+    undeclared extras. We check structure without resolving the manifest,
+    evaluating markers or verifying remote artifacts.
     """
     lock = tomllib.loads(text)
     # Only supported marker comparisons need apostrophes inside a TOML string.
@@ -695,6 +712,7 @@ def _script_hash_spans(text):
     _script_dependencies(lock["manifest"]["requirements"], {"name", "specifier", "marker", "extra"})
     versions_by_name = {}
     targets = set()
+    urls = set()
     for package in lock["package"]:
         if (package.keys() - {"name", "version", "source", "dependencies", "optional-dependencies",
                               "sdist", "wheels"}
@@ -708,23 +726,19 @@ def _script_hash_spans(text):
         if version in versions:
             raise ValueError
         versions.add(version)
-        allowed = {"name", "extra", "marker"}
-        dependencies = package.get("dependencies", [])
-        _script_dependencies(dependencies, allowed)
-        targets.update(dep["name"] for dep in dependencies)
+        targets.update(_script_targets(package.get("dependencies", [])))
         for name, deps in package.get("optional-dependencies", {}).items():
             if not _SCRIPT_NAME.fullmatch(name):
                 raise ValueError
-            _script_dependencies(deps, allowed)
-            targets.update(dep["name"] for dep in deps)
+            targets.update(_script_targets(deps))
         wheels = package.get("wheels", [])
         if not isinstance(wheels, list) or not (wheels or "sdist" in package):
             raise ValueError
         stem = package["name"].replace("-", "_") + "-" + package["version"]
         for artifact in wheels:
-            _script_artifact(artifact, stem, wheel=True)
+            _script_artifact(artifact, stem, urls, wheel=True)
         if "sdist" in package:
-            _script_artifact(package["sdist"], stem, wheel=False)
+            _script_artifact(package["sdist"], stem, urls, wheel=False)
 
     # Manifest requirements describe resolver inputs. Package edges omit
     # version and source, so even a later record can make a target ambiguous.
