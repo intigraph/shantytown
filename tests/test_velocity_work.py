@@ -73,7 +73,7 @@ def test_continuous_green_restarts_on_hold_freeze_and_head_change(tmp_path):
     def work(offset):
         return sweep(tmp_path, provider, NOW+offset)["repos"]["o/r"]["work"]
 
-    assert work(0)["changes"][0] == dict(number=1, state="green", since=NOW)
+    assert "work" not in sweep(tmp_path, provider)["repos"]["o/r"]
     assert work(721)["changes"][0]["since"] == NOW
     info.update(inventory(change(held=True)))
     assert work(800)["changes"][0]["state"] == "held"
@@ -101,10 +101,13 @@ def test_slow_ci_uses_one_history_read_for_all_heads(tmp_path):
     provider = reader(info, rest)
     for t in (0, 720, 901):
         data = sweep(tmp_path, provider, NOW+t)
+        if not t:
+            assert "work" not in data["repos"]["o/r"]
+            info.update(inventory(change(pending="IN_PROGRESS"), change(2, pending="IN_PROGRESS")))
+            continue
         changes = data["repos"]["o/r"]["work"]["changes"]
-        assert [c["state"] for c in changes] == ["queued" if not t else "running", "running"]
+        assert [c["state"] for c in changes] == ["running", "running"]
         assert all(c["since"] == NOW and c["usual_seconds"] == 900 for c in changes)
-        info.update(inventory(change(pending="IN_PROGRESS"), change(2, pending="IN_PROGRESS")))
     assert len(calls) == 3 and all("/actions/runs?" in p for p in calls)
     runs.pop()
     assert "work" not in sweep(tmp_path, provider, NOW+950)["repos"]["o/r"]
@@ -177,7 +180,7 @@ def test_queued_live_person_handoff_and_deferred(tmp_path):
     assert data["idle_with_ready_seconds"]["owen"] == 720
 
 
-def test_expired_and_cleared_hold_with_raw_idle_unchanged(tmp_path):
+def test_expired_and_cleared_hold_with_raw_idle_unchanged(tmp_path, monkeypatch):
     provider = reader(inventory())
 
     def lead(offset):
@@ -194,9 +197,59 @@ def test_expired_and_cleared_hold_with_raw_idle_unchanged(tmp_path):
         assert detail["items"] == [dict(state="runnable", since=NOW+800)]
     feed_hold.hold(tmp_path, "owen", "operator", cv._iso(NOW+4000), "pause", now=NOW+2100)
     assert lead(2200)["feed_held_until"] == NOW+4000
+    monkeypatch.setattr(feed_hold.time, "time", lambda: NOW+2250)
     feed_hold.clear(tmp_path, "owen")
-    assert lead(2300)["feed_held_until"] == lead(2400)["feed_held_until"] == NOW+2300
+    assert lead(2300)["feed_held_until"] == lead(2400)["feed_held_until"] == NOW+2250
     feed_hold.hold(tmp_path, "owen", "operator", "closed:x", "pause", now=NOW+2500)
     assert lead(2600) is None
     (tmp_path / "feed-holds/owen.json").write_text("[]")
     assert lead(2700) is None
+
+
+def test_stale_clock_never_makes_a_long_wait_look_short(tmp_path):
+    provider = reader(inventory(change()))
+    sweep(tmp_path, provider)
+    sweep(tmp_path, provider, NOW+720)
+    gap = sweep(tmp_path, provider, NOW+1620)
+    assert "work" not in gap["repos"]["o/r"]
+    assert gap["lead_work"] == {} and gap["idle_with_ready_seconds"]["owen"] == 1620
+    current = sweep(tmp_path, provider, NOW+2340)
+    assert current["lead_work"]["owen"]["items"][0]["since"] == NOW+1620
+    assert current["repos"]["o/r"]["work"]["changes"][0]["since"] == NOW+1620
+
+
+def test_failed_inventory_never_reuses_last_held_result(tmp_path):
+    provider = reader(inventory(change(held=True)))
+    assert sweep(tmp_path, provider)["repos"]["o/r"]["work"]["complete"]
+
+    def failed(repo, *, timeout):
+        raise TimeoutError
+
+    provider.open_pulls = failed
+    data = sweep(tmp_path, provider, NOW+720)
+    assert data["complete"] and "work" not in data["repos"]["o/r"]
+
+
+def test_request_delta_for_seventeen_repositories(tmp_path):
+    repos = {f"o/r{i}": f"o/r{i}" for i in range(17)}
+    rest = Forge(GH, 100)
+    for repo in repos:
+        rest.add(repo)
+    calls = []
+
+    def opened(repo, *, timeout):
+        calls.append(repo)
+        return inventory(*(change(i, held=True) for i in range(1, 9)))
+
+    provider = vf.github(vf.Budget(), get=rest, open_pulls=opened)
+    for work, count in [(None, 68), (provider.work, 85)]:
+        rest.calls.clear()
+        calls.clear()
+        sources = _sources(repos=lambda: repos, repo_events=provider.repo_events, repo_work=work)
+        path = tmp_path / "census.json"
+        cv.tend_callback(tmp_path, path, sources, now=NOW)
+        data = json.loads(path.read_text())
+        assert data["complete"] and len(rest.calls) + len(calls) == count
+        if work:
+            assert sorted(calls) == sorted(repos)
+            assert all(len(row["work"]["changes"]) == 8 for row in data["repos"].values())

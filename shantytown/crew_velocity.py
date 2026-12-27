@@ -272,13 +272,17 @@ def _job_items(jobs):
         if not isinstance(members, list) or not all(isinstance(m, str) and m for m in members):
             raise ValueError("invalid job members")
         items.update(members)
-        if job.get("item"):
+        if job.get("item") is not None:
+            if not isinstance(job["item"], str) or not job["item"]:
+                raise ValueError("invalid job item")
             items.add(job["item"])
     return items
 
 
 def _item_state(row, running, queued, now):
     from . import ask_visibility, inbox
+    if row.get("unreadable_deps") or row.get("open_blockers"):
+        raise ValueError("inconsistent ready row")
     if row["id"] in running:
         return "running"
     if row["id"] in queued:
@@ -293,7 +297,7 @@ def _item_state(row, running, queued, now):
             return "deferred"
     if row.get("status") == "deferred":
         return "deferred"
-    if row.get("status", "open") != "open" or row.get("open_blockers"):
+    if row.get("status", "open") != "open":
         raise ValueError("inconsistent ready row")
     return "runnable"
 
@@ -304,25 +308,17 @@ def lead_work(root, leads, rows, live, stamp, previous):
     now = datetime.fromtimestamp(stamp, timezone.utc)
     tickets = [json.loads(path.read_text()) for path in
                eph._listed(eph.queue_dir(root), eph.is_ticket_file)]
-    if any(t["state"] not in (eph.QUEUED, eph.CLAIMED) for t in tickets):
+    if any(t["state"] not in (eph.QUEUED, eph.CLAIMED) or "item" not in t
+           for t in tickets):
         raise ValueError("unknown ticket state")
     queued, running = _job_items(tickets), _job_items(live)
     details, clocks = {}, {}
     for lead in leads:
         try:
             old = previous.get(lead, {})
-            record = feed_hold.read_record(root, lead)
-            if record is None:
-                # A clear removes the record. The first observed absence is
-                # the earliest release we can prove after an active hold.
-                until = min(stamp, old.get("until", 0))
-            else:
-                expiry = feed_hold.expiry(record["until"])
-                if expiry is None or not 0 < record["at"] < expiry or record["at"] > stamp:
-                    continue  # A conditional hold needs a separate tracker read.
-                until = int(expiry)
-            if type(until) is not int or until < 0:
-                continue
+            until = feed_hold.release_time(root, lead, stamp)
+            if not until and old.get("until"):
+                continue  # A vanished hold without a release receipt is uncertain.
             items, starts, seen = [], {}, set()
             for row in rows:
                 if row.get("assignee") != lead:
@@ -886,6 +882,10 @@ def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
         try:
             data["lead_work"], clocks["leads"] = lead_work(
                 path.parent.parent, observed, rows, sources.live_jobs, stamp, old.get("leads", {}))
+            for lead, state in clocks["leads"].items():
+                if (state["starts"] and lead not in old.get("leads", {})
+                        and state["until"] <= stamp and data["idle_with_ready_seconds"][lead]):
+                    del data["lead_work"][lead]
         except Exception:  # An unreadable queue cannot prove any lead idle or busy.
             pass
     if sources.repo_work:
@@ -898,7 +898,13 @@ def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
 
         for name, result in zip(inventory, each(inventory, read)):
             if result is not None:
-                data["repos"][name]["work"], clocks["repos"][str(inventory[name])] = result
+                key = str(inventory[name])
+                detail, starts = result
+                clocks["repos"][key] = starts
+                # A new clock after a coverage gap cannot prove that an
+                # existing wait is short. Seed it without muting a raw alert.
+                if not starts or key in old.get("repos", {}):
+                    data["repos"][name]["work"] = detail
     try:
         write_private_json(path, clocks)
     except OSError:

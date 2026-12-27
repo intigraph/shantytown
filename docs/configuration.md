@@ -1273,9 +1273,11 @@ the record unknown because the listing lacks head checks and reviews.
 The private `velocity/work.json` keeps continuous clocks by repository, PR,
 head and phase, and by lead and ready item. The first observation after
 release starts a fresh wait. A change from queued to running preserves it.
-Feed expiry uses the recorded deadline. An early clear uses the first
-observed release. An unreadable or conditional feed hold leaves raw idle in
-force. The producer reads the local job queue once and reuses live jobs and
+Feed expiry uses the recorded deadline. An early clear records its actual
+release time beside the hold.
+After a gap of 15 minutes or more, the first observation seeds missing
+wait clocks while raw alerting continues. An unreadable or conditional
+feed hold leaves raw idle in force. The producer reads the local job queue once and reuses live jobs and
 ready rows without further tracker requests.
 
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
