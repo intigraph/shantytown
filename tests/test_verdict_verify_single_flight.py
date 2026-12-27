@@ -193,14 +193,35 @@ def test_a_planted_result_file_never_stands_in_for_quipu(tmp_path):
     assert json.loads((state / "verdict-verify.jsonl").read_text())["outcome"] == "verified"
 
 
-def test_identical_in_flight_verifies_coalesce(tmp_path):
+@pytest.fixture
+def follower_waiting(monkeypatch):
+    # A late second caller can get the right answer after a failed leader
+    # without ever exercising the follower path.
+    waiting = threading.Event()
+
+    class ObservedFlight(gv._Flight):
+        def __init__(self):
+            super().__init__()
+            wait = self.done.wait
+
+            def observed_wait(timeout=None):
+                waiting.set()
+                return wait(timeout)
+
+            self.done.wait = observed_wait
+
+    monkeypatch.setattr(gv, "_Flight", ObservedFlight)
+    return waiting
+
+
+def test_identical_in_flight_verifies_coalesce(tmp_path, follower_waiting):
     state = tmp_path / "s"
     release, started, calls = threading.Event(), threading.Event(), []
 
     def slow():
         calls.append("first")
         started.set()
-        release.wait(5)
+        assert release.wait(15)
         return {"trusted": True, "n": 1}
 
     def must_not_run():
@@ -212,14 +233,16 @@ def test_identical_in_flight_verifies_coalesce(tmp_path):
     first = threading.Thread(target=lambda: out.setdefault(
         "a", gv.single_flight_verify(payload, slow, state=state, wait=5)))
     first.start()
-    started.wait(5)
+    assert started.wait(5)
     second = threading.Thread(target=lambda: out.setdefault(
         "b", gv.single_flight_verify(dict(payload), must_not_run, state=state, wait=5)))
     second.start()
-    time.sleep(0.1)
-    release.set()
-    first.join(5)
-    second.join(5)
+    try:
+        assert follower_waiting.wait(5)
+    finally:
+        release.set()
+        first.join(5)
+        second.join(5)
     assert out == {"a": {"trusted": True, "n": 1}, "b": {"trusted": True, "n": 1}}
     assert calls == ["first"]
     outcomes = [json.loads(x)["outcome"] for x in
@@ -252,14 +275,14 @@ def test_a_failed_verify_is_not_shared_and_raises(tmp_path):
     assert not list((tmp_path / "s/verdict-verify.waiters").iterdir())
 
 
-def test_a_follower_of_a_failed_verify_asks_quipu_itself(tmp_path):
+def test_a_follower_of_a_failed_verify_asks_quipu_itself(tmp_path, follower_waiting):
     state = tmp_path / "s"
     started, release, calls = threading.Event(), threading.Event(), []
 
     def boom():
         calls.append("leader")
         started.set()
-        release.wait(5)
+        assert release.wait(15)
         raise gv.VerdictError("quipu /verdict/verify failed: boom")
 
     payload = {"target_ref": "urn:gate:fail", "signature": "cd"}
@@ -273,13 +296,15 @@ def test_a_follower_of_a_failed_verify_asks_quipu_itself(tmp_path):
 
     first = threading.Thread(target=lead)
     first.start()
-    started.wait(5)
+    assert started.wait(5)
     second = threading.Thread(target=lambda: out.setdefault("b", gv.single_flight_verify(
         dict(payload), lambda: calls.append("follower") or {"trusted": False}, state=state, wait=5)))
     second.start()
-    time.sleep(0.1)
-    release.set()
-    first.join(5)
-    second.join(5)
+    try:
+        assert follower_waiting.wait(5)
+    finally:
+        release.set()
+        first.join(5)
+        second.join(5)
     assert "boom" in out["a"] and out["b"] == {"trusted": False}
     assert calls == ["leader", "follower"]
