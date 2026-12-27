@@ -187,3 +187,92 @@ def test_symlink_parent_and_dangling_session(fleet):
     (home / "sessions").symlink_to(fleet.root / "missing")
     cli._spawn_reap(fleet)
     assert (home / "sessions").is_symlink()
+
+
+@pytest.mark.parametrize("holder", ["file", "pane"])
+def test_late_holder(fleet, monkeypatch, holder):
+    first, later = [job(fleet, i) for i in range(2)]
+    sentinel = later / "busy"
+    sentinel.write_text("live")
+    monkeypatch.setattr(retirement.random, "sample", lambda *_: [first, later])
+
+    def readers():
+        return retention.Readers([str(sentinel)] if holder == "file" and not first.exists() else [])
+
+    def snapshot(_):
+        active = holder == "pane" and not first.exists()
+        return lambda name: active and name == "st-" + later.name
+
+    monkeypatch.setattr(retention, "readers", readers)
+    monkeypatch.setattr(traces, "pane_snapshot", snapshot)
+    cli._spawn_reap(fleet)
+    assert not first.exists()
+    assert sentinel.read_text() == "live"
+
+
+@pytest.mark.parametrize("race", ["replacement", "moved_open"])
+def test_directory_rename(fleet, monkeypatch, race):
+    import os
+
+    home = job(fleet, 0)
+    (home / "cache").mkdir(mode=0o700)
+    (home / "cache" / "original").write_text("original")
+    incoming = fleet.root / "incoming"
+    incoming.mkdir(mode=0o700)
+    (incoming / "sentinel").write_text("uninspected")
+    outside = fleet.root / "outside"
+    walk = retirement._walk
+    visits = 0
+
+    def racing_walk(fd, *args, **kwargs):
+        nonlocal visits
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path.name == "cache":
+            visits += 1
+            if visits == 2 and race == "moved_open":
+                path.rename(outside)
+        result = walk(fd, *args, **kwargs)
+        if path.name == home.name and visits == 1 and race == "replacement":
+            (path / "cache").rename(outside)
+            incoming.rename(path / "cache")
+        return result
+
+    monkeypatch.setattr(retirement, "_walk", racing_walk)
+    cli._spawn_reap(fleet)
+    assert (outside / "original").read_text() == "original"
+    if race == "replacement":
+        assert (home / "cache" / "sentinel").read_text() == "uninspected"
+    assert (home / "sessions").is_symlink()
+
+
+@pytest.mark.parametrize("reference", ["original", "isolated", "unknown"])
+def test_custody_after_isolation(fleet, monkeypatch, reference):
+    import fcntl
+    import os
+
+    home = job(fleet, 0)
+    sentinel = home / "cache"
+    sentinel.write_text("held")
+    observed = []
+
+    def readers():
+        if home.exists():
+            return retention.Readers()
+        isolated, = home.parent.glob(f".retiring-*/{home.name}")
+        observed.append(isolated)
+        fd = os.open(home.parent, os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        if reference == "unknown":
+            raise retention.Refused("lost process evidence")
+        path = home if reference == "original" else isolated
+        return retention.Readers([str(path / "cache")])
+
+    monkeypatch.setattr(retention, "readers", readers)
+    cli._spawn_reap(fleet)
+    assert len(observed) == 1
+    assert sentinel.read_text() == "held"
+    assert not list(home.parent.glob(".retiring-*"))

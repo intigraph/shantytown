@@ -1,9 +1,12 @@
 """Retire only runtime homes created for a specific, reported Codex launch."""
+import ctypes
+import fcntl
 import math
 import os
 import random
 import secrets
 import shutil
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -55,6 +58,8 @@ def _parent(home, *, create=False):
     with _directory(base) as runtime:
         with _directory("shantytown", runtime, create=create) as state:
             with _directory("codex", state, create=create) as parent:
+                # Reservation and retirement share this inode even across ledgers.
+                fcntl.flock(parent, fcntl.LOCK_EX)
                 yield parent
 
 
@@ -84,26 +89,98 @@ def _mount(fd):
     raise ValueError("mount unknown")
 
 
-def _walk(fd, mount, remaining, deadline, *, remove=False, depth=0):
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns
+
+
+def _attached(fd, path):
+    # A directory descriptor remains writable after a rename out of the tree.
+    if os.readlink(f"/proc/self/fd/{fd}") != str(path):
+        raise ValueError("runtime directory moved")
+
+
+def _walk(fd, path, mount, deadline, inventory, depth=0):
+    _attached(fd, path)
     if depth > 32 or _mount(fd) != mount:
         raise ValueError("unexpected runtime tree")
     with os.scandir(fd) as entries:
         for entry in entries:
-            remaining -= 1
-            # Once the bounded inventory passes, finish this home even if
-            # the pass expires. Losing the marker mid-tree prevents retry.
-            if remaining < 0 or (not remove and time.monotonic() >= deadline):
+            if len(inventory) >= MAX_ENTRIES or time.monotonic() >= deadline:
                 raise ValueError("runtime sweep budget exhausted")
-            if depth == 0 and entry.name == "sessions" and not entry.is_symlink():
+            info = entry.stat(follow_symlinks=False)
+            if depth == 0 and entry.name == "sessions" and not stat.S_ISLNK(info.st_mode):
                 raise ValueError("local sessions")
-            if entry.is_dir(follow_symlinks=False):
+            child_path = path / entry.name
+            inventory[child_path] = _identity(info)
+            if stat.S_ISDIR(info.st_mode):
                 with _directory(entry.name, fd) as child:
-                    remaining = _walk(child, mount, remaining, deadline, remove=remove, depth=depth + 1)
-                if remove:
-                    os.rmdir(entry.name, dir_fd=fd)
-            elif remove:
-                os.unlink(entry.name, dir_fd=fd)
-    return remaining
+                    if _identity(os.fstat(child)) != inventory[child_path]:
+                        raise ValueError("runtime directory replaced")
+                    _walk(child, child_path, mount, deadline, inventory, depth + 1)
+    _attached(fd, path)
+
+
+def _remove(fd, path, mount, inventory):
+    # Only remove inspected names. Never discover work during deletion.
+    for child_path, expected in inventory.get(path, ()):
+        name = child_path.name
+        _attached(fd, path)
+        if _identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != expected:
+            raise ValueError("runtime entry changed")
+        if stat.S_ISDIR(expected[2]):
+            with _directory(name, fd) as child:
+                if _mount(child) != mount or _identity(os.fstat(child)) != expected:
+                    raise ValueError("runtime directory changed")
+                _remove(child, child_path, mount, inventory)
+                _attached(child, child_path)
+                _attached(fd, path)
+                os.rmdir(name, dir_fd=fd)
+        else:
+            _attached(fd, path)
+            os.unlink(name, dir_fd=fd)
+
+
+def _clear(home, panes, isolated=None):
+    from .submission_trace_retention import pane_snapshot
+
+    if pane_snapshot(panes)("st-" + home.name) is not False:
+        return False
+    observed = retention.readers()
+    return (home.name not in observed.agents
+            and not retention.referenced(home, observed)
+            and retention.held(isolated or home, observed) is False)
+
+
+@contextmanager
+def _isolate(parent, home, info):
+    # Detach the public launch path before inventory. Existing descriptors
+    # follow the rename in /proc, while environment references keep the old path.
+    # Never overwrite a newly acquired name on rollback. Require kernel
+    # support before moving the home, even on filesystems without renameat2.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise ValueError("exclusive rename unavailable")
+
+    def move(source, destination):
+        name = os.fsencode(home.name)
+        if rename(source, name, destination, name, 1):  # RENAME_NOREPLACE
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number))
+
+    private = ".retiring-" + secrets.token_hex(16)
+    os.mkdir(private, mode=0o700, dir_fd=parent)
+    try:
+        with _directory(private, parent) as staging:
+            move(parent, staging)
+            try:
+                yield staging, home.parent / private / home.name
+            finally:
+                if home.name in os.listdir(staging):
+                    moved = os.stat(home.name, dir_fd=staging, follow_symlinks=False)
+                    if os.path.samestat(info, moved):
+                        move(staging, parent)
+    finally:
+        os.rmdir(private, dir_fd=parent)
 
 
 def _eligible(rec, cutoff):
@@ -121,7 +198,7 @@ def _eligible(rec, cutoff):
             and result.get("at") == ended and 0 < ended <= torn <= cutoff)
 
 
-def _retire(root, home, cutoff, deadline):
+def _retire(root, home, cutoff, deadline, panes):
     name = home.name
     with eph.lock(root):
         path = eph.record_path(root, name)
@@ -134,33 +211,52 @@ def _retire(root, home, cutoff, deadline):
             return False
         except FileNotFoundError:
             pass
-        with _parent(home) as parent, _directory(name, parent) as fd:
-            info = os.fstat(fd)
-            saved, dev, ino, token = rec["runtime_home"]
-            if (saved, dev, ino) != (str(home), info.st_dev, info.st_ino) or not (
-                    isinstance(token, str) and len(token) == 32 and set(token) <= set("0123456789abcdef")):
+        with _parent(home) as parent:
+            if not _clear(home, panes) or time.monotonic() >= deadline:
                 return False
-            with _directory(".launch-" + token, fd):
-                pass
-            # A real sessions directory may be the only copy of the rollouts.
-            target = Path(os.readlink("sessions", dir_fd=fd))
-            if (not target.is_absolute() or not target.is_dir()
-                    or target.resolve(strict=True).is_relative_to(home.parent)):
-                return False
+            with _directory(name, parent) as fd:
+                info = os.fstat(fd)
+                saved, dev, ino, token = rec["runtime_home"]
+                if (saved, dev, ino) != (str(home), info.st_dev, info.st_ino) or not (
+                        isinstance(token, str) and len(token) == 32 and set(token) <= set("0123456789abcdef")):
+                    return False
+                marker = ".launch-" + token
+                with _directory(marker, fd) as launch:
+                    launch_id = _identity(os.fstat(launch))
+                # A real sessions directory may be the only copy of the rollouts.
+                target = Path(os.readlink("sessions", dir_fd=fd))
+                if (not target.is_absolute() or not target.is_dir()
+                        or target.resolve(strict=True).is_relative_to(home.parent)):
+                    return False
             mount = _mount(parent)
-            _walk(fd, mount, MAX_ENTRIES, deadline)
-            if not os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
-                return False
-            _walk(fd, mount, MAX_ENTRIES, deadline, remove=True)
-            if not os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
-                return False
-            os.rmdir(name, dir_fd=parent)
-            return True
+            with _isolate(parent, home, info) as (staging, isolated):
+                with _directory(name, staging) as fd:
+                    before = _identity(os.fstat(fd))
+                    if not os.path.samestat(info, os.fstat(fd)):
+                        return False
+                    inventory = {}
+                    _walk(fd, isolated, mount, deadline, inventory)
+                    if (inventory.get(isolated / marker) != launch_id
+                            or Path(os.readlink("sessions", dir_fd=fd)) != target):
+                        return False
+                # Close our own home descriptor before inspecting open files.
+                if not _clear(home, panes, isolated) or os.path.lexists(home):
+                    return False
+                with _directory(name, staging) as fd:
+                    current = {}
+                    _walk(fd, isolated, mount, deadline, current)
+                    if current != inventory or before != _identity(os.fstat(fd)):
+                        return False
+                    children = {}
+                    for child, identity in inventory.items():
+                        children.setdefault(child.parent, []).append((child, identity))
+                    _remove(fd, isolated, mount, children)
+                    _attached(fd, isolated)
+                    os.rmdir(name, dir_fd=staging)
+                    return True
 
 
 def sweep(root, minutes, panes):
-    from .submission_trace_retention import pane_snapshot
-
     if sys.platform != "linux" or not minutes or not os.environ.get("XDG_RUNTIME_DIR"):
         return 0
     cutoff = time.time() - minutes * 60
@@ -177,19 +273,13 @@ def sweep(root, minutes, panes):
                 homes.append(home)
     if not homes:
         return 0
-    pane_alive = pane_snapshot(panes)
-    observed = retention.readers()
     count = 0
     # Rotate retained candidates so one broken batch cannot starve later jobs.
     for home in random.sample(homes, min(BATCH, len(homes))):
         if time.monotonic() >= deadline:
             break
         try:
-            if (home.name in observed.agents
-                    or pane_alive("st-" + home.name) is not False
-                    or retention.held(home, observed) is not False):
-                continue
-            count += _retire(root, home, cutoff, deadline)
+            count += _retire(root, home, cutoff, deadline, panes)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, eph.Refused, retention.Refused):
             continue
     return count

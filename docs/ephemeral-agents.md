@@ -2903,7 +2903,10 @@ On Linux with `XDG_RUNTIME_DIR` set, a pass considers up to 24 homes after
 `runtime_grace_minutes` (default 15) from teardown. Set it to 0 to stop
 retirement while keeping warnings. Only newly tracked Codex homes qualify.
 They need a saved job report, completed teardown, no crew card, and clear
-pane and process checks. Older, replaced, uncertain and separately owned
+pane and process checks. Under the runtime reservation lock, the reaper
+temporarily moves each candidate into a private directory, checks both paths
+for holders and verifies the inventory again before deletion. If checks fail,
+it restores the home without overwriting a replacement. Older, replaced, uncertain and separately owned
 homes stay in place. The runtime symlinks disappear with the home. Saved
 sessions on disk and shared configuration remain. A dry run never retires homes.
 
