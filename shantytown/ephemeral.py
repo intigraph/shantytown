@@ -1481,6 +1481,26 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
+def _waits_for_original(ticket, queue):
+    """A priority override must not launch first and invalidate its own original."""
+    if ticket.get("job") != "review" or not ticket.get("despite_live"):
+        return False
+    for other in queue:
+        if (other.get("job") != "review" or other.get("despite_live")
+                or other["enqueued_at"] > ticket["enqueued_at"]
+                or (other.get("forge") or "github") != (ticket.get("forge") or "github")
+                or other.get("repo") != ticket.get("repo")
+                or str(other.get("pr")) != str(ticket.get("pr"))):
+            continue
+        # Two unpinned tickets follow the same PR even if its head changed
+        # between reads. A pinned delta may proceed independently.
+        if not other.get("head") and not ticket.get("head"):
+            return True
+        if (other.get("head") or other.get("seen_head")) == (ticket.get("head") or ticket.get("seen_head")):
+            return True
+    return False
+
+
 def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = None,
                    superseded: str | None = None) -> list[str]:
     """Live or launching review jobs and queued or claimed review tickets for the
@@ -2846,6 +2866,9 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
              # Only a cap of its own: the pool's cap was checked above, on every job.
              and (t.get("job") not in job_caps
                   or fits(t, by_job.get(t.get("job"), []), job_caps[t.get("job")]))]
+    # Include claimed originals until their launch settles. Skipping only the
+    # dependent ticket leaves unrelated work eligible even in reserved slots.
+    ready = [t for t in ready if not _waits_for_original(t, ts)]
     return sorted(ready, key=lambda t: (_priority(t), -deficit.get(track_of(t), 0.0),
                                         *_order(t)))
 

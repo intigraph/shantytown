@@ -10293,6 +10293,10 @@ def _drain_events(a, discovery=None) -> int:
         records = eph.review_records(a.root, items, targets) if targets else []
         history = pe.change_requests(records)
         completed_reviews = pe.completed_review_heads(records)
+        # A request for changes also settles review work. Offering it again
+        # would hit the duplicate guard and leave the event pending forever.
+        completed_reviews.update((target, eph.reported_review_head(rec))
+                                 for target in targets for rec in history.get(target, ()))
         del records
         # Every ready-work item in this file, so the one State built for the
         # drain reads a PR list for each repository they name.
@@ -10458,7 +10462,7 @@ def _drain_events(a, discovery=None) -> int:
                     if (pe.scope(ev), ev["head"]) in completed_reviews:
                         _drain_event_review_awaited(
                             a, pe, ev, label, refused, counts,
-                            f"{error}; review job already approved this head, check gate evidence")
+                            f"{error}; review job already reported on this head, check gate evidence")
                         continue
                     original_eid, merge_ev, merge_label = eid, ev, label
                     ev = {**ev, "job": "review", "reason": "new-head-unreviewed",
@@ -10509,7 +10513,7 @@ def _drain_events(a, discovery=None) -> int:
                 # A review started by hand can finish while this event waits, for
                 # example for its item. A second one of the same head decides nothing
                 # new, and disarming would undo the merge that the first one allowed.
-                why = "a finished review job already approved this head"
+                why = "a finished review job already reported on this head"
                 if not a.dry_run:
                     pe.settle(a.root, ev, "superseded", time.time(), why)
                 counts["superseded"] += 1

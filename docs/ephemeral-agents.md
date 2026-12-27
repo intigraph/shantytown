@@ -1451,7 +1451,8 @@ again under the queue lock. A ticket whose head got a
 verdict, or a live review, while it waited is dropped with that reason and a
 line on its item. For a deliberate second opinion, pass `--despite-live REASON`;
 the job records the reason, requester and holders in `despite_live`. Queuing
-a second opinion preserves the original review ahead of it.
+a second opinion preserves the original review ahead of it, even when the
+second opinion has higher priority. Unrelated tickets remain eligible.
 
 With declared `[host.peers]`, the check also covers the other hosts. Each
 host's governor census (`st crew --governor --json --local`, the census launch

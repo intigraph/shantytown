@@ -251,3 +251,45 @@ def test_later_second_opinion_preserves_the_original_review(forge):
     assert first["head"] == jobs["it-2"]["head"] == HEAD
     assert jobs["it-2"]["despite_live"] == {
         "reason": "check independently", "by": "boss", "held": [f"{first['name']} (live)"]}
+
+
+def test_urgent_second_opinion_waits_without_blocking_other_reviews(forge, store):
+    root, _, launched = forge
+    assert _review(root, "it-0", pr="9") == cli.OK
+    assert _review(root, "it-1", "--priority", "2") == cli.OK
+    (root / "crew" / "other.json").write_text(json.dumps({"role": "lead", "reports_to": "boss"}))
+    store[1].verified_actor = "other"
+    assert _review(root, "it-2", "--priority", "0", "--despite-live", "fresh eyes") == cli.OK
+    store[1].verified_actor = "boss"
+    assert _review(root, "it-3", "--priority", "1", pr="8") == cli.OK
+    assert [(t["item"], t["priority"]) for t in eph.tickets(root)] == [
+        ("it-2", 0), ("it-3", 1), ("it-1", 2)]
+
+    _slots(root, 2)
+    assert _st(root, "--drain") == cli.OK
+    assert [t["item"] for t in eph.tickets(root)] == ["it-2", "it-1"]
+    _slots(root, 3)
+    assert _st(root, "--drain") == cli.OK
+    assert [t["item"] for t in eph.tickets(root)] == ["it-2"]
+    jobs = {r["item"]: r for r in eph.live(root)}
+    assert set(jobs) == {"it-0", "it-3", "it-1"}
+    _slots(root, 4)
+    assert _st(root, "--drain") == cli.OK
+    assert not eph.tickets(root) and len(launched) == 4
+    second = next(r for r in eph.live(root) if r["item"] == "it-2")
+    first = jobs["it-1"]
+    assert first["head"] == second["head"] == HEAD
+    assert second["despite_live"] == {
+        "reason": "fresh eyes", "by": "other", "held": [f"{first['name']} (live)"]}
+
+
+def test_pinned_second_opinion_on_another_head_does_not_wait(forge):
+    root, state, _ = forge
+    assert _review(root, "it-0", pr="9") == cli.OK
+    assert _review(root, "it-1", "--head", HEAD, "--priority", "2") == cli.OK
+    state["head"] = NEW
+    assert _review(root, "it-2", "--head", NEW, "--priority", "0", "--despite-live", "delta") == cli.OK
+    _slots(root, 2)
+    assert _st(root, "--drain") == cli.OK
+    assert [t["item"] for t in eph.tickets(root)] == ["it-1"]
+    assert [(r["item"], r["head"]) for r in eph.live(root) if r["pr"] == 3] == [("it-2", NEW)]
