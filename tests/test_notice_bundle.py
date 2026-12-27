@@ -234,6 +234,52 @@ def test_lead_stop_and_result_share_a_bundle(world, monkeypatch):
     assert len(sent) == 1 and "report stopped" in sent[0][1] and "job" in sent[0][1]
 
 
+@pytest.mark.parametrize("readable", [True, False])
+def test_repeated_stops_wait_without_tracker_reads(world, monkeypatch, readable):
+    from shantytown import cli
+    root, routes, sent = world
+    reg = SimpleNamespace(get=lambda name: SimpleNamespace(role="lead", host=None))
+    monkeypatch.setattr(cli, "_spawn_result_route", lambda *_: routes)
+    item(root, 0)
+    if not readable:
+        (root / "items/task.json").unlink()
+    reads = []
+    read = notices.read_item
+    monkeypatch.setattr(notices, "read_item", lambda *args: reads.append(args) or read(*args))
+    for offset in (0, 60, 120):
+        notices.time.time = lambda: NOW + offset
+        assert notices.lead_stop(root, reg, None, "report", "boss", "task")
+        if offset == 60:
+            assert not sent and not reads
+            result(world, "urgent")
+            assert len(sent) == 1 and "urgent" in sent[0][1] and "stopped" not in sent[0][1]
+    assert len(reads) == len(sent) == 1
+    notices.time.time = lambda: NOW + 1800
+    notices.sweep(root, POLICY, routes)
+    assert len(sent) == 2
+    body = sent[1][1]
+    assert body.count("report stopped") == 1 and "3x" in body
+    assert datetime.fromtimestamp(NOW + 120, timezone.utc).isoformat() in body
+    with closing(notices.connect(root)) as db:
+        counters = db.execute("SELECT * FROM counters WHERE kind='stop'").fetchone()
+        assert tuple(counters) == ("boss", "stop", 1, 3, 0, 0, 0)
+        assert db.execute("SELECT count(*) FROM notices WHERE kind='stop' AND state='sent'").fetchone()[0] == 3
+
+
+def test_stop_threshold_counts_distinct_lead_item_pairs(world, monkeypatch):
+    from shantytown import cli
+    root, routes, sent = world
+    reg = SimpleNamespace(get=lambda name: SimpleNamespace(role="lead", host=None))
+    monkeypatch.setattr(cli, "_spawn_result_route", lambda *_: routes)
+    for _ in range(10):
+        assert notices.lead_stop(root, reg, None, "report", "boss", "task")
+    for i in range(8):
+        assert notices.lead_stop(root, reg, None, "report", "boss", f"other{i}")
+    assert not sent
+    assert notices.lead_stop(root, reg, None, "another", "boss", "task")
+    assert len(sent) == 1 and sent[0][1].count(" stopped") == 10 and "10x" in sent[0][1]
+
+
 def test_setting_removed_flushes_the_old_queue(world):
     root, routes, sent = world
     result(world, "job")

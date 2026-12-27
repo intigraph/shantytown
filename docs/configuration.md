@@ -1426,7 +1426,12 @@ share a recipient queue. The first section, “Needs a decision”, includes cha
 requests and blocked or failed jobs. A passed deadline or a known empty due
 date does not make a notice urgent.
 
-P0, deadlines in the next two hours, unreadable priority or deadline, missing
+Lead stops always wait without a tracker lookup, and repeated stops by the
+same lead on the same item count once toward the threshold and appear on one
+line with the count and latest stop time.
+
+For results and dropped starts, P0, deadlines in the next two hours,
+unreadable priority or deadline, missing
 records, unproven authorship, review caps and first alerts bypass the wait.
 A blocked job, failed job or lost start on P1 also bypasses it unless a live or
 queued job covers the same target. Governance events and human questions retain
