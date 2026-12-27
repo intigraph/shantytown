@@ -952,6 +952,8 @@ def test_drain_keeps_same_ticket_when_alternative_account_is_busy(store, monkeyp
     assert not launched and not eph.live(root)
     # The refused launch never started an agent, so it leaves no clock running.
     held, = eph.tickets(root)
+    wait = held.pop("account_wait")
+    assert (wait["harness"], wait["why"]) == ("claude", "busy")
     assert ticket["enqueued_at"] <= held["item_priority_at"] <= recruit.time.time()
     assert held == dict(ticket, recoveries=0, item_priority=1,
                         item_priority_at=held["item_priority_at"])

@@ -8712,7 +8712,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     check_launch()
                     eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
-                        eph.give_back(a.root, ticket)
+                        eph.give_back(a.root, ticket, account_wait=(rec["harness"], str(refusal)))
                         a._ticket_requeued = True
                         a._ticket_wait_harness = rec["harness"]
                         return OK
@@ -9585,6 +9585,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     ticket = _spawn_stand(a, req, ticket, read=True)
     priority = ticket["priority"]
     if reservation is not None:
+        # Queued by the account check, after the slot was already reserved.
+        ticket.update(eph.account_waiting(reservation["harness"], str(over)))
         eph.carry_scope(ticket, reservation)
     if getattr(a, "_auto_harness", False):
         ticket["auto_harness"] = True
