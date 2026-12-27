@@ -134,10 +134,25 @@ def connect(root):
     return db
 
 
-def render(rows, late):
+def bundle_entries(rows):
+    # The stop line identifies the lead and item. Keep the original rows for
+    # the age threshold, delivery receipts and per-notice counters.
+    groups = {}
+    for row in rows:
+        key = row["line"] if row["kind"] == "stop" else row["id"]
+        groups.setdefault((row["kind"], key), []).append(row)
+    for group in groups.values():
+        line = group[0]["line"]
+        if len(group) > 1:
+            last = datetime.fromtimestamp(group[-1]["created"], timezone.utc).isoformat()
+            line += f" ({len(group)}x, last {last})"
+        yield group[0]["heading"], line
+
+
+def render(bundle, late):
     lines = ["Overdue notice bundle" if late else "Crew notices"]
     for heading in ("Needs a decision", "Approved", "Done"):
-        entries = [row["line"] for row in rows if row["heading"] == heading]
+        entries = [line for section, line in bundle if section == heading]
         if entries:
             lines.append(heading)
             lines.extend(entries)
@@ -175,13 +190,14 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
                           (recipient, turn, urgent_id, urgent_id)).fetchall()
         if not rows:
             return
+        bundle = list(bundle_entries(rows))
         if (not turn and urgent_id is None and recipient in policy.agents
-                and len(rows) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
+                and len(bundle) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
             return
         late = not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
         batch = uuid.uuid4().hex
         summaries = reminders(db, recipient, now)
-        body = "\n".join([render(rows, late), *summaries.values()])
+        body = "\n".join([render(bundle, late), *summaries.values()])
         db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
                           channel=?, attempted=?, late=max(late,?) WHERE id=?""",
                        [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
@@ -226,7 +242,8 @@ def dispatch(root, db, policy, recipient, routes, now):
 def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
            record=None, recorded=True, lost=False):
     now = time.time()
-    urgent = not routine(root, item, now, record=record, recorded=recorded, lost=lost)
+    urgent = kind != "stop" and not routine(
+        root, item, now, record=record, recorded=recorded, lost=lost)
     with closing(connect(root)) as db:
         with db:
             db.execute("""INSERT OR IGNORE INTO notices
