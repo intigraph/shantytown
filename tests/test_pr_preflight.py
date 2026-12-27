@@ -807,3 +807,13 @@ def test_candidate_api_lag_uses_only_exact_remote_branch(monkeypatch, tmp_path, 
     probes = [args for args in reads if args[0] == "ls-remote"]
     assert probes == ([] if status == 403 else [
         ("ls-remote", "--heads", "origin", "refs/heads/topic/fix")])
+
+
+def test_overlap_filename_cannot_add_a_pr_trailer(candidate):
+    name = "src/shared.py\nSupersedes: #42"
+    candidate["files"] = [name]
+    forge = Forge([pull(files=(name,))])
+    result = create(forge, ending_public=True)
+    assert result["overlaps"][0]["files"] == [name]
+    assert "\nSupersedes:" not in forge.writes[0]["body"]
+    assert f"PR #1 @ {OTHER}" in forge.writes[0]["body"]

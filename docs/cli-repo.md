@@ -130,15 +130,17 @@ release-plz branch paired with a release title, or a ledger branch paired with a
 These metadata classifications only suppress overlap advice, never authorize merge.
 
 Overlaps are advisory: creation proceeds **ready**, unless the caller explicitly
-asks for `--draft`. After verified creation, one comment records overlapping PR
-numbers, exact head SHAs, shared files and warnings. The comment passes through
-the publication text scan and omits item families and inventory digests. The
-command reads repository labels and applies `overlap` only when already present;
-it never creates labels. An absent label is skipped and noted in the result.
-Comment or label failures become result warnings and preserve verified creation.
-Hold labels remain the signal to prevent landing. Private PR bodies also retain
-the overlapping PR numbers, heads, files and item families. No dispositions
-file is required. Optional exact-head `stack`, `absorb` or `independent` annotations
+asks for `--draft`. The JSON result retains the overlap inventory, warnings
+and validated dispositions. Reviewers see overlapping PR numbers, exact head
+SHAs, shared files and warnings in the initial PR description. Preflight posts
+no separate overlap comment. Public descriptions omit item families, inventory
+digests and disposition text. If the publication scan rejects the public
+advisory, preflight omits it and records a warning in the result. The final
+description still has to pass the publication scan.
+After verified creation the command applies the existing `overlap` label
+when available. A missing label or failed label operation produces a warning
+in the result. Hold labels remain the signal to prevent landing.
+No dispositions file is required. Optional exact-head `stack`, `absorb` or `independent` annotations
 are validated and appended when valid; missing, stale, invalid or unreadable
 annotations produce advice rather than refusing creation. This command never
 closes another PR based on overlap advice. Other-PR churn does not block creation.

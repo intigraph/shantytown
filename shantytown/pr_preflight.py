@@ -931,8 +931,11 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     elif review["overlaps"] or review["warnings"]:
         appendix += "\n\nOverlap preflight (advisory):"
     for overlap in review["overlaps"]:
+        # A path with a newline must not introduce a PR body trailer.
+        files = ", ".join(name if name.splitlines() == [name]
+                          else json.dumps(name) for name in overlap["files"])
         appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
-                     f"; files: {', '.join(overlap['files']) or '(none)'}")
+                     f"; files: {files or '(none)'}")
         if not public:
             appendix += f"; item families: {', '.join(overlap['families']) or '(none)'}"
     for warning in review["warnings"]:
