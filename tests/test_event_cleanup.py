@@ -876,12 +876,17 @@ def test_lock_holder_writes_its_pid_and_clears_it(tmp_path):
 
 
 def test_a_long_hold_is_recorded_and_a_short_one_is_not(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    # Lock bookkeeping alone can exceed the short-hold threshold under load.
+    now = 0.0
+    monkeypatch.setattr(c, 'time', SimpleNamespace(monotonic=lambda: now, time=time.time))
     monkeypatch.setattr(c, 'HOLD_REPORT_S', 0.05)
     with c.held(tmp_path):
         pass
     assert not (tmp_path / 'holds.jsonl').exists()
     with c.held(tmp_path):
-        time.sleep(0.1)
+        now += 0.1
     row = json.loads((tmp_path / 'holds.jsonl').read_text())
     assert row['pid'] == os.getpid() and row['seconds'] >= 0.1 and row['command']
 

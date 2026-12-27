@@ -904,7 +904,7 @@ def test_equal_read_times_favor_the_oldest_start_before_item_name(root, exact_re
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
 def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
         root, monkeypatch, order):
-    from threading import Event
+    import threading
     tickets = [drop(root, f"it-{n}", n=n) for n in order]
     # Directory iteration need not follow creation order. Exercise both orders everywhere.
     kept = eph.kept_tickets
@@ -912,19 +912,45 @@ def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
         rows = kept(*args, **kwargs)
         return {t["id"]: rows[t["id"]] for t in tickets}
     monkeypatch.setattr(eph, "kept_tickets", ordered)
-    calls, release = [], Event()
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+    began = None
 
     def exact(tracker, item):
+        nonlocal began
         calls.append(item)
+        began = time.monotonic()
+        entered.set()
         release.wait(20)
         raise TimeoutError
-    monkeypatch.setattr(work_item, "exact", exact)
-    monkeypatch.setattr(ls, "ITEM_READS_SECONDS", 0.2)
-    began = time.monotonic()
-    result = ls.evaluate(root, now=NOW, reads=20)
-    took = time.monotonic() - began
-    release.set()
-    assert took < 5 and calls == ["it-0"]
+
+    # Tracker setup can take the entire budget. Start both the deadline
+    # clock and the real timed join only once the first read is in flight.
+    readers = []
+
+    class Reader(threading.Thread):
+        def start(self):
+            super().start()
+            readers.append(self)
+            assert entered.wait(10)
+
+    def elapsed():
+        return 0.0 if began is None else time.monotonic() - began
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work_item, "exact", exact)
+        patch.setattr(ls, "ITEM_READS_SECONDS", 0.2)
+        patch.setattr(ls, "time", SimpleNamespace(monotonic=elapsed, time=time.time))
+        patch.setattr(threading, "Thread", Reader)
+        try:
+            result = ls.evaluate(root, now=NOW, reads=20)
+            took = elapsed()
+        finally:
+            release.set()
+            for reader in readers:
+                reader.join(5)
+                assert not reader.is_alive()
+        assert 0.2 <= took < 5 and calls == ["it-0"]
     assert [row["state"] for row in result["lost"]] == ["unknown"] * 3
     assert result["items_unread"] == 2                     # the slow one had its turn
     monkeypatch.setattr(work_item, "exact", lambda _t, item: calls.append(item) or 1 / 0)

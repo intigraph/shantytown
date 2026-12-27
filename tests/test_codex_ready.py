@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,7 +45,21 @@ def test_malformed_and_sensitive_provider_output_is_not_repeated(tmp_path, capsy
     assert "PRIVATE" not in captured.out + captured.err
 
 
-def test_hung_command_is_bounded_and_reaped(tmp_path, monkeypatch):
+@pytest.fixture
+def retry_clock(monkeypatch):
+    # Scheduling or writing the startup message can exhaust a small budget
+    # before the first probe. Keep process waits real and advance the outer
+    # deadline only when the retry loop sleeps.
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(codex_ready, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+
+
+def test_hung_command_is_bounded_and_reaped(tmp_path, monkeypatch, retry_clock):
     cmd = command(tmp_path, "import time\ntime.sleep(60)\n")
     original = subprocess.Popen
     children = []
@@ -66,7 +81,7 @@ def test_hung_command_is_bounded_and_reaped(tmp_path, monkeypatch):
 
     monkeypatch.setattr(codex_ready.subprocess, 'Popen', spawn)
     try:
-        assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.01)
+        assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.2)
         # Check the wait budget independently of scheduler and spawn latency.
         # The second wait is the bounded post-kill reap, not another attempt.
         assert len(timeouts) == 2 and 0 < timeouts[0] <= .2 < 2
@@ -82,7 +97,7 @@ def test_hung_command_is_bounded_and_reaped(tmp_path, monkeypatch):
                 child.wait()
 
 
-def test_probe_whose_reap_times_out_reports_not_ready(tmp_path, monkeypatch, capsys):
+def test_probe_whose_reap_times_out_reports_not_ready(tmp_path, monkeypatch, capsys, retry_clock):
     """Under load the SIGKILLed probe was not reaped in time: no escape."""
     cmd = command(tmp_path, "import time\ntime.sleep(60)\n")
     original = subprocess.Popen
@@ -102,7 +117,7 @@ def test_probe_whose_reap_times_out_reports_not_ready(tmp_path, monkeypatch, cap
     monkeypatch.setattr(codex_ready.subprocess, 'Popen', spawn)
     try:
         assert codex_ready._attempt(cmd, timeout=.05) == "command timed out (not reaped)"
-        assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.01)
+        assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.2)
         assert "last status: command timed out (not reaped)" in capsys.readouterr().err
     finally:
         for child in children:
@@ -110,7 +125,7 @@ def test_probe_whose_reap_times_out_reports_not_ready(tmp_path, monkeypatch, cap
             original.wait(child)
 
 
-def test_timeout_raised_by_a_probe_is_not_ready_not_a_crash(monkeypatch, capsys):
+def test_timeout_raised_by_a_probe_is_not_ready_not_a_crash(monkeypatch, capsys, retry_clock):
     def attempt(command, timeout):
         raise subprocess.TimeoutExpired(command, timeout)
 
@@ -205,7 +220,7 @@ if kind=='tui': sys.exit(0 if n>=4 else 17)
         assert "connected; attaching TUI" in done.stderr
 
 
-def test_post_stop_stale_lock_is_repaired_before_start(tmp_path, monkeypatch):
+def test_post_stop_stale_lock_is_repaired_before_start(tmp_path, monkeypatch, retry_clock):
     """The launcher checked while the old server was healthy; stop came later."""
     from shantytown import codex_daemon
     proc = tmp_path / 'proc'

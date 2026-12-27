@@ -552,12 +552,20 @@ def test_discovery_no_retry_404(fake_discovery_gh):
     assert counter.read_text() == '1'
 
 
-def test_discovery_backoff_deadline(fake_discovery_gh, monkeypatch):
-    counter = fake_discovery_gh([502])
+def test_discovery_backoff_deadline(monkeypatch):
+    import time
+    from unittest.mock import Mock
+
+    # Deliver the retryable response before evaluating the backoff. A real
+    # transport timeout produces the same refusal without testing the retry.
+    attempt = Mock(return_value=(1, b'', 'gh: Server Error (HTTP 502)'))
+    monkeypatch.setattr(reads, '_bounded_attempt', attempt)
+    monkeypatch.setattr(time, 'monotonic', lambda: 0.0)
+    monkeypatch.setattr(time, 'sleep', lambda _: pytest.fail('backoff exceeds budget'))
     monkeypatch.setattr(reads, 'CI_REQUEST_SECONDS', 0.3)
     with pytest.raises(eph.Refused, match='deadline.*UNKNOWN'):
         reads.bounded_get('repos/owner/repo/pulls/1')
-    assert counter.read_text() == '1'
+    attempt.assert_called_once()
 
 
 def test_discovery_stderr_secret_free(fake_discovery_gh, monkeypatch):
