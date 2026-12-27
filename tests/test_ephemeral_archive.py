@@ -353,6 +353,34 @@ def test_archived_change_requests_count_towards_automatic_limit(root):
     assert pr_events.change_rounds(history, "other", ("forgejo", "o/r", 7)) == 0
 
 
+def test_legacy_archive_index_null_keeps_real_review_scope(root):
+    for i in range(3):
+        row = _job(root, f"eph-review-legacy{i}", head=str(i) * 40,
+                   result={"verdict": "request-changes", "summary": "repair"})
+        del row["forge"]
+        eph.write(root, row)
+    arc.archive_pass(root, NOW)
+    assert len(arc.index_rows(root)) == 3
+    assert all(row["forge"] is None for row in arc.index_rows(root).values())
+    assert eph.review_history(root, {"other"}, {None}) == {}
+    assert eph.review_records(root, set(), {("forgejo", "o/r", 7)}) == []
+    target = ("o/r", 7)
+    history = eph.review_history(root, {"other"}, {target})
+    assert pr_events.change_rounds(history, "other", target) == 3
+    assert pr_events.change_rounds(eph.review_history(root, {"it-1"}, set()), "it-1") == 3
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_explicit_null_forge_is_not_a_legacy_review(root, archived):
+    _job(root, "eph-review-invalid", forge=None,
+         result={"verdict": "request-changes", "summary": "repair"})
+    if archived:
+        arc.archive_pass(root, NOW)
+    assert eph.review_records(root, set(), {("o/r", 8)}) == []
+    with pytest.raises(ValueError, match="unsupported forge"):
+        eph.review_records(root, set(), {("o/r", 7)})
+
+
 def test_archive_skips_unsafe_before_batch_and_repairs_only_on_move(root, capsys):
     _job(root, "eph-review-bad")
     _job(root, "eph-review-old")
