@@ -5,8 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from shantytown import codex_retirement as retirement
-from shantytown import cli, config, ephemeral as eph, codex_daemon, event_cleanup
+from shantytown import cli, config, ephemeral as eph, codex_daemon, ephemeral_codex_retention as retention
 from shantytown import submission_trace_retention as traces
+
+
+pytestmark = pytest.mark.linux_only("Linux runtime custody checks")
 
 
 @pytest.fixture
@@ -19,8 +22,7 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_spawn_reap_pass", lambda *a, **kw: 0)
     monkeypatch.setattr(cli, "_panes", lambda a: None)
     monkeypatch.setattr(traces, "pane_snapshot", lambda _: lambda name: False)
-    monkeypatch.setattr(retirement, "_owners", lambda: set())
-    monkeypatch.setattr(event_cleanup, "in_use", lambda path: False)
+    monkeypatch.setattr(retention, "readers", retention.Readers)
     return SimpleNamespace(root=tmp_path)
 
 
@@ -73,9 +75,9 @@ def test_protected(fleet, reason, monkeypatch):
     if reason in ("pane", "unknown"):
         monkeypatch.setattr(traces, "pane_snapshot", lambda _: lambda name: True if reason == "pane" else None)
     if reason == "process":
-        monkeypatch.setattr(retirement, "_owners", lambda: {home.name})
+        monkeypatch.setattr(retention, "readers", lambda: retention.Readers(agents=[home.name]))
     if reason == "busy":
-        monkeypatch.setattr(event_cleanup, "in_use", lambda path: None)
+        monkeypatch.setattr(retention, "readers", lambda: retention.Readers([str(home / "cache")]))
     if reason == "card":
         (fleet.root / "crew").mkdir()
         (fleet.root / "crew" / f"{home.name}.json").touch()
@@ -122,3 +124,66 @@ def test_bad_threshold(fleet, value):
     (fleet.root / "shantytown.toml").write_text(f"[ephemeral]\nruntime_warn_percent={value}")
     with pytest.raises(config.ConfigError, match="runtime_warn_percent"):
         config.load(fleet.root)
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_report_delivery_before_teardown(fleet, monkeypatch, fail):
+    from shantytown import job_usage, publication_receipt
+
+    monkeypatch.setattr(job_usage, "collect", lambda *a, **kw: {})
+    monkeypatch.setattr(publication_receipt, "merge", lambda *a: None)
+    home = job(fleet, 0, state=eph.LIVE, result=None, runtime_report_saved=False,
+               item="example", spawned_by="author", administrator="manager",
+               started_at=time.time() - 4000, repo="org/project", pr=None)
+
+    def comment(*args):
+        if fail:
+            raise OSError("delivery failed")
+
+    now = time.time() - 3600
+    _, problems = eph.finish(fleet.root, home.name, "done", "finished", "report",
+                             persist_event=lambda **kw: None, comment=comment,
+                             schedule_teardown=lambda name: None, now=now)
+    assert bool(problems) == fail
+    eph.teardown(fleet.root, home.name, kill_session=lambda _: None, now=now + 1)
+    cli._spawn_reap(fleet)
+    assert home.exists() == fail
+
+
+def test_unknown_census_and_oversized_tree(fleet, monkeypatch):
+    home = job(fleet, 0)
+    with monkeypatch.context() as m:
+        def unknown():
+            raise retention.Refused("incomplete census")
+        m.setattr(retention, "readers", unknown)
+        cli._spawn_reap(fleet)
+    assert home.exists()
+    monkeypatch.setattr(retirement, "MAX_ENTRIES", 1)
+    cli._spawn_reap(fleet)
+    assert (home / "sessions").is_symlink()
+    assert list(home.glob(".launch-*"))
+
+
+def test_batch_limit_and_marker(fleet, monkeypatch):
+    homes = [job(fleet, i) for i in range(4)]
+    monkeypatch.setattr(retirement, "BATCH", 2)
+    cli._spawn_reap(fleet)
+    left = [home for home in homes if home.exists()]
+    assert len(left) == 2
+    next(left[0].glob(".launch-*")).rmdir()
+    cli._spawn_reap(fleet)
+    assert left[0].exists() and not left[1].exists()
+
+
+def test_symlink_parent_and_dangling_session(fleet):
+    home = job(fleet, 0)
+    moved = home.parent.rename(fleet.root / "moved")
+    home.parent.symlink_to(moved)
+    cli._spawn_reap(fleet)
+    assert home.is_dir()
+    home.parent.unlink()
+    moved.rename(home.parent)
+    (home / "sessions").unlink()
+    (home / "sessions").symlink_to(fleet.root / "missing")
+    cli._spawn_reap(fleet)
+    assert (home / "sessions").is_symlink()

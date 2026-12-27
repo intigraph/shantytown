@@ -4,12 +4,12 @@ import os
 import random
 import secrets
 import shutil
-import stat
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import ephemeral as eph, event_cleanup
+from . import ephemeral as eph, ephemeral_codex_retention as retention
 from .codex_daemon import runtime_home
 
 BATCH = 24
@@ -60,7 +60,7 @@ def _parent(home, *, create=False):
 
 def reserve(rec):
     """Never adopt a pre-existing directory, even if its name looks right."""
-    if "uid_binding" in rec or not os.environ.get("XDG_RUNTIME_DIR"):
+    if sys.platform != "linux" or "uid_binding" in rec or not os.environ.get("XDG_RUNTIME_DIR"):
         return
     home = runtime_home(rec["name"])
     try:
@@ -74,26 +74,6 @@ def reserve(rec):
                 rec["runtime_home"] = [str(home), info.st_dev, info.st_ino, token]
     except (OSError, ValueError, RuntimeError):
         return  # No ownership proof, no future retirement.
-
-
-def _owners(proc=Path("/proc")):
-    # A dead pane can leave a detached server with no open files in the home.
-    owners = set()
-    manager = event_cleanup.user_manager_pid()
-    for entry in proc.iterdir():
-        if not entry.name.isdecimal():
-            continue
-        try:
-            if (entry.stat().st_uid != os.getuid() or event_cleanup.is_user_manager(entry, manager)
-                    or event_cleanup.quiescent_process(entry, manager)):
-                continue
-            for field in (entry / "environ").read_bytes().split(b"\0"):
-                if field.startswith((b"SHANTY_AGENT=", b"CODEX_HOME=")):
-                    owners.add(os.fsdecode(field.partition(b"=")[2]))
-        except (FileNotFoundError, ProcessLookupError):
-            if entry.exists():
-                raise
-    return owners
 
 
 def _mount(fd):
@@ -110,7 +90,9 @@ def _walk(fd, mount, remaining, deadline, *, remove=False, depth=0):
     with os.scandir(fd) as entries:
         for entry in entries:
             remaining -= 1
-            if remaining < 0 or time.monotonic() >= deadline:
+            # Once the bounded inventory passes, finish this home even if
+            # the pass expires. Losing the marker mid-tree prevents retry.
+            if remaining < 0 or (not remove and time.monotonic() >= deadline):
                 raise ValueError("runtime sweep budget exhausted")
             if depth == 0 and entry.name == "sessions" and not entry.is_symlink():
                 raise ValueError("local sessions")
@@ -132,7 +114,7 @@ def _eligible(rec, cutoff):
             and rec.get("runtime_report_saved") is True
             and isinstance(result, dict) and result.get("cause") == "report"
             and isinstance(result.get("summary"), str) and result["summary"].strip()
-            and result.get("verdict") in eph.VERDICTS
+            and result.get("verdict") in eph.job_verdicts(rec)
             and ("report_evidence" not in rec or
                  (rec.get("report_evidence") or {}).get("state") == "posted")
             and all(type(t) in (int, float) and math.isfinite(t) for t in (ended, torn))
@@ -170,36 +152,44 @@ def _retire(root, home, cutoff, deadline):
             if not os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
                 return False
             _walk(fd, mount, MAX_ENTRIES, deadline, remove=True)
+            if not os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                return False
             os.rmdir(name, dir_fd=parent)
             return True
 
 
-def sweep(root, minutes, pane_alive):
-    if not minutes or not os.environ.get("XDG_RUNTIME_DIR"):
+def sweep(root, minutes, panes):
+    from .submission_trace_retention import pane_snapshot
+
+    if sys.platform != "linux" or not minutes or not os.environ.get("XDG_RUNTIME_DIR"):
         return 0
     cutoff = time.time() - minutes * 60
     deadline = time.monotonic() + BUDGET_S
     homes = []
     for rec in eph.records(root, only=lambda r: r.get("runtime_report_saved") is True):
         name = rec.get("name")
-        if isinstance(name, str) and eph.is_ephemeral_name(name):
+        if time.monotonic() >= deadline:
+            break
+        if (isinstance(name, str) and eph.is_ephemeral_name(name) and rec.get("state") == eph.DONE
+                and type(rec.get("torn_down_at")) in (float, int) and rec["torn_down_at"] <= cutoff):
             home = runtime_home(name)
             if os.path.lexists(home):
                 homes.append(home)
     if not homes:
         return 0
-    owners = _owners()
+    pane_alive = pane_snapshot(panes)
+    observed = retention.readers()
     count = 0
     # Rotate retained candidates so one broken batch cannot starve later jobs.
     for home in random.sample(homes, min(BATCH, len(homes))):
         if time.monotonic() >= deadline:
             break
         try:
-            if (home.name in owners or str(home) in owners
+            if (home.name in observed.agents
                     or pane_alive("st-" + home.name) is not False
-                    or event_cleanup.in_use(home) is not False):
+                    or retention.held(home, observed) is not False):
                 continue
             count += _retire(root, home, cutoff, deadline)
-        except (OSError, ValueError, RuntimeError, TypeError, KeyError, eph.Refused):
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, eph.Refused, retention.Refused):
             continue
     return count

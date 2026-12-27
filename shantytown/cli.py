@@ -12425,14 +12425,13 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     with one_fetch_per_repository():
         result = _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
     from . import codex_retirement
-    from .submission_trace_retention import pane_snapshot
     cfg, error = config.load_or_default(Path(a.root))
     if line := codex_retirement.warning(cfg.ephemeral.runtime_warn_percent):
         print(f"  {line}", file=sys.stderr)
     if not dry_run and not error and cfg.ephemeral.runtime_grace_minutes:
         try:
             removed = codex_retirement.sweep(
-                Path(a.root), cfg.ephemeral.runtime_grace_minutes, pane_snapshot(_panes(a)))
+                Path(a.root), cfg.ephemeral.runtime_grace_minutes, _panes(a))
             if removed:
                 print(f"  retired {removed} Codex runtime homes", file=sys.stderr)
         except Exception as exc:  # A failed census must not interrupt supervision.
