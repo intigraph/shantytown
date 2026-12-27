@@ -32,6 +32,36 @@ def wanted(rec):
     return bool(rec) and rec.get("hold") is True
 
 
+def launch_source(explicit, details):
+    if not explicit:
+        return "review-policy"
+    return "decision" if (details or {}).get("kind") == "decision" else "manual"
+
+
+def policy(explicit, details, because):
+    """Record independent vetoes. Ordinary review belongs to the merge gate.
+
+    A review-labelled explanation is never proof of controller ownership.
+    Even an unreadable path list must survive a simultaneous launch hold.
+    """
+    sources = []
+    if explicit:
+        sources.append(launch_source(explicit, details))
+    if because:
+        sources.append("protected")
+    return {"sources": sources, "review_only": not sources,
+            **({"because": because} if because else {})}
+
+
+def explanation(details, because):
+    from .hold_comment import DEFAULT
+    if details and details != DEFAULT:
+        return details
+    if because:
+        return dict(DEFAULT, kind="security", reason="protected path policy requires manual clearance")
+    return dict(DEFAULT, reason="requires manual clearance after review")
+
+
 def asked(*texts):
     """Whether a work item or a brief says that its pull request opens with hold."""
     return any(isinstance(text, str) and _ASKED.search(text) for text in texts)
@@ -192,7 +222,7 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
     except Exception as error:
         return {"set": _state(api, repo, number)[0], "reason": _why(error)}
     held = {}
-    comment = prepare(details, interval)
+    comment = prepare(explanation(details, ""), interval)
     if providers.provider_for(forge).queue:
         try:
             from .pr_auto_merge import disarm

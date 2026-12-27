@@ -188,7 +188,7 @@ def test_the_label_is_read_back_before_a_merge_can_be_armed(ending, forge):
     assert fake.log == [("create", False), ("label", False), ("comment", False)]
     assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
     assert fake.pull["title"] == (TITLE if forge == GITHUB else "WIP: " + TITLE)
-    assert rec["end_publication"]["hold"] == {"set": True, "draft": True}
+    assert rec["end_publication"]["hold"] == {"set": True, "draft": True, "event": 1, "actor": "writer"}
     assert "hold label set and read back; the PR is a draft until a person" in note, note
 
 
@@ -350,7 +350,7 @@ def existing(repair, monkeypatch):  # noqa: F811
 def test_existing_pr_is_labelled_and_disarmed_before_the_push(existing):
     result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
     assert existing.order == ["label", "disarm", "push"]
-    assert result["hold"] == {"set": True}
+    assert result["hold"] == {"set": True, "event": 1, "actor": "writer"}
     assert len(existing.forge.comments) == 1
     assert existing.info["labels"] == [{"name": "keep"}, {"name": "hold"}]
 
@@ -538,9 +538,11 @@ def test_hold_reaches_the_record_the_prompt_and_the_list(store, monkeypatch, cap
     assert _task(root, "it-2") == cli.OK
     held, plain = sorted(eph.live(root), key=lambda r: r["item"])
     assert held["hold"] is True and "hold" not in plain
+    assert held["hold_source"] == "manual"
+    assert plain["hold_source"] == "review-policy"
     assert "MERGE HOLD: st sets the hold label" in eph.prompt(held)
     assert "MERGE HOLD" not in eph.prompt(plain)
-    assert "waits for an independent review" in capsys.readouterr().out
+    assert "requires manual clearance after review" in capsys.readouterr().out
     assert _st(root, "--list") == cli.OK
     rows = {line.split()[2]: line for line in capsys.readouterr().out.splitlines() if "eph-task-" in line}
     assert " · hold" in rows["it-1"] and " · hold" not in rows["it-2"]
@@ -734,7 +736,7 @@ def test_default_comment_lost_reply(ending, forge):
     fake, note, _ = ending(forge=forge, faults=["comment-lost"])
     row, = fake.comments
     data = parse_hold(row["body"])
-    assert data["kind"] == "review" and data["reason"] == "waits for an independent review"
+    assert data["kind"] == "review" and data["reason"] == "requires manual clearance after review"
     posted = datetime.fromisoformat(row["created_at"])
     deadline = datetime.fromisoformat(data["until"]["time"])
     assert start + timedelta(hours=23, minutes=59) < deadline <= posted + timedelta(days=1)
@@ -1260,7 +1262,78 @@ def test_controller_label_configuration_requires_hold_and_at_most_one_extra(tmp_
 
 
 def test_review_explanation_does_not_prove_exclusive_review_ownership(ending):
-    # An explicit hold can mask a second, path-based reason for the same draft.
+    # A single explanation must not hide either reason for keeping the draft.
     fake, _, rec = ending(hold=True, listed=HOLD_LIST, files=GUARD_CHANGE)
-    assert parse_hold(fake.comments[0]["body"])["kind"] == "review"
-    assert rec["end_publication"]["hold"] == {"set": True, "draft": True}
+    assert parse_hold(fake.comments[0]["body"])["kind"] == "security"
+    policy = rec["end_publication"]["hold_policy"]
+    assert policy == rec["publication"]["hold_policy"]
+    assert policy["sources"] == ["manual", "protected"]
+    assert policy["review_only"] is False
+    assert pr_hold.LIST in policy["because"]
+    assert rec["end_publication"]["hold"] == {
+        "set": True, "draft": True, "event": 1, "actor": "writer",
+        "because": policy["because"],
+    }
+
+
+@pytest.mark.parametrize("details,expected_source", [
+    (None, "manual"),
+    (hold_comment.DEFAULT, "manual"),
+    (dict(kind="decision", reason="awaits a decision", until="decision"), "decision"),
+])
+def test_explicit_hold_cannot_mask_protected_path(ending, details, expected_source):
+    fake, note, rec = ending(listed=HOLD_LIST, files=GUARD_CHANGE, details=details)
+    policy = rec["publication"]["hold_policy"]
+    assert policy == rec["end_publication"]["hold_policy"]
+    assert policy["sources"] == [expected_source, "protected"] and not policy["review_only"]
+    assert pr_hold.LIST in note and fake.pull["draft"]
+    comment = parse_hold(fake.comments[0]["body"])
+    assert comment["kind"] == ("security" if expected_source == "manual" else "decision")
+    assert rec["publication"]["hold"]["actor"] == "writer"
+
+
+@pytest.mark.parametrize("path,exempt", [("module.py", False), ("docs/page.md", True)])
+def test_task_review_policy_to_queue_once(ending, source, monkeypatch, path, exempt):
+    import test_pr_auto_merge
+    root, _, job = source
+    job["repo"] = "o/n"
+    fake, _, rec = ending(hold=False, listed=HOLD_LIST, files=[path])
+    policy = rec["publication"]["hold_policy"]
+    assert policy["review_only"] and not policy["sources"]
+    assert policy["node_id"] == fake.pull["node_id"]
+    assert policy["base"] == fake.pull["base"]["sha"]
+    head = policy["head"]
+    assert head == rec["publication"]["head"]
+    assert not fake.events and not fake.comments
+    monkeypatch.setattr(test_pr_auto_merge, "HEAD", head)
+    forge = test_pr_auto_merge.Forge()
+    forge.info.update(fake.pull)
+    forge.node.update(id=policy["node_id"], headRefOid=head)
+    forge.changed = [{"filename": path, "status": "modified"}]
+    forge.after = "queue"
+    mode = cli._spawn_review_mode(SimpleNamespace(root=root), "o/n", reader=lambda *a, **k: [],
+                                  pr=7, head=head, gh=forge.gh)
+    assert (mode == "none") == exempt
+    if not exempt:
+        with pytest.raises(pr_auto_merge.ReviewRequired):
+            forge.arm(review_mode=mode)
+    verdict = None if exempt else {"approved": True}
+    for _ in range(2):
+        assert forge.arm(review_mode=mode, verdict=verdict)[0] == "enqueued"
+    assert len(forge.calls) == 1
+
+def test_explicit_repair_still_checks_protected_paths(existing, monkeypatch):
+    monkeypatch.setattr(pr_hold, "branch_reason", lambda *args: "path list unreadable")
+    receipt = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert receipt["hold_policy"]["sources"] == ["manual", "protected"]
+    assert receipt["hold_policy"]["because"] == "path list unreadable"
+    assert parse_hold(existing.forge.comments[0]["body"])["kind"] == "security"
+
+
+def test_protected_publication_takes_over_prior_review_label(reviewed):
+    del reviewed.rec["hold"]
+    reviewed.refuse()
+    reviewed.rec["publication"] = {"pr": 7, "hold": {"set": True, "because": "protected path"}}
+    eph.write(reviewed.root, reviewed.rec)
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()

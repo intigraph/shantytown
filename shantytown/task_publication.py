@@ -372,9 +372,12 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
     from . import pr_hold, hold_comment
     forge = rec.get("forge", "github")
     held = pr_hold.wanted(rec)
-    if not held and branch == f"wt/{name}":
-        # A PR this job opened earlier: a listed file may have come after that.
-        held = bool(pr_hold.branch_reason(read, (info.get("base") or {}).get("ref"), head))
+    because = ""
+    if held or branch == f"wt/{name}":
+        # An explicit repair hold can coincide with a newly protected file.
+        because = pr_hold.branch_reason(read, (info.get("base") or {}).get("ref"), head)
+    policy = pr_hold.policy(held, rec.get("hold_details"), because)
+    held = not policy["review_only"]
     if held:
         # Before the push: a new head must never reach a pull request that was
         # to wait and does not show it.
@@ -385,7 +388,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
                                   "set the hold label by hand")
             refused.needs_hold = True
             raise refused from error
-        comment = hold_comment.prepare(rec.get("hold_details"), interval)
+        comment = hold_comment.prepare(pr_hold.explanation(rec.get("hold_details"), because), interval)
         outcome = rec.get("end_publication")
         if outcome is not None:
             # Finalization can fail even after the push and its read-back succeeded.
@@ -426,6 +429,8 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
     result = dict(repo=repo, pr=pr, branch=branch, head=head, verified=True)
     if held:
         result["hold"] = {"set": True, **comment}
+    if held or branch == f"wt/{name}":
+        result["hold_policy"] = policy
     if warnings:
         result["warnings"] = warnings
     return result

@@ -8088,7 +8088,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if getattr(a, "hold", False):
             a.hold_details = hold_comment.details(a, (old if a.retry else ticket or {}).get("hold_details"))
             if a.hold_details == hold_comment.DEFAULT:
-                print("  hold: review, waits for an independent review, until 24 hours after labelling")
+                print("  hold: requires manual clearance after review, due 24 hours after labelling")
         if read_only:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=False)
         from . import spawn_preflight
@@ -8921,6 +8921,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if getattr(a, "hold", False):
             rec["hold"] = True
             rec["hold_details"] = getattr(a, "hold_details", hold_comment.DEFAULT)
+        if req.job == "task" and not no_pr and not read_only:
+            rec["hold_source"] = pr_hold.launch_source(pr_hold.wanted(rec), rec.get("hold_details"))
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
         # An apply edits nothing: the dispatcher reads its own declared checkout.

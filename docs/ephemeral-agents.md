@@ -4760,6 +4760,13 @@ holds the pull request of a task job when one of these is true:
 - The job changes a file that the repository lists in `.github/hold-paths.txt`.
   See "The list of held paths" below.
 
+Ordinary task PRs use the normal review and merge gates without an extra
+label. The gate checks review exemptions against current evidence. An explicit
+hold stays manual even when its kind is `review`. The controller checks the
+base branch's protected paths independently and records both reasons when
+they overlap. A protected path without custom details gets a `security`
+explanation. Comment text never authorizes label removal.
+
 A brief that said "label hold" did not work: a job has no command for
 labels, so the pull request stood open and unheld until a person set the label.
 
@@ -4770,7 +4777,7 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 The controller's Forgejo draft path only adds labels. Other paths also
 post a one-line `hold-v1` comment when st adds the label. The owner
 is the role `lead`. With just `--hold`, the kind is `review`, the reason is
-"waits for an independent review" and the deadline is 24 hours from labelling,
+"requires manual clearance after review" and the deadline is 24 hours from labelling,
 rounded down to a UTC minute. To change these details, give all three options.
 
 ```bash

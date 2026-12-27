@@ -211,3 +211,25 @@ def test_approval_does_not_release_an_ambiguous_hold(tmp_path, change):
         cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
     assert "hold" in labels(f)
     assert not any(kind == "remove" for kind, _ in f.label_writes)
+
+
+@pytest.mark.parametrize("change", ["removal", "missing-id", "duplicate-id", "same-login", "actor-changed"])
+def test_incomplete_or_replaced_label_history_never_releases(tmp_path, change):
+    forge = ReviewForge()
+    refuse(forge, tmp_path)
+    original = forge.events[-1]
+    if change == "actor-changed":
+        forge.login = "replacement"
+        original["actor"]["login"] = forge.login
+    else:
+        event = dict(original, id=original["id"] + 1)
+        if change == "removal":
+            event["event"] = "unlabeled"
+        elif change == "missing-id":
+            del event["id"]
+        elif change == "duplicate-id":
+            event["id"] = original["id"]
+        forge.events.append(event)
+    cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=forge.gh, run=forge.run)
+    assert labels(forge) == ["hold"]
+    assert not any(kind == "remove" for kind, _ in forge.label_writes)

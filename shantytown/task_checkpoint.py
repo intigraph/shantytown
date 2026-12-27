@@ -898,6 +898,11 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
+        policy = result.get('hold_policy')
+        if policy and (policy['base'] != info['base'].get('sha')
+                       or policy['base_ref'] != info['base'].get('ref')
+                       or policy['node_id'] != (info.get('node_id') or info.get('id'))):
+            raise eph.Refused('publication hold target changed during read-back')
         if result.get('hold') and providers.for_record(rec).title_drafts:
             result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
@@ -910,6 +915,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
+    if result.get('hold_policy'):
+        receipt['hold_policy'] = result['hold_policy']
     if pr_hold.wanted(rec) or result.get('hold'):
         receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
@@ -1050,6 +1057,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 outcome['draft'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
+            if receipt.get('hold_policy'):
+                outcome['hold_policy'] = receipt['hold_policy']
             if receipt.get('hold'):
                 outcome['hold'] = receipt['hold']
         if receipt.get('authorship'):
