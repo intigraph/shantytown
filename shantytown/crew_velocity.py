@@ -265,6 +265,88 @@ def lead_observations(leads: Iterable[str], ready_rows: Iterable[dict],
     return out
 
 
+def _job_items(jobs):
+    items = set()
+    for job in jobs:
+        members = job.get("bound_members", [])
+        if not isinstance(members, list) or not all(isinstance(m, str) and m for m in members):
+            raise ValueError("invalid job members")
+        items.update(members)
+        if job.get("item"):
+            items.add(job["item"])
+    return items
+
+
+def _item_state(row, running, queued, now):
+    from . import ask_visibility, inbox
+    if row["id"] in running:
+        return "running"
+    if row["id"] in queued:
+        return "queued"
+    if ask_visibility.is_ask(row):
+        return "person"
+    if "handoff" in ask_visibility.label_names(row.get("labels")):
+        return "handed_off"
+    if row.get("defer_until"):
+        datetime.fromisoformat(row["defer_until"].replace("Z", "+00:00"))
+        if inbox._deferred_until_is_future(row["defer_until"], now):
+            return "deferred"
+    if row.get("status") == "deferred":
+        return "deferred"
+    if row.get("status", "open") != "open" or row.get("open_blockers"):
+        raise ValueError("inconsistent ready row")
+    return "runnable"
+
+
+def lead_work(root, leads, rows, live, stamp, previous):
+    """Use the same ready and live inventories as raw idle, plus one queue scan."""
+    from . import ephemeral as eph, feed_hold
+    now = datetime.fromtimestamp(stamp, timezone.utc)
+    tickets = [json.loads(path.read_text()) for path in
+               eph._listed(eph.queue_dir(root), eph.is_ticket_file)]
+    if any(t["state"] not in (eph.QUEUED, eph.CLAIMED) for t in tickets):
+        raise ValueError("unknown ticket state")
+    queued, running = _job_items(tickets), _job_items(live)
+    details, clocks = {}, {}
+    for lead in leads:
+        try:
+            old = previous.get(lead, {})
+            record = feed_hold.read_record(root, lead)
+            if record is None:
+                # A clear removes the record. The first observed absence is
+                # the earliest release we can prove after an active hold.
+                until = min(stamp, old.get("until", 0))
+            else:
+                expiry = feed_hold.expiry(record["until"])
+                if expiry is None or not 0 < record["at"] < expiry or record["at"] > stamp:
+                    continue  # A conditional hold needs a separate tracker read.
+                until = int(expiry)
+            if type(until) is not int or until < 0:
+                continue
+            items, starts, seen = [], {}, set()
+            for row in rows:
+                if row.get("assignee") != lead:
+                    continue
+                key = row["id"]
+                if not isinstance(key, str) or not key or key in seen:
+                    raise ValueError("invalid item identity")
+                seen.add(key)
+                state = _item_state(row, running, queued, now)
+                item = {"state": state}
+                if state == "runnable":
+                    since = old.get("starts", {}).get(key, stamp)
+                    if type(since) is not int or not 0 < since <= stamp:
+                        raise ValueError("invalid runnable clock")
+                    starts[key] = item["since"] = max(since, min(until, stamp))
+                items.append(item)
+            details[lead] = dict(complete=True, timestamp=stamp, items=items,
+                                 feed_held_until=until)
+            clocks[lead] = dict(until=until, starts=starts)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    return details, clocks
+
+
 def advance_idle(previous: dict, observed: dict[str, LeadObservation],
                  now: float) -> tuple[dict[str, int], dict[str, float]]:
     """Continuous idle-with-ready seconds per lead, and the state to persist.
@@ -719,6 +801,8 @@ class Sources:
     repos: Callable[[], dict]           # -> {census name: source}
     stale: Callable[[list], dict]       # ready rows -> stale counts
     check_budget: Callable = lambda: None
+    live_jobs: list | None = None
+    repo_work: Callable | None = None
 
 
 # A failed census names where it stopped and a short code from fixed sets,
@@ -789,6 +873,40 @@ def _cause(exc: Exception) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
+def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
+    from .velocity_forge import each
+    try:
+        old = json.loads(path.read_text())
+        if type(old["timestamp"]) is not int or not 0 < stamp - old["timestamp"] < 900:
+            old = {}
+    except (OSError, ValueError, KeyError, TypeError):
+        old = {}
+    clocks = {"timestamp": stamp, "repos": {}}
+    if sources.live_jobs is not None:
+        try:
+            data["lead_work"], clocks["leads"] = lead_work(
+                path.parent.parent, observed, rows, sources.live_jobs, stamp, old.get("leads", {}))
+        except Exception:  # An unreadable queue cannot prove any lead idle or busy.
+            pass
+    if sources.repo_work:
+        def read(name):
+            try:
+                source = inventory[name]
+                return sources.repo_work(source, stamp, old.get("repos", {}).get(str(source), {}))
+            except Exception:  # Optional coverage is local to this repository.
+                return None
+
+        for name, result in zip(inventory, each(inventory, read)):
+            if result is not None:
+                data["repos"][name]["work"], clocks["repos"][str(inventory[name])] = result
+    try:
+        write_private_json(path, clocks)
+    except OSError:
+        data.pop("lead_work", None)
+        for row in data["repos"].values():
+            row.pop("work", None)
+
+
 def tend_callback(root: Path, census_path: Path, sources: Sources, *,
                   writer: str | None = None, now: float | None = None,
                   run=subprocess.run,
@@ -830,6 +948,9 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         step = "assembly"
         data = census(timestamp=stamp, lanes=lanes, ready=ready,
                       idle=idle, repos=repos, stale=merged)
+        if sources.live_jobs is not None or sources.repo_work:
+            _work_evidence(idle_path.with_name("work.json"), sources, data, inventory,
+                           rows, observed, stamp)
         sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
         why = str(exc) if isinstance(exc, Unknown) else f"{step}: {_cause(exc)}"

@@ -88,26 +88,34 @@ def _closed(root, identifier):
     return item["status"] == "closed"
 
 
+def read_record(root, agent):
+    """Return the authoritative record, including expired holds, or raise on uncertainty."""
+    path = _path(root, agent)
+    # Boolean Path predicates suppress access errors on supported Python
+    # versions. Only a throwing absence check may release a missing hold.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    with _lock(path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
+            raise ValueError("invalid feed hold record")
+        record = json.loads(path.read_text())
+    if (record.get("schema") != "st.feed-hold/1" or record.get("agent") != agent
+            or not isinstance(record.get("reason"), str) or not record["reason"].strip()
+            or not isinstance(record.get("by"), str)):
+        raise ValueError("invalid feed hold record")
+    return record
+
+
 def reason(root, agent, *, now=None, closed=None):
     if root is None:
         return ""
-    path = _path(root, agent)
     try:
-        # Boolean Path predicates suppress access errors on supported Python
-        # versions. Only a throwing absence check may release a missing hold.
-        try:
-            path.lstat()
-        except FileNotFoundError:
+        record = read_record(root, agent)
+        if record is None:
             return ""
-        with _lock(path):
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
-                raise ValueError("invalid feed hold record")
-            record = json.loads(path.read_text())
-        if (record.get("schema") != "st.feed-hold/1" or record.get("agent") != agent
-                or not isinstance(record.get("reason"), str) or not record["reason"].strip()
-                or not isinstance(record.get("by"), str)):
-            raise ValueError("invalid feed hold record")
         until = record["until"]
         deadline = expiry(until)
         if deadline is not None:

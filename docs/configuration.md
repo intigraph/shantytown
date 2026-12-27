@@ -1256,6 +1256,28 @@ failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
+The optional `repos[repo].work` and `lead_work[lead]` records share the census
+timestamp. A missing record leaves the original rate or idle signal in force.
+The pass reads the open GitHub inventory in one GraphQL request per repository
+(up to 50 PRs, 50 labels, 50 latest reviews and 100 check contexts per PR).
+Pending checks add one repository-wide read for the nearest-rank p95 duration
+of successful pull request workflows created in the last seven days, including
+queue time. More than 100 runs or any incomplete inventory leaves that
+repository unknown. A timed-out base GitHub read can retry once across the
+whole pass within the original 90 seconds.
+
+A locked or archived GitHub repository, or an archived Forgejo repository
+or one with pull requests disabled, reports a frozen queue. The counted
+Forgejo pull listing proves holds and drafts. Other Forgejo changes leave
+the record unknown because the listing lacks head checks and reviews.
+The private `velocity/work.json` keeps continuous clocks by repository, PR,
+head and phase, and by lead and ready item. The first observation after
+release starts a fresh wait. A change from queued to running preserves it.
+Feed expiry uses the recorded deadline. An early clear uses the first
+observed release. An unreadable or conditional feed hold leaves raw idle in
+force. The producer reads the local job queue once and reuses live jobs and
+ready rows without further tracker requests.
+
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
 new ephemeral spawn, a crew dispatch, or a turn running in the lead's own pane.
 A turn that waits for a deploy or another long command is a running turn. A
