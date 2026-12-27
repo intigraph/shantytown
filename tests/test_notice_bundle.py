@@ -282,6 +282,7 @@ def test_unknown_summary_once_after_non_send(world):
     result(world, "original")
     result(world, "another")
     notices.on_turn(root, "boss", lambda *_: None)
+    notices.time.time = lambda: NOW + 120
     result(world, "next")
     notices.on_turn(root, "boss", lambda *_: False)
     notices.on_turn(root, "boss", routes[2])
@@ -304,3 +305,81 @@ def test_workspace_refresh_by_name(world, monkeypatch):
     (root / "shantytown.toml").write_text('[notice_bundle]\nagents=["other"]\n')
     assert "shantytown.notice_bundle" not in provision._workspace_capture(claude, root, card=card)
     assert "shantytown.notice_bundle" not in codex.with_workspace_hooks(toml, card.role, root, agent=card.name)
+
+
+@pytest.mark.parametrize("extra", [
+    {"lifecycle_refusal": "refused"},
+    {"landing": {"state": "unproved"}},
+    {"landing": {"state": "elsewhere"}},
+])
+def test_routine_decisions_sort_first(world, extra):
+    root, routes, sent = world
+    item(root, 3, None)
+    result(world, "ordinary")
+    rec = dict(name="check", item="task", job="task", result=dict(verdict="done"), **extra)
+    notices.result(root, POLICY, routes, "boss", rec, True)
+    assert not sent
+    notices.on_turn(root, "boss", routes[2])
+    body = sent[0][1]
+    assert body.index("Needs a decision") < body.index("check") < body.index("Done")
+
+
+def test_interrupted_reminder_carrier(world):
+    root, routes, sent = world
+    result(world, "original")
+    notices.on_turn(root, "boss", lambda *_: None)
+    notices.time.time = lambda: NOW + 120
+    result(world, "carrier")
+
+    def crash(to, body):
+        assert body.count("earlier bundle") == 1
+        raise SystemExit
+
+    with pytest.raises(SystemExit):
+        notices.on_turn(root, "boss", crash)
+    notices.time.time = lambda: NOW + 240
+    for name in ("third", "fourth"):
+        result(world, name)
+        notices.on_turn(root, "boss", routes[2])
+    assert sent[0][1].count("earlier bundle") == 2
+    assert "original" not in sent[0][1] and "carrier" not in sent[0][1]
+    assert "earlier bundle" not in sent[1][1]
+
+
+def test_active_claim_is_not_reported(world):
+    root, routes, sent = world
+    result(world, "original")
+
+    def concurrent(to, body):
+        notices.time.time = lambda: NOW + 119
+        result(world, "second")
+        notices.on_turn(root, "boss", routes[2])
+        return True
+
+    assert notices.on_turn(root, "boss", concurrent)
+    assert "earlier bundle" not in sent[0][1]
+
+
+def test_tracker_wait_is_bounded(world, monkeypatch):
+    from threading import Event
+    from shantytown import br, cli
+
+    root, routes, sent = world
+    assert notices.TRACKER_TIMEOUT == 5
+    monkeypatch.setattr(notices, "TRACKER_TIMEOUT", 0.1)
+    monkeypatch.setattr(cli, "_raw_tracker", lambda _: br.BrTracker())
+    release = Event()
+    observed = []
+
+    def slow(tracker, item):
+        observed.append(tracker.timeout)
+        release.wait(2)
+        return dict(id=item, priority=3, due_at=None)
+
+    monkeypatch.setattr(br, "show", slow)
+    try:
+        result(world, "timeout")
+        assert observed == [0.1]
+        assert len(sent) == 1 and "timeout" in sent[0][1]
+    finally:
+        release.set()

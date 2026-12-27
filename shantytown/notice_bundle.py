@@ -32,21 +32,46 @@ def parse(path, table):
     return Policy(tuple(agents), minutes, count)
 
 
-def routine(root, item, now, *, record=None, recorded=True, lost=False):
-    """Read raw fields because display defaults can hide an unknown priority."""
+TRACKER_TIMEOUT = 5
+
+
+def read_item(root, item):
+    from contextvars import copy_context
+    from queue import Queue
+    from threading import Thread
     from types import SimpleNamespace
     from .cli import _raw_tracker
     from .br import BrTracker, show
     from .files import FilesTracker
     from .work_item import opaque_id
+
+    opaque_id(item)
+    # Store verification and multi-store lookups can take several subprocesses.
+    # Bound the hook's total wait even when an individual read hangs.
+    answer = Queue()
+
+    def lookup():
+        try:
+            tracker = _raw_tracker(SimpleNamespace(root=root, backend=None))
+            if isinstance(tracker, BrTracker):
+                tracker.timeout = min(tracker.timeout, TRACKER_TIMEOUT)
+                answer.put(show(tracker, item))
+            elif isinstance(tracker, FilesTracker):
+                answer.put(json.loads(tracker._path(item).read_text()))
+            else:
+                answer.put(None)
+        except (Exception, SystemExit):
+            answer.put(None)
+
+    Thread(target=copy_context().run, args=(lookup,), daemon=True).start()
+    return answer.get(timeout=TRACKER_TIMEOUT)
+
+
+def routine(root, item, now, *, record=None, recorded=True, lost=False):
+    """Read raw fields because display defaults can hide an unknown priority."""
     try:
-        opaque_id(item)
-        tracker = _raw_tracker(SimpleNamespace(root=root, backend=None))
-        if isinstance(tracker, BrTracker):
-            row = show(tracker, item)
-        elif isinstance(tracker, FilesTracker):
-            row = json.loads(tracker._path(item).read_text())
-        else:
+        row = read_item(root, item)
+        if not row:
             return False
         priority = row["priority"]
         if row["id"] != item or type(priority) is not int or not 1 <= priority <= 4:
@@ -59,8 +84,7 @@ def routine(root, item, now, *, record=None, recorded=True, lost=False):
         if record is not None:
             from .job_evidence import authorship_failure, requires_alert_evidence
             if (not recorded or authorship_failure(record) or requires_alert_evidence(record)
-                    or record.get("review_capped") or record.get("lifecycle_refusal")
-                    or (record.get("landing") or {}).get("state") in ("unproved", "elsewhere")):
+                    or record.get("review_capped")):
                 return False
             if priority == 1 and record["result"]["verdict"] in ("blocked", "failed"):
                 return replaced(root, record)
@@ -99,6 +123,7 @@ def connect(root):
         );
         CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
         CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
+        CREATE INDEX IF NOT EXISTS delivery ON notices(batch, state);
         CREATE INDEX IF NOT EXISTS uncertain ON notices(recipient, batch) WHERE state='UNKNOWN';
         CREATE VIEW IF NOT EXISTS counters AS
             SELECT recipient, kind, count(distinct CASE WHEN channel='pane' AND state='sent'
@@ -119,21 +144,23 @@ def render(rows, late):
     return "\n".join(lines)
 
 
-def reminders(db, recipient, batch):
-    # Claim summaries with their carrying bundle so concurrent drains cannot repeat them.
+def reminders(db, recipient, now):
+    # A claim can outlive its sender. Only a confirmed carrier retires a reminder.
     earlier = db.execute("""
-        SELECT batch, attempted, line FROM notices
-        WHERE recipient=? AND state='UNKNOWN' AND batch NOT IN (SELECT batch FROM reminders)
-        ORDER BY attempted, rowid""", (recipient,))
+        SELECT batch, attempted, line FROM notices AS n
+        WHERE recipient=? AND state='UNKNOWN' AND attempted<=?
+          AND NOT EXISTS (
+              SELECT 1 FROM reminders AS r JOIN notices AS carrier ON carrier.batch=r.reported_in
+              WHERE r.batch=n.batch AND carrier.state='sent')
+        ORDER BY attempted, rowid""", (recipient, now - 120))
     items = {}
     for row in earlier:
         items.setdefault((row["batch"], row["attempted"]), []).append(row["line"].split()[0])
-    lines = []
+    lines = {}
     for (previous, attempted), names in items.items():
-        db.execute("INSERT INTO reminders VALUES (?,?)", (previous, batch))
         when = datetime.fromtimestamp(attempted, timezone.utc).isoformat()
-        lines.append(f"earlier bundle of {len(names)} entries not confirmed at {when}: "
-                     + ", ".join(names))
+        lines[previous] = (f"earlier bundle of {len(names)} entries not confirmed at {when}: "
+                           + ", ".join(names))
     return lines
 
 
@@ -153,7 +180,8 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
             return
         late = not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
         batch = uuid.uuid4().hex
-        body = "\n".join([render(rows, late), *reminders(db, recipient, batch)])
+        summaries = reminders(db, recipient, now)
+        body = "\n".join([render(rows, late), *summaries.values()])
         db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
                           channel=?, attempted=?, late=max(late,?) WHERE id=?""",
                        [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
@@ -168,8 +196,9 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
         print(f"notice_bundle: delivery UNKNOWN for {recipient} ({batch})", file=sys.stderr)
         return
     with db:
-        if not result:
-            db.execute("DELETE FROM reminders WHERE reported_in=?", (batch,))
+        if result:
+            db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
+                           [(previous, batch) for previous in summaries])
         db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
     return result
 

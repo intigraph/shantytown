@@ -1431,14 +1431,16 @@ records, unproven authorship, review caps and first alerts bypass the wait.
 A blocked job, failed job or lost start on P1 also bypasses it unless a live or
 queued job covers the same target. Governance events and human questions retain
 their usual path.
+If a queue insert fails, the usual immediate path can deliver a notice twice
+because suppressing it could lose the notice.
 
 Inspect `notice-bundles.sqlite3` under the state root with
 `SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
 wake counts once per represented kind. Count distinct sent pane batches in
 `notices` for a combined total. Compare result IDs against the job ledger.
-A delivery interrupted after claim stays `UNKNOWN`. The next bundle for that
-recipient lists the count, attempt time and items once without resending the
-entries. Check its destination and
+A delivery interrupted after claim stays `UNKNOWN`. After two minutes, subsequent
+bundles for that recipient list the count, attempt time and items until one
+is confirmed, without resending the entries. Check its destination and
 attempt time against the pane transcript before intervening. A confirmed
 non-send remains pending. The reaper warns once after twice the age threshold.
 Remove the table to disable batching and reap to flush remaining notices.
