@@ -90,15 +90,8 @@ def tier(row, focus, by_id) -> str:
     return lane(row) or "unlaned"
 
 
-def skip_reason(row, state: State) -> str | None:
-    """Why the pool must not recruit this row, or None. Order matters only for
-    the counts: the first reason that applies is the one recorded."""
-    from .ask_visibility import is_ask
-    from .priority_advisory import priority
-    if state.max_priority is not None:
-        level = priority(row)
-        if level is None or not 0 <= level <= state.max_priority:
-            return "priority"
+def wait_reason(row) -> str | None:
+    """Explicit waits apply even when a person already holds the work."""
     labels = [v.lower() for v in (row.get("labels") or []) if isinstance(v, str)]
     title = str(row.get("title") or "")
     if str(row.get("status") or "").lower() in _CLOSED:
@@ -114,12 +107,29 @@ def skip_reason(row, state: State) -> str | None:
         return "decision-needed"
     if row.get("unreadable_deps"):
         return "dependencies-unknown"
-    if row.get("blocker_kind") or row.get("open_blockers") or is_ask(row):
+    if row.get("blocker_kind") or row.get("open_blockers"):
         return "blocked"
     if any(_WAITING.fullmatch(re.sub(r"[-_:]+", " ", label)) for label in labels):
         return "blocked"
     if _WAITING.search(title.replace("-", " ")):
         return "blocked"
+    return None
+
+
+def skip_reason(row, state: State) -> str | None:
+    """Why the pool must not recruit this row, or None. Order matters only for
+    the counts: the first reason that applies is the one recorded."""
+    from .ask_visibility import is_ask
+    from .priority_advisory import priority
+    if state.max_priority is not None:
+        level = priority(row)
+        if level is None or not 0 <= level <= state.max_priority:
+            return "priority"
+    if reason := wait_reason(row):
+        return reason
+    if is_ask(row):
+        return "blocked"
+    labels = [v.lower() for v in (row.get("labels") or []) if isinstance(v, str)]
     assignee = row.get("assignee")
     if (assignee is not None and not isinstance(assignee, str)) or (assignee or "").strip():
         # A crew plate is that member's own queue; the pool never takes it. An
