@@ -280,6 +280,16 @@ def test_a_host_that_takes_no_job_has_no_free_slot(tmp_path, monkeypatch, capsys
     assert "takes no new job now (disk below floor" in err and "1 ticket(s) queued" in err
 
 
+def test_full_task_limit_leaves_no_hand_start_even_for_p0(tmp_path, monkeypatch, capsys):
+    _deployment(tmp_path, POOL.format(size=2) + "[ephemeral.limits.task]\nmax_concurrent = 1\n")
+    _board(monkeypatch, [*READY, _row(9)])
+    _live(tmp_path, 1)
+    _ticket(tmp_path, 1)
+    reason, err = _stop(tmp_path, capsys)
+    assert not reason and "no task capacity" in err
+    assert sp.ephemeral_queued(tmp_path) == 0
+
+
 def test_a_paused_pool_allows_and_says_so(tmp_path, monkeypatch, capsys):
     _deployment(tmp_path)
     _board(monkeypatch, READY)

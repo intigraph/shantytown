@@ -48,7 +48,7 @@ class Pool:
     @property
     def startable(self) -> int:
         """Task openings including those only a P0 may use."""
-        return 0 if self.recruits or self.launchable else self.p0
+        return 0 if not self.free or self.recruits or self.launchable else self.p0
 
     def stuck(self) -> str:
         """The queued tickets that leave a free slot empty, and why, or ''."""

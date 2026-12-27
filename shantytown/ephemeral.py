@@ -2593,7 +2593,7 @@ def account_waiting(harness: str, why: str) -> dict:
 
 def release(root, tid: str, *, recovered: bool = False,
             not_before: float | None = None, held: str | None = None,
-              account_wait: tuple[str, str] | None = None) -> None:
+            account_wait: tuple[str, str] | None = None) -> None:
     """Back to queued, keeping its age: the claimer found no slot after all.
     `recovered` counts a claimer that died or crashed, tolerated only once in a
     row: a return for any other reason proves st itself worked, and clears it.
