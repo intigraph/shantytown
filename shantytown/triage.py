@@ -476,6 +476,15 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
     clipped_codex = len(lines) > limit and (
         model_footer or any('›' in line and strip_attrs(line).lstrip().startswith('›')
                             for line in lines))
+    if not model_footer and rows:
+        bottom = len(rows) - 1
+        while bottom >= 0 and _CODEX_WARNING_ROW.fullmatch(strip_attrs(rows[bottom])):
+            bottom -= 1
+        if (bottom >= 0 and _CODEX_RULE.fullmatch(strip_attrs(rows[bottom]))
+                and any(strip_attrs(line).lstrip().startswith(_PROMPT_GLYPHS)
+                        for line in rows[-_TAIL_LINES:])
+                and _codex_footerless_composer(rows) is None):
+            return True
     history = False
     first = None
     for i, raw in enumerate(rows):

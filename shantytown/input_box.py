@@ -257,6 +257,9 @@ def clear(panes, pane: str, awaiting: bool = False) -> Report:
         for _ in range(81):
             if _codex_busy(screen):
                 return Report(BUSY, raw, text, detail="REFUSED: Codex is busy; no further editing keys sent.")
+            if not triage._bold_codex_prompt(raw):
+                return Report(UNKNOWN, raw, text, detail=(
+                    "REFUSED: legacy prompt is visible but live Codex input is unverified."))
             before = _prompt_line(screen)
             previous_text = text
             for key in ("C-e", "C-u", "BSpace"):

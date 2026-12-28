@@ -222,3 +222,33 @@ def test_only_continuation_visible(monkeypatch, height, glyph, stripped):
     test_continuation_prompt_cannot_authorize_keys(monkeypatch, visible)
     test_conflict_after_transient_ownership_blocks_submit(monkeypatch, visible)
     test_conflict_blocks_clear(monkeypatch, visible)
+
+
+@pytest.mark.parametrize("glyph", ["›", ">", "❯"])
+@pytest.mark.parametrize("fixture", [0, 1])
+def test_footerless_cropped_continuation(monkeypatch, glyph, fixture):
+    from tests.test_codex_0177_footerless_composer import HELD, capture, with_body
+    full = with_body(capture(HELD[fixture]), [PROMPT + "draft"] + ["  wrap"] * 100 + ["  " + glyph])
+    visible = "\n".join(full.splitlines()[-24:])
+    test_continuation_prompt_cannot_authorize_keys(monkeypatch, visible)
+    test_conflict_after_transient_ownership_blocks_submit(monkeypatch, visible)
+    test_conflict_cannot_authorize_retry(monkeypatch, visible)
+    test_conflict_blocks_clear(monkeypatch, visible)
+
+
+@pytest.mark.parametrize('height', [24, 80, 88])
+@pytest.mark.parametrize('stripped', [False, True])
+def test_legacy_shortcut_display_never_authorizes_clear(monkeypatch, height, stripped):
+    full = SCREEN.replace('first', 'first' + '\nwrap' * 100).replace('last', '› other')
+    full = full.rstrip() + '\n  ? for shortcuts'
+    visible = '\n'.join(full.splitlines()[-height:])
+    if stripped:
+        visible = triage.strip_attrs(visible)
+    test_continuation_prompt_cannot_authorize_keys(monkeypatch, visible)
+    test_conflict_after_transient_ownership_blocks_submit(monkeypatch, visible)
+    test_conflict_cannot_authorize_retry(monkeypatch, visible)
+    monkeypatch.setattr(input_box, '_SETTLE_S', 0)
+    panes = Panes([visible, READY])
+    result = input_box.clear(panes, 'worker')
+    assert panes.keys == []
+    assert result.verdict == input_box.UNKNOWN
