@@ -9469,7 +9469,12 @@ def test_codex_report_only_own_plain_file(codex_report):
     assert eph.read(root, rec["name"])["result"]["summary"].split("\nend publication:")[0] == summary
 
 
-def test_queue_startup_guard_survives_drains_until_verified_direct_start(store, monkeypatch):
+@pytest.mark.parametrize("suffix", [
+    "", " (state=queued capture=observed-attributes look=1)",
+    " (state=unknown capture=no-attributes look=121)",
+    " (state=queued capture=indeterminate look=99)",
+])
+def test_queue_startup_guard_survives_drains_until_verified_direct_start(store, monkeypatch, suffix):
     from shantytown import notice_bundle, queue_startup
     root, panes, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
@@ -9481,7 +9486,7 @@ def test_queue_startup_guard_survives_drains_until_verified_direct_start(store, 
         if key.startswith("startup:"):
             notices.append((recipient, heading, line))
     monkeypatch.setattr(notice_bundle, "submit", submit)
-    why = "startup composer is not confirmed empty; nothing typed"
+    why = "startup composer is not confirmed empty; nothing typed" + suffix
     panes.behaviour.update(delivered=False, during=lambda a: setattr(a, "_startup_failure", why))
     for i in range(4):
         req = eph.Request(job="task", item=f"it-{i}", repo="o/n", harness="codex")
@@ -9577,6 +9582,8 @@ def test_competing_drain_leaves_reserved_lane_untouched(store, monkeypatch):
     "startup input stranded in the composer",
     "Codex is signed out on this host (sign-in screen, no composer); nothing typed",
     "unknown composer failure",
+    "the composer holds text that is not the job's; Enter withheld after send",
+    "startup marker never read back (state=queued capture=observed-attributes look=1)",
 ])
 def test_queue_startup_ignores_unconfirmed_composer_refusals(why):
     from shantytown import queue_startup
@@ -9716,3 +9723,88 @@ def test_second_drain_during_startup_reads_other_lane_unlocked(store, monkeypatc
     assert _st(root, "--drain") == cli.OK
     assert ("it-2", False) in reads and not any(locked for _, locked in reads)
     assert [t["item"] for t in eph.tickets(root)] == ["it-1"]
+
+
+def test_bound_haul_respects_startup_hold_on_release(haul_pool, monkeypatch):
+    from shantytown import queue_startup
+    pool = haul_pool
+    pool.configure(max_agents=2, recruit_reserve=0, priority_slots=0,
+                   max_agents_by_harness={"codex": 2})
+    pool.rec["harness"] = "claude"
+    eph.write(pool.root, pool.rec)
+    _rec(pool.root, item="it-other", harness="claude")
+    pool.queue(2, harness="codex")
+    for _ in range(2):
+        queue_startup.record(pool.root, "codex", queued=True, delivered=False,
+                             failure="no composer on screen; nothing typed")
+    pool.rows = [dict(id="it-urgent", priority=0, labels=["repo:o/n"], title="Fix")]
+    monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda h: h == "codex")
+    assert pool.check() is None
+    monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda h: h == "claude")
+    assert pool.check() == ("it-urgent", True)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_queue_startup_rename_failure_settles_launch(store, monkeypatch, capsys, recovery):
+    from shantytown import queue_priority, queue_startup
+    monkeypatch.setattr(queue_priority, "refresh", lambda *args: False)
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    kicks = []
+    monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: kicks.append(args))
+    why = "startup composer is not confirmed empty; nothing typed"
+    for _ in range(2 if recovery else 1):
+        queue_startup.record(root, "codex", queued=True, delivered=False, failure=why)
+    for i in range(3):
+        req = eph.Request(job="task", item=f"it-{i}", repo="o/n", harness="codex")
+        eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=1, requester="boss",
+                                        now=time.time() - 60 + i))
+    if not recovery:
+        req = eph.Request(job="task", item="it-other", repo="o/n", harness="claude")
+        eph.enqueue(root, eph.ticket_for(req, harness="claude", priority=2, requester="boss",
+                                        now=time.time()))
+    pending = [t for t in eph.tickets(root) if recovery or t["item"] != "it-0"]
+    replace = os.replace
+
+    def fault(src, dst, **kwargs):
+        if Path(dst).name == "queue-startup.json":
+            raise OSError("rename failed")
+        return replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fault)
+    if recovery:
+        assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+                   "--harness", "codex", "--item", "it-good") == cli.OK
+        live, = eph.live(root)
+        assert live["item"] == "it-good" and live["state"] == eph.LIVE
+    else:
+        panes.behaviour.update(delivered=False, during=lambda a: setattr(a, "_startup_failure", why))
+        assert _st(root, "--drain") == cli.CANNOT_TELL
+        assert not panes.exists(launched[0].pane)
+        assert not eph.live(root) and not kicks
+        assert eph.records(root)[0]["result"]["verdict"] == "failed"
+    assert "queue startup guard UNKNOWN" in capsys.readouterr().err
+    assert queue_startup.held(root) == {"codex"}
+    assert len(launched) == 1 and eph.tickets(root) == pending
+    panes.behaviour.update(delivered=True, during=None)
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [t for t in pending if t["harness"] == "codex"]
+    assert eph.live(root)[0]["item"] == ("it-good" if recovery else "it-other")
+
+    monkeypatch.setattr(os, "replace", replace)
+    queue_startup.record(root, "codex", queued=False, delivered=True, failure="")
+    assert not queue_startup.held(root)
+
+
+@pytest.mark.parametrize("suffix", [
+    " additional text", " (state=foreign capture=no-attributes look=1)",
+    " (state=queued capture=secret look=1)", " (state=unknown capture=indeterminate look=0)",
+    " (state=queued capture=no-attributes look=122)", " (state=queued capture=no-attributes look=01)",
+    " (state=queued capture=observed-attributes look=1) after send",
+])
+def test_queue_startup_rejects_unrecognized_diagnostics(tmp_path, suffix):
+    from shantytown import queue_startup
+    why = "startup composer is not confirmed empty; nothing typed"
+    for failure in (why, why + suffix, why):
+        assert not queue_startup.record(tmp_path, "codex", queued=True, delivered=False, failure=failure)
+    assert not queue_startup.held(tmp_path)

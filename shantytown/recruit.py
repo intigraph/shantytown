@@ -322,7 +322,7 @@ def _capacity_queue(queued, held):
     return [t for t in queued if t.get("state") != eph.QUEUED or t.get("harness") not in held]
 
 
-def _rooms(policy, live, queued, held):
+def harness_rooms(policy, live, queued, held):
     rooms = eph.harness_rooms(policy, live, _capacity_queue(queued, held))
     return {h: 0 if h in held else n for h, n in rooms.items()}
 
@@ -545,7 +545,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         held = queue_startup.held(root)
         room = free_slots(root, policy, live_now, queued_now, held=held)
         taken = claimed(root, live_now, queued_now)
-        rooms = _rooms(policy, live_now, queued_now, held)
+        rooms = harness_rooms(policy, live_now, queued_now, held)
         for pick in picks:
             if room <= 0:
                 break
@@ -815,7 +815,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             full = free_slots(root, policy, live_now, queued_now, held=held) <= 0
         if full and not (allow_wait or releasing):
             return None, "pool full"
-        rooms = _rooms(policy, live_now, capacity_queue, held)
+        rooms = harness_rooms(policy, live_now, capacity_queue, held)
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)

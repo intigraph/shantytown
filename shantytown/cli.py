@@ -7155,7 +7155,7 @@ def _cmd_haul(a):
         return REFUSED
 
 
-def _haul_ticket(a, policy, live, others, queue, reserved, level):
+def _haul_ticket(a, routes, live, others, queue, reserved, level):
     """What the queue says about ending a haul: (rank text, yield), or None.
 
     Tickets are never counted as taken slots here. Subtracting them made every full
@@ -7164,7 +7164,7 @@ def _haul_ticket(a, policy, live, others, queue, reserved, level):
     now, states = time.time(), {}
 
     def first(running):
-        for ticket in eph.claimable(queue, running, reserved, now, **eph.queue_routing(a.root, policy)):
+        for ticket in eph.claimable(queue, running, reserved, now, **routes):
             if eph._priority(ticket) >= level:
                 return None  # Sorted by priority: nothing behind it is more urgent.
             key = ticket["item"]
@@ -7204,15 +7204,17 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
         if len(others) + 1 != len(live) or any(not job.get("harness") for job in (*live, *queued)):
             raise ValueError("pool occupancy UNKNOWN")
         reserved = eph.starting(a.root, jobs, time.time())
-        slots = recruit.free_slots(a.root, policy, live, queued)
-        released = recruit.free_slots(a.root, policy, others, queued)
+        routes = eph.queue_routing(a.root, policy)
+        paused = routes["held_harnesses"]
+        slots = recruit.free_slots(a.root, policy, live, queued, held=paused)
+        released = recruit.free_slots(a.root, policy, others, queued, held=paused)
     item, target = tracker.show_with_comments(following["id"])
     if item.id != following["id"] or target["id"] != item.id or item.priority is None:
         raise ValueError("next rank unavailable")
     # The drain that a freed slot starts skips alert tickets; they have their own.
     waiting = [t for t in queued if not investigate_alert.alert_ticket(t)]
     eph.release_usage_holds(waiting, jobs, time.time())
-    if decided := _haul_ticket(a, policy, live, others, waiting, reserved, item.priority):
+    if decided := _haul_ticket(a, routes, live, others, waiting, reserved, item.priority):
         return decided
     rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
     held = {rec["item"], *rec["bound_members"]}
@@ -7231,8 +7233,8 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
         return (level, recruit.TIERS.index(recruit.tier(row, state.focus, by_id)),
                 rank_order(row.get("rank"), row.get("due_at"), row.get("created_at")))
 
-    rooms = eph.harness_rooms(policy, live, queued)
-    after = eph.harness_rooms(policy, others, queued)
+    rooms = recruit.harness_rooms(policy, live, queued, paused)
+    after = recruit.harness_rooms(policy, others, queued, paused)
     free = None
     admits = cache(_spawn_admits(a, cfg, rec["administrator"]))
     for pick in recruit.rank(rows, state):
@@ -9229,9 +9231,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._admission_requeues = False
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
-        if queue_startup.record(a.root, rec["harness"], queued=ticket is not None,
-                                delivered=a._startup_delivered, failure=a._startup_failure):
-            _spawn_startup_notice(a, cfg, rec)
+        # A guard write cannot undo delivery or leave an unfed pane running.
+        a._startup_guard_unknown = False
+        try:
+            opened = queue_startup.record(a.root, rec["harness"], queued=ticket is not None,
+                                          delivered=a._startup_delivered, failure=a._startup_failure)
+        except (OSError, ValueError) as error:
+            a._startup_guard_unknown = True
+            print(f"  queue startup guard UNKNOWN for {rec['harness']} ({type(error).__name__}); "
+                  "check ledger storage before resuming automatic launches", file=sys.stderr)
+        else:
+            if opened:
+                _spawn_startup_notice(a, cfg, rec)
         from . import launch_health
         launch_health.launch_ended(a.root, a)
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
@@ -9278,14 +9289,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # the time anyone reads the ledger (aegis-8et).
             why = getattr(a, "_startup_failure", "") or "UNKNOWN: launcher returned no cause"
             _spawn_end(a, rec["name"], "failed", f"launch refused ({why})",
-                       "launch refused", detached=False)
+                       "launch refused", detached=False, drain=not a._startup_guard_unknown)
             return rc
         if not a._startup_delivered:
             # A pane that never received its job would idle at turn 0 until the
             # deadline. End it now and say so; never leave an unfed agent up.
             why = getattr(a, "_startup_failure", "") or "job prompt not delivered to the pane"
             _spawn_end(a, rec["name"], "failed", f"job not started: {why}",
-                       "launch failed", detached=False)
+                       "launch failed", detached=False, drain=not a._startup_guard_unknown)
             print(f"  refused: {rec['name']} came up but its job was not delivered; "
                   "ended and reported", file=sys.stderr)
             return CANNOT_TELL
@@ -9581,9 +9592,10 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
+    drain = not getattr(a, "_startup_guard_unknown", False)
     if "terminal_scope" in rec:
         # Even an uncertain delivery may have produced evidence in this tree.
-        _spawn_end(a, name, "failed", why, "launch failed", detached=False)
+        _spawn_end(a, name, "failed", why, "launch failed", detached=False, drain=drain)
         return REFUSED
     replacement = _spawn_relaunch_ticket(a, rec, req, actor, ticket, read=True)
     replacement["attempts"] = replacement.get("attempts", 0) + 1
@@ -9613,7 +9625,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
     if carried := _spawn_carried_overrides(replacement):
         print(f"  requeued {replacement['id']} keeps {carried}")
-    eph.account_slot_released(a.root)
+    if drain:
+        eph.account_slot_released(a.root)
     return OK
 
 
@@ -12553,6 +12566,8 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
                                updated=_code_stamp() != code)
             _spawn_notify_dropped(a)
             eph.kick_drain(a.root)
+            return CANNOT_TELL
+        if getattr(ns, "_startup_guard_unknown", False):
             return CANNOT_TELL
         if getattr(ns, "_ticket_requeued", False):
             if (harness := getattr(ns, "_ticket_wait_harness", None)) is None:

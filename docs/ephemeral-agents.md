@@ -1792,6 +1792,12 @@ on the affected harness through normal admission. Verified startup clears the
 hold. The next drain uses the usual queue order. Clearing the hold does not
 replay failed jobs.
 
+If saving the hold or its release fails, the launcher reports `queue startup
+guard UNKNOWN` and stops the drain. It still ends an unfed pane or marks a
+verified job live. A separate marker keeps the affected harness paused if the
+ledger can still create it. Check storage and the live jobs before starting
+another job directly. A verified start with working storage clears the marker.
+
 **Pane without its own scope.** With MCP limits enabled, a launch is refused
 while its pane still shares a systemd scope. st keeps the pane and waits up to
 15 seconds for the scope. Nothing has been typed by then, so after that st
