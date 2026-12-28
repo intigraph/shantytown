@@ -289,6 +289,28 @@ def check_tool_selection(servers, spec):
             raise ValueError(f"JobSpec conflicts with disabled MCP server or tools: {name}")
 
 
+def restrict_servers(servers, previous, spec):
+    """Keep only constraints from the prior configuration, never its endpoints or credentials."""
+    shared = previous.keys() & servers.keys()
+    check_tool_selection({name: previous[name] for name in shared}, spec)
+    check_tool_selection(servers, spec)
+    result = dict(servers)
+    for name in shared:
+        old = previous[name]
+        entry = result[name] = dict(servers[name])
+        if "enabled_tools" in old:
+            allowed = set(old["enabled_tools"])
+            entry["enabled_tools"] = [tool for tool in entry.get("enabled_tools", old["enabled_tools"])
+                                      if tool in allowed]
+        if "disabled_tools" in old:
+            entry["disabled_tools"] = sorted(set(entry.get("disabled_tools", ())) |
+                                             set(old["disabled_tools"]))
+        if "enabled_tools" in entry and not (set(entry["enabled_tools"]) -
+                                              set(entry.get("disabled_tools", ()))):
+            raise ValueError(f"No compatible enabled MCP tools on server: {name}")
+    return result
+
+
 def filter_servers(servers, spec):
     if spec is None:
         return dict(servers)
@@ -304,19 +326,7 @@ def filter_servers(servers, spec):
                          + ", ".join(shadowed))
     # A second filtering pass must not erase a compatible server's restrictions
     # when it reinstates the launch-bound headers. Check both inputs first.
-    shared = defs.keys() & servers.keys()
-    check_tool_selection({name: servers[name] for name in shared}, spec)
-    check_tool_selection(defs, spec)
-    chosen_defs = dict(defs)
-    for name in shared:
-        current = servers[name]
-        entry = chosen_defs[name] = dict(defs[name])
-        if "enabled_tools" in current:
-            entry["enabled_tools"] = list(spec["mcp_tools"][name])
-        if "disabled_tools" in current:
-            entry["disabled_tools"] = sorted(set(entry.get("disabled_tools", ())) |
-                                             set(current["disabled_tools"]))
-    servers = {**servers, **chosen_defs}
+    servers = {**servers, **restrict_servers(defs, servers, spec)}
     missing = set(spec["mcp_servers"]) - set(servers)
     if missing:
         raise ValueError("JobSpec MCP servers are not provisioned: " + ", ".join(sorted(missing)))

@@ -1156,3 +1156,45 @@ def test_job_only_compatible_deny_list_and_attribution_survive_refiltering(tmp_p
         assert server["enabled_tools"] == ["quipu_query"]
         assert server["disabled_tools"] == ["other"]
         assert server["http_headers"]["X-Quipu-Agent"] == rec["name"]
+
+
+@pytest.mark.parametrize("job_only,allowed", [(False, ["find_refs"]), (False, None),
+                                                (True, ["quipu_query"])])
+def test_projection_keeps_base_tool_constraints(tmp_path, monkeypatch, job_only, allowed):
+    from shantytown import codex
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    spec = _job_server_spec() if job_only else profile()
+    rec, card = record(tmp_path, ws, "codex", spec)
+    name = spec["mcp_servers"][0]
+    source = dict(HTTP_ONLY if job_only else {"url": "http://bobbin.invalid/mcp"},
+                  disabled_tools=["search"])
+    if allowed:
+        source["enabled_tools"] = allowed
+    base = tmp_path / "base.toml"
+    base.write_text(codex.dumps({"mcp_servers": {name: source}}))
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    kit = {} if job_only else {name: {"url": source["url"], "disabled_tools": ["other"]}}
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": kit}))
+    assert provision.provision(card, tmp_path) == [name]
+    for _ in range(2):
+        target = Path(jobs.prepare_settings(tmp_path, card, str(target)))
+        actual = tomllib.loads(target.read_text())["mcp_servers"][name]
+        assert actual.get("enabled_tools") == allowed
+        assert set(actual["disabled_tools"]) == ({"search", "batch_exec"} if job_only else
+                                                 {"search", "batch_exec", "other"})
+
+
+def test_server_permissions_intersect_without_importing_prior_endpoint():
+    old = {"bobbin": {"enabled_tools": ["find_refs", "search"], "url": "http://old.invalid"}}
+    new = {"bobbin": {"enabled_tools": ["other", "search"], "url": "http://new.invalid"}}
+    assert jobs.restrict_servers(new, old, profile()) == {
+        "bobbin": {"enabled_tools": ["search"], "url": "http://new.invalid"}}
+    assert old["bobbin"]["enabled_tools"] == ["find_refs", "search"]
+    assert new["bobbin"]["enabled_tools"] == ["other", "search"]
+    old["bobbin"]["disabled_tools"] = ["search"]
+    with pytest.raises(ValueError, match="No compatible"):
+        jobs.restrict_servers(new, old, profile())
