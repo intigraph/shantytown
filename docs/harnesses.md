@@ -801,6 +801,24 @@ read; they do not establish refilled quota. Token counts are available from
 headless results; native pane transcript usage and API-equivalent dollar costs
 remain UNKNOWN until qualified/configured.
 
+### Offline headless review adapter
+
+For offline qualification, call `shantytown.agy_headless.run(root, name, binary=path)`
+from the live review workspace with an absolute path to a trusted fake agy.
+The adapter requires an existing agy ledger entry with an explicit model and
+PR head, a verified JobSpec and both provisioned workspace files. Protected
+UID jobs remain unsupported. No dispatcher selects this adapter automatically.
+
+The child receives a fresh HOME without credentials and a stream-json user
+message containing the response contract followed by the full startup brief.
+Only explicit anonymous Quipu reads are supported. The fixture must exercise
+the native PreToolUse guard once per tool step. A denied attempt, missing or
+duplicate terminal event, or changed binding stops the review before reporting.
+A successful response must echo the job name, forge, repository, PR number and
+head. The adapter invokes the ordinary spawn report once and checks the stored
+receipt. Tests isolate signing, forge actions and delivery. Live authentication
+and native stream compatibility remain unqualified.
+
 ### Attended advisory review jobs
 
 The existing `st work jobs run <name>` surface supports a manual `agy_review`
