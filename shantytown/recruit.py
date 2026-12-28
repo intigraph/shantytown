@@ -271,6 +271,52 @@ def _observe(root, result, now, outcome, log, candidates=None):
     return result
 
 
+def _age(at, now):
+    if type(at) not in (int, float) or not 0 < at <= now:
+        raise ValueError("invalid recruitment time")
+    minutes = int((now - at) // 60)
+    return f"{minutes}m ago" + (" (stale)" if minutes >= 60 else "")
+
+
+def status_lines(root, policy, pool, jobs, queued, now):
+    """Event admissions and ranked reads are independent evidence of recruitment."""
+    free = free_slots(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
+    source = "Chaski ready-work events" + (" + ranked drain" if policy.recruit else " (ranked drain off)")
+    lines = [f"recruiter: {source}; {max(0, free)} recruitable slot(s) after queue "
+             f"and explicit reserve {policy.recruit_reserve}"]
+    try:
+        # A launch replaces its ticket. Prefer the original queue time over launch time.
+        times = [r.get("queued_since") or r.get("enqueued_at") or r.get("spawned_at")
+                 for r in (*jobs, *queued) if isinstance(r.get("recruit"), dict)
+                 and r["recruit"].get("source") == READY_WORK_SOURCE]
+        latest = max(times) if times else None
+        event = _age(latest, now) if times else "UNKNOWN (no local admission)"
+        check_feed = latest is None or now - latest >= 3600
+    except (ValueError, TypeError, OverflowError):
+        event = "UNKNOWN (invalid admission time)"
+        check_feed = True
+    lines.append(f"last local ready-work admission: {event}"
+                 + ("; check the event feed" if check_feed and free > 0 else ""))
+    if policy.recruit:
+        try:
+            state = _observations(root)
+            if "at" not in state:
+                ranked = "UNKNOWN (no local read)"
+            else:
+                age = _age(state["at"], now)
+                count = state["candidates"]
+                if count is None:
+                    ranked = f"{age}, candidates UNKNOWN"
+                elif type(count) is int and count >= 0:
+                    ranked = f"{age}, {count} candidate(s) then"
+                else:
+                    raise ValueError("invalid candidate count")
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            ranked = "UNKNOWN (unreadable observation)"
+        lines.append(f"last ranked ready read: {ranked}")
+    return lines
+
+
 def metrics(root):
     """Sample current occupancy separately from the last event-driven ready read."""
     from .config import load

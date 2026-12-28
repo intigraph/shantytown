@@ -258,3 +258,70 @@ def test_the_tend_reap_sweep_reports_an_overdue_ticket(store, monkeypatch, capsy
     assert f"{t['id']} past queue TTL (1m): reported" in capsys.readouterr().err
     assert comments and comments[0][0] == "it-1"
     assert eph.read_ticket(root, t["id"])["overdue_reported_at"]
+
+
+def _status(root, **settings):
+    policy = config.Ephemeral(**settings)
+    return "\n".join(eph.pool_status(root, policy, policy.max_agents, NOW))
+
+
+def test_idle_pool_separates_reserves_without_creating_state(tmp_path):
+    out = _status(tmp_path, max_agents=7, priority_slots=2, recruit_reserve=1)
+    assert "5 general, 2 P0 only; queue empty" in out
+    assert "Chaski ready-work events (ranked drain off); 4 recruitable" in out
+    assert "UNKNOWN (no local admission)" in out
+    assert "last ranked ready read" not in out
+    assert not list(tmp_path.iterdir())
+
+
+def test_only_p0_fits_and_held_reason_appears_once(tmp_path):
+    _rec(tmp_path, priority=2)
+    _ticket(tmp_path, "ordinary", 1, NOW, "1" * 12)
+    _ticket(tmp_path, "urgent", 0, NOW, "2" * 12)
+    held = _ticket(tmp_path, "later", 0, NOW, "3" * 12)
+    eph._put(tmp_path, dict(held, held="retry this later", not_before=NOW + 30))
+    out = _status(tmp_path, max_agents=2, priority_slots=1)
+    assert "0 general, 1 P0 only" in out
+    assert out.count("fits P0 reserve") == out.count("blocked: P0 only") == 1
+    assert out.count("retry this later") == out.count("blocked: retry delay") == 1
+    assert eph.read_ticket(tmp_path, held["id"])["not_before"] == NOW + 30
+
+
+def test_ticket_fit_uses_local_caps_and_item_wait(tmp_path):
+    t = _ticket(tmp_path, "first", 1, NOW, "1" * 12)
+    assert "blocked: harness cap" in _status(tmp_path, max_agents=3, max_agents_by_harness={"claude": 0})
+    eph._put(tmp_path, dict(t, auto_harness=True))
+    assert "fits general" in _status(tmp_path, max_agents=3, max_agents_by_harness={"claude": 0})
+    assert "blocked: job cap" in _status(tmp_path, max_agents=3, limits={"task": {"max_concurrent": 0}})
+    eph._put(tmp_path, dict(t, waits_on={"until": NOW + 30, "why": "dependency pending"}))
+    out = _status(tmp_path, max_agents=3)
+    assert "blocked: item wait" in out and out.count("dependency pending") == 1
+    assert "fits general" not in out
+
+
+def test_event_and_ranked_evidence_are_independent(tmp_path):
+    t = _ticket(tmp_path, "first", 1, NOW - 60, "1" * 12)
+    eph._put(tmp_path, dict(t, recruit={"source": "chaski:ready-work"}))
+    path = eph.ledger_dir(tmp_path) / "recruit.json"
+    path.write_text(json.dumps({"at": NOW - 3600, "candidates": 0}))
+    out = _status(tmp_path, max_agents=3, recruit=True)
+    assert "last local ready-work admission: 1m ago" in out
+    assert "last ranked ready read: 60m ago (stale), 0 candidate(s) then" in out
+
+
+@pytest.mark.parametrize("data", [None, "{", "null", '{"at": 10, "candidates": null}'])
+def test_missing_or_bad_ranked_evidence_is_not_zero(tmp_path, data):
+    path = eph.ledger_dir(tmp_path) / "recruit.json"
+    if data is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data)
+    out = _status(tmp_path, max_agents=3, recruit=True)
+    assert "UNKNOWN" in out.split("last ranked ready read: ")[1].splitlines()[0]
+    assert "0 candidate" not in out
+
+
+def test_unreadable_ticket_is_not_an_empty_queue(tmp_path):
+    t = _ticket(tmp_path, "first", 1, NOW, "1" * 12)
+    eph._ticket_path(tmp_path, t["id"]).write_text("{")
+    out = _status(tmp_path, max_agents=3)
+    assert "capacity UNKNOWN" in out and "queue empty" not in out
