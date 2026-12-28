@@ -3510,11 +3510,11 @@ def raised_text(job: dict) -> str:
 PRIORITY_WINDOW_S = 24 * 3600
 
 
-def priority_use(root, policy, now: float) -> dict:
+def priority_use(root, policy, now: float, *, snapshot=None) -> dict:
     """The reserved slots, and what P0 work met in the last day: the longest wait
     for a slot, of started jobs and of tickets that still wait, and the raises
     to P0. Hot records only: a job stays hot for a day after it ends."""
-    jobs, queued = records(root), tickets(root)
+    jobs, queued = snapshot if snapshot is not None else (records(root), tickets(root))
     holders, cap = slot_holders(live_jobs(jobs)), policy.max_agents
     since = now - PRIORITY_WINDOW_S
     waits = [(r["spawned_at"] - r["queued_since"], r["item"], False) for r in jobs
@@ -3536,11 +3536,11 @@ def priority_use(root, policy, now: float) -> dict:
             "longest": max(waits, default=None), "raised": by}
 
 
-def priority_lines(root, policy, now: float) -> list[str]:
+def priority_lines(root, policy, now: float, *, snapshot=None) -> list[str]:
     """One line for --list and --pool status; none while no slot is reserved."""
     if policy.priority_slots <= 0 or policy.max_agents <= 0:
         return []
-    use = priority_use(root, policy, now)
+    use = priority_use(root, policy, now, snapshot=snapshot)
     line = f"priority slots: {use['slots']} only for P0, {use['free']} free"
     if use["longest"] is None:
         line += "; no P0 waited in 24h"
@@ -3596,8 +3596,8 @@ def _ticket_fit(ticket, running, caps, now):
 
 def pool_status(root, policy, config_max: int, now: float) -> list[str]:
     """What the administrator reads: size, use, state, and the queue."""
-    pool = pool_state(root)
     from . import recruit
+    pool = pool_state(root)
     unreadable = []
     jobs = records(root, unreadable=unreadable)
     running = live_jobs(jobs)
@@ -3617,16 +3617,16 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
              f"{len(queued)} queued"
              + (f", {held} of them kept for a passing reason"
                 if (held := sum(bool(t.get("held")) for t in queued)) else "")]
-    if pool["draining"] and not running:
+    if pool["draining"] and not running and not unreadable:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
         lines.append(reason)
-    lines += priority_lines(root, policy, now)
     caps = routing(policy)
     ticket_lines = render_tickets(queued, now)
     if unreadable:
         lines.append("capacity UNKNOWN: incomplete local job or queue records")
     elif size > 0:
+        lines += priority_lines(root, policy, now, snapshot=(jobs, queued))
         claims = starting(root, jobs, now, queue=queued)
         occupied = running + claims
         general = max(0, room(occupied, size, policy.priority_slots))

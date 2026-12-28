@@ -271,11 +271,15 @@ def _observe(root, result, now, outcome, log, candidates=None):
     return result
 
 
+# Display threshold only. Event-driven recruitment has no heartbeat.
+STALE_SECONDS = 3600
+
+
 def _age(at, now):
     if type(at) not in (int, float) or not 0 < at <= now:
         raise ValueError("invalid recruitment time")
     minutes = int((now - at) // 60)
-    return f"{minutes}m ago" + (" (stale)" if minutes >= 60 else "")
+    return f"{minutes}m ago" + (" (stale)" if now - at >= STALE_SECONDS else "")
 
 
 def status_lines(root, policy, pool, jobs, queued, now):
@@ -291,30 +295,35 @@ def status_lines(root, policy, pool, jobs, queued, now):
                  and r["recruit"].get("source") == READY_WORK_SOURCE]
         latest = max(times) if times else None
         event = _age(latest, now) if times else "UNKNOWN (no local admission)"
-        check_feed = latest is None or now - latest >= 3600
+        check_feed = latest is None or now - latest >= STALE_SECONDS
     except (ValueError, TypeError, OverflowError):
         event = "UNKNOWN (invalid admission time)"
         check_feed = True
     lines.append(f"last local ready-work admission: {event}"
                  + ("; check the event feed" if check_feed and free > 0 else ""))
     if policy.recruit:
-        try:
-            state = _observations(root)
-            if "at" not in state:
-                ranked = "UNKNOWN (no local read)"
-            else:
-                age = _age(state["at"], now)
-                count = state["candidates"]
-                if count is None:
-                    ranked = f"{age}, candidates UNKNOWN"
-                elif type(count) is int and count >= 0:
-                    ranked = f"{age}, {count} candidate(s) then"
-                else:
-                    raise ValueError("invalid candidate count")
-        except (OSError, ValueError, TypeError, KeyError, OverflowError):
-            ranked = "UNKNOWN (unreadable observation)"
-        lines.append(f"last ranked ready read: {ranked}")
+        lines.append("last ranked ready read: " + _ranked_evidence(root, now))
     return lines
+
+
+def _ranked_evidence(root, now):
+    try:
+        state = _observations(root)
+        if not isinstance(state, dict):
+            raise ValueError("invalid observation")
+        if "at" not in state:
+            return "UNKNOWN (no local read)"
+        age = _age(state["at"], now)
+        count = state["candidates"]
+        if count is None:
+            return f"{age}, candidates UNKNOWN"
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid candidate count")
+        skips = [f"{reason} {n}" for reason, n in sorted(state.get("skipped", {}).items())
+                 if re.fullmatch("[a-z-]{1,40}", reason) and type(n) is int and n > 0]
+        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return "UNKNOWN (unreadable observation)"
 
 
 def metrics(root):

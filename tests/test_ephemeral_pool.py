@@ -303,10 +303,10 @@ def test_event_and_ranked_evidence_are_independent(tmp_path):
     t = _ticket(tmp_path, "first", 1, NOW - 60, "1" * 12)
     eph._put(tmp_path, dict(t, recruit={"source": "chaski:ready-work"}))
     path = eph.ledger_dir(tmp_path) / "recruit.json"
-    path.write_text(json.dumps({"at": NOW - 3600, "candidates": 0}))
+    path.write_text(json.dumps({"at": NOW - 3600, "candidates": 0, "skipped": {"claimed": 3}}))
     out = _status(tmp_path, max_agents=3, recruit=True)
     assert "last local ready-work admission: 1m ago" in out
-    assert "last ranked ready read: 60m ago (stale), 0 candidate(s) then" in out
+    assert "last ranked ready read: 60m ago (stale), 0 candidate(s) then; skipped claimed 3" in out
 
 
 @pytest.mark.parametrize("data", [None, "{", "null", '{"at": 10, "candidates": null}'])
@@ -325,3 +325,13 @@ def test_unreadable_ticket_is_not_an_empty_queue(tmp_path):
     eph._ticket_path(tmp_path, t["id"]).write_text("{")
     out = _status(tmp_path, max_agents=3)
     assert "capacity UNKNOWN" in out and "queue empty" not in out
+
+
+def test_pending_claim_uses_capacity_before_another_ticket_can_fit(tmp_path):
+    t = _ticket(tmp_path, "launching", 1, NOW, "1" * 12)
+    eph._put(tmp_path, dict(t, state=eph.CLAIMED, claimed_at=NOW))
+    _ticket(tmp_path, "second", 1, NOW, "2" * 12)
+    out = _status(tmp_path, max_agents=1)
+    assert "unused after 1 pending claim(s): 0 general" in out
+    assert out.count("blocked: pool full") == 1
+    assert "fits general" not in out
