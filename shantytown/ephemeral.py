@@ -3514,8 +3514,12 @@ def priority_use(root, policy, now: float, *, snapshot=None) -> dict:
     """The reserved slots, and what P0 work met in the last day: the longest wait
     for a slot, of started jobs and of tickets that still wait, and the raises
     to P0. Hot records only: a job stays hot for a day after it ends."""
-    jobs, queued = snapshot if snapshot is not None else (records(root), tickets(root))
-    holders, cap = slot_holders(live_jobs(jobs)), policy.max_agents
+    if snapshot is None:
+        jobs, queued = records(root), tickets(root)
+        occupied = slot_holders(live_jobs(jobs)) + starting(root, jobs, now, queue=queued)
+    else:
+        jobs, queued, occupied = snapshot
+    cap = policy.max_agents
     since = now - PRIORITY_WINDOW_S
     waits = [(r["spawned_at"] - r["queued_since"], r["item"], False) for r in jobs
              if urgent(r) and r.get("queued_since") and (r.get("spawned_at") or 0) >= since]
@@ -3532,7 +3536,7 @@ def priority_use(root, policy, now: float, *, snapshot=None) -> dict:
     for _at, who, _item in raises:
         by[who] = by.get(who, 0) + 1
     return {"slots": reserved_slots(cap, policy.priority_slots),
-            "free": reserved_free(holders, cap, policy.priority_slots),
+            "free": reserved_free(occupied, cap, policy.priority_slots),
             "longest": max(waits, default=None), "raised": by}
 
 
@@ -3626,16 +3630,17 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
     if unreadable:
         lines.append("capacity UNKNOWN: incomplete local job or queue records")
     elif size > 0:
-        lines += priority_lines(root, policy, now, snapshot=(jobs, queued))
         claims = starting(root, jobs, now, queue=queued)
         occupied = running + claims
+        lines += priority_lines(root, policy, now, snapshot=(jobs, queued, occupied))
         general = max(0, room(occupied, size, policy.priority_slots))
         reserved = reserved_free(occupied, size, policy.priority_slots)
         lines.append(f"unused after {len(claims)} pending claim(s): {general} general, "
                      f"{reserved} P0 only" + ("; queue empty" if not queued else ""))
         if not reason:
             for i, ticket in enumerate(queued):
-                if fit := _ticket_fit(ticket, occupied, caps, now):
+                ahead = running + claims_ahead(claims, ticket)
+                if fit := _ticket_fit(ticket, ahead, caps, now):
                     ticket_lines[i] += "  " + fit
             lines += recruit.status_lines(root, policy, pool, jobs, queued, now)
     if caps["harness_caps"]:

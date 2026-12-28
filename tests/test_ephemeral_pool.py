@@ -335,3 +335,27 @@ def test_pending_claim_uses_capacity_before_another_ticket_can_fit(tmp_path):
     assert "unused after 1 pending claim(s): 0 general" in out
     assert out.count("blocked: pool full") == 1
     assert "fits general" not in out
+
+
+@pytest.mark.parametrize("pending,queued,expected", [(2, 0, True), (0, 2, False)])
+def test_ticket_fit_matches_claimable_across_priorities(tmp_path, pending, queued, expected):
+    t = _ticket(tmp_path, "launching", pending, NOW, "1" * 12)
+    claim = dict(t, state=eph.CLAIMED, claimed_at=NOW)
+    eph._put(tmp_path, claim)
+    ticket = _ticket(tmp_path, "second", queued, NOW, "2" * 12)
+    caps = eph.routing(config.Ephemeral(max_agents=1))
+    ready = eph.claimable([ticket], [], [claim], NOW, **caps)
+    assert bool(ready) is expected
+    out = _status(tmp_path, max_agents=1)
+    assert "unused after 1 pending claim(s): 0 general" in out
+    assert ("fits general" in out) is expected
+    assert ("blocked: pool full" in out) is not expected
+
+
+def test_pending_p0_uses_last_reserved_slot(tmp_path):
+    _rec(tmp_path, priority=2)
+    t = _ticket(tmp_path, "launching", 0, NOW, "1" * 12)
+    eph._put(tmp_path, dict(t, state=eph.CLAIMED, claimed_at=NOW))
+    out = _status(tmp_path, max_agents=2, priority_slots=1)
+    assert "unused after 1 pending claim(s): 0 general, 0 P0 only" in out
+    assert "priority slots: 1 only for P0, 0 free" in out

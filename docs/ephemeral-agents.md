@@ -2049,9 +2049,12 @@ recruiter on; on by default it was a second recruiter beside Chaski. Set `recrui
 launches at any priority. The default allows all priorities.
 
 **Reading an idle pool.** `st agent spawn --pool status` separates unused
-general and P0-only slots after pending claims. Each queued ticket is checked
-independently against that capacity, its delay, item wait and harness and job
-caps. Several tickets may fit the same slot. Launch checks still apply.
+general and P0-only slots after all pending claims. Each queued ticket is
+checked independently against live jobs and only the claims ahead of it in
+drain order. An urgent ticket can therefore fit even when a lower-priority
+claim takes the last slot in the totals. The check also accounts for delays,
+item waits and harness and job caps. Several tickets may fit the same slot.
+Launch checks still apply.
 Recruitable room also accounts for queued work and the explicit reserve.
 The last ready-work admission comes from local tickets and recent job records.
 When ranked recruitment is enabled, its last ready read is shown separately.
