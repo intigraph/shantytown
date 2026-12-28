@@ -1028,3 +1028,51 @@ def test_grouped_ready_requires_complete_list(monkeypatch):
                          (0, '[{"id":"it-a","issue_type":"haul"}]')]:
         with pytest.raises((RuntimeError, ValueError)):
             recruit.grouped_ready(tracker)
+
+
+def test_recruit_drain_fills_other_lane_without_duplicating_held_work(recruiting, monkeypatch):
+    import time
+    from shantytown import queue_priority, queue_startup
+
+    root, _, launched = recruiting
+    monkeypatch.setattr(queue_priority, "refresh", lambda *args: False)
+    for item in ("it-1", "it-older"):
+        req = eph.Request(job="task", item=item, repo="o/n", harness="codex")
+        eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=1, requester="boss",
+                                        now=time.time() - 60))
+        queue_startup.record(root, "codex", queued=True, delivered=False,
+                             failure="no composer on screen; nothing typed")
+    pending = eph.tickets(root)
+    assert _st(root, "--drain") == cli.OK
+    assert [(r["item"], r["harness"]) for r in eph.live(root)] == [("it-2", "claude")]
+    assert len(launched) == 1
+    assert eph.tickets(root) == pending
+    monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+               "--harness", "codex", "--item", "it-recovery") == cli.OK
+    assert queue_startup.held(root) == set()
+    assert eph.tickets(root) == pending
+    assert len(launched) == 2
+
+
+def test_startup_hold_during_probe_blocks_selection_but_counts_claim(tmp_path):
+    from shantytown import queue_startup
+
+    def admits(harness):
+        if harness == "codex":
+            for _ in range(2):
+                queue_startup.record(tmp_path, harness, queued=True, delivered=False,
+                                     failure="no composer on screen; nothing typed")
+        return True
+
+    pol = policy(harness_by_job={"task": "codex"})
+    out, _ = fill(tmp_path, [row("a")], pol=pol, admits=admits)
+    assert [t["harness"] for t in out.queued] == ["claude"]
+    event = {"item": "b", "event_id": "event", "revision": 1}
+    ticket, why = recruit.enqueue_ready_work(tmp_path, pol, event, row("b"), admits=lambda h: True)
+    assert not why and ticket["harness"] == "claude"
+    claim = dict(ticket, state=eph.CLAIMED, harness="codex")
+    assert recruit.free_slots(tmp_path, pol, [], [claim]) == 1
+    assert recruit.free_slots(tmp_path, pol, [claim], []) == 1
+    queue_startup.record(tmp_path, "codex", queued=False, delivered=True, failure="")
+    assert recruit.harness_room(tmp_path, pol, "codex") > 0

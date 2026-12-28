@@ -3133,7 +3133,7 @@ def drain_candidates(root):
     return [t for t in tickets(root) if t.get("harness") not in blocked]
 
 
-def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
+def claim_next(root, *, cap: int, item_state: Callable[[str], str | None], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None, priority_slots: int = 0,
@@ -3149,7 +3149,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     reason, which keeps a task ticket queued behind the next one. Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
     requester's --despite-blocker reason; unknown ones stay queued and are
-    skipped this pass, so a tracker hiccup does not lose work.
+    skipped this pass, so a tracker hiccup does not lose work. None pauses the
+    claim for an uncached read outside the lock. The caller must claim afresh.
 
     With disk_hold set only a --reclaim ticket may be claimed, and only when
     disk_reclaim says the floor is LOW (not LOST) and no reclaim job holds."""
@@ -3235,6 +3236,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             held = True
             continue
         state = item_state(t["item"])
+        if state is None:
+            return None, lines
         if state.startswith(WAITS):
             if holds_back(t):
                 from .queue_priority import HOLD_S

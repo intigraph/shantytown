@@ -12467,27 +12467,41 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
         if not disk_hold and not host_hold:
             queue_priority.refresh(a.root, policy,
                                    lambda items: queue_priority.read_items(_tracker(a), items))
-        # Tracker reads happen OUTSIDE the ledger lock (aegis-wye3.2): every
-        # spawn, report and teardown queues on it. The claim below uses these
-        # answers and reads live only for an item the queue gained meanwhile.
-        skip = frozenset(seen).union(t["id"] for t in eph.tickets(a.root)
-                                     if t.get("harness") in full)
+        snapshot = eph.tickets(a.root)
+        skip = frozenset(seen).union(t["id"] for t in snapshot if t.get("harness") in full)
         a._drain_reads = {}
         states = _drain_prefetch_item_states(a, r, disk_hold, skip, host_hold)
-        with eph.lock(a.root):
-            ticket, notes = eph.claim_next(
-                a.root, cap=r["cap"], now=time.time(), startup=startup,
-                harness_caps=r["harness_caps"], shares=r["shares"],
-                job_caps=r["job_caps"], priority_slots=r["priority_slots"],
-                disk_hold=disk_hold, host_hold=host_hold,
-                # From the same reading as disk_hold: a second read could see a
-                # different floor and admit a reclaim job the hold did not judge.
-                disk_reclaim=reading.state == disk_mod.LOW,
-                item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
-                skip=skip, alert_ids=alert_readers,
-                age_limit_s=policy.queue_age_limit_hours * 3600)
-        for note in notes:
-            print(f"  queue: {note}", file=sys.stderr)
+        # A busy lane or a changed queue can expose a different candidate.
+        # Revalidate after each unlocked read, bounded even under queue churn.
+        missing = []
+
+        def cached_state(item):
+            if item not in states:
+                missing.append(item)
+            return states.get(item)
+
+        reads_left = len(snapshot) + 1  # Allow one arrival even if the snapshot was empty.
+        while True:
+            with eph.lock(a.root):
+                ticket, notes = eph.claim_next(
+                    a.root, cap=r["cap"], now=time.time(), startup=startup,
+                    harness_caps=r["harness_caps"], shares=r["shares"],
+                    job_caps=r["job_caps"], priority_slots=r["priority_slots"],
+                    disk_hold=disk_hold, host_hold=host_hold,
+                    # From the same reading as disk_hold: a second read could see a
+                    # different floor and admit a reclaim job the hold did not judge.
+                    disk_reclaim=reading.state == disk_mod.LOW,
+                    item_state=cached_state,
+                    skip=skip, alert_ids=alert_readers,
+                    age_limit_s=policy.queue_age_limit_hours * 3600)
+            for note in notes:
+                print(f"  queue: {note}", file=sys.stderr)
+            if not missing or not reads_left:
+                break
+            startup.close()
+            reads_left -= 1
+            item = missing.pop()
+            states[item] = _spawn_item_state(a, item)
         _spawn_notify_dropped(a)
         if ticket is None or ticket["id"] in seen:
             # The queue is spent and slots may be free: recruit once per drain

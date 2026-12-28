@@ -24,7 +24,7 @@ from datetime import datetime
 from functools import cache
 from types import SimpleNamespace
 
-from . import ephemeral as eph, queue_priority
+from . import ephemeral as eph, queue_priority, queue_startup
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
@@ -317,7 +317,17 @@ def target(policy) -> int:
                - eph.reserved_slots(policy.max_agents, policy.priority_slots))
 
 
-def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> int:
+def _capacity_queue(queued, held):
+    # Pending work still owns its item. A claim already made also owns a slot.
+    return [t for t in queued if t.get("state") != eph.QUEUED or t.get("harness") not in held]
+
+
+def _rooms(policy, live, queued, held):
+    rooms = eph.harness_rooms(policy, live, _capacity_queue(queued, held))
+    return {h: 0 if h in held else n for h, n in rooms.items()}
+
+
+def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None, held=None) -> int:
     """target - live - queued, where P0 work counts against the reserved slots
     first. A count that decides needs eph.lock(). Pass the live records
     and tickets already read under that lock to avoid reading them again."""
@@ -326,6 +336,8 @@ def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> 
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
+    held = queue_startup.held(root) if held is None else held
+    queued = _capacity_queue(queued, held)
     # A ticket kept for a passing reason wants no slot until it is due. Counting
     # it let one red repository stop recruitment for all the others.
     now = time.time() if now is None else now
@@ -335,7 +347,9 @@ def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> 
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:
-    """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
+    """Room for automatic recruitment on this harness. Caller holds lock()."""
+    if harness in queue_startup.held(root):
+        return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
     now = time.time()
@@ -528,9 +542,10 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         # Recount under the lock that enqueues: the read above took time. One
         # read of the live jobs and the queue; the loop counts its own adds.
         live_now, queued_now = occupancy(root, policy)
-        room = free_slots(root, policy, live_now, queued_now)
+        held = queue_startup.held(root)
+        room = free_slots(root, policy, live_now, queued_now, held=held)
         taken = claimed(root, live_now, queued_now)
-        rooms = eph.harness_rooms(policy, live_now, queued_now)
+        rooms = _rooms(policy, live_now, queued_now, held)
         for pick in picks:
             if room <= 0:
                 break
@@ -780,6 +795,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         keys = {ev["item"], *(req.bound_members if bound else ())}
         if keys & claimed(root, live_now, queued_now):
             return None, "claimed"
+        held = queue_startup.held(root)
         capacity_queue = queued_now
         if capacity:
             for t in queued_now:
@@ -794,12 +810,12 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             launches = [r for r in holders if r.get("ticket_claim")]
             capacity_queue = [t for t in queued_now if t.get("state") != eph.CLAIMED
                               or not t.get("claim_id") or eph.claim_record(t, launches) is None]
-            full = free_slots(root, policy, live_now, capacity_queue, pool=pool, now=now) <= 0
+            full = free_slots(root, policy, live_now, capacity_queue, pool=pool, now=now, held=held) <= 0
         else:
-            full = free_slots(root, policy, live_now, queued_now) <= 0
+            full = free_slots(root, policy, live_now, queued_now, held=held) <= 0
         if full and not (allow_wait or releasing):
             return None, "pool full"
-        rooms = eph.harness_rooms(policy, live_now, capacity_queue)
+        rooms = _rooms(policy, live_now, capacity_queue, held)
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)

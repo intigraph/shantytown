@@ -1784,6 +1784,8 @@ same harness refuse input before Enter because of the composer, the drain
 leaves that harness's remaining tickets in place and alerts the administrator
 once. Other harnesses continue. Automatic tickets on those harnesses cannot
 reserve a slot on the held harness ahead of a direct recovery job.
+Recruitment skips the held harness. Its pending tickets still prevent duplicate
+work but use no slots. Existing claims and running jobs still count.
 The hold survives restarts and gives no credit
 against the queue age limit. Inspect the composer and start a real job directly
 on the affected harness through normal admission. Verified startup clears the

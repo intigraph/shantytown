@@ -9552,7 +9552,12 @@ def test_queue_startup_hold_preserves_other_lane_and_expiry(tmp_path):
 def test_competing_drain_leaves_reserved_lane_untouched(store, monkeypatch):
     from shantytown import queue_startup
     root, _, launched = store
-    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+
+    def state(a, item):
+        assert not eph.lock_held(root), item
+        return "open"
+
+    monkeypatch.setattr(cli, "_spawn_item_state", state)
     for i, harness in enumerate(("codex", "claude")):
         req = eph.Request(job="task", item=f"it-{i}", repo="o/n", harness=harness)
         eph.enqueue(root, eph.ticket_for(req, harness=harness, priority=i, requester="boss",
@@ -9656,3 +9661,58 @@ def test_queue_startup_auto_ticket_leaves_held_lane_for_direct_recovery(store, m
         ("it-live", "claude"), ("it-good", "codex")}
     assert guard.held(root) == set()
     assert eph.tickets(root) == pending
+
+
+def test_drain_revalidates_new_candidate_outside_lock(store, monkeypatch):
+    from shantytown import queue_priority
+    root, _, launched = store
+    monkeypatch.setattr(queue_priority, "refresh", lambda *args: False)
+    reads = []
+
+    def enqueue(item, priority):
+        req = eph.Request(job="task", item=item, repo="o/n", harness="claude")
+        with eph.lock(root):
+            eph.enqueue(root, eph.ticket_for(req, harness="claude", priority=priority,
+                                            requester="boss", now=time.time()))
+
+    def state(a, item):
+        assert not eph.lock_held(root)
+        reads.append(item)
+        if len(reads) == 1:
+            enqueue("it-new", 0)
+        return "open"
+
+    monkeypatch.setattr(cli, "_spawn_item_state", state)
+    enqueue("it-old", 1)
+    assert _st(root, "--drain") == cli.OK
+    assert reads[:2] == ["it-old", "it-new"]
+    assert len(launched) == 1 and eph.live(root)[0]["item"] == "it-new"
+    assert [t["item"] for t in eph.tickets(root)] == ["it-old"]
+
+
+def test_second_drain_during_startup_reads_other_lane_unlocked(store, monkeypatch):
+    from shantytown import queue_priority
+    root, panes, launched = store
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text().replace("max_agents = 1", "max_agents = 2"))
+    monkeypatch.setattr(queue_priority, "refresh", lambda *args: False)
+    reads = []
+
+    def state(a, item):
+        reads.append((item, eph.lock_held(root)))
+        return "open"
+
+    def compete(a):
+        panes.behaviour["during"] = None
+        assert _st(root, "--drain") == cli.OK
+        assert len(launched) == 2
+
+    monkeypatch.setattr(cli, "_spawn_item_state", state)
+    panes.behaviour["during"] = compete
+    for i, harness in enumerate(("codex", "codex", "claude")):
+        req = eph.Request(job="task", item=f"it-{i}", repo="o/n", harness=harness)
+        eph.enqueue(root, eph.ticket_for(req, harness=harness, priority=i, requester="boss",
+                                        now=time.time()))
+    assert _st(root, "--drain") == cli.OK
+    assert ("it-2", False) in reads and not any(locked for _, locked in reads)
+    assert [t["item"] for t in eph.tickets(root)] == ["it-1"]
