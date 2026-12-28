@@ -38,6 +38,33 @@ with no MCP kit on any platform; configure the template if the agents need those
 A lead is not a smaller administrator. **A lead is a worker who also absorbs.** That distinction is the
 design: it means escalation has a layer that can *just do the thing* instead of routing it.
 
+## Crew charter for cross-host task requests
+
+Only authorized crew on the target host may queue an ephemeral task there.
+An administrator on another host can request work through the durable inbox.
+The request carries no spawn authority.
+
+1. The remote administrator sends the authorized local lead the exact work
+   item ID, repository, job mode and scope, including any exclusions. For
+   example, `st inbox -d LEAD "Item ITEM, repo OWNER/REPO, mode task, scope docs only"`.
+2. The lead checks the item and the target host's queued and running jobs for
+   duplicate work, then confirms that local policy allows them to queue that
+   mode and scope. If either check is uncertain, the lead refuses the request.
+3. For new, authorized work, the lead queues the task under their own local
+   identity and replies by durable inbox with the item ID and queue ticket.
+   For a duplicate, return the existing ticket. For a refusal, return the
+   reason.
+
+Never claim a local crew name through a relay. A `role UNKNOWN` refusal
+means the role lookup failed. It says nothing about who sent the request.
+With [protected identity](agent-identity-migration.md), a conflicting
+`SHANTY_AGENT` is rejected (`tests/test_actor_identity.py`,
+`test_spoofed_env_refused`). With `require_verified_identity = true`, spawn
+also refuses anonymous or environment-only callers (`tests/test_ephemeral.py`,
+`test_guarded_mutations_refuse_unverified_identity_without_side_effects`).
+Compatibility mode can accept those callers, so never use a relayed shell
+to queue on the administrator's behalf.
+
 ## What "stop hook" means here
 
 When a worker finishes or stalls, its stop event goes to its **lead** — not to the administrator, and
