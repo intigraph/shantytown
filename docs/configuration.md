@@ -1492,7 +1492,9 @@ does not check the tracker or authorize launches.
 The drain never wakes a pane for this request. A turn or the usual bundle
 dispatch delivers it. Further drains stay quiet until all openings are
 covered and at least three successors remain. Recovery also withdraws a
-still-pending request. A held or unreadable pool leaves the prior state alone.
+still-pending request and prevents a failed delivery from requeuing it.
+Overlapping drains trigger a fresh local check without waiting for each
+other. A held or unreadable pool leaves the prior state alone.
 
 For results and dropped starts, P0, deadlines in the next two hours,
 unreadable priority or deadline, missing

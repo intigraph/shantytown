@@ -126,3 +126,54 @@ def test_only_real_successful_drain_queues_notice(tmp_path, monkeypatch):
         assert not notices.database(tmp_path).exists()
     assert cli._spawn_drain(args, cfg.ephemeral) == cli.OK
     assert len(rows(tmp_path)) == 1
+
+
+def test_overlapping_drains_recheck_changed_snapshot(tmp_path, monkeypatch):
+    from shantytown import stop_pool
+
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _live(tmp_path, n)
+    for n in (1, 2, 3):
+        _ticket(tmp_path, n)
+
+    snapshot = stop_pool.refill_line
+    readings = []
+
+    def overlap(root, cfg, now):
+        line = snapshot(root, cfg, now)
+        readings.append(line)
+        if len(readings) == 1:
+            eph.drop(root, eph.tickets(root)[0]["id"], "removed", now)
+            # Both drains must return before the older observation can commit.
+            observe(root)
+            observe(root)
+        return line
+
+    monkeypatch.setattr(stop_pool, "refill_line", overlap)
+    observe(tmp_path)
+    row, = rows(tmp_path)
+    assert readings == ["", row["line"]]
+    assert "2 locally eligible successors" in row["line"]
+
+
+def test_failed_refill_only_retries_while_latched(tmp_path):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _live(tmp_path, n)
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+    assert notices.on_turn(tmp_path, "boss", lambda *_: False) is False
+    original, = rows(tmp_path)
+    assert original["state"] == "pending"
+
+    def recover_then_fail(*_):
+        _ticket(tmp_path, 3)
+        observe(tmp_path)
+        return False
+
+    assert notices.on_turn(tmp_path, "boss", recover_then_fail) is False
+    _ticket(tmp_path, 3, not_before=time.time() + 600)
+    observe(tmp_path)
+    fresh, = rows(tmp_path)
+    assert fresh["state"] == "pending" and fresh["id"] != original["id"]

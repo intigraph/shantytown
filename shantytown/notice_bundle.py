@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import os
 import re
 import sys
 import time
@@ -122,6 +123,7 @@ def connect(root, *, timeout=2):
             destination TEXT, batch TEXT, channel TEXT, attempted REAL, late INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
+        CREATE TABLE IF NOT EXISTS refill (recipient TEXT PRIMARY KEY, notice TEXT);
         CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
         CREATE TABLE IF NOT EXISTS pane_recovery (
             batch TEXT PRIMARY KEY, claim TEXT, attempted REAL, confirmed INTEGER DEFAULT 0
@@ -238,6 +240,12 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
         if result and rows:
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
+        if not result:
+            # Recovery cannot withdraw an in-flight UNKNOWN. On definite
+            # failure discard it if another low period now owns the latch.
+            db.execute("""DELETE FROM notices WHERE batch=? AND kind='refill'
+                          AND NOT EXISTS (SELECT 1 FROM refill
+                              WHERE recipient=notices.recipient AND notice=notices.id)""", (batch,))
         db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
     return result
 
@@ -293,14 +301,28 @@ def pool_refill(root, cfg):
         recipient, _ = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
         if recipient not in cfg.notice_bundle.agents:
             return
-        # Serialize observations too, so a late snapshot cannot undo a reset.
+        # Set a shared dirty bit before competing for the lock. Clear it
+        # before sampling and check it AFTER unlock so even a drain racing
+        # the handoff either becomes the reader or signals a fresh pass.
         with eph._lock_file(root, ".refill.lock") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            now = time.time()
-            line = stop_pool.refill_line(root, cfg, now)
-            if line is not None:
-                with closing(connect(root, timeout=0)) as db:
-                    _refill_transition(db, recipient, line, now)
+            fd = lock.fileno()
+            os.pwrite(fd, b"1", 0)
+            while os.fstat(fd).st_size:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                os.ftruncate(fd, 0)
+                try:
+                    now = time.time()
+                    line = stop_pool.refill_line(root, cfg, now)
+                    if line is not None:
+                        with closing(connect(root, timeout=0)) as db:
+                            _refill_transition(db, recipient, line, now)
+                except Exception as exc:
+                    print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
     except Exception as exc:
         print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
@@ -310,7 +332,6 @@ def _refill_transition(db, recipient, line, now):
     # clears the latch, withdrawing a stale request if it is still pending.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE IF NOT EXISTS refill (recipient TEXT PRIMARY KEY, notice TEXT)")
         if not line:
             db.execute("""DELETE FROM notices WHERE state='pending' AND id IN
                           (SELECT notice FROM refill WHERE recipient=?)""", (recipient,))
