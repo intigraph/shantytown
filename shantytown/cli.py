@@ -8443,12 +8443,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             queued = [] if ticket else eph.tickets(a.root)
             rooms = eph.harness_rooms(policy, eph.live(a.root), queued,
                                       _spawn_place(a, request, ticket))
-            if ticket and admitted:
+            allowed = admitted
+            if ticket:
+                if not admitted:
+                    return replace(request, harness=ticket["harness"])
+                # The original lane may no longer be admitted. An empty
+                # candidate set would let the balancer choose any enabled lane.
                 allowed = admitted - queue_startup.held(a.root)
-            else:
-                allowed = admitted
-            if ticket and not allowed:
-                return replace(request, harness=ticket["harness"])
+                if not allowed:
+                    eph.give_back(a.root, ticket)
+                    a._ticket_yielded = "all admitted harnesses held for queue startup"
+                    return None
             harness = eph.harness_for(request, policy, profile=profile, room=rooms,
                                       admitted=allowed, balance=balance)
             return replace(request, harness=harness)
@@ -8459,6 +8464,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if auto:
                 with eph.lock(a.root):
                     req = routed(req)
+                    if req is None:
+                        return OK
             from . import job_launch
             from .actor_identity import IdentityError
             try:
@@ -8675,6 +8682,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                 if r.get("repo") == req.repo and (r.get("forge") or "github") == req.forge]
             if auto and not unattended:
                 req = routed(req)
+                if req is None:
+                    return OK
                 check_window(req)
             # Read under the ledger lock, once per launch: never a caller's stale answer.
             pressure = _host_verdict(cfg)

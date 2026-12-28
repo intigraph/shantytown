@@ -9576,3 +9576,50 @@ def test_competing_drain_leaves_reserved_lane_untouched(store, monkeypatch):
 def test_queue_startup_ignores_unconfirmed_composer_refusals(why):
     from shantytown import queue_startup
     assert not queue_startup.composer_refused(why)
+
+
+@pytest.mark.parametrize("mode", ["attended", "unattended", "reserved"])
+def test_queue_startup_changed_admission(store, monkeypatch, mode):
+    from shantytown import job_launch, queue_priority, queue_startup as guard
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(queue_priority, "refresh", lambda *args: False)
+    monkeypatch.setattr(job_launch, "select", lambda *a, **kw: pytest.fail("reached UID binding"))
+    if mode == "unattended":
+        path = root / "shantytown.toml"
+        path.write_text(path.read_text().replace("unattended = false",
+                                                "unattended = true\nunattended_uid_ready = true"))
+    attempts = []
+    def admits(*args, **kwargs):
+        attempts.append(True)
+        assert len(attempts) <= 2
+        return lambda harness: harness == "codex"
+    monkeypatch.setattr(cli, "_spawn_admits", admits)
+    now = time.time()
+    for i in range(2):
+        req = eph.Request(job="task", item=f"it-{i}", repo="o/n")
+        ticket = eph.ticket_for(req, harness="claude", priority=1, requester="boss",
+                                now=now - 60 + i)
+        eph.enqueue(root, eph.released_ticket(dict(ticket, auto_harness=True)))
+    pending = eph.tickets(root)
+    if mode == "reserved":
+        with guard.reserve(root, "codex") as reserved:
+            assert reserved
+            assert _st(root, "--drain") == cli.OK
+    else:
+        for _ in range(2):
+            guard.record(root, "codex", queued=True, delivered=False,
+                         failure="no composer on screen; nothing typed")
+        assert _st(root, "--drain") == cli.OK
+    assert not launched and not eph.live(root)
+    assert len(attempts) == 2
+    assert eph.tickets(root) == pending
+    with guard.reserve(root, "claude") as free:
+        assert free
+    if mode == "unattended":
+        return
+    guard.record(root, "codex", queued=False, delivered=True, failure="")
+    attempts.clear()
+    assert _st(root, "--drain") == cli.OK
+    (job,) = eph.live(root)
+    assert (job["item"], job["harness"]) == ("it-0", "codex")
