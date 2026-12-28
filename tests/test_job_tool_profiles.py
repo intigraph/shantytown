@@ -1198,3 +1198,38 @@ def test_server_permissions_intersect_without_importing_prior_endpoint():
     old["bobbin"]["disabled_tools"] = ["search"]
     with pytest.raises(ValueError, match="No compatible"):
         jobs.restrict_servers(new, old, profile())
+
+
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_runtime_deny_checked_before_kit_publication(tmp_path, monkeypatch, prior, mixed):
+    from shantytown import codex
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile())
+    endpoint = {"url": "http://bobbin.invalid/mcp"}
+    allowed = ["batch_exec"] + (["find_refs"] if mixed else [])
+    base = tmp_path / "base.toml"
+    source = dict(endpoint, enabled_tools=allowed, disabled_tools=["other"])
+    base.write_text(codex.dumps({"mcp_servers": {"bobbin": source}}))
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    before = target.read_bytes()
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {"bobbin": endpoint}}))
+    kit = ws / ".mcp.json"
+    if prior:
+        kit.write_bytes(b'{"mcpServers": {}}\n')
+    if mixed:
+        assert provision.provision(card, tmp_path) == ["bobbin"]
+        actual = tomllib.loads(target.read_text())["mcp_servers"]["bobbin"]
+        assert set(actual["enabled_tools"]) - set(actual["disabled_tools"]) == {"find_refs"}
+    else:
+        with pytest.raises(provision.ProvisionError, match="No compatible enabled"):
+            provision.provision(card, tmp_path)
+        assert target.read_bytes() == before
+        if prior:
+            assert kit.read_bytes() == b'{"mcpServers": {}}\n'
+        else:
+            assert not kit.exists()

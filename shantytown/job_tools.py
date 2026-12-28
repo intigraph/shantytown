@@ -287,6 +287,9 @@ def check_tool_selection(servers, spec):
                 or set(tools).intersection(server.get("disabled_tools", []))
                 or ("enabled_tools" in server and not set(tools) <= set(server["enabled_tools"]))):
             raise ValueError(f"JobSpec conflicts with disabled MCP server or tools: {name}")
+        if "enabled_tools" in server and not (set(server["enabled_tools"]) -
+                                              set(server.get("disabled_tools", ()))):
+            raise ValueError(f"No compatible enabled MCP tools on server: {name}")
 
 
 def restrict_servers(servers, previous, spec):
@@ -305,9 +308,7 @@ def restrict_servers(servers, previous, spec):
         if "disabled_tools" in old:
             entry["disabled_tools"] = sorted(set(entry.get("disabled_tools", ())) |
                                              set(old["disabled_tools"]))
-        if "enabled_tools" in entry and not (set(entry["enabled_tools"]) -
-                                              set(entry.get("disabled_tools", ()))):
-            raise ValueError(f"No compatible enabled MCP tools on server: {name}")
+    check_tool_selection(result, spec)
     return result
 
 
