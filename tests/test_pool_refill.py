@@ -98,3 +98,39 @@ def test_uncertain_send_is_never_repeated(pool, monkeypatch, capsys):
     end(root, name)
     end(root, job(root, 2))
     assert len(attempts) == 1 and not wakes
+
+
+@pytest.mark.parametrize("change", ["launch", "ticket", "halt"])
+def test_recheck_when_capacity_changes_during_admission(pool, monkeypatch, change):
+    root, box, wakes = pool
+
+    def change_pool(*_):
+        with eph.lock(root):
+            if change == "launch":
+                job(root, 2)
+            elif change == "ticket":
+                eph.queue_dir(root).mkdir(exist_ok=True)
+                (eph.queue_dir(root) / (eph.TICKET_PREFIX + "2.json")).write_text("{}")
+            else:
+                halt.set_halt(root, by="boss", reason="maintenance")
+        return True
+
+    monkeypatch.setattr(pool_refill, "_admitted", change_pool)
+    end(root, job(root, 1))
+    assert not box.unread("boss") and not wakes
+
+
+def test_local_governor_refuses_without_fleet_census(pool, monkeypatch):
+    root, _, _ = pool
+    cfg = SimpleNamespace(governor=SimpleNamespace(active=True), host_name="local")
+    monkeypatch.setattr(cli, "_local_governors", lambda _: (cfg, {}))
+    probes = []
+
+    def evaluate(*, persist):
+        probes.append(persist)
+        return SimpleNamespace(signal_lost=False, frozen=False, drains=True)
+
+    monkeypatch.setattr(cli, "_governor_for",
+                        lambda *_: ("codex", SimpleNamespace(evaluate=evaluate), None))
+    assert not pool_refill._admitted(SimpleNamespace(root=root), cfg, "boss", "codex")
+    assert probes == [False]

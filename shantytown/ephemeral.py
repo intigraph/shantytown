@@ -8015,7 +8015,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     # removals, TMPDIR removal and external cleanup run OUTSIDE it: measured,
     # a teardown holding it across that I/O delayed admissions up to 6.3 s.
     # A per-job lock serializes two teardowns of the same job instead.
-    with _teardown_lock(root, name):
+    with _teardown_lock(root, name), parse_once():
         # Freeze: a provisioner may have held the ledger lock while the pane was
         # killed. Re-read AFTER it is released, and leave LAUNCHING/LIVE so no
         # provisioner can add a destination after this snapshot (it refuses

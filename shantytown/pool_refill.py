@@ -18,10 +18,18 @@ def _empty(root):
             or eph._listed(ready_capacity.directory(root), lambda n: n.endswith(".json"))):
         return False
     # A missing or malformed record must never turn into spare capacity.
-    for path in eph._listed(eph.ledger_dir(root), job_names.is_record_file):
-        if not path.name.endswith(eph.BINDING_SUFFIX) and eph._read_ended(root, path) is None:
+    # Reuse teardown's parse_once snapshot for the capacity and final checks.
+    # Each pass still sees newly reserved jobs and changed files.
+    expected = {p for p in eph._listed(eph.ledger_dir(root), job_names.is_record_file)
+                if not p.name.endswith(eph.BINDING_SUFFIX)}
+    for path, row, error in eph._hot_records(root, ended=False):
+        if error:
+            raise error
+        if row.get("state") != eph.DONE:
             return False
-    return True
+        eph._validate_ended(path, row)
+        expected.remove(path)
+    return not expected
 
 
 def last_release(root, rec):
@@ -51,6 +59,16 @@ def _admitted(args, cfg, admin, harness):
                 or verdict.max_agents == 0 or verdict.excludes(probe, cfg.catalog()))
 
 
+def _previous(path):
+    try:
+        value = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("unreadable refill reservation")
+    return value
+
+
 def _request(root, rec):
     from . import cli, config, dream_drain, inbox_count_cache, job_caller, quiet_time, stop_pool
 
@@ -58,7 +76,7 @@ def _request(root, rec):
         return
     cfg = config.load(root)
     admin = rec["administrator"]
-    if (cfg.ephemeral.recruit or admin in cfg.ephemeral.paused_agents
+    if (not cfg.ephemeral.declared or cfg.ephemeral.recruit or admin in cfg.ephemeral.paused_agents
             or rec.get("host") not in (None, cfg.host_name)):
         return
     cards = FilesRegistry(root / "crew").all().exact()
@@ -73,16 +91,15 @@ def _request(root, rec):
     if not pool or not pool.startable or pool.used or pool.queued or pool.planned:
         return
     args = SimpleNamespace(root=root)
+    if eph.harness_off(cfg.ephemeral, rec["harness"]):
+        return
     if not _admitted(args, cfg, admin, rec["harness"]):
         return
 
     # Coalesce successive empty periods while the previous request is unread.
     # A named lookup avoids enumerating an administrator's entire inbox.
     path = eph.ledger_dir(root) / "pool-refill.json"
-    try:
-        previous = json.loads(path.read_text())
-    except FileNotFoundError:
-        previous = None
+    previous = _previous(path)
     key = "pool-refill:" + rec["name"]
     backend = cli._backend(args, "beads")
     box = cli._inbox(args, default="beads")
@@ -100,11 +117,8 @@ def _request(root, rec):
             "Respect current ownership and holds.")
     claim = dict(key=key, admin=admin, backend=backend)
     with eph.lock(root):
-        try:
-            current = json.loads(path.read_text())
-        except FileNotFoundError:
-            current = None
-        if current != previous or eph.pool_refusal(eph.pool_state(root, strict=True)) or not _empty(root):
+        if (_previous(path) != previous or eph.pool_refusal(eph.pool_state(root, strict=True))
+                or not _empty(root)):
             return
         # Reserve before crossing the inbox boundary. A lost reply must not
         # authorize a second send, even after a controller restart.
@@ -114,9 +128,11 @@ def _request(root, rec):
         raise ValueError("refill receipt mismatch")
     write_json_atomic(path, dict(claim, receipt=msg.id))
     inbox_count_cache.invalidate(admin)
-    if not msg.read:
-        _, _, wake = cli._spawn_result_route(args, cli._panes(args))
-        if wake:
+    if msg.read is False:
+        card_of, _, wake = cli._spawn_result_route(args, cli._panes(args))
+        card = card_of(admin) if card_of else None
+        if (wake and card and card.role == "administrator"
+                and card.host in (None, cfg.host_name)):
             wake(admin, body)
 
 
