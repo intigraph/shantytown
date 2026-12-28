@@ -194,7 +194,9 @@ def pull_request(rec) -> str:
     repo, pr, _head = eph.reported_pr_head(rec)
     if not repo or not pr:
         return ""
-    if rec.get("forge") in (None, providers.DEFAULT):
+    forge = rec.get("forge")
+    provider = providers.lookup(providers.DEFAULT if forge is None else forge)
+    if provider and provider.result_urls:
         return f"https://github.com/{repo}/pull/{pr}"
     url = (rec.get("publication") or {}).get("url")
     return url if isinstance(url, str) and _PR_REF.fullmatch(url) else f"{repo}#{pr}"
