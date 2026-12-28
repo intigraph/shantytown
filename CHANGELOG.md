@@ -51,6 +51,35 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.67.0](https://github.com/intigraph/shantytown/compare/v0.66.0...v0.67.0) (2026-12-28)
+
+
+### Features
+
+* **jobs:** limit test trees and record scratch usage after report delivery ([#1765](https://github.com/intigraph/shantytown/issues/1765)) ([fbad045](https://github.com/intigraph/shantytown/commit/fbad045b843460449e79ab5a5204614822a8be93))
+
+
+### Bug Fixes
+
+* **admission:** retain disk pressure holds until both averages clear ([#1796](https://github.com/intigraph/shantytown/issues/1796)) ([faccd5b](https://github.com/intigraph/shantytown/commit/faccd5bf40ffa0844e753d0e59586344f4029d01))
+* **cleanup:** retain review records and verify recordless worktrees ([#1773](https://github.com/intigraph/shantytown/issues/1773)) ([3202a6f](https://github.com/intigraph/shantytown/commit/3202a6f079b53c34e55c616a24be357c346f06d2))
+* **codex:** pin local jobs to the worker release before model checks ([#1792](https://github.com/intigraph/shantytown/issues/1792)) ([59d269e](https://github.com/intigraph/shantytown/commit/59d269e47efd06fe019e5784d3877982e0abc359))
+* **cycle:** check the running harness before serving a relaunch ([#1797](https://github.com/intigraph/shantytown/issues/1797)) ([80d6529](https://github.com/intigraph/shantytown/commit/80d6529920e95f95bd4115bbed0573295303469b))
+* **dispatch:** revalidate ready-work capacity waits on slot release ([#1795](https://github.com/intigraph/shantytown/issues/1795)) ([38ec32b](https://github.com/intigraph/shantytown/commit/38ec32bbf655b7212a5b0fd6f6d6ddea2cbe1df9))
+* **launcher:** resolve archived review scopes from full records ([#1804](https://github.com/intigraph/shantytown/issues/1804)) ([7a360af](https://github.com/intigraph/shantytown/commit/7a360af742009be729d19a77df05e662394d7266))
+* **preflight:** include overlap advice without a separate PR comment ([#1801](https://github.com/intigraph/shantytown/issues/1801)) ([4e12ad9](https://github.com/intigraph/shantytown/commit/4e12ad99a427808905a8ace32430ac2b56cbac9c))
+* **publication:** distinguish manual and protected holds from ordinary review ([#1802](https://github.com/intigraph/shantytown/issues/1802)) ([bc64913](https://github.com/intigraph/shantytown/commit/bc64913e1e5e10b96c0109acf7fa674e38d36ce1))
+* **publication:** validate public PyPI checksums in uv script locks ([#1791](https://github.com/intigraph/shantytown/issues/1791)) ([cf37b6f](https://github.com/intigraph/shantytown/commit/cf37b6faf4ca8801ea03e76a648b43c8792b9050))
+* **review:** bind approval handoff to the launch and prevent replay ([#1800](https://github.com/intigraph/shantytown/issues/1800)) ([34d3f7d](https://github.com/intigraph/shantytown/commit/34d3f7d0cf50ff73f464591af0e549aa7542f40a))
+* **review:** bound crew follow-ups after repeated change requests ([#1805](https://github.com/intigraph/shantytown/issues/1805)) ([db662a6](https://github.com/intigraph/shantytown/commit/db662a61a56a9dbadeaebde03ed9cd085a227fd7))
+* **spawn:** carry long requirements and verify selected Codex tools ([#1806](https://github.com/intigraph/shantytown/issues/1806)) ([86ead18](https://github.com/intigraph/shantytown/commit/86ead18c3bf560c768ea7251f922157779a1df85))
+* **stop:** count task openings left after queued launches ([#1794](https://github.com/intigraph/shantytown/issues/1794)) ([0a2ccc7](https://github.com/intigraph/shantytown/commit/0a2ccc7068a59061fc99208e9548ae68f01716ad))
+
+
+### Code Refactoring
+
+* **forge:** centralize provider decisions and lint direct comparisons ([#1567](https://github.com/intigraph/shantytown/issues/1567)) ([91c3474](https://github.com/intigraph/shantytown/commit/91c3474a0ed1e69f70ccd6201dbc0100e7f28074))
+
 ## [0.66.0](https://github.com/intigraph/shantytown/compare/v0.65.0...v0.66.0) (2026-12-27)
 
 
