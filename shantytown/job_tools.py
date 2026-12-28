@@ -260,6 +260,35 @@ def _same_admitted_server(present, admitted):
     return headers == expected
 
 
+def profile_brief(rec):
+    """Show only the selected names. Endpoints, headers and command lines stay private."""
+    spec = (rec.get("jobspec") or {}).get("resolved")
+    if not spec or "mcp_servers" not in spec:
+        return ""
+    subsets = spec.get("mcp_tools", {})
+    names = [name + ("[" + ", ".join(subsets[name]) + "]" if name in subsets else "")
+             for name in spec["mcp_servers"]]
+    summary = ", ".join(names) or "no MCP servers"
+    if len(summary) > 512:
+        summary = ", ".join(spec["mcp_servers"])[:480] + " (profile details omitted)"
+    return ("Job MCP profile: " + summary + ". Runtime restrictions still apply. "
+            "Report a missing required tool with the exact operation.\n")
+
+
+def check_codex_tools(servers, spec):
+    """Reject a profile conflict before projecting the job's narrower tool lists."""
+    for name, server in servers.items():
+        tools = spec["mcp_tools"].get(name, [])
+        for key in ("enabled_tools", "disabled_tools"):
+            values = server.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(t, str) for t in values):
+                raise ValueError(f"Invalid {key} on MCP server: {name}")
+        if (server.get("enabled", True) is not True
+                or set(tools).intersection(server.get("disabled_tools", []))
+                or ("enabled_tools" in server and not set(tools) <= set(server["enabled_tools"]))):
+            raise ValueError(f"JobSpec conflicts with disabled MCP server or tools: {name}")
+
+
 def filter_servers(servers, spec):
     if spec is None:
         return dict(servers)
@@ -398,6 +427,7 @@ def prepare_settings(root, card, base):
     elif card.harness == "codex":
         data = tomllib.loads(source)
         data["mcp_servers"] = filter_servers(data.get("mcp_servers", {}), spec)
+        check_codex_tools(data["mcp_servers"], spec)
         # Filtering reinstates the bound definitions in manifest form, undoing
         # provisioning’s headers conversion just before Codex reads the file.
         from .provision import _codex_servers

@@ -1087,3 +1087,33 @@ def test_refilter_upgrades_old_kit_but_refuses_another_agent(tmp_path):
     assert jobs.filter_servers({"quipu-read": ANON}, spec) == spec["server_defs"]
     with pytest.raises(ValueError, match="shadow"):
         jobs.filter_servers({"quipu-read": _attributed("eph-task-other-3")}, spec)
+
+
+@pytest.mark.parametrize("constraint", ['enabled=false', 'enabled_tools=["other"]',
+                                        'disabled_tools=["search"]'])
+def test_codex_profile_does_not_promise_a_disabled_tool(tmp_path, constraint):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "config.toml"
+    base.write_text('[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n' + constraint)
+    with pytest.raises(ValueError, match="bobbin"):
+        jobs.prepare_settings(tmp_path, card, str(base))
+
+
+def test_disabled_server_refused_before_kit_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "settings/codex/worker/config.toml"
+    base.parent.mkdir(parents=True)
+    base.write_text('[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n')
+    jobs.prepare_settings(tmp_path, card, str(base))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
+        "bobbin": {"type": "http", "url": "http://bobbin.invalid/mcp", "enabled": False}}}))
+    with pytest.raises(provision.ProvisionError, match="disabled MCP server or tools: bobbin"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()

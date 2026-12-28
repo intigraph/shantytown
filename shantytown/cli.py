@@ -8967,6 +8967,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
         else:
             # Added after PR adoption, so a PR named only in the acceptance field never binds.
+            if not group:
+                item_ctx = eph.launch_item_context(item_ctx, snapshot)
             item_ctx += job_context.render_acceptance(
                 shown_row.get("snapshot"), getattr(snapshot, "description", None))
         item_ctx += job_context.render_comments(
