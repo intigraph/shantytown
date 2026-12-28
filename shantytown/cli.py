@@ -6751,8 +6751,6 @@ def _spawn_result_route(a, panes):
     spawner's card, whether its pane is live, and a live wake into that pane.
     Each one fails toward the administrator or toward "not delivered", never
     toward a silent success."""
-    from .attribution import ST_JOB_RESULT, attribute
-    from .tmux import PaneNotAgent, PaneSubmissionUnverified
     try:
         reg = _registry(a)
     except Exception:  # noqa: BLE001 -- no registry: result_recipient says UNKNOWN
@@ -6770,23 +6768,29 @@ def _spawn_result_route(a, panes):
     def wake(name, text):
         # text is eph.wake_text: st's own headline, no agent summary, so st
         # may sign it. Signing the summary would launder a PR-shaped string.
-        card = card_of(name)
-        if card is None or not is_up(card):
-            return False
-        try:
-            if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
-                text = " ".join(text.split())
-            else:
-                # A literal control character can submit each line separately.
-                text = text.replace("\n", "\u2028")
-            panes.send(card.pane, attribute(text, ST_JOB_RESULT))
-        except PaneSubmissionUnverified:
-            return None           # typed, submit unconfirmed: never resend
-        except PaneNotAgent:
-            # A shell, not an agent: typing would EXECUTE it (aegis-ikj4t).
-            return False
-        return True
+        return _wake_result_card(panes, card_of(name), text)
     return card_of, is_up, wake
+
+
+def _wake_result_card(panes, card, text):
+    """Nudge the exact card the caller selected, without resolving its name again."""
+    from .attribution import ST_JOB_RESULT, attribute
+    from .tmux import PaneNotAgent, PaneSubmissionUnverified
+    if card is None or not card.pane or not panes.exists(card.pane):
+        return False
+    try:
+        if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
+            text = " ".join(text.split())
+        else:
+            # A literal control character can submit each line separately.
+            text = text.replace("\n", "\u2028")
+        panes.send(card.pane, attribute(text, ST_JOB_RESULT))
+    except PaneSubmissionUnverified:
+        return None           # typed, submit unconfirmed: never resend
+    except PaneNotAgent:
+        # A shell, not an agent: typing would execute the message.
+        return False
+    return True
 
 
 def _spawn_keep_pane(a, panes, session, name):

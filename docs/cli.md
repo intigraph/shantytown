@@ -91,7 +91,8 @@ st agent                      one agent
                               share. When the last job exits with no tickets or saved capacity
                               offers, an eligible non-recruiting pool asks its local administrator
                               to check ready work. The durable inbox request stays unread after
-                              the live nudge. A pending or unconfirmed request suppresses repeats.
+                              the live nudge. A pending or unconfirmed request suppresses repeats
+                              for that administrator on the same inbox backend.
                               Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
                               A queued job follows its item's priority. --priority N puts it above

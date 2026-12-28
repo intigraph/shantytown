@@ -69,8 +69,15 @@ def _previous(path):
     return value
 
 
+def _held(root):
+    from . import dream_drain, quiet_time
+
+    quiet = quiet_time.read(root)
+    return quiet.held or quiet.launch_unknown or bool(dream_drain.active(root)[1])
+
+
 def _request(root, rec):
-    from . import cli, config, dream_drain, inbox_count_cache, job_caller, quiet_time, stop_pool
+    from . import cli, config, inbox_count_cache, job_caller, stop_pool
 
     if job_caller.drain_refusal(root, source=rec["name"]):
         return
@@ -84,10 +91,10 @@ def _request(root, rec):
               and c.host in (None, cfg.host_name)]
     if len(owners) != 1 or owners[0].name != admin:
         return
-    quiet = quiet_time.read(root)
-    if quiet.held or quiet.launch_unknown or dream_drain.active(root)[1]:
+    owner = owners[0]
+    if owner.retired or _held(root):
         return
-    pool = stop_pool.read(root, cfg, None)
+    pool = stop_pool.read(root, cfg, None, owner=owner)
     if not pool or not pool.startable or pool.used or pool.queued or pool.planned:
         return
     args = SimpleNamespace(root=root)
@@ -98,10 +105,11 @@ def _request(root, rec):
 
     # Coalesce successive empty periods while the previous request is unread.
     # A named lookup avoids enumerating an administrator's entire inbox.
-    path = eph.ledger_dir(root) / "pool-refill.json"
+    backend = cli._backend(args, "beads")
+    # Keep each route's reservation across rotations, including lost replies.
+    path = eph.ledger_dir(root) / f"pool-refill-{backend}-{admin}.json"
     previous = _previous(path)
     key = "pool-refill:" + rec["name"]
-    backend = cli._backend(args, "beads")
     box = cli._inbox(args, default="beads")
     if previous is not None:
         if (previous["key"] == key or previous["admin"] != admin
@@ -118,7 +126,7 @@ def _request(root, rec):
     claim = dict(key=key, admin=admin, backend=backend)
     with eph.lock(root):
         if (_previous(path) != previous or eph.pool_refusal(eph.pool_state(root, strict=True))
-                or not _empty(root)):
+                or not _empty(root) or _held(root)):
             return
         # Reserve before crossing the inbox boundary. A lost reply must not
         # authorize a second send, even after a controller restart.
@@ -129,11 +137,7 @@ def _request(root, rec):
     write_json_atomic(path, dict(claim, receipt=msg.id))
     inbox_count_cache.invalidate(admin)
     if msg.read is False:
-        card_of, _, wake = cli._spawn_result_route(args, cli._panes(args))
-        card = card_of(admin) if card_of else None
-        if (wake and card and card.role == "administrator"
-                and card.host in (None, cfg.host_name)):
-            wake(admin, body)
+        cli._wake_result_card(cli._panes(args), owner, body)
 
 
 def request(root, rec):

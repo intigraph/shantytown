@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from shantytown import cli, disk, ephemeral as eph, halt, host_admission, pool_refill
-from shantytown import quiet_time, ready_capacity
+from shantytown import dream_drain, quiet_time, ready_capacity
 from shantytown.inbox import FilesInbox
 
 
@@ -25,9 +25,9 @@ def pool(tmp_path, monkeypatch):
     return tmp_path, FilesInbox(tmp_path / "inbox"), wakes
 
 
-def job(root, number):
+def job(root, number, admin="boss"):
     name = f"eph-task-{number:06d}"
-    eph.write(root, dict(name=name, state=eph.LIVE, job="task", administrator="boss",
+    eph.write(root, dict(name=name, state=eph.LIVE, job="task", administrator=admin,
                          harness="codex", item=f"example-{number}", workspace=None))
     return name
 
@@ -100,7 +100,7 @@ def test_uncertain_send_is_never_repeated(pool, monkeypatch, capsys):
     assert len(attempts) == 1 and not wakes
 
 
-@pytest.mark.parametrize("change", ["launch", "ticket", "halt"])
+@pytest.mark.parametrize("change", ["launch", "ticket", "halt", "gaming", "unknown", "weekly"])
 def test_recheck_when_capacity_changes_during_admission(pool, monkeypatch, change):
     root, box, wakes = pool
 
@@ -111,12 +111,18 @@ def test_recheck_when_capacity_changes_during_admission(pool, monkeypatch, chang
             elif change == "ticket":
                 eph.queue_dir(root).mkdir(exist_ok=True)
                 (eph.queue_dir(root) / (eph.TICKET_PREFIX + "2.json")).write_text("{}")
+            elif change == "weekly":
+                monkeypatch.setattr(dream_drain, "active", lambda _: (None, {"codex": True}))
+            elif change in ("gaming", "unknown"):
+                monkeypatch.setattr(quiet_time, "read", lambda _: SimpleNamespace(
+                    held=change == "gaming", launch_unknown=change == "unknown"))
             else:
                 halt.set_halt(root, by="boss", reason="maintenance")
         return True
 
     monkeypatch.setattr(pool_refill, "_admitted", change_pool)
     end(root, job(root, 1))
+    assert not list(eph.ledger_dir(root).glob("pool-refill*.json"))
     assert not box.unread("boss") and not wakes
 
 
@@ -134,3 +140,53 @@ def test_local_governor_refuses_without_fleet_census(pool, monkeypatch):
                         lambda *_: ("codex", SimpleNamespace(evaluate=evaluate), None))
     assert not pool_refill._admitted(SimpleNamespace(root=root), cfg, "boss", "codex")
     assert probes == [False]
+
+
+def test_wake_uses_authorized_local_card_without_graph_roster(pool, monkeypatch):
+    root, box, wakes = pool
+    monkeypatch.setenv("SHANTY_REGISTRY", "quipu")
+    monkeypatch.setattr(cli.QuipuRegistry, "all", lambda *_: pytest.fail("roster read"))
+    original = FilesInbox.deliver_once
+
+    def deliver(*args, **kwargs):
+        msg = original(*args, **kwargs)
+        (root / "crew/boss.json").write_text('{"role":"worker","pane":"other"}')
+        return msg
+
+    monkeypatch.setattr(FilesInbox, "deliver_once", deliver)
+    end(root, job(root, 1))
+    assert len(box.unread("boss")) == 1
+    assert [pane for pane, _ in wakes] == ["st-boss"]
+
+
+@pytest.mark.parametrize("read", [True, False])
+def test_successor_has_independent_receipt(pool, read):
+    root, box, wakes = pool
+    first = root / "crew/boss.json"
+    second = root / "crew/next.json"
+    end(root, job(root, 1))
+    msg, = box.unread("boss")
+    if read:
+        box.mark_read("boss", [msg.id])
+    first.unlink()
+    second.write_text('{"role":"administrator","pane":"st-next"}')
+    end(root, job(root, 2, "next"))
+    end(root, job(root, 3, "next"))
+    assert len(box.unread("next")) == 1
+    assert [pane for pane, _ in wakes] == ["st-boss", "st-next"]
+    second.unlink()
+    first.write_text('{"role":"administrator","pane":"st-boss"}')
+    end(root, job(root, 4))
+    assert len(wakes) == (3 if read else 2)
+
+
+def test_backend_rotation_preserves_pending_receipts(pool, monkeypatch):
+    root, box, wakes = pool
+    other = FilesInbox(root / "other")
+    boxes = {"files": box, "beads": other}
+    monkeypatch.setattr(cli, "_inbox", lambda args, default: boxes[cli._backend(args, default)])
+    for number, backend in enumerate(("files", "beads", "files", "beads"), 1):
+        monkeypatch.setenv("SHANTY_BACKEND", backend)
+        end(root, job(root, number))
+    assert len(box.unread("boss")) == len(other.unread("boss")) == 1
+    assert len(wakes) == 2
