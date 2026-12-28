@@ -1022,11 +1022,17 @@ def _job_admission(a, place, lock):
     from . import fleet_governor as fg, launch_line
     deadline = time.monotonic() + launch_line.WAIT_S
 
-    def say(ahead):
-        print(f"  waiting for account admission: {ahead} launch(es) ahead", file=sys.stderr)
+    announced = False
+
+    def say(ahead=0):
+        nonlocal announced
+        if not announced:
+            detail = f": {ahead} launch(es) ahead" if ahead else " lock"
+            print(f"  waiting for account admission{detail}", file=sys.stderr)
+            announced = True
 
     with (launch_line.turn(a.root, place, deadline, say=say),
-          fg.patient(lock, deadline) as admission):
+          fg.patient(lock, deadline, on_busy=say) as admission):
         yield admission
 
 

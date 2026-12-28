@@ -20,8 +20,12 @@ import fcntl
 import json
 import os
 import secrets
+import signal
+import sys
+import threading
 import time
 from contextlib import contextmanager
+from subprocess import PIPE, Popen
 
 from .ephemeral import _lock_file, _order, ledger_dir
 from .fleet_governor import AdmissionBusy
@@ -30,6 +34,9 @@ from .fleet_governor import AdmissionBusy
 #: a full pool of launches to pass one by one, and with the checks before it well
 #: inside ephemeral.LAUNCH_GRACE_S, after which the reaper ends the job.
 WAIT_S = 300
+# Allow the full wait, a final busy attempt and a remote admission hold
+# (120s). A normal admission timeout must still get to requeue its ticket.
+HANG_S = 480
 POLL_S = 0.1
 _TURN = "turn.lock"
 _PLACE = "place-"
@@ -86,6 +93,60 @@ def _place(root, entry):
             (line_dir(root) / name).unlink(missing_ok=True)
 
 
+# A stopped launcher cannot run a timer. Give a separate interpreter only
+# a handle to this process and a cancellation pipe, never its lock descriptors.
+# A recycled PID or a stale place file cannot authorize killing a successor.
+_WATCH = """
+import os, select, signal, sys
+fd, seconds, pid = map(int, sys.argv[1:])
+poll = select.poll()
+poll.register(0, select.POLLIN)
+poll.register(fd, select.POLLIN)
+if not poll.poll(seconds * 1000):
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    else:
+        print(f"launch line: hung launcher pid={pid} exceeded {seconds}s", file=sys.stderr)
+"""
+
+
+@contextmanager
+def _bounded_launch():
+    pid = os.getpid()
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        fd = os.pidfd_open(pid)
+        try:
+            guard = Popen([sys.executable, "-I", "-S", "-c", _WATCH,
+                           str(fd), str(HANG_S), str(pid)], stdin=PIPE, pass_fds=(fd,))
+        finally:
+            os.close(fd)
+        with guard:
+            try:
+                yield
+            finally:
+                guard.stdin.close()
+        return
+
+    # Without a stable process handle only the launcher itself can safely
+    # enforce the limit. A stopped process must resume for this timer to run.
+    def expired():
+        try:
+            os.write(2, f"launch line: hung launcher pid={pid} exceeded {HANG_S}s\n".encode())
+        finally:
+            os._exit(1)
+
+    timer = threading.Timer(HANG_S, expired)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+        timer.join()
+
+
 @contextmanager
 def turn(root, entry: dict, deadline: float, *, say=lambda ahead: None):
     """Hold the front of the line. `entry` is a ticket, or the same fields for a
@@ -98,7 +159,7 @@ def turn(root, entry: dict, deadline: float, *, say=lambda ahead: None):
         # Strictly: two launches with the same key must never both step back.
         return [e for e in waiting(root) if _key(e) < mine]
 
-    with _place(root, entry), _lock_file(root, _TURN, line_dir(root)) as front:
+    with _bounded_launch(), _place(root, entry), _lock_file(root, _TURN, line_dir(root)) as front:
         while True:
             ahead = more_urgent()
             if not ahead:

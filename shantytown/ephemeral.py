@@ -2585,7 +2585,11 @@ def starting(root, jobs, now: float, *, pid_alive=None, queue=None) -> list[dict
             and claim_record(t, jobs) is None and claim_active(t, now, alive)]
 
 
-def claims_ahead(reserved, ticket):
+def claims_ahead(reserved, ticket, *, shares=None):
+    # A share can put a younger, lower-ranked peer first. Re-sorting live
+    # claims by rank would give its slot away on the very next drain.
+    if shares:
+        return [c for c in reserved if _priority(c) <= _priority(ticket)]
     return [c for c in reserved if _order(c) < _order(ticket)]
 
 
@@ -3015,7 +3019,7 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
-        before = claims_ahead(reserved, t)
+        before = claims_ahead(reserved, t, shares=routing.get("shares"))
         if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out

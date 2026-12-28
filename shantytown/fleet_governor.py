@@ -292,7 +292,7 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_
 
 
 @contextmanager
-def patient(make_lock, deadline):
+def patient(make_lock, deadline, *, on_busy=None):
     """Enter `make_lock()`, trying again while it is busy, until `deadline`.
 
     Every other refusal passes at once. Each try is a new lock with its own
@@ -304,6 +304,9 @@ def patient(make_lock, deadline):
             except AdmissionBusy:
                 if time.monotonic() >= deadline:
                     raise
+                if on_busy is not None:
+                    on_busy()
+                    on_busy = None
                 continue
             yield admission
             return
