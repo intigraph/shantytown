@@ -986,12 +986,19 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
 def review_records(root, items, targets):
     from . import pr_events as pe
 
-    def relevant(row):
-        return row.get("job") == "review" and (
-            row.get("item") in items or
-            (row.get("repo") and row.get("pr") and pe.scope(row) in targets))
+    # The archive index projects an omitted legacy forge as null. Select by
+    # item or the common (repo, PR) suffix, then resolve the provider only
+    # from the full record, where omission and explicit null are distinct.
+    pulls = {target[-2:] for target in targets if target is not None}
 
-    return records(root, include_archive=True, where=relevant, only=relevant)
+    def candidate(row):
+        return row.get("job") == "review" and (
+            row.get("item") in items or (row.get("repo"), row.get("pr")) in pulls)
+
+    def relevant(row):
+        return candidate(row) and (row.get("item") in items or pe.scope(row) in targets)
+
+    return records(root, include_archive=True, where=candidate, only=relevant)
 
 
 def review_history(root, items, targets):
