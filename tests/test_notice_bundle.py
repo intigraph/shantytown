@@ -483,3 +483,26 @@ def test_interrupted_turn_releases_pane_evidence_after_grace(world):
     assert body.count("task lead stopped") == 1 and "(2x, last " in body
     notices.on_turn(root, "boss", routes[2])
     assert len(sent) == 1
+
+
+def test_recover_multiple_panes_skips_confirmed_reminder_and_other_recipient(world):
+    root, routes, sent = world
+    unknown = (None, None, lambda *_: None)
+    item(root, priority=0)
+    for name in ("previous", "first", "second"):
+        result((root, unknown, sent), name)
+    notices.submit(root, POLICY, unknown, "other", "private", "result", "Done", "private", "task")
+    result(world, "confirmed")
+    # A previous version could confirm an item-only reminder on another pane wake.
+    with closing(notices.connect(root)) as db, db:
+        db.execute("""INSERT INTO reminders SELECT old.batch, carrier.batch
+                      FROM notices old, notices carrier
+                      WHERE old.id='result:previous' AND carrier.id='result:confirmed'""")
+    notices.time.time = lambda: NOW + 120
+    notices.on_turn(root, "boss", routes[2])
+    body = sent[1][1]
+    assert body.count("earlier bundle") == 2
+    assert body.count("first done") == body.count("second done") == 1
+    assert "previous" not in body and "private" not in body
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 2
