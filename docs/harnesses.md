@@ -846,6 +846,15 @@ The dim welcome suggestion and warning count can remain visible. Launch
 success requires an observed submission. Durable local inbox sends keep
 the pointer unread unless the observed submission matches the pane and body.
 
+A wrapped, nonempty Codex prompt just outside the eight-row tail can still
+report queued input when the styled model and path form the final row.
+This observation blocks typing. Automated submission, retries and recovery
+still require independent evidence of the composer. Both readers check the
+full 80-row composer range above the eight-row footer search area. Competing
+prompts without a clear frame boundary or a Codex prompt in a clipped search
+window give an unknown result. Automation must withhold typing, submission
+and clearing until the composer can be identified.
+
 Codex live delivery uses Tab to queue during a turn, including when a tall
 composer hides `Working` but the current model footer still advertises
 `tab to queue message`. Idle composers use Enter. A quoted hint in message

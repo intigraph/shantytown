@@ -164,7 +164,7 @@ def _codex_owned_input(screen: str, text: str) -> bool:
     retry. Never accept the dim suggestion as typed input.
     """
     from . import triage
-    if not text or triage.input_state(screen) != triage.INPUT_QUEUED:
+    if not text or triage.input_state(screen, for_submission=True) != triage.INPUT_QUEUED:
         return False
     framed = triage.codex_composer(screen)
     if framed is not None:
@@ -1057,7 +1057,6 @@ class Tmux:
             # composer (into its queued follow-ups) ends the wait instead, and
             # the checks after the key report what actually happened.
             strict = _codex_launch_body(pane, text)
-            seen_typed = False
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
@@ -1081,7 +1080,8 @@ class Tmux:
                     raise PaneCodexSignedOut(
                         f"Codex signed out in {pane} while its input was typed "
                         f"(sign-in screen replaced the composer); Enter not sent")
-                if triage.input_state(current) == triage.INPUT_QUEUED:
+                state = triage.input_state(current, for_submission=True)
+                if state == triage.INPUT_QUEUED:
                     if not launch:
                         break
                     # Large pastes can keep repainting after the composer
@@ -1089,14 +1089,15 @@ class Tmux:
                     # Compare only the composer, so unrelated chrome cannot
                     # keep a settled paste waiting forever. This authorizes
                     # the first key only, never a retry of clipped input.
-                    seen_typed = True
                     composer = triage.codex_composer(current) or current
                     stable_polls = stable_polls + 1 if composer == previous_composer else 0
                     previous_composer = composer
                     if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
                         break
                 else:
-                    if seen_typed and not strict:
+                    # Losing sight of the composer cannot prove it emptied.
+                    if (previous_composer is not None and not strict
+                            and state in (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER)):
                         break
                     previous_composer = None
                     stable_polls = 0
