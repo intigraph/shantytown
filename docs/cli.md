@@ -88,7 +88,11 @@ st agent                      one agent
                               and the governor, reports its verdict to the administrator and the
                               item, then is torn down. Over cap it QUEUES a ticket
                               that the job end paths drain, routed by harness cap and --track
-                              share. Tasks can request --max-context-k N in thousands of tokens
+                              share. When the last job exits with no tickets or saved capacity
+                              offers, an eligible non-recruiting pool asks its local administrator
+                              to check ready work. The durable inbox request stays unread after
+                              the live nudge. A pending or unconfirmed request suppresses repeats.
+                              Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
                               A queued job follows its item's priority. --priority N puts it above
                               the item, needs --priority-reason TEXT, and is refused below it.

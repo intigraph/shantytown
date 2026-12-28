@@ -1,0 +1,128 @@
+"""One administrator handoff on an empty pool transition.
+
+# arming: library, from the final teardown commit only.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+from . import ephemeral as eph, job_names, ready_capacity
+from .files import FilesRegistry, write_json_atomic
+
+
+def _empty(root):
+    if (eph._listed(eph.queue_dir(root), eph.is_ticket_file)
+            or eph._listed(ready_capacity.directory(root), lambda n: n.endswith(".json"))):
+        return False
+    # A missing or malformed record must never turn into spare capacity.
+    for path in eph._listed(eph.ledger_dir(root), job_names.is_record_file):
+        if not path.name.endswith(eph.BINDING_SUFFIX) and eph._read_ended(root, path) is None:
+            return False
+    return True
+
+
+def last_release(root, rec):
+    """Called under the ledger lock, after ENDING became DONE."""
+    try:
+        return bool(rec.get("administrator") and _empty(root))
+    except Exception as error:
+        print(f"pool refill: inventory UNKNOWN ({type(error).__name__})", file=sys.stderr)
+        return False
+
+
+def _admitted(args, cfg, admin, harness):
+    from . import cli
+    from .protocols import Agent
+
+    if not cfg.governor.active and not cfg.accounts:
+        return True
+    # Only a request to inspect work. Never start a fleet census from teardown.
+    probe = Agent(name="eph-task-pool", role="worker", roles=("worker", "first"),
+                  harness=harness, host=cfg.host_name, reports_to=admin)
+    _, governors = cli._local_governors(args)
+    _, governor, missing = cli._governor_for(cfg, governors, probe, args.root)
+    if missing or governor is None:
+        return False
+    verdict = governor.evaluate(persist=False)
+    return not (verdict.signal_lost or verdict.frozen or verdict.drains
+                or verdict.max_agents == 0 or verdict.excludes(probe, cfg.catalog()))
+
+
+def _request(root, rec):
+    from . import cli, config, dream_drain, inbox_count_cache, job_caller, quiet_time, stop_pool
+
+    if job_caller.drain_refusal(root, source=rec["name"]):
+        return
+    cfg = config.load(root)
+    admin = rec["administrator"]
+    if (cfg.ephemeral.recruit or admin in cfg.ephemeral.paused_agents
+            or rec.get("host") not in (None, cfg.host_name)):
+        return
+    cards = FilesRegistry(root / "crew").all().exact()
+    owners = [c for c in cards if c.role == "administrator"
+              and c.host in (None, cfg.host_name)]
+    if len(owners) != 1 or owners[0].name != admin:
+        return
+    quiet = quiet_time.read(root)
+    if quiet.held or quiet.launch_unknown or dream_drain.active(root)[1]:
+        return
+    pool = stop_pool.read(root, cfg, None)
+    if not pool or not pool.startable or pool.used or pool.queued or pool.planned:
+        return
+    args = SimpleNamespace(root=root)
+    if not _admitted(args, cfg, admin, rec["harness"]):
+        return
+
+    # Coalesce successive empty periods while the previous request is unread.
+    # A named lookup avoids enumerating an administrator's entire inbox.
+    path = eph.ledger_dir(root) / "pool-refill.json"
+    try:
+        previous = json.loads(path.read_text())
+    except FileNotFoundError:
+        previous = None
+    key = "pool-refill:" + rec["name"]
+    backend = cli._backend(args, "beads")
+    box = cli._inbox(args, default="beads")
+    if previous is not None:
+        if (previous["key"] == key or previous["admin"] != admin
+                or previous["backend"] != backend or not previous.get("receipt")):
+            return
+        old = box.get_message(admin, previous["receipt"])
+        if not old or old.to != admin or old.id != previous["receipt"] or old.read is not True:
+            return
+
+    body = (f"Last job exited. 0 live, 0 queued, {pool.free} free slots, "
+            f"{pool.startable} task openings ({pool.ordinary} ordinary). "
+            "Check ready work and refill eligible slots through normal admission. "
+            "Respect current ownership and holds.")
+    claim = dict(key=key, admin=admin, backend=backend)
+    with eph.lock(root):
+        try:
+            current = json.loads(path.read_text())
+        except FileNotFoundError:
+            current = None
+        if current != previous or eph.pool_refusal(eph.pool_state(root, strict=True)) or not _empty(root):
+            return
+        # Reserve before crossing the inbox boundary. A lost reply must not
+        # authorize a second send, even after a controller restart.
+        write_json_atomic(path, claim)
+    msg = box.deliver_once(admin, body, key, frm="st job pool")
+    if not msg or not msg.id or msg.to != admin or msg.body != body:
+        raise ValueError("refill receipt mismatch")
+    write_json_atomic(path, dict(claim, receipt=msg.id))
+    inbox_count_cache.invalidate(admin)
+    if not msg.read:
+        _, _, wake = cli._spawn_result_route(args, cli._panes(args))
+        if wake:
+            wake(admin, body)
+
+
+def request(root, rec):
+    try:
+        _request(Path(root), rec)
+    except (Exception, SystemExit) as error:
+        # Neither a refusal nor an uncertain acknowledgement undoes disposal.
+        print(f"pool refill: handoff unconfirmed ({type(error).__name__})", file=sys.stderr)

@@ -8113,11 +8113,17 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                     _path(root, name).unlink()
                 requeue = None
                 review_target_path(root, name).unlink(missing_ok=True)
-        if "terminal_scope" in rec:
-            # A crash or refusal here leaves DONE without a final receipt;
-            # reap replays only this check, never the disposal above.
-            finalize(root, rec)
-            rec = read(root, name)
+            from . import pool_refill
+            last = snapshot["state"] == ENDING and pool_refill.last_release(root, rec)
+        try:
+            if "terminal_scope" in rec:
+                # A crash or refusal here leaves DONE without a final receipt;
+                # reap replays only this check, never the disposal above.
+                finalize(root, rec)
+                rec = read(root, name)
+        finally:
+            if last:
+                pool_refill.request(root, rec)
     if requeue is not None and rec.get("result"):
         raise Refused("job ended during teardown; no replacement queued")
     return rec
