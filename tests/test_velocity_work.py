@@ -386,3 +386,87 @@ def test_bound_job_requires_parent_for_idle_evidence(tmp_path, live, parent, mem
         assert data["lead_work"]["owen"]["items"] == [dict(state="running" if live else "queued")]
     else:
         assert data["lead_work"]["owen"]["items"] == [dict(state="runnable", since=NOW)]
+
+
+def forgejo_inventory(size, *, budget=None):
+    rows = [dict(id=1000+i, number=i, head=dict(sha=A),
+                 html_url=f"https://git.example/o/r/pulls/{i}", state="open",
+                 labels=[dict(name="hold")] if i <= 50 else [], draft=i > 50,
+                 updated_at=cv._iso(NOW-2)) for i in range(1, size+1)]
+    pages = [(rows[:50], size), (rows[50:], size)]
+    calls = []
+
+    def api(path, *, counted, timeout):
+        calls.append((path, counted, timeout))
+        page = pages[len(calls)-1]
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    provider = vf.Forgejo("git.example", ("git.example",), api, budget or vf.Budget())
+    provider._identity["o/r"] = dict(archived=False, allow_pull_requests=True)
+    return provider, pages, calls
+
+
+@pytest.mark.parametrize("size,requests", [(0, 1), (8, 1), (50, 1), (71, 2), (100, 2)])
+def test_forgejo_counted_pages(size, requests):
+    provider, _, calls = forgejo_inventory(size)
+    detail, clocks = provider.work("o/r", NOW, {})
+    assert detail["complete"] and clocks == {}
+    assert detail["changes"] == [
+        dict(number=i, state="held" if i <= 50 else "draft") for i in range(1, size+1)]
+    assert calls == [(f"repos/o/r/pulls?state=open&page={i}&limit=50", True, 5)
+                     for i in range(1, requests+1)]
+
+
+@pytest.mark.parametrize("bad", [
+    "duplicate", "duplicate_id", "short", "extra", "empty", "missing", "drift",
+    "timeout", "ordinary", "repo", "future", "closed", "head",
+])
+def test_forgejo_partial_inventory_keeps_raw_rate(tmp_path, bad):
+    provider, pages, calls = forgejo_inventory(71)
+    rows, total = pages[1]
+    if bad == "duplicate":
+        rows[-1] = pages[0][0] | dict(id=1071)
+    elif bad == "duplicate_id":
+        rows[-1]["id"] = pages[0][0]["id"]
+    elif bad == "short":
+        rows.pop()
+    elif bad == "extra":
+        rows.append(rows[-1])
+    elif bad == "empty":
+        rows.clear()
+    elif bad == "missing":
+        pages[1] = rows, None
+    elif bad == "drift":
+        pages[1] = rows[:-1], total-1
+    elif bad == "timeout":
+        pages[1] = TimeoutError()
+    else:
+        rows[-1].update({
+            "ordinary": dict(draft=False),
+            "repo": dict(html_url="https://git.example/o/other/pulls/71"),
+            "future": dict(updated_at=cv._iso(NOW+1)),
+            "closed": dict(state="closed"),
+            "head": dict(head=dict(sha="")),
+        }[bad])
+    data = sweep(tmp_path, provider)
+    assert len(calls) == 2
+    assert data["complete"] and "work" not in data["repos"]["o/r"]
+
+
+@pytest.mark.parametrize("count", [None, True, -1, 101])
+def test_forgejo_invalid_total_stops_before_second_read(count):
+    provider, pages, calls = forgejo_inventory(71)
+    pages[0] = pages[0][0], count
+    with pytest.raises(cv.Unknown):
+        provider.work("o/r", NOW, {})
+    assert len(calls) == 1
+
+
+def test_forgejo_second_page_shares_deadline():
+    ticks = iter([0, 0, 4, 4, 6])
+    provider, _, calls = forgejo_inventory(71, budget=vf.Budget(8, clock=lambda: next(ticks)))
+    with pytest.raises(vf.BudgetSpent):
+        provider.work("o/r", NOW, {})
+    assert [timeout for _, _, timeout in calls] == [5, 2]
