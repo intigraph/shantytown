@@ -540,7 +540,7 @@ PROOF_BUDGET = ("push read UNKNOWN [reason=proof_budget]: push read UNKNOWN: rea
 
 def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4):
     """One pass over the real tracker reader. Each reply answers one tracker
-    child: a refusal text, or rows. Returns the census, the children run, the
+    child with rows, refusal text, a process result or a timeout. Returns the census, the children run, the
     waits and the pass's elapsed seconds, all on a fake clock."""
     from types import SimpleNamespace
     from shantytown import cli
@@ -555,6 +555,10 @@ def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4):
             children.append(args[0])
             clock[0] += seconds
             reply = replies.pop(0)
+            if isinstance(reply, subprocess.TimeoutExpired):
+                raise reply
+            if isinstance(reply, subprocess.CompletedProcess):
+                return reply
             if isinstance(reply, str):
                 return subprocess.CompletedProcess(args, 1, json.dumps(
                     {"error": {"code": "REFUSED", "message": reply}}), "")
@@ -587,6 +591,41 @@ def test_a_ready_read_refused_once_still_gives_a_full_census(tmp_path, monkeypat
     data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, PROOF_BUDGET, READY, [])
     assert data["complete"] is True and data["ready_p0"] == 1
     assert children == ["ready", "ready", "list"] and waits == [cv.REFUSED_WAIT_S]
+
+
+@pytest.mark.parametrize("delivered", [True, False], ids=["explicit-proof", "ambiguous"])
+def test_ready_retry_uses_the_reported_error_when_streams_disagree(
+        tmp_path, monkeypatch, delivered):
+    transport = "push read UNKNOWN: local transport or pinned input unavailable"
+    message, stderr = (PROOF_BUDGET, transport) if delivered else (transport, PROOF_BUDGET)
+    stdout = json.dumps({"error": {"code": "REFUSED", "message": message}})
+    refusal = subprocess.CompletedProcess(["ready"], 1, stdout, stderr)
+    data, children, waits, elapsed = _refused_reads(
+        tmp_path, monkeypatch, refusal, READY, [], seconds=11)
+    if delivered:
+        assert children == ["ready", "ready", "list"] and waits == [cv.REFUSED_WAIT_S]
+        assert data["complete"] is True and data["ready_p0"] == 1
+    else:
+        assert children == ["ready"] and waits == [] and elapsed == 11
+        assert data["complete"] is False and transport in data["why"]
+        assert "ready_p0" not in data
+
+
+def test_ready_timeout_with_proof_in_partial_output_is_final(tmp_path, monkeypatch):
+    timeout = subprocess.TimeoutExpired(["ready"], vf.REQUEST_TIMEOUT_S, stderr=PROOF_BUDGET)
+    data, children, waits, elapsed = _refused_reads(
+        tmp_path, monkeypatch, timeout, READY, [], seconds=vf.REQUEST_TIMEOUT_S)
+    assert children == ["ready"] and waits == [] and elapsed < vf.CENSUS_BUDGET_S
+    assert data["complete"] is False and "TimeoutExpired" in data["why"]
+    assert "ready_p0" not in data
+
+
+def test_ready_proof_after_census_deadline_is_a_timeout(tmp_path, monkeypatch):
+    data, children, waits, elapsed = _refused_reads(
+        tmp_path, monkeypatch, PROOF_BUDGET, READY, [], seconds=vf.CENSUS_BUDGET_S + 1)
+    assert children == ["ready"] and waits == [] and elapsed > vf.CENSUS_BUDGET_S
+    assert data["complete"] is False and "census read budget spent" in data["why"]
+    assert "ready_p0" not in data
 
 
 def test_a_refused_second_half_reads_the_whole_snapshot_again(tmp_path, monkeypatch):
