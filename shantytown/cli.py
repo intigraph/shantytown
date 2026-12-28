@@ -14182,7 +14182,19 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                                           "screen, no composer); nothing typed")
                     return False
                 if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
-                    a._startup_failure = "startup composer is not confirmed empty; nothing typed"
+                    from .triage import INPUT_QUEUED, _SGR
+                    # This reaches the terminal job receipt. Describe only what
+                    # the capture shows, never the input or a future enum value.
+                    reason = "queued" if state == INPUT_QUEUED else "unknown"
+                    if _SGR.search(before):
+                        capture = "observed-attributes"
+                    elif "\x1b" in before:
+                        capture = "indeterminate"
+                    else:
+                        capture = "no-attributes"
+                    a._startup_failure = (
+                        "startup composer is not confirmed empty; nothing typed"
+                        f" (state={reason} capture={capture} look={look + 1})")
                     return False
                 if state != INPUT_ABSENT and not _codex_submission_busy(before):
                     break

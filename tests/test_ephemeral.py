@@ -2756,6 +2756,40 @@ def test_over_cap_spawn_queues_lists_and_drains_on_job_end(store, monkeypatch, c
     assert eph.tickets(root) == []
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_codex_startup_unknown_state_stays_private_in_receipt(store, monkeypatch, capsys, queued):
+    from dataclasses import replace
+    from shantytown import triage
+
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    spawn = ("--ephemeral", "--job", "task", "--repo", "o/n", "--item")
+    if queued:
+        assert _st(root, *spawn, "it-1") == cli.OK
+        first, = eph.records(root)
+        assert _st(root, *spawn, "it-2") == cli.OK
+        assert _st(root, "--stop", first["name"]) == cli.OK
+
+    sentinel = "private-sentinel"
+    pane = NullPanes(screen="› " + sentinel)
+    monkeypatch.setattr(triage, "input_state", lambda screen: "future-" + sentinel)
+
+    def deliver(a):
+        card = replace(launched[-1], harness="codex")
+        assert not cli._deliver_job_startup(a, card, pane, card.pane)
+
+    panes.behaviour.update(rc=cli.CANNOT_TELL, delivered=False, during=deliver)
+    _st(root, "--drain") if queued else _st(root, *spawn, "it-2")
+    result = eph.read(root, launched[-1].name)["result"]
+    assert result["cause"] == "launch failed"
+    assert result["summary"] == (
+        "job not started: startup composer is not confirmed empty; nothing typed"
+        " (state=unknown capture=no-attributes look=1)")
+    assert sentinel not in json.dumps(result) + str(capsys.readouterr())
+    assert not pane.sent and not pane.controls and not pane.picked
+
+
 def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, monkeypatch, capsys):
     root, _panes, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
