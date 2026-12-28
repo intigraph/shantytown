@@ -441,7 +441,7 @@ def test_codex_launch_keeps_native_quipu_headers(tmp_path, monkeypatch, job, ite
     headers = {**ANON["headers"], "X-Quipu-Agent": rec["name"]}
     if item:
         headers["X-Quipu-Task"] = item
-    expected = {"quipu-read": {"url": ANON["url"], "enabled_tools": ["quipu_query"],
+    expected = {"quipu-read": {"url": ANON["url"], "enabled_tools": ["quipu_query"], "disabled_tools": ["batch_exec"],
                                "http_headers": headers}}
     assert tomllib.loads(target.read_text())["mcp_servers"]["quipu-read"]["http_headers"] == headers
     # Launch filters the already provisioned job file again.
@@ -1087,3 +1087,149 @@ def test_refilter_upgrades_old_kit_but_refuses_another_agent(tmp_path):
     assert jobs.filter_servers({"quipu-read": ANON}, spec) == spec["server_defs"]
     with pytest.raises(ValueError, match="shadow"):
         jobs.filter_servers({"quipu-read": _attributed("eph-task-other-3")}, spec)
+
+
+@pytest.mark.parametrize("constraint", ['enabled=false', 'enabled_tools=["other"]',
+                                        'disabled_tools=["search"]'])
+def test_codex_profile_does_not_promise_a_disabled_tool(tmp_path, constraint):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "config.toml"
+    base.write_text('[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n' + constraint)
+    with pytest.raises(ValueError, match="bobbin"):
+        jobs.prepare_settings(tmp_path, card, str(base))
+
+
+def test_disabled_server_refused_before_kit_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "settings/codex/worker/config.toml"
+    base.parent.mkdir(parents=True)
+    base.write_text('[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n')
+    jobs.prepare_settings(tmp_path, card, str(base))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
+        "bobbin": {"type": "http", "url": "http://bobbin.invalid/mcp", "enabled": False}}}))
+    with pytest.raises(provision.ProvisionError, match="disabled MCP server or tools: bobbin"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()
+
+
+@pytest.mark.parametrize("restriction", [{"enabled": False}, {"enabled_tools": ["quipu_ask"]},
+                                         {"disabled_tools": ["quipu_query"]}])
+def test_job_only_restrictions_survive_filtering_before_publication(tmp_path, monkeypatch, restriction):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", _job_server_spec())
+    source = dict(HTTP_ONLY, **restriction)
+    base = tmp_path / "config.toml"
+    from shantytown import codex
+    base.write_text(codex.dumps({"mcp_servers": {"quipu-read": source}}))
+    before = base.read_bytes()
+    with pytest.raises(ValueError, match="quipu-read"):
+        jobs.prepare_settings(tmp_path, card, str(base))
+    assert base.read_bytes() == before
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {"quipu-read": source}}))
+    with pytest.raises(provision.ProvisionError, match="quipu-read"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()
+
+
+def test_job_only_compatible_deny_list_and_attribution_survive_refiltering(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "codex", _job_server_spec())
+    base = tmp_path / "config.toml"
+    from shantytown import codex
+    source = dict(HTTP_ONLY, enabled_tools=["quipu_query", "quipu_ask"], disabled_tools=["other"])
+    base.write_text(codex.dumps({"mcp_servers": {"quipu-read": source}}))
+    for _ in range(2):
+        base = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+        server = tomllib.loads(base.read_text())["mcp_servers"]["quipu-read"]
+        assert server["enabled_tools"] == ["quipu_query"]
+        assert server["disabled_tools"] == ["other"]
+        assert server["http_headers"]["X-Quipu-Agent"] == rec["name"]
+
+
+@pytest.mark.parametrize("job_only,allowed", [(False, ["find_refs"]), (False, None),
+                                                (True, ["quipu_query"])])
+def test_projection_keeps_base_tool_constraints(tmp_path, monkeypatch, job_only, allowed):
+    from shantytown import codex
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    spec = _job_server_spec() if job_only else profile()
+    rec, card = record(tmp_path, ws, "codex", spec)
+    name = spec["mcp_servers"][0]
+    source = dict(HTTP_ONLY if job_only else {"url": "http://bobbin.invalid/mcp"},
+                  disabled_tools=["search"])
+    if allowed:
+        source["enabled_tools"] = allowed
+    base = tmp_path / "base.toml"
+    base.write_text(codex.dumps({"mcp_servers": {name: source}}))
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    kit = {} if job_only else {name: {"url": source["url"], "disabled_tools": ["other"]}}
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": kit}))
+    assert provision.provision(card, tmp_path) == [name]
+    for _ in range(2):
+        target = Path(jobs.prepare_settings(tmp_path, card, str(target)))
+        actual = tomllib.loads(target.read_text())["mcp_servers"][name]
+        assert actual.get("enabled_tools") == allowed
+        assert set(actual["disabled_tools"]) == ({"search", "batch_exec"} if job_only else
+                                                 {"search", "batch_exec", "other"})
+
+
+def test_server_permissions_intersect_without_importing_prior_endpoint():
+    old = {"bobbin": {"enabled_tools": ["find_refs", "search"], "url": "http://old.invalid"}}
+    new = {"bobbin": {"enabled_tools": ["other", "search"], "url": "http://new.invalid"}}
+    assert jobs.restrict_servers(new, old, profile()) == {
+        "bobbin": {"enabled_tools": ["search"], "url": "http://new.invalid"}}
+    assert old["bobbin"]["enabled_tools"] == ["find_refs", "search"]
+    assert new["bobbin"]["enabled_tools"] == ["other", "search"]
+    old["bobbin"]["disabled_tools"] = ["search"]
+    with pytest.raises(ValueError, match="No compatible"):
+        jobs.restrict_servers(new, old, profile())
+
+
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_runtime_deny_checked_before_kit_publication(tmp_path, monkeypatch, prior, mixed):
+    from shantytown import codex
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile())
+    endpoint = {"url": "http://bobbin.invalid/mcp"}
+    allowed = ["batch_exec"] + (["find_refs"] if mixed else [])
+    base = tmp_path / "base.toml"
+    source = dict(endpoint, enabled_tools=allowed, disabled_tools=["other"])
+    base.write_text(codex.dumps({"mcp_servers": {"bobbin": source}}))
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    before = target.read_bytes()
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {"bobbin": endpoint}}))
+    kit = ws / ".mcp.json"
+    if prior:
+        kit.write_bytes(b'{"mcpServers": {}}\n')
+    if mixed:
+        assert provision.provision(card, tmp_path) == ["bobbin"]
+        actual = tomllib.loads(target.read_text())["mcp_servers"]["bobbin"]
+        assert set(actual["enabled_tools"]) - set(actual["disabled_tools"]) == {"find_refs"}
+    else:
+        with pytest.raises(provision.ProvisionError, match="No compatible enabled"):
+            provision.provision(card, tmp_path)
+        assert target.read_bytes() == before
+        if prior:
+            assert kit.read_bytes() == b'{"mcpServers": {}}\n'
+        else:
+            assert not kit.exists()

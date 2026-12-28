@@ -5570,6 +5570,26 @@ def item_context(item) -> str:
     return "\n".join(x for x in (head, desc) if x)
 
 
+def launch_item_context(context, item):
+    """Extend only the exact single-item brief, after all PR binding decisions."""
+    if not context or not context.endswith(" [...truncated]") or context != item_context(item):
+        return context
+    description = str(getattr(item, "description", "") or "").strip()
+    if len(description) <= ITEM_CONTEXT_CHARS:
+        return context
+    # Restore whitespace stripped at the old boundary. Preserve final constraints
+    # even when the extension itself exceeds its UTF-8 budget.
+    prefix = description[:ITEM_CONTEXT_CHARS]
+    extra = description[ITEM_CONTEXT_CHARS:].encode()
+    if len(extra) > 4500:
+        extra = (extra[:3000].decode(errors="ignore") +
+                 "\n[...middle of description omitted; confirm missing requirements before acting...]\n" +
+                 extra[-1500:].decode(errors="ignore"))
+    else:
+        extra = extra.decode()
+    return context.removesuffix(" [...truncated]") + prefix[len(prefix.rstrip()):] + extra
+
+
 def _item_block(rec: dict) -> str:
     ctx = rec.get("item_context")
     if ctx is None:
@@ -5703,6 +5723,8 @@ def _bounds_prompt(rec: dict) -> str:
         # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
         root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
                  f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
+    from .job_tools import profile_brief
+    root += profile_brief(rec)
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
