@@ -12349,6 +12349,9 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     with drain_log.keep(a.root), eph.storage_once(a.root):
         rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
         queue_wake.start_if_held(a.root)
+    if rc == OK:
+        from . import notice_bundle
+        notice_bundle.pool_refill(Path(a.root))
     return rc
 
 

@@ -111,9 +111,9 @@ def database(root):
     return Path(root) / "notice-bundles.sqlite3"
 
 
-def connect(root):
+def connect(root, *, timeout=2):
     import sqlite3
-    db = sqlite3.connect(database(root), timeout=2)
+    db = sqlite3.connect(database(root), timeout=timeout)
     db.row_factory = sqlite3.Row
     db.executescript("""
         CREATE TABLE IF NOT EXISTS notices (
@@ -278,6 +278,49 @@ def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
             # The queue owns this key now. Falling back to a second transport
             # could repeat a submission whose final receipt failed.
             print(f"notice_bundle: {key} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def pool_refill(root):
+    """Observe only real drains. Never wait for another drain or dispatch a wake."""
+    import fcntl
+    from . import config, ephemeral as eph, stop_pool
+    from .cli import _spawn_administrator
+    from .files import FilesRegistry
+
+    try:
+        cfg, error = config.load_or_default(root)
+        if error or not cfg.notice_bundle.agents or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0:
+            return
+        recipient, _ = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
+        if recipient not in cfg.notice_bundle.agents:
+            return
+        # Serialize observations too, so a late snapshot cannot undo a reset.
+        with eph._lock_file(root, ".refill.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now = time.time()
+            line = stop_pool.refill_line(root, cfg, now)
+            if line is not None:
+                with closing(connect(root, timeout=0)) as db:
+                    _refill_transition(db, recipient, line, now)
+    except Exception as exc:
+        print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def _refill_transition(db, recipient, line, now):
+    # A delivered notice still suppresses repeats. Only evidence of recovery
+    # clears the latch, withdrawing a stale request if it is still pending.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS refill (recipient TEXT PRIMARY KEY, notice TEXT)")
+        if not line:
+            db.execute("""DELETE FROM notices WHERE state='pending' AND id IN
+                          (SELECT notice FROM refill WHERE recipient=?)""", (recipient,))
+            db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
+            return
+        key = "refill:" + uuid.uuid4().hex
+        if db.execute("INSERT OR IGNORE INTO refill VALUES (?,?)", (recipient, key)).rowcount:
+            db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
+                          VALUES(?,?,'refill','Needs a decision',?,?,0)""", (key, recipient, line, now))
 
 
 def result(root, policy, routes, recipient, rec, recorded):
