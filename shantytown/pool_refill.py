@@ -73,7 +73,10 @@ def _held(root):
     from . import dream_drain, quiet_time
 
     quiet = quiet_time.read(root)
-    return quiet.held or quiet.launch_unknown or bool(dream_drain.active(root)[1])
+    if quiet.held is not False or quiet.launch_unknown is not False:
+        return True
+    return (dream_drain.active(root)[1] != {}
+            or bool(eph.pool_refusal(eph.pool_state(root, strict=True))))
 
 
 def _request(root, rec):
@@ -111,6 +114,9 @@ def _request(root, rec):
     previous = _previous(path)
     key = "pool-refill:" + rec["name"]
     box = cli._inbox(args, default="beads")
+    if not getattr(box, "supports_keyed_delivery", False):
+        print(f"pool refill: {backend} unsupported for keyed inbox delivery", file=sys.stderr)
+        return
     if previous is not None:
         if (previous["key"] == key or previous["admin"] != admin
                 or previous["backend"] != backend or not previous.get("receipt")):
@@ -125,19 +131,31 @@ def _request(root, rec):
             "Respect current ownership and holds.")
     claim = dict(key=key, admin=admin, backend=backend)
     with eph.lock(root):
-        if (_previous(path) != previous or eph.pool_refusal(eph.pool_state(root, strict=True))
-                or not _empty(root) or _held(root)):
+        if _previous(path) != previous or not _empty(root) or _held(root):
             return
         # Reserve before crossing the inbox boundary. A lost reply must not
         # authorize a second send, even after a controller restart.
         write_json_atomic(path, claim)
+        # Only a known unsent claim can be rolled back. Keep the lock until
+        # that decision, but never hold it across the inbox operation.
+        allowed = False
+        try:
+            allowed = not _held(root)
+        finally:
+            if not allowed:
+                if previous is None:
+                    path.unlink()
+                else:
+                    write_json_atomic(path, previous)
+        if not allowed:
+            return
     msg = box.deliver_once(admin, body, key, frm="st job pool")
     if not msg or not msg.id or msg.to != admin or msg.body != body:
         raise ValueError("refill receipt mismatch")
     write_json_atomic(path, dict(claim, receipt=msg.id))
     inbox_count_cache.invalidate(admin)
     if msg.read is False:
-        cli._wake_result_card(cli._panes(args), owner, body)
+        cli._wake_result_card(cli._panes(args), owner, body, held=lambda: _held(root))
 
 
 def request(root, rec):

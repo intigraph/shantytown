@@ -8,6 +8,7 @@ import pytest
 from shantytown import cli, disk, ephemeral as eph, halt, host_admission, pool_refill
 from shantytown import dream_drain, quiet_time, ready_capacity
 from shantytown.inbox import FilesInbox
+from shantytown.attribution import attribute, ST_JOB_RESULT
 
 
 @pytest.fixture
@@ -43,7 +44,7 @@ def test_concurrent_release_restart_and_next_period(pool):
         results = list(workers.map(lambda name: end(root, name), names))
     msg, = box.unread("boss")
     assert "0 live, 0 queued, 3 free slots" in msg.body
-    assert len(wakes) == 1 and wakes[0][0] == "st-boss"
+    assert wakes == [("st-boss", attribute(msg.body, ST_JOB_RESULT))]
     for rec in results:
         end(root, rec["name"])
     end(root, job(root, 3))
@@ -181,12 +182,115 @@ def test_successor_has_independent_receipt(pool, read):
 
 
 def test_backend_rotation_preserves_pending_receipts(pool, monkeypatch):
+    from shantytown.sd import SdTracker
+
     root, box, wakes = pool
-    other = FilesInbox(root / "other")
-    boxes = {"files": box, "beads": other}
-    monkeypatch.setattr(cli, "_inbox", lambda args, default: boxes[cli._backend(args, default)])
-    for number, backend in enumerate(("files", "beads", "files", "beads"), 1):
+
+    sent = []
+
+    def create(self, title, *, delivery_key, assignee, **fields):
+        sent.append(SimpleNamespace(id="msg-1", title=title, assignee=assignee, status="open"))
+        return sent[-1]
+
+    def receipts(self, me, ids):
+        assert me == "boss" and ids == ["msg-1"]
+        return SimpleNamespace(exact=lambda: sent)
+
+    monkeypatch.setattr(SdTracker, "create_inbox_message", create)
+    monkeypatch.setattr(SdTracker, "inbox_receipts", receipts)
+    for number, backend in enumerate(("files", "seeds", "files", "seeds"), 1):
         monkeypatch.setenv("SHANTY_BACKEND", backend)
         end(root, job(root, number))
-    assert len(box.unread("boss")) == len(other.unread("boss")) == 1
+    assert len(box.unread("boss")) == len(sent) == 1
     assert len(wakes) == 2
+
+
+@pytest.mark.parametrize("backend", ["beads", "br", None])
+def test_unsupported_tracker_never_claims(pool, monkeypatch, capsys, backend):
+    from shantytown.br import BrTracker
+    from shantytown.inbox import TrackerInbox
+
+    root, box, wakes = pool
+    if backend:
+        monkeypatch.setenv("SHANTY_BACKEND", backend)
+    else:
+        monkeypatch.delenv("SHANTY_BACKEND")
+    raw = cli._inbox(SimpleNamespace(root=root), default="beads").raw
+    assert isinstance(raw, TrackerInbox) and type(raw._tracker) is BrTracker
+    monkeypatch.setattr(BrTracker, "create", lambda *_a, **_kw: pytest.fail("unkeyed write"))
+    end(root, job(root, 1))
+    assert not list(eph.ledger_dir(root).glob("pool-refill*.json"))
+    assert f"{backend or 'beads'} unsupported" in capsys.readouterr().err
+    assert not box.unread("boss") and not wakes
+
+
+@pytest.mark.parametrize("stage", ["claim", "delivery", "pane"])
+@pytest.mark.parametrize("hold", ["quiet", "weekly", "unknown", "error", "paused"])
+def test_late_hold(pool, monkeypatch, stage, hold):
+    root, box, wakes = pool
+    path = eph.ledger_dir(root) / "pool-refill-files-boss.json"
+    write = pool_refill.write_json_atomic
+    deliver = FilesInbox.deliver_once
+
+    def flip():
+        if hold == "paused":
+            eph.pool_path(root).write_text('{"paused":true}')
+        elif hold == "weekly":
+            patch.setattr(dream_drain, "active", lambda _: (None, {"codex": True}))
+        else:
+            def read(_):
+                if hold == "error":
+                    raise OSError
+                return SimpleNamespace(held=hold == "quiet", launch_unknown=hold == "unknown")
+            patch.setattr(quiet_time, "read", read)
+
+    def reserve(target, row):
+        write(target, row)
+        if target == path and "receipt" not in row:
+            flip()
+
+    def send(*args, **kwargs):
+        msg = deliver(*args, **kwargs)
+        flip()
+        return msg
+
+    with monkeypatch.context() as patch:
+        if stage == "claim":
+            patch.setattr(pool_refill, "write_json_atomic", reserve)
+        elif stage == "delivery":
+            patch.setattr(FilesInbox, "deliver_once", send)
+        else:
+            panes = cli._panes(None)
+            panes.exists = lambda _: flip() or True
+            patch.setattr(cli, "_panes", lambda _: panes)
+        end(root, job(root, 1))
+    assert not wakes
+    if stage == "claim":
+        assert not path.exists() and not box.unread("boss")
+    else:
+        msg, = box.unread("boss")
+        assert json.loads(path.read_text())["receipt"] == msg.id
+    eph.pool_path(root).unlink(missing_ok=True)
+    end(root, job(root, 2))
+    assert len(box.unread("boss")) == 1
+    assert len(wakes) == int(stage == "claim")
+
+
+def test_cancelled_claim_restores_read_receipt(pool, monkeypatch):
+    root, box, wakes = pool
+    end(root, job(root, 1))
+    msg, = box.unread("boss")
+    box.mark_read("boss", [msg.id])
+    path = eph.ledger_dir(root) / "pool-refill-files-boss.json"
+    previous = json.loads(path.read_text())
+    write = pool_refill.write_json_atomic
+
+    def reserve(target, row):
+        write(target, row)
+        if "receipt" not in row:
+            halt.set_halt(root, by="boss", reason="maintenance")
+
+    monkeypatch.setattr(pool_refill, "write_json_atomic", reserve)
+    end(root, job(root, 2))
+    assert json.loads(path.read_text()) == previous
+    assert not box.unread("boss") and len(wakes) == 1

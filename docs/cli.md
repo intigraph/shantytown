@@ -92,7 +92,10 @@ st agent                      one agent
                               offers, an eligible non-recruiting pool asks its local administrator
                               to check ready work. The durable inbox request stays unread after
                               the live nudge. A pending or unconfirmed request suppresses repeats
-                              for that administrator on the same inbox backend.
+                              for that administrator on the same inbox backend. Routes without
+                              keyed delivery (beads and br) report unsupported and skip the
+                              request. A hold before delivery cancels the reservation. A hold
+                              before the nudge leaves the delivered request in the inbox.
                               Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
                               A queued job follows its item's priority. --priority N puts it above

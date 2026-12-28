@@ -6772,7 +6772,7 @@ def _spawn_result_route(a, panes):
     return card_of, is_up, wake
 
 
-def _wake_result_card(panes, card, text):
+def _wake_result_card(panes, card, text, *, held=None):
     """Nudge the exact card the caller selected, without resolving its name again."""
     from .attribution import ST_JOB_RESULT, attribute
     from .tmux import PaneNotAgent, PaneSubmissionUnverified
@@ -6784,6 +6784,8 @@ def _wake_result_card(panes, card, text):
         else:
             # A literal control character can submit each line separately.
             text = text.replace("\n", "\u2028")
+        if held is not None and held():
+            return False
         panes.send(card.pane, attribute(text, ST_JOB_RESULT))
     except PaneSubmissionUnverified:
         return None           # typed, submit unconfirmed: never resend
