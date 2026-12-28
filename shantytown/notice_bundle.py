@@ -280,16 +280,15 @@ def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
             print(f"notice_bundle: {key} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
-def pool_refill(root):
+def pool_refill(root, cfg):
     """Observe only real drains. Never wait for another drain or dispatch a wake."""
     import fcntl
-    from . import config, ephemeral as eph, stop_pool
+    from . import ephemeral as eph, stop_pool
     from .cli import _spawn_administrator
     from .files import FilesRegistry
 
     try:
-        cfg, error = config.load_or_default(root)
-        if error or not cfg.notice_bundle.agents or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0:
+        if not cfg.notice_bundle.agents or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0:
             return
         recipient, _ = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
         if recipient not in cfg.notice_bundle.agents:
@@ -321,6 +320,10 @@ def _refill_transition(db, recipient, line, now):
         if db.execute("INSERT OR IGNORE INTO refill VALUES (?,?)", (recipient, key)).rowcount:
             db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
                           VALUES(?,?,'refill','Needs a decision',?,?,0)""", (key, recipient, line, now))
+
+        else:
+            db.execute("""UPDATE notices SET line=? WHERE state='pending' AND id IN
+                          (SELECT notice FROM refill WHERE recipient=?)""", (line, recipient))
 
 
 def result(root, policy, routes, recipient, rec, recorded):

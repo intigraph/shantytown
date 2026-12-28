@@ -12,6 +12,10 @@ from test_stop_policy_pool import POOL, _deployment, _live, _ticket, _wait
 BUNDLE = '[notice_bundle]\nagents = ["boss"]\ncount = 1\n'
 
 
+def observe(root):
+    notices.pool_refill(root, config.load(root))
+
+
 def rows(root):
     with closing(notices.connect(root)) as db:
         return db.execute("SELECT * FROM notices ORDER BY rowid").fetchall()
@@ -25,26 +29,31 @@ def test_full_pool_crossing_delivery_and_rearm(tmp_path, monkeypatch):
         _ticket(tmp_path, n)
     monkeypatch.setattr(notices, "read_item", lambda *a: pytest.fail("tracker read"))
     monkeypatch.setattr(notices, "dispatch", lambda *a: pytest.fail("immediate wake"))
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     assert not rows(tmp_path)
     eph.drop(tmp_path, eph.tickets(tmp_path)[0]["id"], "removed", time.time())
     with ThreadPoolExecutor(max_workers=2) as workers:
-        list(workers.map(notices.pool_refill, [tmp_path] * 4))
+        list(workers.map(observe, [tmp_path] * 4))
     row, = rows(tmp_path)
     assert row["urgent"] == 0 and row["state"] == "pending"
     assert "2/2 slots" in row["line"] and "2 locally eligible successors" in row["line"]
+    _ticket(tmp_path, 2, not_before=time.time() + 600)
+    observe(tmp_path)
+    updated, = rows(tmp_path)
+    assert updated["created"] == row["created"] and "1 locally eligible" in updated["line"]
+    _ticket(tmp_path, 2)
     seen = []
     notices.on_turn(tmp_path, "boss", lambda to, body: seen.append(body) or True)
     assert len(seen) == 1 and "Refill job pool" in seen[0]
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     assert len(rows(tmp_path)) == 1
     _ticket(tmp_path, 4)
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     _ticket(tmp_path, 4, not_before=time.time() + 600)
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     assert [r["state"] for r in rows(tmp_path)] == ["sent", "pending"]
     _ticket(tmp_path, 4)
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     assert [r["state"] for r in rows(tmp_path)] == ["sent"]
 
 
@@ -57,7 +66,7 @@ def test_deficits_discount_starts_and_respect_lanes(tmp_path):
     _ticket(tmp_path, 4, waits_on={"until": time.time() + 600})
     _ticket(tmp_path, 5, state=eph.CLAIMED, unknown=True)
     before = eph.tickets(tmp_path)
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     row, = rows(tmp_path)
     assert "1/6 slots" in row["line"]
     assert "1 general, 1 P0-only" in row["line"]
@@ -69,7 +78,7 @@ def test_p0_uses_reserve_first(tmp_path):
     _deployment(tmp_path, POOL.format(size=3) + "priority_slots = 1\n" + BUNDLE)
     _ticket(tmp_path, 1, priority=0)
     _ticket(tmp_path, 2, account_wait=_wait("codex"), harness="codex")
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     row, = rows(tmp_path)
     assert "2 general, 0 P0-only" in row["line"]
 
@@ -77,7 +86,7 @@ def test_p0_uses_reserve_first(tmp_path):
 @pytest.mark.parametrize("settings", [BUNDLE, POOL.format(size=2), POOL.format(size=0) + BUNDLE])
 def test_disabled(tmp_path, settings):
     _deployment(tmp_path, settings)
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     assert not notices.database(tmp_path).exists()
 
 
@@ -87,16 +96,16 @@ def test_holds_unknown_and_busy_database(tmp_path, capsys):
     path.parent.mkdir(exist_ok=True)
     for value in ('{"paused":true}', '{"draining":true}', '{'):
         path.write_text(value)
-        notices.pool_refill(tmp_path)
+        observe(tmp_path)
         assert not notices.database(tmp_path).exists()
     assert "UNKNOWN" in capsys.readouterr().err
     path.unlink()
     with closing(notices.connect(tmp_path)) as db:
         db.execute("BEGIN IMMEDIATE")
-        notices.pool_refill(tmp_path)
+        observe(tmp_path)
         assert "UNKNOWN" in capsys.readouterr().err
     assert not rows(tmp_path)
-    notices.pool_refill(tmp_path)
+    observe(tmp_path)
     assert len(rows(tmp_path)) == 1
 
 
@@ -108,9 +117,12 @@ def test_only_real_successful_drain_queues_notice(tmp_path, monkeypatch):
     args = SimpleNamespace(root=tmp_path, dry_run=True, slot_released=True)
     monkeypatch.setattr(job_caller, "drain_refusal", lambda root: "")
     monkeypatch.setattr(queue_wake, "start_if_held", lambda root: None)
-    monkeypatch.setattr(cli, "_spawn_drain_pass", lambda *a, **kw: cli.OK)
     assert cli._spawn_drain(args, cfg.ephemeral) == cli.OK
     assert not notices.database(tmp_path).exists()
     args.dry_run = False
+    with monkeypatch.context() as held:
+        held.setattr(cli, "_host_verdict", lambda cfg: SimpleNamespace(refusal="held"))
+        assert cli._spawn_drain(args, cfg.ephemeral) == cli.OK
+        assert not notices.database(tmp_path).exists()
     assert cli._spawn_drain(args, cfg.ephemeral) == cli.OK
     assert len(rows(tmp_path)) == 1

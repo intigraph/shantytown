@@ -240,12 +240,9 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
 
 def refill_line(root, cfg, now):
     """None for a held pool, empty for replenished, otherwise one local advisory."""
-    from . import disk, host_admission
-
     state = eph.pool_state(root, strict=True)
     policy = eph.pooled(cfg.ephemeral, state)
-    if (policy.max_agents <= 0 or eph.pool_refusal(state) or launch_gate(root, cfg)
-            or disk.read(policy, root).refusal() or host_admission.read(cfg).refusal):
+    if policy.max_agents <= 0 or eph.pool_refusal(state) or launch_gate(root, cfg):
         return None
     for directory in (eph.ledger_dir(root), eph.queue_dir(root)):
         eph._listed(directory, lambda name: False)
