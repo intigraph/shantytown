@@ -1705,8 +1705,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         credential_kit["mcpServers"] = project_credentials(
             credential_kit["mcpServers"], root, card.name, card.harness)
         if profile is not None and card.harness == "codex":
-            from .job_tools import check_codex_tools
-            check_codex_tools(credential_kit["mcpServers"], profile)
+            from .job_tools import check_tool_selection
+            check_tool_selection(credential_kit["mcpServers"], profile)
         rendered = json.dumps(credential_kit, indent=2)
     except (OSError, ValueError, TypeError) as exc:
         raise ProvisionError(f"invalid MCP containment policy: {exc}") from exc

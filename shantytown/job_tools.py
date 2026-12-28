@@ -275,7 +275,7 @@ def profile_brief(rec):
             "Report a missing required tool with the exact operation.\n")
 
 
-def check_codex_tools(servers, spec):
+def check_tool_selection(servers, spec):
     """Reject a profile conflict before projecting the job's narrower tool lists."""
     for name, server in servers.items():
         tools = spec["mcp_tools"].get(name, [])
@@ -302,7 +302,21 @@ def filter_servers(servers, spec):
     if shadowed:
         raise ValueError("job-only server names must not shadow crew servers: "
                          + ", ".join(shadowed))
-    servers = {**servers, **defs}
+    # A second filtering pass must not erase a compatible server's restrictions
+    # when it reinstates the launch-bound headers. Check both inputs first.
+    shared = defs.keys() & servers.keys()
+    check_tool_selection({name: servers[name] for name in shared}, spec)
+    check_tool_selection(defs, spec)
+    chosen_defs = dict(defs)
+    for name in shared:
+        current = servers[name]
+        entry = chosen_defs[name] = dict(defs[name])
+        if "enabled_tools" in current:
+            entry["enabled_tools"] = list(spec["mcp_tools"][name])
+        if "disabled_tools" in current:
+            entry["disabled_tools"] = sorted(set(entry.get("disabled_tools", ())) |
+                                             set(current["disabled_tools"]))
+    servers = {**servers, **chosen_defs}
     missing = set(spec["mcp_servers"]) - set(servers)
     if missing:
         raise ValueError("JobSpec MCP servers are not provisioned: " + ", ".join(sorted(missing)))
@@ -427,13 +441,15 @@ def prepare_settings(root, card, base):
     elif card.harness == "codex":
         data = tomllib.loads(source)
         data["mcp_servers"] = filter_servers(data.get("mcp_servers", {}), spec)
-        check_codex_tools(data["mcp_servers"], spec)
+        check_tool_selection(data["mcp_servers"], spec)
         # Filtering reinstates the bound definitions in manifest form, undoing
         # provisioning’s headers conversion just before Codex reads the file.
         from .provision import _codex_servers
-        data["mcp_servers"].update(_codex_servers(spec.get("server_defs", {})))
+        bound = {name: data["mcp_servers"][name] for name in spec.get("server_defs", {})}
+        data["mcp_servers"].update(_codex_servers(bound))
         for name, tools in spec["mcp_tools"].items():
             data["mcp_servers"][name] = dict(data["mcp_servers"][name], enabled_tools=tools)
+        check_tool_selection(data["mcp_servers"], spec)
         body = codex.dumps(data)
     else:
         data = json.loads(source)

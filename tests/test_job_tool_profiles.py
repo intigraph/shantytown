@@ -441,7 +441,7 @@ def test_codex_launch_keeps_native_quipu_headers(tmp_path, monkeypatch, job, ite
     headers = {**ANON["headers"], "X-Quipu-Agent": rec["name"]}
     if item:
         headers["X-Quipu-Task"] = item
-    expected = {"quipu-read": {"url": ANON["url"], "enabled_tools": ["quipu_query"],
+    expected = {"quipu-read": {"url": ANON["url"], "enabled_tools": ["quipu_query"], "disabled_tools": ["batch_exec"],
                                "http_headers": headers}}
     assert tomllib.loads(target.read_text())["mcp_servers"]["quipu-read"]["http_headers"] == headers
     # Launch filters the already provisioned job file again.
@@ -1117,3 +1117,42 @@ def test_disabled_server_refused_before_kit_publication(tmp_path, monkeypatch):
     with pytest.raises(provision.ProvisionError, match="disabled MCP server or tools: bobbin"):
         provision.provision(card, tmp_path)
     assert not (ws / ".mcp.json").exists()
+
+
+@pytest.mark.parametrize("restriction", [{"enabled": False}, {"enabled_tools": ["quipu_ask"]},
+                                         {"disabled_tools": ["quipu_query"]}])
+def test_job_only_restrictions_survive_filtering_before_publication(tmp_path, monkeypatch, restriction):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", _job_server_spec())
+    source = dict(HTTP_ONLY, **restriction)
+    base = tmp_path / "config.toml"
+    from shantytown import codex
+    base.write_text(codex.dumps({"mcp_servers": {"quipu-read": source}}))
+    before = base.read_bytes()
+    with pytest.raises(ValueError, match="quipu-read"):
+        jobs.prepare_settings(tmp_path, card, str(base))
+    assert base.read_bytes() == before
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {"quipu-read": source}}))
+    with pytest.raises(provision.ProvisionError, match="quipu-read"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()
+
+
+def test_job_only_compatible_deny_list_and_attribution_survive_refiltering(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "codex", _job_server_spec())
+    base = tmp_path / "config.toml"
+    from shantytown import codex
+    source = dict(HTTP_ONLY, enabled_tools=["quipu_query", "quipu_ask"], disabled_tools=["other"])
+    base.write_text(codex.dumps({"mcp_servers": {"quipu-read": source}}))
+    for _ in range(2):
+        base = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+        server = tomllib.loads(base.read_text())["mcp_servers"]["quipu-read"]
+        assert server["enabled_tools"] == ["quipu_query"]
+        assert server["disabled_tools"] == ["other"]
+        assert server["http_headers"]["X-Quipu-Agent"] == rec["name"]
