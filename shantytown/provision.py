@@ -570,6 +570,24 @@ def preflight_credentials(card: Agent, root) -> None:
         raise ProvisionError(str(exc)) from None
 
 
+def _job_kit_constraints(card, root, servers, profile):
+    """Apply the same effective constraints at publication and manifest verification."""
+    if profile is None or card.harness != "codex":
+        return servers
+    from .job_tools import restrict_servers
+    settings = _codex_config(card, root)
+    if settings != Path(root) / "settings" / "codex" / f"agent-{card.name}" / "config.toml":
+        raise ProvisionError("job MCP projection requires job-owned Codex settings")
+    previous = tomllib.loads(settings.read_text()).get("mcp_servers", {})
+    if _job_root_denied(card, root):
+        from .job_ssh import without_remote_exec
+        servers = {k: without_remote_exec(v) for k, v in servers.items()}
+    result = restrict_servers(servers, previous, profile)
+    for name, names in profile["mcp_tools"].items():
+        result[name] = dict(result[name], enabled_tools=names)
+    return result
+
+
 def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) -> list[str]:
     ws = Path(card.workspace).expanduser()
     from .job_tools import selected as job_profile, filter_manifest
@@ -587,6 +605,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         from .crew_credentials import project as project_credentials
         rendered["mcpServers"] = project_credentials(
             rendered["mcpServers"], root, card.name, card.harness, materialize=False)
+        rendered["mcpServers"] = _job_kit_constraints(card, root, rendered["mcpServers"], spec)
     except (ProvisionError, ValueError):
         return ["tooling-source(unresolved credentials)"]
     gaps = []
@@ -1710,19 +1729,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         credential_kit = json.loads(rendered)
         credential_kit["mcpServers"] = project_credentials(
             credential_kit["mcpServers"], root, card.name, card.harness)
-        if profile is not None and card.harness == "codex":
-            from .job_tools import restrict_servers
-            settings = _codex_config(card, root)
-            if settings != Path(root) / "settings" / "codex" / f"agent-{card.name}" / "config.toml":
-                raise ProvisionError("job MCP projection requires job-owned Codex settings")
-            previous = tomllib.loads(settings.read_text()).get("mcp_servers", {})
-            credential_kit["mcpServers"] = restrict_servers(
-                credential_kit["mcpServers"], previous, profile)
-            if _job_root_denied(card, root):
-                from .job_ssh import without_remote_exec
-                from .job_tools import check_tool_selection
-                check_tool_selection({k: without_remote_exec(v)
-                                      for k, v in credential_kit["mcpServers"].items()}, profile)
+        credential_kit["mcpServers"] = _job_kit_constraints(
+            card, root, credential_kit["mcpServers"], profile)
         rendered = json.dumps(credential_kit, indent=2)
     except (OSError, ValueError, TypeError) as exc:
         raise ProvisionError(f"invalid MCP containment policy: {exc}") from exc
