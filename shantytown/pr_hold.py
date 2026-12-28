@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 from . import ephemeral as eph
+from . import publication_providers as providers
 
 LABEL = "hold"
 #: Patterns with the rules of .gitignore, one per line. A repository without
@@ -29,6 +30,36 @@ _ASKED = re.compile(r"\bopens\s+with\s+hold\b", re.IGNORECASE)
 
 def wanted(rec):
     return bool(rec) and rec.get("hold") is True
+
+
+def launch_source(explicit, details):
+    if not explicit:
+        return "review-policy"
+    return "decision" if (details or {}).get("kind") == "decision" else "manual"
+
+
+def policy(explicit, details, because):
+    """Record independent vetoes. Ordinary review belongs to the merge gate.
+
+    A review-labelled explanation is never proof of controller ownership.
+    Even an unreadable path list must survive a simultaneous launch hold.
+    """
+    sources = []
+    if explicit:
+        sources.append(launch_source(explicit, details))
+    if because:
+        sources.append("protected")
+    return {"sources": sources, "review_only": not sources,
+            **({"because": because} if because else {})}
+
+
+def explanation(details, because):
+    from .hold_comment import DEFAULT
+    if details and details != DEFAULT:
+        return details
+    if because:
+        return dict(DEFAULT, kind="security", reason="protected path policy requires manual clearance")
+    return dict(DEFAULT, reason="requires manual clearance after review")
 
 
 def asked(*texts):
@@ -113,7 +144,7 @@ def labelled(info):
 
 
 def _label_value(api, repo, forge):
-    if forge != "forgejo":
+    if not providers.provider_for(forge).numeric_labels:
         return LABEL
     # Forgejo adds a label by id, so the repository must already define it.
     from .pr_preflight import pages
@@ -152,7 +183,7 @@ def _state(api, repo, number, *, forge="github"):
     """(label shown, draft flag or None) from one fresh read."""
     try:
         info = api(f"repos/{repo}/pulls/{number}")
-        draft = forgejo_draft(info) if forge == "forgejo" else info.get("draft")
+        draft = forgejo_draft(info) if providers.provider_for(forge).title_drafts else info.get("draft")
         return labelled(info), draft if type(draft) is bool else None
     except Exception:  # noqa: BLE001 - an unread state is UNKNOWN, never a pass
         return False, None
@@ -191,8 +222,8 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
     except Exception as error:
         return {"set": _state(api, repo, number)[0], "reason": _why(error)}
     held = {}
-    comment = prepare(details, interval)
-    if forge == "github":
+    comment = prepare(explanation(details, ""), interval)
+    if providers.provider_for(forge).queue:
         try:
             from .pr_auto_merge import disarm
             head = (api(f"repos/{repo}/pulls/{number}").get("head") or {}).get("sha")
@@ -274,7 +305,8 @@ def _apply_queued(rec, reader, sender, repositories):
     repo, number = rec["repo"], end["pr"]
     receipt = rec["publication"]
     binding = dict(repo=repo, pr=number, branch=f"wt/{rec['name']}", head=end["head"])
-    if (rec.get("job") != "task" or rec.get("forge") != "forgejo"
+    provider = providers.lookup(rec.get("forge"))
+    if (rec.get("job") != "task" or not provider or not provider.controller_hold
             or not eph._REPO.fullmatch(repo) or type(number) is not int or number <= 0
             or end.get("state") != "published" or end.get("final") is not True
             or rec.get("publication_binding") != binding or rec.get("pr") != number

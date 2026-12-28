@@ -250,7 +250,7 @@ class Reap:
         monkeypatch.setattr(eph, "live", lambda _: [self.rec])
         monkeypatch.setattr(eph, "reap", lambda *a, **kw: [])
         monkeypatch.setattr(job_launch, "poll", lambda *a: {})
-        monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1}, "s"))
+        monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1, "principal": name}, "s"))
         monkeypatch.setattr(job_review, "confirmed", lambda spec, result: True)
         monkeypatch.setattr(eph, "apply_mailbox", lambda *a: (self.result, None))
         monkeypatch.setattr(cli, "_spawn_end", lambda *a, **kw: self.endings.append(a))
@@ -279,6 +279,17 @@ class Reap:
         return ending
 
 
+@pytest.mark.parametrize("fault", ["principal", "uid", "digest"])
+def test_bound_approval_requires_launch_identity(tmp_path, monkeypatch, quiet_items, fault):
+    from shantytown import job_launch
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    spec = {"uid": 2 if fault == "uid" else 1,
+            "principal": "other" if fault == "principal" else reap.rec["name"]}
+    monkeypatch.setattr(job_launch, "load", lambda name: (spec, "bad" if fault == "digest" else "s"))
+    assert reap.run()[2] == "blocked"
+    assert not reap.order and not reap.forge.calls
+
+
 def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt(
         tmp_path, monkeypatch, quiet_items):
     reap = Reap(tmp_path, monkeypatch, "approve")
@@ -293,6 +304,28 @@ def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt
     assert "forge verdict comment posted" in ending[3]
     stored = eph.read(tmp_path, reap.rec["name"])
     assert stored["review_comment"]["state"] == "posted" and stored["reviewed_head"] == HEAD
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_unconfirmed_comment_replay_preserves_landing(tmp_path, monkeypatch, quiet_items, lost):
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    if lost:
+        def timeout(*args):
+            reap.order.append("_spawn_auto_merge")
+            raise TimeoutError("lost acknowledgement")
+        monkeypatch.setattr(cli, "_spawn_auto_merge", timeout)
+
+    first = reap.run()
+    landing = eph.read(tmp_path, reap.rec["name"])["landing"]
+    assert landing["state"] == ("unproved" if lost else "armed")
+    assert ("lost acknowledgement" if lost else "auto-merge armed") in first[3]
+
+    reap.endings.clear()
+    monkeypatch.setattr(cli, "_spawn_controller_review_comment", lambda *a: ("unknown", "unconfirmed"))
+    replay = reap.run()
+    assert reap.order.count("_spawn_auto_merge") == 1
+    assert eph.read(tmp_path, reap.rec["name"])["landing"] == landing
+    assert replay[3] == first[3]
 
 
 @pytest.mark.parametrize("failure", ["credential", "unacknowledged"])

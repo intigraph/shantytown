@@ -1,4 +1,5 @@
 """Chaski stale-draft finishers: the draft_jobs snapshot and the guarded drain."""
+from forge_fixtures import GITHUB, FORGEJO
 import hashlib
 import json
 import time
@@ -13,11 +14,11 @@ HEAD = "b" * 40
 
 
 def action(forge="github", head=HEAD, pr=7, item="it-1", **over):
-    identity = "forgejo:o/n" if forge == "forgejo" else "o/n"
+    identity = "forgejo:o/n" if forge == FORGEJO else "o/n"
     ev = dict(event_id=hashlib.sha256(f"{identity}|{pr}|{head}|stale-draft".encode()).hexdigest(),
               repo="o/n", pr=pr, head=head, job="task", item=item, reason="stale-draft",
               observed_at="2026-12-18T14:00:00Z", task=sd.FINISH_TASK,
-              **({"forge": forge} if forge != "github" else {}))
+              **({"forge": forge} if forge != GITHUB else {}))
     return ev | over
 
 
@@ -199,7 +200,7 @@ def scenario(store, tmp_path, monkeypatch):
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
 def test_one_finisher_per_draft(scenario, forge, monkeypatch):
     s = scenario
-    if forge == "forgejo":
+    if forge == FORGEJO:
         monkeypatch.setenv("SHANTY_STALE_DRAFT", json.dumps({"forgejo": {"trusted_logins": ["author"]}}))
     ev = action(forge)
     assert s.run(ev, dry=True) == cli.OK and not s.spawned and not s.outcomes()

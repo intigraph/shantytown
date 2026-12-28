@@ -1,4 +1,5 @@
 """Publication guards fail before external writes and do not echo private tokens."""
+from forge_fixtures import GITHUB, FORGEJO
 import hashlib
 import subprocess
 from pathlib import Path
@@ -545,20 +546,20 @@ def test_internal_forgejo_commit_with_tracker_id_publishes_but_public_github_ref
     assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m',
                'fix: close example-ticket123').returncode == 0
     head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
-    origin = 'https://git.example.test/o/n.git\n' if forge == 'forgejo' else 'https://github.com/o/n.git\n'
+    origin = 'https://git.example.test/o/n.git\n' if forge == FORGEJO else 'https://github.com/o/n.git\n'
     def run(*args):
         calls.append(args)
         if args[2:4] == ('remote', 'get-url'):
             return subprocess.CompletedProcess(args, 0, origin, '')
         return git(*args)
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         rec['forge'] = 'forgejo'
         visibility = dict(full_name='o/n', private=False, internal=False)
     else:
         visibility = dict(full_name='o/n', visibility='public')
     def api(path):
         return visibility if path == 'repos/o/n' else info
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         assert pub.publish(rec, head, gh=api, git=run)['verified']
     else:
         with pytest.raises(eph.Refused, match='configured-item-id'):
@@ -1335,6 +1336,401 @@ def test_forge_mismatch_refuses_before_repository_read(monkeypatch, forge):
 
     monkeypatch.setattr(p, "github", unexpected)
     monkeypatch.setattr(p.ForgejoAPI, "__call__", unexpected)
-    api = p.ForgejoAPI("forge.example.test", environ={}) if forge == "github" else p.github
+    api = p.ForgejoAPI("forge.example.test", environ={}) if forge == GITHUB else p.github
     with pytest.raises(guard.Refused, match="target forge mismatch"):
         guard.public_target(api, "owner/hidden", forge=forge)
+
+
+_SCRIPT_LOCK = """version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[manifest]
+requirements = [{ name = "demo" }]
+
+[[package]]
+name = "demo"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/demo-1.0.tar.gz", hash = "sha256:SUM", size = 1 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/demo-1.0-py3-none-any.whl", hash = "sha256:SUM", size = 2, upload-time = "2024-01-01T00:00:00Z" },
+]
+""".replace("SUM", LOCK_SUM)
+
+
+@pytest.fixture
+def script_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(guard, "item_checker", lambda: lambda _: False)
+    def read(*args):
+        return p.git(tmp_path, *args)
+
+    read("init", "-q")
+    read("config", "user.name", "Author")
+    read("config", "user.email", "author@example.org")
+    read("commit", "--allow-empty", "-qm", "base")
+    folder = tmp_path / "tools"
+    folder.mkdir()
+    script = folder / "demo.py"
+    lock = folder / "demo.py.lock"
+    script.touch()
+    lock.write_text(_SCRIPT_LOCK)
+
+    def check(stage):
+        if stage:
+            guard.staged(read, "lock", public=True)
+        else:
+            base = read("rev-parse", "HEAD")
+            read("commit", "-qm", "lock")
+            guard.commits(read, base, read("rev-parse", "HEAD"))
+
+    return read, script, lock, check
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("name,version,size,duplicate", [
+    ("demo", "1.0", 1, True),
+    ("demo", "1.0", 7, True),
+    ("demo", "0!01.0.0", 1, True),
+    ("other", "1.0", 1, False),
+    ("demo", "1.1", 1, False),
+    ("demo", "1!1.0", 1, False),
+    ("demo", "1.0rc1", 1, False),
+])
+def test_script_lock_package_identity(script_repo, stage, name, version, size, duplicate):
+    read, _, lock, check = script_repo
+    package = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):]
+    second = package.replace("demo", name).replace("1.0", version)
+    lock.write_text(_SCRIPT_LOCK + second.replace("size = 1", f"size = {size}"))
+    read("add", ".")
+    if duplicate:
+        with pytest.raises(guard.Refused):
+            check(stage)
+    else:
+        check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("field", ["dependencies", "optional-dependencies.html"])
+@pytest.mark.parametrize("targets", [0, 1, 2])
+def test_script_lock_dependency_resolution(script_repo, stage, field, targets):
+    read, _, lock, check = script_repo
+    package = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):]
+    target = package.replace("demo", "other")
+    content = _SCRIPT_LOCK + f'{field} = [{{ name = "other" }}]\n'
+    if targets:
+        content += target
+    if targets == 2:
+        content += target.replace("1.0", "1.1")
+    lock.write_text(content)
+    read("add", ".")
+    if targets == 1:
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("change", ["identical", "size", "hash", "time", "distinct"])
+def test_script_lock_wheel_urls(script_repo, stage, change):
+    read, _, lock, check = script_repo
+    wheel = next(line for line in _SCRIPT_LOCK.splitlines() if ".whl" in line)
+    second = {
+        "identical": wheel,
+        "size": wheel.replace("size = 2", "size = 7"),
+        "hash": wheel.replace(LOCK_SUM, "b" * 64),
+        "time": wheel.replace("2024-", "2025-"),
+        "distinct": wheel.replace("py3-none", "py2.py3-none"),
+    }[change]
+    lock.write_text(_SCRIPT_LOCK.replace(wheel, wheel + "\n" + second))
+    read("add", ".")
+    if change == "distinct":
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("field", ["dependencies", "optional-dependencies.html"])
+@pytest.mark.parametrize("case", ["duplicate", "different-extra", "self", "undeclared-extra"])
+def test_script_lock_edge_forms(script_repo, stage, field, case):
+    read, _, lock, check = script_repo
+    other = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):].replace("demo", "other")
+    edge = '{ name = "other" }'
+    extra = '{ name = "other", extra = ["html"] }'
+    entries = {
+        "duplicate": f"{edge}, {edge}",
+        "different-extra": f"{edge}, {extra}",
+        "self": '{ name = "demo" }',
+        "undeclared-extra": extra,
+    }[case]
+    lock.write_text(_SCRIPT_LOCK + f"{field} = [{entries}]\n" + other)
+    read("add", ".")
+    if case in ("self", "undeclared-extra"):
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_manifest_is_unresolved(script_repo, stage):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(
+        '{ name = "demo" }', """{ name = "other", marker = "python_version < '3.10'" }"""
+    ))
+    read("add", ".")
+    check(stage)
+
+
+def test_script_lock_equivalent_version_suffixes():
+    version = guard._script_version_key
+    assert version("1!2.0rc01.post02.dev03") == version("01!2rc1.post2.dev3")
+    assert version("1.0.post0") != version("1.0.dev0")
+
+
+@pytest.mark.parametrize("requires,version", [
+    (">=3.12", "1.0"),
+    ("~=3.11, !=3.12.*, <4", "1!2.0rc1.post2.dev3"),
+])
+def test_script_lock_public_artifacts(script_repo, requires, version):
+    read, script, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(">=3.12", requires).replace("1.0", version))
+    read("add", ".")
+    check(True)
+    check(False)
+    script.unlink()
+    lock.write_text("unrelated working tree")
+    guard.commits(read, read("rev-parse", "HEAD^"), read("rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("timestamp", ["2024-02-29T23:59:59.123Z", "2024-02-29T23:59:59.999Z"])
+def test_script_lock_normalized_artifacts(script_repo, timestamp):
+    read, _, lock, check = script_repo
+    content = _SCRIPT_LOCK.replace('"demo"', '"demo-lib"').replace("demo-1.0", "demo_lib-1.0")
+    content = content.replace("py3-none-any", "cp310-abi3-manylinux1_i686.manylinux2014_i686")
+    content = content.replace("size = 1", "size = 0").replace("size = 2", "size = 9223372036854775807")
+    lock.write_text(content.replace("2024-01-01T00:00:00Z", timestamp))
+    read("add", ".")
+    check(True)
+    check(False)
+
+
+@pytest.mark.parametrize("location", ["manifest", "dependencies", "optional"])
+@pytest.mark.parametrize("entry,valid", [
+    ('name = "demo", specifier = ">>>"', False),
+    ('name = "demo", marker = "!"', False),
+    ('name = "!"', False),
+    ('name = "demo", extra = ["html", "!"]', False),
+    ('name = "demo", extra = []', False),
+    ('name = "demo", extra = ["html"]', True),
+    ('name = "demo", marker = "python_full_version >= \'3.12\'"', True),
+    ('name = "demo", marker = "python_full_version >= \'3..2\'"', False),
+    ('name = "demo", marker = "unknown == \'3.12\'"', False),
+])
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_requirements(script_repo, location, entry, valid, stage):
+    read, _, lock, check = script_repo
+    requirement = "{ " + entry + " }"
+    if location == "manifest":
+        content = _SCRIPT_LOCK.replace('{ name = "demo" }', requirement)
+    elif location == "dependencies":
+        content = _SCRIPT_LOCK + f"dependencies = [{requirement}]\n"
+    else:
+        content = _SCRIPT_LOCK + f"[package.optional-dependencies]\nhtml = [{requirement}]\n"
+    lock.write_text(content)
+    read("add", ".")
+    if valid:
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("specifier", ["==0.30.1", ">=1.0, !=1.1.*, <2"])
+def test_script_lock_manifest_specifier(script_repo, specifier):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace('{ name = "demo" }',
+                                         f'{{ name = "demo", specifier = "{specifier}" }}'))
+    read("add", ".")
+    check(True)
+    check(False)
+
+
+@pytest.mark.parametrize("old,new", [
+    ('[[package]]\nname = "demo"', '[[package]]\nname = "!"'),
+    ('[[package]]', '[[package]]\noptional-dependencies = { "!" = [] }'),
+    ('{ name = "demo" }', '{ name = "demo", specifier = "==1.0,>>>" }'),
+    (">=3.12", ">>>"),
+    (">=3.12", ">=3.12,"),
+    (">=3.12", "~=3"),
+    (">=3.12", ">=3.*"),
+    ('version = "1.0"', 'version = "1..0"'),
+    ("pypi.org", "private.invalid"),
+    ('registry = "https://pypi.org/simple"', 'git = "https://code.invalid/demo"'),
+    ('registry = "https://pypi.org/simple"', 'path = "."'),
+    ("files.pythonhosted.org", "user:pass@files.pythonhosted.org"),
+    ("files.pythonhosted.org", "files.pythonhosted.org@other.invalid"),
+    ("files.pythonhosted.org", "files.pythonhosted.org.invalid"),
+] + [
+    ("demo-1.0-py3-none-any.whl", bad) for bad in (
+        "", "aa/bb/", "demo.whl", "demo-1.0.tar.gz", "other-1.0-py3-none-any.whl",
+        "demo-2.0-py3-none-any.whl", "demo-1.0-py3--any.whl",
+        "demo-1.0-py3-none.whl", "demo-1.0-py3-none-any..win32.whl",
+        "/demo-1.0-py3-none-any.whl", "../demo-1.0-py3-none-any.whl",
+        "a/./demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl/",
+    )
+] + [
+    ("demo-1.0.tar.gz", "demo-1.0-py3-none-any.whl"),
+    ("demo-1.0.tar.gz", "demo.tar.gz"),
+    ("demo-1.0.tar.gz", "other-1.0.tar.gz"),
+    ("demo-1.0.tar.gz", "demo-1.1.tar.gz"),
+    ("version = 1", "version = true"),
+    ("revision = 3", "revision = true"),
+    ("revision = 3", "revision = 0"),
+    ("revision = 3", "revision = 4"),
+    ("revision = 3", "revision = 4294967296"),
+    ("size = 1", "size = true"),
+    ("size = 1", "size = -1"),
+    ("size = 2", "size = 1.5"),
+    ("size = 2", "size = 9223372036854775808"),
+    ("size = 1", "size = 18446744073709551616"),
+    ("size = 1", 'size = 1, upload-time = "!"'),
+    ('"2024-01-01T00:00:00Z"', "true"),
+    ("2024-01-01T00:00:00Z", "!"),
+    ("2024-01-01T00:00:00Z", "2023-02-29T00:00:00Z"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T24:00:00Z"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00.1234Z"),
+    ("demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl?query"),
+    ("demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl#fragment"),
+    ("demo-1.0-py3-none-any.whl", LOCK_SUM + ".whl"),
+    ("size = 1", "extra = 1, size = 1"),
+    ("revision = 3", "revision = 3 # node.example.test"),
+    ("revision = 3", "revision = 3 # comment"),
+    ("revision = 3", "revision = 3\nunknown = 1"),
+    ("[[package]]", "[[package]"),
+    ("sha256:", "sha512:"),
+    (LOCK_SUM, LOCK_SUM[:-1]),
+    ('name = "demo"', f'name = "{LOCK_SUM}"'),
+])
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_refuses_unproved_content(script_repo, old, new, stage):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(old, new, 1))
+    read("add", ".")
+    with pytest.raises(guard.Refused):
+        check(stage)
+
+
+@pytest.mark.parametrize("case", ["intent", "deleted", "empty", "nonempty"])
+def test_script_lock_staged_script_membership(script_repo, case):
+    read, script, lock, check = script_repo
+    if case == "intent":
+        read("add", "-N", str(script))
+    elif case == "deleted":
+        read("add", str(script))
+        read("commit", "-qm", "script")
+        read("rm", "--cached", str(script))
+    else:
+        if case == "nonempty":
+            script.write_text("pass\n")
+        read("add", str(script))
+        script.unlink()  # The index still contains the script.
+    read("add", str(lock))
+    if case in ("intent", "deleted"):
+        with pytest.raises(guard.Refused):
+            check(True)
+        with pytest.raises(guard.Refused):
+            check(False)
+    else:
+        check(True)
+        check(False)
+
+
+@pytest.mark.parametrize("case", ["missing", "untracked", "other", "partial", "symlink"])
+def test_script_lock_requires_complete_tracked_pair(script_repo, case):
+    read, script, lock, check = script_repo
+    if case in ("missing", "symlink"):
+        script.unlink()
+    if case == "symlink":
+        script.symlink_to(lock.name)
+    if case == "other":
+        lock.rename(lock.with_suffix(".other.lock"))
+    read("add", str(lock) if case == "untracked" else ".")
+    if case == "partial":
+        lock.write_text(_SCRIPT_LOCK.replace("size = 1", "size = 7"))
+    with pytest.raises(guard.Refused):
+        check(True)
+
+
+@pytest.mark.parametrize("word,kind", [
+    ("node.example.test", "configured-internal-host"),
+    ("example-private123", "configured-item-id"),
+])
+def test_script_lock_scans_unchanged_artifact(script_repo, word, kind):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace("demo-1.0-py3-none-any.whl", word + "/demo-1.0-py3-none-any.whl"))
+    read("add", ".")
+    read("commit", "-qm", "existing")
+    lock.write_text(lock.read_text().replace("size = 1", "size = 7"))
+    read("add", ".")
+    with pytest.raises(guard.Refused, match=kind):
+        check(True)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("present", [False, True])
+def test_script_lock_checks_tracker_on_unchanged_artifact(script_repo, monkeypatch, stage, present):
+    read, _, lock, check = script_repo
+    seen = []
+
+    def exists(candidate):
+        seen.append(candidate)
+        return present and candidate == "r1ab"
+
+    monkeypatch.setattr(guard, "item_checker", lambda: exists)
+    lock.write_text(_SCRIPT_LOCK.replace("demo-1.0-py3-none-any.whl", "r1ab/demo-1.0-py3-none-any.whl"))
+    read("add", ".")
+    read("commit", "-qm", "existing")
+    lock.write_text(lock.read_text().replace("size = 1", "size = 7"))
+    read("add", ".")
+
+    if present:
+        with pytest.raises(guard.Refused, match="script lock: item-id"):
+            check(stage)
+    else:
+        check(stage)
+    assert "r1ab" in seen
+
+
+@pytest.mark.parametrize("content", ["", "broken", "binary\0data"])
+def test_script_lock_no_valid_post_image(script_repo, content):
+    read, _, lock, check = script_repo
+    lock.write_text(content)
+    read("add", ".")
+    with pytest.raises(guard.Refused):
+        check(True)
+
+
+def test_script_lock_configured_digest_still_refuses(script_repo, publication_policy):
+    read, _, _, check = script_repo
+    with (publication_policy / "shantytown.toml").open("a") as config:
+        config.write("digest = '[a-f0-9]{64}'\n")
+    read("add", ".")
+    with pytest.raises(guard.Refused, match="configured-digest"):
+        check(False)
+
+
+def test_script_lock_patch_must_match_post_image(script_repo):
+    read, _, _, _ = script_repo
+    read("add", ".")
+
+    def mismatch(*args):
+        value = read(*args)
+        return value.replace("size = 1", "size = 9") if args[0] == "diff" else value
+
+    with pytest.raises(guard.Refused, match="patch mismatch"):
+        guard.staged(mismatch, "lock", public=True)

@@ -94,7 +94,8 @@ def _held_job(root, repo, pr, since) -> str:
     from .ephemeral_archive import _ended
     for job in eph.records(root):
         bound = job.get("pr") or (job.get("publication") or {}).get("pr")
-        if (job.get("hold") is True and bound == pr
+        publication = job.get("publication") or {}
+        if ((job.get("hold") is True or publication.get("hold")) and bound == pr
                 and str(job.get("repo") or "").casefold() == repo.casefold()
                 and ((ended := _ended(job)) is None or ended >= since)):
             return job["name"]
@@ -136,16 +137,27 @@ def _last_labelling(gh, repo, pr):
     """The newest `labeled hold` event as (id, actor login), None if there is
     none. Raises ValueError when the event history cannot be read completely."""
     newest = None
+    last_id = 0
     for page in range(1, _EVENT_PAGES + 1):
         events = gh(f"repos/{repo}/issues/{pr}/events?per_page=100&page={page}")
         if not isinstance(events, list):
             raise ValueError("the PR's label events are unreadable")
         for event in events:
-            if (isinstance(event, dict) and event.get("event") == "labeled"
-                    and ((event.get("label") or {}).get("name") or "").casefold() == LABEL
-                    and type(event.get("id")) is int):
-                if newest is None or event["id"] > newest[0]:
-                    newest = (event["id"], _actor(event))
+            if not isinstance(event, dict) or not event.get("event"):
+                raise ValueError("unreadable issue event")
+            if event["event"] not in ("labeled", "unlabeled"):
+                continue
+            name = (event.get("label") or {}).get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("unreadable label event")
+            if name.casefold() != LABEL:
+                continue
+            # A removal with no visible replacement cannot prove the live
+            # label still belongs to the actor of a previous addition.
+            if type(event.get("id")) is not int or event["id"] <= last_id:
+                raise ValueError("hold event order is unproved")
+            last_id = event["id"]
+            newest = (last_id, _actor(event)) if event["event"] == "labeled" else None
         if len(events) < 100:
             return newest
     raise ValueError("the PR's label events run past the pages st reads")
@@ -234,11 +246,15 @@ def release(root, rec: dict, approved: str, *, gh, run=subprocess.run) -> tuple[
         if approved != current:
             return (f"hold kept on {repo}#{pr}: the approve at {str(approved)[:12]} is not the "
                     f"current head {current[:12]}"), ""
-        if LABEL not in _labels(info):
+        labels = _labels(info)
+        if info.get("draft") is not False or "do-not-merge" in labels:
+            return f"hold kept on {repo}#{pr}: ready status or exclusive review hold unproved", ""
+        if LABEL not in labels:
             _drop_record(root, repo, pr)
             return f"hold: the {LABEL} label st set on {repo}#{pr} is already gone", ""
         newest = _last_labelling(gh, repo, pr) if record.get("event") is not None else None
-        if (newest is None or newest[0] != record["event"]
+        if (newest is None or type(record["event"]) is not int or newest[0] != record["event"]
+                or newest[1].casefold() != (record.get("actor") or "").casefold()
                 or newest[1].casefold() != _own_login(gh).casefold()):
             _drop_record(root, repo, pr)
             return (f"hold kept on {repo}#{pr}: the {LABEL} label was set again after st's, "

@@ -63,6 +63,9 @@ jobs:
           python -m pip install ".[test]"
           python -m pip install pre-commit==4.6.1
 
+      - name: Check forge provider boundaries
+        run: python scripts/forge_lint.py
+
       - name: Deployment-configured name lint
         env:
           ST_NAME_DENYLIST: ${{ secrets.ST_NAME_DENYLIST || vars.ST_NAME_DENYLIST }}

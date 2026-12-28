@@ -51,6 +51,7 @@ loses work, so the default is the other one.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 from .operator_policy import QUIPU_REPO, normalize_label
 from .notice_bundle import Policy as NoticeBundle, parse as parse_notice_bundle
 from .admin_wake_budget import Policy as AdminWakeBudget, parse as parse_admin_wake_budget
@@ -201,6 +202,7 @@ class Ephemeral:
     # second recruiter beside Chaski's ready-work condition and launched jobs
     # nobody's condition had fired for. `recruit = true` opts back in.
     recruit: bool = False
+    ready_capacity: dict | None = field(default=None, kw_only=True)
     ready_hauls: bool = field(default=False, kw_only=True)
     recruit_max_priority: int | None = None
     recruit_reserve: int = 0
@@ -1996,7 +1998,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
     pool = _table(path, tbl, "pool")
-    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve", "ready_hauls"})
+    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve", "ready_hauls", "ready_capacity"})
+    if "ready_capacity" in pool:
+        from . import ready_capacity
+        try:
+            values["ready_capacity"] = ready_capacity.configuration(pool["ready_capacity"])
+        except ValueError as error:
+            raise ConfigError(f"{path}: ephemeral.pool.ready_capacity: {error}") from error
     values["ready_hauls"] = pool.get("ready_hauls", False)
     if type(values["ready_hauls"]) is not bool:
         raise ConfigError(f"{path}: ephemeral.pool.ready_hauls must be boolean")
@@ -2022,7 +2030,7 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     forges = tbl.get('forge_by_repo', {})
     if (not isinstance(forges, dict) or any(
             not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
-            or kind not in ('github', 'forgejo') for repo, kind in forges.items())):
+            or kind not in providers.SUPPORTED for repo, kind in forges.items())):
         raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
     values['forge_by_repo'] = dict(forges)
     holds = tbl.get('forge_hold_labels', {})

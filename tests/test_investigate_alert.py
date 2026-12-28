@@ -1,3 +1,4 @@
+from forge_fixtures import FORGEJO
 import pytest
 
 from shantytown import ephemeral as eph
@@ -229,7 +230,7 @@ def test_adjacent_queued_forgejo_pr_keeps_declared_file(tmp_path, monkeypatch):
         eph.enqueue(root, alert)
         eph.enqueue(root, pr)
         claimed, _ = eph.claim_next(root, cap=1, item_state=lambda _: 'open', now=11)
-        assert claimed['id'] == pr['id'] and claimed['forge'] == 'forgejo'
+        assert claimed['id'] == pr['id'] and claimed['forge'] == FORGEJO
         assert eph.read_ticket(root, alert['id']) == alert
         card = Agent(name='eph-triage-aabbcc')
         eph.write(root, dict(claimed, name=card.name, ticket=claimed['id']))

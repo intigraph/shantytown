@@ -175,11 +175,12 @@ class Record:
 
     held: bool = False
     item_id: str = ""
+    hook_harness: str = ""
 
     def payload(self):
-        # Keep the original spool bytes when routing is off.
+        # Keep the original spool bytes for records without optional metadata.
         data = vars(self).copy()
-        for key in ("held", "item_id"):
+        for key in ("held", "item_id", "hook_harness"):
             if not data[key]:
                 del data[key]
         return data
@@ -414,7 +415,16 @@ def _default_writer(root):
             return not getattr(registry, "_last_query_truncated", False) and rows == [{"subject": iri}]
         if verified():
             return
-        registry._knot(ttl)
+        if record.channel == "pane-prompt":
+            from .quipu_provenance import harness_name, hook_session
+            # One flush can drain several sessions. Older records lack a
+            # harness witness, so their session cannot safely label this write.
+            same = (record.hook_harness in ("claude", "codex")
+                    and record.hook_harness == harness_name(os.environ))
+            with hook_session(record.session if same else None, allow_fallback=False):
+                registry._knot(ttl)
+        else:
+            registry._knot(ttl)
         if not verified():
             raise CaptureRefused("capture write acknowledged; exact read-back unproved")
     return write
@@ -565,7 +575,8 @@ def spawn_flush(root, key: str) -> None:
 
 def capture(root, text: str, *, recipient: str, session: str, channel: str,
             received_at: datetime | None = None, writer=None,
-            deliver: bool = True, source_kind: str = SOURCE_KIND) -> Record | None:
+            deliver: bool = True, source_kind: str = SOURCE_KIND,
+            hook_harness: str = "") -> Record | None:
     """Spool, then write. None = this message was already captured.
 
     deliver=False spools only; the caller hands the write to spawn_flush.
@@ -585,7 +596,8 @@ def capture(root, text: str, *, recipient: str, session: str, channel: str,
     base = key_for(text, when)
     record = Record(key=base, text=text,
                     received_at=f"{when:%Y-%m-%dT%H:%M:%SZ}", recipient=recipient or "",
-                    session=str(session or ""), channel=channel, source_kind=source_kind)
+                    session=str(session or ""), channel=channel, source_kind=source_kind,
+                    hook_harness=hook_harness)
     record.held = _route(root, record, incoming=True) == "spool"
     redelivers = channel in REDELIVERED_CHANNELS
     with _locked(root):
@@ -854,8 +866,14 @@ def hook(root, stdin_text: str, *, env=None, now=None, writer=None,
         print(f"operator_capture: SHANTY_AGENT {why}; spooled with recipient UNKNOWN",
               file=sys.stderr)
         recipient = ""
+    from .quipu_provenance import harness_name
+    harness = harness_name(env)
+    session = payload.get("session_id")
+    if not session and harness == "claude":
+        session = env.get("CLAUDE_SESSION_ID")
     record = capture(root, text, recipient=recipient,
-                     session=payload.get("session_id") or env.get("CLAUDE_SESSION_ID", ""),
+                     hook_harness=harness if harness in ("claude", "codex") else "",
+                     session=session if isinstance(session, str) else "",
                      channel="pane-prompt", received_at=now, writer=writer,
                      deliver=writer is not None)
     if record is not None and writer is None and not record.held:

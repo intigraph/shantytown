@@ -457,3 +457,189 @@ def test_forge_aliases_do_not_authorize_github_origins(monkeypatch):
     monkeypatch.setattr(p, 'git', lambda *args: 'git@git.example:example/project.git')
     with pytest.raises(p.Refused, match='candidate origin'):
         p.verify_origin('.', REPO, p.github)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("large", [False, True])
+def test_overlap_handoff_without_comments_on_retry(candidate, failed, large):
+    from test_pr_preflight import pull, create, OTHER
+
+    class OverlapForge(Forgejo):
+        def __call__(self, path, body=None):
+            if path.startswith(f"repos/{REPO}/labels?"):
+                return [{"id": 7, "name": "overlap"}] if path.endswith("&page=1") else []
+            if path.endswith("/labels"):
+                assert body == {"labels": [7]}
+                if failed:
+                    raise p.Refused("label unavailable")
+                self.world.writes.append(body)
+                return {}
+            return super().__call__(path, body)
+
+    api = OverlapForge()
+    if large:
+        candidate["files"] = [f"src/{i:04d}/{'x' * 90}.py" for i in range(700)]
+    api.world.rows = [pull(files=candidate["files"])]
+    api.lost = True
+    result = create(api)
+    assert result["overlaps"][0]["head"] == OTHER
+    assert result["overlaps"][0]["files"] == candidate["files"]
+    body = api.world.writes[0]["body"]
+    assert len(body) <= 65_536
+    assert (f"PR #1 @ {OTHER}" in body) == (not large)
+    assert any("body limit" in w for w in result["warnings"]) == large
+    assert any("label unavailable" in w for w in result["warnings"]) == failed
+    with pytest.raises(p.Refused, match="already has an open PR"):
+        create(api)
+    assert api.world.writes[1:] == ([] if failed else [{"labels": [7]}])
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("size", [
+    65_400,  # Required trailers fit, but the disposition would reach 65,632.
+    65_536 - 104 - 128 - 106,
+    65_536 - 104 - 128 - 106 + 1,
+    65_536 - 104 - 128,
+    65_536 - 104 - 128 + 1,
+    65_536 - 104,
+    65_536 - 104 + 1,
+])
+def test_private_body_budget(candidate, backend, size):
+    from test_pr_preflight import OTHER, pull
+
+    attempts = []
+
+    class LimitedForge(backend):
+        def __call__(self, path, body=None):
+            if body is not None:
+                attempts.append(path)
+                assert path == f"repos/{REPO}/pulls"
+                length = len(body["body"])
+                if length > 65_536:
+                    error = p.ForgejoError if backend is Forgejo else p.GitHubError
+                    raise error("POST", path, 1, 422, f"body too long ({length})")
+            return super().__call__(path, body)
+
+    api = LimitedForge()
+    world = api.world if backend is Forgejo else api
+    world.rows = [pull()]
+    description = "x" * size
+    reason = "Different behavior in the shared module; integration covered."
+    decision = {"number": 1, "head": OTHER, "action": "independent", "reason": reason}
+    disposition = f"\n- PR #1 @ {OTHER}: independent — {reason}"
+    assert len(disposition) == 128
+
+    def submit():
+        return p.run(".", REPO, "main", "project-new", description, "Title",
+                     [decision], create=True, api=api, ending_public=False)
+
+    if size + 104 > 65_536:
+        with pytest.raises(p.Refused, match="body limit") as refused:
+            submit()
+        assert refused.value.create_sent is False
+        assert attempts == []
+        return
+
+    result = submit()
+    assert result["created"] and len(attempts) == 1
+    assert result["dispositions"] == [decision]
+    assert result["overlaps"][0]["files"] == candidate["files"]
+    paths = f"\n- Advisory: PR #1 @ {OTHER}; files: src/shared.py; item families: (none)"
+    assert len(paths) == 106
+    trailer = "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    assert len(trailer) == 104
+    expected = description + trailer
+    full = expected + paths + disposition
+    warning = "Overlap details withheld to fit the PR body limit."
+    assert (warning in result["warnings"]) == (len(full) > 65_536)
+    if len(full) <= 65_536:
+        expected = full
+    elif len(expected + disposition) <= 65_536:
+        expected += disposition
+    assert world.writes[0]["body"] == expected
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("public", [True, False])
+@pytest.mark.parametrize("filename", [
+    "docs/notes fixes #42 today.md",
+    "docs/(ClOsEs: org/project#42).md",
+    "docs/notes\nReSoLvEd #42.md",
+    "src/shared.py",
+])
+def test_generated_advice(candidate, backend, public, filename):
+    from test_pr_preflight import OTHER, pull
+
+    api = backend()
+    world = api.world if backend is Forgejo else api
+    candidate["files"] = [filename]
+    world.rows = [pull(files=[filename])]
+    description = "Intentional change. Fixes #17"
+    result = p.run(".", REPO, "main", "project-new", description, "Title",
+                   [], create=True, api=api, ending_public=public)
+    assert result["created"] and len(world.writes) == 1 and not world.comments
+    assert result["overlaps"][0]["files"] == [filename]
+    submitted = world.writes[0]["body"]
+    assert "#42" not in submitted
+    required = description
+    if not public:
+        required += "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    assert submitted.startswith(required)
+    if filename == "src/shared.py":
+        assert filename in submitted
+        assert "Overlap dispositions absent" in submitted
+    else:
+        assert submitted == required + f"\n- Advisory: PR #1 @ {OTHER}"
+        assert any("withheld" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("size", [20, 65_300, 65_400])
+def test_generated_advice_disposition(candidate, backend, size):
+    from test_pr_preflight import OTHER, pull
+
+    api = backend()
+    world = api.world if backend is Forgejo else api
+    world.rows = [pull()]
+    decision = {"number": 1, "head": OTHER, "action": "independent",
+                "reason": "Separate change.\nFiXeD: org/project#42!"}
+    description = "x" * size
+    result = p.run(".", REPO, "main", "project-new", description, "Title",
+                   [decision], create=True, api=api, ending_public=False)
+    assert result["created"] and len(world.writes) == 1 and not world.comments
+    assert result["dispositions"] == [decision]
+    required = description + "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    heading = f"\n- Advisory: PR #1 @ {OTHER}"
+    assert world.writes[0]["body"] == required + (heading if size < 65_400 else "")
+    assert any("issue links" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("public", [True, False])
+def test_generated_advice_warning(public):
+    review = {"overlaps": [], "dispositions": [],
+              "warnings": ["See change (Resolves https://example.test/org/project/issues/42)."]}
+    assert p._advice_has_issue_reference(review, public)
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("public", [True, False])
+def test_generated_advice_withheld_still_checks_final_body(candidate, backend, public, monkeypatch):
+    from shantytown import publication_text
+    from test_pr_preflight import create, pull
+
+    api = backend()
+    world = api.world if backend is Forgejo else api
+    candidate["files"] = ["docs/notes fixes #42 today.md"]
+    world.rows = [pull(files=candidate["files"])]
+    scans = []
+
+    def veto(texts, **kwargs):
+        scans.append(dict(texts)["PR body"])
+        if len(scans) == 2:
+            raise publication_text.Refused("final scan veto")
+
+    monkeypatch.setattr(publication_text, "scan", veto)
+    with pytest.raises(p.Refused, match="final scan veto") as refused:
+        create(api, ending_public=public)
+    assert "#42" not in scans[-1]
+    assert refused.value.create_sent is False and not world.writes and not world.comments

@@ -191,8 +191,9 @@ def test_the_idle_count_is_complete(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("footer,count", [(TASKS, 12), (SHELLS, 6)])
 @pytest.mark.parametrize("cut", [False, True])
-def test_no_process_is_replaced_under_background_work(tmp_path, footer, count, cut):
+def test_no_process_is_replaced_under_background_work(tmp_path, footer, count, cut, monkeypatch):
     """Now that the pane is readable, only the count protects the work."""
+    monkeypatch.setattr(_Panes, "cmdline", lambda self, session: "claude --settings /s/worker.settings.json")
     if cut:
         footer = footer.replace("to manage", "to man…")
     screen = pane(footer + SATURATED)

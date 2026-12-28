@@ -1017,3 +1017,90 @@ def test_capture_configuration_refuses_non_boolean(tmp_path, value):
     (tmp_path / "shantytown.toml").write_text(f'[agents.operator-pane]\noperator_capture = {value}\n')
     with pytest.raises(ConfigError, match="must be boolean"):
         load(tmp_path)
+
+
+@pytest.fixture
+def knot_sessions(monkeypatch):
+    import io
+    import rdflib
+    from shantytown import quipu_auth
+    from shantytown.quipu import QuipuRegistry
+
+    for key in ("QUIPU_SESSION", "CLAUDECODE", "CODEX_HOME", "CLAUDE_SESSION_ID",
+                "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("QUIPU_HARNESS", "claude")
+    monkeypatch.setenv("QUIPU_SERVER", "https://fixture.invalid")
+    monkeypatch.setenv("SHANTY_ONTO_NS", ONTO)
+    monkeypatch.setenv("SHANTY_AGENT", "admin")
+    monkeypatch.setattr(quipu_auth, "status", lambda server: "ready")
+    monkeypatch.setattr(quipu_auth, "token", lambda: "fixture-only")
+    graph = rdflib.Graph()
+    sessions = {}
+
+    def query(self, query):
+        return [{"subject": str(row.subject)} for row in graph.query(query)]
+
+    def shape(registry, name=None):
+        return {"classes": [registry.onto + "OperatorMessage", oc.QUECHUA + "Directive"],
+                "turtle": f"<{oc.QUECHUA}> q:Directive q:verbatimText q:traceabilityDueAt q:aboutWorkItem"}
+
+    def send(req, **kwargs):
+        assert req.full_url == "https://fixture.invalid/knot"
+        assert req.get_header("X-quipu-client") == "st-operator-capture"
+        ttl = json.loads(req.data)["turtle"]
+        triples = rdflib.Graph().parse(data=ttl, format="turtle")
+        for triple in triples:
+            graph.add(triple)
+        key = str(next(triples.subjects())).removeprefix(ONTO)
+        sessions.setdefault(key, []).append(req.get_header("X-quipu-session"))
+        return io.BytesIO(b'{"conforms": true}')
+
+    monkeypatch.setattr(QuipuRegistry, "_query", query)
+    monkeypatch.setattr(oc, "_shape", shape)
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    return sessions
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_hook_knot_sessions(tmp_path, monkeypatch, knot_sessions, harness):
+    from shantytown.quipu_provenance import headers
+
+    monkeypatch.setenv("QUIPU_HARNESS", harness)
+    first = oc.hook(tmp_path, json.dumps({"prompt": "first", "session_id": "one"}),
+                    now=AT, writer=oc._default_writer(tmp_path))
+    assert knot_sessions == {first.key: ["one"]}
+    monkeypatch.setenv("QUIPU_SESSION", "unrelated")
+    pending = []
+    for prompt, session in [("second", "two"), ("third", "three"), ("unknown", None)]:
+        oc.hook(tmp_path, json.dumps({"prompt": prompt, "session_id": session}),
+                now=AT, spawn=lambda root, key: pending.append(key))
+    assert oc.flush(tmp_path) == (3, [])
+    assert [knot_sessions[key] for key in pending] == [["two"], ["three"], [None]]
+    assert not oc.track(tmp_path, first.key, SEED).owed()
+    assert knot_sessions[first.key] == ["one"] * 3
+    assert headers()["X-Quipu-Session"] == "unrelated"
+
+
+def test_hook_knot_sessions_mismatched_harness(tmp_path, monkeypatch, knot_sessions):
+    record = oc.hook(tmp_path, json.dumps({"prompt": "first", "session_id": "one"}),
+                     now=AT, spawn=lambda *_: None)
+    monkeypatch.setenv("QUIPU_HARNESS", "codex")
+    monkeypatch.setenv("CODEX_THREAD_ID", "other")
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "inherited")
+    second = oc.hook(tmp_path, json.dumps({"prompt": "second"}), now=AT, spawn=lambda *_: None)
+    assert oc.flush(tmp_path) == (2, [])
+    assert knot_sessions == {record.key: [None], second.key: [None]}
+
+
+def test_unverified_hook_sessions_stay_partial(tmp_path, monkeypatch, knot_sessions):
+    monkeypatch.setenv("QUIPU_SESSION", "other")
+    legacy = oc.capture(tmp_path, "legacy", recipient="admin", session="old",
+                        channel="pane-prompt", received_at=AT, deliver=False)
+    malformed = oc.hook(tmp_path, json.dumps({"prompt": "bad", "session_id": ["invalid"]}),
+                        now=AT, spawn=lambda *_: None)
+    monkeypatch.delenv("QUIPU_HARNESS")
+    unknown = oc.hook(tmp_path, json.dumps({"prompt": "unknown", "session_id": "unknown"}),
+                      now=AT, spawn=lambda *_: None)
+    assert oc.flush(tmp_path) == (3, [])
+    assert knot_sessions == {record.key: [None] for record in (legacy, malformed, unknown)}

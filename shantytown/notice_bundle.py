@@ -123,6 +123,9 @@ def connect(root):
         );
         CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
         CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
+        CREATE TABLE IF NOT EXISTS pane_recovery (
+            batch TEXT PRIMARY KEY, claim TEXT, attempted REAL, confirmed INTEGER DEFAULT 0
+        );
         CREATE INDEX IF NOT EXISTS delivery ON notices(batch, state);
         CREATE INDEX IF NOT EXISTS uncertain ON notices(recipient, batch) WHERE state='UNKNOWN';
         CREATE VIEW IF NOT EXISTS counters AS
@@ -159,24 +162,31 @@ def render(bundle, late):
     return "\n".join(lines)
 
 
-def reminders(db, recipient, now):
+def reminders(db, recipient, now, *, turn):
     # A claim can outlive its sender. Only a confirmed carrier retires a reminder.
     earlier = db.execute("""
-        SELECT batch, attempted, line FROM notices AS n
+        SELECT n.* FROM notices AS n
         WHERE recipient=? AND state='UNKNOWN' AND attempted<=?
+          AND (channel!='pane' OR (? AND NOT EXISTS (
+              SELECT 1 FROM pane_recovery AS p WHERE p.batch=n.batch
+              AND (p.confirmed OR p.attempted>?))))
           AND NOT EXISTS (
               SELECT 1 FROM reminders AS r JOIN notices AS carrier ON carrier.batch=r.reported_in
               WHERE r.batch=n.batch AND carrier.state='sent')
-        ORDER BY attempted, rowid""", (recipient, now - 120))
+        ORDER BY attempted, rowid""", (recipient, now - 120, turn, now - 120))
     items = {}
     for row in earlier:
-        items.setdefault((row["batch"], row["attempted"]), []).append(row["line"].split()[0])
-    lines = {}
-    for (previous, attempted), names in items.items():
+        items.setdefault((row["batch"], row["attempted"]), []).append(row)
+    summaries = {}
+    panes = {}
+    for (previous, attempted), rows in items.items():
         when = datetime.fromtimestamp(attempted, timezone.utc).isoformat()
-        lines[previous] = (f"earlier bundle of {len(names)} entries not confirmed at {when}: "
-                           + ", ".join(names))
-    return lines
+        prefix = f"earlier bundle of {len(rows)} entries not confirmed at {when}:"
+        if rows[0]["channel"] == "pane":
+            panes[previous] = prefix + "\n" + render(list(bundle_entries(rows)), False)
+        else:
+            summaries[previous] = prefix + " " + ", ".join(row["line"].split()[0] for row in rows)
+    return summaries, panes
 
 
 def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None):
@@ -188,16 +198,23 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
                              AND (? OR (urgent=1 AND id=?) OR (urgent=0 AND ? IS NULL))
                              ORDER BY urgent DESC, created, rowid""",
                           (recipient, turn, urgent_id, urgent_id)).fetchall()
-        if not rows:
+        if not rows and not turn:
             return
         bundle = list(bundle_entries(rows))
         if (not turn and urgent_id is None and recipient in policy.agents
                 and len(bundle) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
             return
-        late = not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
+        late = bool(rows) and not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
         batch = uuid.uuid4().hex
-        summaries = reminders(db, recipient, now)
-        body = "\n".join([render(bundle, late), *summaries.values()])
+        summaries, panes = reminders(db, recipient, now, turn=turn)
+        if not rows and not panes:
+            return
+        # A turn can carry evidence without any new notices. Claim it separately
+        # so concurrent hooks cannot both emit it, even without a carrier row.
+        db.executemany("INSERT OR REPLACE INTO pane_recovery (batch,claim,attempted) VALUES (?,?,?)",
+                       [(previous, batch, now) for previous in panes])
+        parts = [render(bundle, late), *summaries.values()] if rows else []
+        body = "\n".join([*parts, *panes.values()])
         db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
                           channel=?, attempted=?, late=max(late,?) WHERE id=?""",
                        [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
@@ -212,7 +229,13 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
         print(f"notice_bundle: delivery UNKNOWN for {recipient} ({batch})", file=sys.stderr)
         return
     with db:
-        if result:
+        if panes:
+            if result:
+                db.executemany("UPDATE pane_recovery SET confirmed=1 WHERE batch=?",
+                               [(previous,) for previous in panes])
+            else:
+                db.execute("DELETE FROM pane_recovery WHERE claim=? AND NOT confirmed", (batch,))
+        if result and rows:
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
         db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))

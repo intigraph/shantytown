@@ -952,6 +952,27 @@ pool size it stops new automatic task recruitment.
 Explicit launches and existing tickets are unaffected. See
 [Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
 
+An optional `[ephemeral.pool.ready_capacity]` table enables slot-release checks
+for new single-task ready-work events. Omit the table to keep this off. Only
+configure it after authorizing the installed read-only producer and its active
+board configuration. All fields are required.
+
+| Field | Value |
+| --- | --- |
+| `authorized` | Boolean true after operational approval |
+| `executable`, `config` | Absolute paths to the trusted producer and its active configuration |
+| `graph` | Exact producer board graph |
+| `policy` | Approved effective configuration hash, 64 lowercase hexadecimal characters |
+| `since` | Quoted UTC activation time, for example `"2030-01-01T00:00:00Z"` |
+| `rest_limit`, `rest_reserve` | Nonnegative integers for the release drain's GitHub REST budget and core reserve |
+
+The release limit must not exceed the event drain's GitHub REST limit, and
+the reserve must be at least as high, when the event drain specifies them.
+The pin identifies settings. Verify the executable separately. Changing the
+binding leaves existing waits inactive. No event can select the executable,
+configuration, board or pin.
+
+
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
 `["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
 at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
@@ -1474,9 +1495,11 @@ Inspect `notice-bundles.sqlite3` under the state root with
 `SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
 wake counts once per represented kind. Count distinct sent pane batches in
 `notices` for a combined total. Compare result IDs against the job ledger.
-A delivery interrupted after claim stays `UNKNOWN`. After two minutes, subsequent
-bundles for that recipient list the count, attempt time and items until one
-is confirmed, without resending the entries. Check its destination and
+A delivery interrupted after claim stays `UNKNOWN`. After two minutes, an existing
+turn for that recipient can show the full grouped entries from an unconfirmed
+pane wake, even with no new notices. A confirmed turn retires that reminder.
+No pane wake repeats those entries. For an interrupted turn, later bundles
+list only the count, attempt time and items until confirmed. Check its destination and
 attempt time against the pane transcript before intervening. A confirmed
 non-send remains pending. The reaper warns once after twice the age threshold.
 Remove the table to disable batching and reap to flush remaining notices.

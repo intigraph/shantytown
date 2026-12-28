@@ -22,6 +22,7 @@ so the rules can be tested without any of them.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import copy
 import fcntl
 import hashlib
@@ -254,7 +255,7 @@ def _name_hold_path(root, name: str) -> Path:
 def hold_name(root, rec: dict) -> None:
     """Keep a requeued launch's name until its worktree and branch are gone.
 
-    A requeue drops the ledger record, which freed the name while the tree
+    Dropping the ledger record on requeue freed the name while the tree
     and its wt/<name> branch, cut at that launch's PR head, were still there.
     Two --pr task jobs requeued together came back with each other's names,
     so each one's worktree add reused the other's branch and started at the
@@ -985,12 +986,19 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
 def review_records(root, items, targets):
     from . import pr_events as pe
 
-    def relevant(row):
-        return row.get("job") == "review" and (
-            row.get("item") in items or
-            (row.get("repo") and row.get("pr") and pe.scope(row) in targets))
+    # The archive index projects an omitted legacy forge as null. Select by
+    # item or the common (repo, PR) suffix, then resolve the provider only
+    # from the full record, where omission and explicit null are distinct.
+    pulls = {target[-2:] for target in targets if target is not None}
 
-    return records(root, include_archive=True, where=relevant, only=relevant)
+    def candidate(row):
+        return row.get("job") == "review" and (
+            row.get("item") in items or (row.get("repo"), row.get("pr")) in pulls)
+
+    def relevant(row):
+        return candidate(row) and (row.get("item") in items or pe.scope(row) in targets)
+
+    return records(root, include_archive=True, where=candidate, only=relevant)
 
 
 def review_history(root, items, targets):
@@ -1521,7 +1529,7 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
-def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = None,
+def review_holders(root, repo, pr, head, *, forge=None, any_head=False, ticket: dict | None = None,
                    superseded: str | None = None) -> list[str]:
     """Live or launching review jobs and queued or claimed review tickets for the
     same forge repo#pr at the same head, whatever item they report on.
@@ -1532,14 +1540,16 @@ def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = No
     on a head nobody read would block the review it was meant to dedupe.
     A ticket matches by the head read when it was queued (`seen_head`), since
     its own `head` stays empty so that the drain reviews the PR as it is then.
+    For a consolidated review, any_head reserves the whole PR across pushes.
     Caller holds lock()."""
-    if not head:
+    if not head and not any_head:
         return []
 
     def same(r):
         return (r.get("job") == "review" and r.get("repo") == repo
                 and (r.get("forge") or "github") == (forge or "github")
-                and str(r.get("pr")) == str(pr) and (r.get("head") or r.get("seen_head")) == head)
+                and str(r.get("pr")) == str(pr)
+                and (any_head or (r.get("head") or r.get("seen_head")) == head))
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
             if same(r) and r.get("name") != superseded]
     for other in tickets(root):
@@ -1746,7 +1756,7 @@ def check_compaction(req, harness, cfg, spec=None):
 
 
 def validate(req: Request) -> None:
-    if req.forge not in ("github", "forgejo"):
+    if req.forge not in providers.SUPPORTED:
         raise Refused("unknown forge")
     if req.job not in JOBS:
         raise Refused(f"unknown job {req.job!r}; one of {', '.join(JOBS)}")
@@ -1792,7 +1802,6 @@ def validate(req: Request) -> None:
 # (a deployment repository). The forge is knowable before
 # anything is cut, so the refusal belongs at admission (aegis-maw).
 GITHUB_ONLY_JOBS = ("merge",)
-_GITHUB_HOSTS = ("github.com", "www.github.com")
 
 
 def forge_refusal(job: str, repo: str | None, remote_url: str | None,
@@ -1807,7 +1816,7 @@ def forge_refusal(job: str, repo: str | None, remote_url: str | None,
         return ""
     from .forgejo import parse_remote
     parsed = parse_remote(remote_url)
-    if parsed is None or parsed[0].lower() in _GITHUB_HOSTS:
+    if parsed is None or providers.from_host(parsed[0]).cli_transport:
         return ""
     return foreign_forge_line(job, repo, parsed[0], pr, head)
 
@@ -2538,24 +2547,46 @@ def hold_red_base(root, first: dict, reason: str, not_before: float) -> list[str
     return out
 
 
+def claim_pid_known(pid):
+    # os.kill converts to a signed pid_t even for a signal-zero probe.
+    return type(pid) is int and 0 <= pid <= 2**31 - 1
+
+
+def claim_time_known(value):
+    # Compare before coercion: math.isfinite overflows on large JSON integers.
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
 def claim_active(ticket, now, pid_alive):
-    return (now - (ticket.get("claimed_at") or 0) <= LAUNCH_GRACE_S
-            and pid_alive(ticket.get("claimed_by")))
+    since = ticket.get("claimed_at")
+    if not claim_time_known(since):
+        return True
+    if now - since > LAUNCH_GRACE_S:
+        return False
+    # An unreadable owner cannot prove death during the launch grace period.
+    pid = ticket.get("claimed_by")
+    return not claim_pid_known(pid) or pid_alive(pid)
 
 
 def recovery_exhausted(ticket):
     return (ticket.get("recoveries") or 0) >= MAX_RECOVERIES
 
 
-def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
+def starting(root, jobs, now: float, *, pid_alive=None, queue=None) -> list[dict]:
     """Claimed tickets whose launch has no job record yet. Caller holds lock().
 
     A claim reserves the slot it was made for. Drains that did not count each
     other's claims all claimed for the same free slot, and all but one of them
     were refused after their checks. A claimer that died reserves nothing."""
     alive = pid_alive or _pid_alive
-    return [t for t in tickets(root) if t.get("state") == CLAIMED
+    if queue is None:
+        queue = tickets(root)
+    return [t for t in queue if t.get("state") == CLAIMED
             and claim_record(t, jobs) is None and claim_active(t, now, alive)]
+
+
+def claims_ahead(reserved, ticket):
+    return [c for c in reserved if _order(c) < _order(ticket)]
 
 
 def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
@@ -2984,7 +3015,7 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
-        before = [c for c in reserved if _order(c) < _order(t)]
+        before = claims_ahead(reserved, t)
         if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out
@@ -3258,7 +3289,7 @@ def _recruits(root) -> bool:
     return not err and bool(getattr(cfg.ephemeral, "recruit", False))
 
 
-def kick_drain(root, *, source=None) -> bool:
+def kick_drain(root, *, source=None, slot_released=False) -> bool:
     """Start a drain in its own session if anything is queued. The end paths
     call this after a slot frees; it returns at once so an ending job (or a tend
     pass) never waits on the next launch. SHANTY_AGENT is dropped: the drain
@@ -3269,7 +3300,7 @@ def kick_drain(root, *, source=None) -> bool:
     work. Before, an empty queue returned here and the slot sat idle until a
     human spawned into it."""
     if (not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root)
-            and not abandoned_launches(root)):
+            and not slot_released and not abandoned_launches(root)):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
@@ -3285,7 +3316,7 @@ def kick_drain(root, *, source=None) -> bool:
         return False
     subprocess.Popen([sys.executable, "-c",
                       "import sys; from shantytown.cli import main; sys.exit(main(sys.argv[1:]))",
-                      "--root", str(root), "agent", "spawn", "--drain"],
+                      "--root", str(root), "agent", "spawn", *(["--slot-released"] if slot_released else []), "--drain"],
                      start_new_session=True, stdin=subprocess.DEVNULL, cwd=str(root),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     return True
@@ -3313,16 +3344,21 @@ def account_slot_released(root, *, source=None):
     if why := job_caller.drain_refusal(root, source=source):
         print(f"queue drain: {why}", file=sys.stderr)
         return
-    if source is None:
+    from . import ready_capacity
+    if ready_capacity.waiting(root):
+        kick_drain(root, source=source, slot_released=True)
+    elif source is None:
         kick_drain(root)
     else:
         kick_drain(root, source=source)
     cfg = config.load(root)
+    binding = getattr(getattr(cfg, "ephemeral", None), "ready_capacity", None)
     for peer in cfg.host_peers.values():
         if peer.name == cfg.host_name:
             continue
         command = ('PATH="$HOME/.local/bin:$PATH" st --root '
-                   + shlex.quote(peer.root) + ' agent spawn --drain')
+                   + shlex.quote(peer.root) + ' agent spawn --drain'
+                   + (' --slot-released' if binding else ''))
         subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
                           '--', peer.ssh, command], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -3871,7 +3907,7 @@ def _attended_rules(rec: dict) -> dict | None:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(repo)) or not str(pr).isdigit():
         return None
-    if rec.get("forge") == "forgejo":
+    if providers.for_record(rec).bound_review:
         return {"allow": ["Read(./**)", "Bash(st agent spawn --read:*)",
                           "Bash(st agent spawn --report:*)",
                           f"Bash(st agent stats --begin-task {rec['item']})"],
@@ -3950,14 +3986,14 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if _ITEM.fullmatch(str(rec.get("item") or "")):
         lines.append(f"prefix_rule(pattern=[\"st\", \"agent\", \"stats\", \"--begin-task\", {q(rec['item'])}], "
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
-    if rec.get("forge") == "forgejo" and rec.get("job") == "review":
+    if providers.for_record(rec).bound_review and rec.get("job") == "review":
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound forge PR reads")')
     elif rec.get("job") == "review":
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", ["pr-delta", "pr-status"]], decision="allow", justification="st job: bound PR comparison and checks")')
-        if rec.get("forge", "github") == "github":
+        if providers.for_record(rec).review_ci:
             lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", "ci-runs"], decision="allow", '
                          'justification="st job: bound CI verdict read")')
-    if not report_only and rec.get("forge") != "forgejo":
+    if not report_only and not providers.for_record(rec).bound_review:
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
     if rec["job"] == "apply":
@@ -5525,6 +5561,26 @@ def item_context(item) -> str:
     return "\n".join(x for x in (head, desc) if x)
 
 
+def launch_item_context(context, item):
+    """Extend only the exact single-item brief, after all PR binding decisions."""
+    if not context or not context.endswith(" [...truncated]") or context != item_context(item):
+        return context
+    description = str(getattr(item, "description", "") or "").strip()
+    if len(description) <= ITEM_CONTEXT_CHARS:
+        return context
+    # Restore whitespace stripped at the old boundary. Preserve final constraints
+    # even when the extension itself exceeds its UTF-8 budget.
+    prefix = description[:ITEM_CONTEXT_CHARS]
+    extra = description[ITEM_CONTEXT_CHARS:].encode()
+    if len(extra) > 4500:
+        extra = (extra[:3000].decode(errors="ignore") +
+                 "\n[...middle of description omitted; confirm missing requirements before acting...]\n" +
+                 extra[-1500:].decode(errors="ignore"))
+    else:
+        extra = extra.decode()
+    return context.removesuffix(" [...truncated]") + prefix[len(prefix.rstrip()):] + extra
+
+
 def _item_block(rec: dict) -> str:
     ctx = rec.get("item_context")
     if ctx is None:
@@ -5612,7 +5668,7 @@ def public_source(rec: dict) -> bool:
             remote = parse_remote(result.stdout.strip()) if result.returncode == 0 else None
         if remote:
             try:
-                if remote[0].lower() not in _GITHUB_HOSTS:
+                if providers.from_host(remote[0]).job_token:
                     public = rec["repo"].lower() in publication_text.policy().publication_public_forgejo_repos
                 else:
                     public = publication_text.public_target(github, rec["repo"], forge=rec.get("forge", "github"))
@@ -5648,10 +5704,18 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP + job_ssh.start_text(rec) if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    root += ("For test trees in your own scratch folder "
+             + ("" if attended_review(rec) else "use `git worktree add --detach` or `git clone --shared`, ")
+             + "never `cp -a`. Link node_modules read-only, never copy it. "
+             "Keep at most 2 trees at once. Before reporting, remove only your own test trees. "
+             "Never delete another session's folder or uncommitted or unpushed work. "
+             "Keep review logs and small results.\n")
     if rec.get("test_workers"):
         # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
         root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
                  f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
+    from .job_tools import profile_brief
+    root += profile_brief(rec)
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
@@ -5771,7 +5835,7 @@ def prompt(rec: dict) -> str:
 Produce measurements, proposals and at most one artifact in this scratch workspace.
 No repository edits, PRs, pushes, apply actions or configuration changes are authorized.
 Report through the guarded report command when the cycle is complete."""
-    if rec.get("forge") == "forgejo" and rec["job"] == "review":
+    if providers.for_record(rec).bound_review and rec["job"] == "review":
         job_prompt = """JOB: independently review {repo}#{pr}. Read with st agent spawn --read pr,
 --read pr-comments, --read review-comments, --read reviews, --read pr-diff, --read pr-commits, --read pr-status, and --read commit --read-id <full-current-head>.
 Record the exact head. Inspect commit files, patches and authors; incomplete evidence or self-authorship means blocked.
@@ -8016,7 +8080,6 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if requeue is None or rec.get("result"):
                 write(root, rec)
             else:
-                # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
                 carry_scope(requeue, rec)
                 # The ledger's diagnostic goes with it, so its receipt must name
@@ -8025,7 +8088,21 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 launch_failures.requeued(root, rec, requeue["id"], now=rec["torn_down_at"])
                 enqueue(root, requeue)
                 hold_name(root, rec)
-                _path(root, name).unlink()
+                # A retry owns the work, but only the old record can prove
+                # the kit hashes when disposal left a worktree behind.
+                started = rec.get("turns") or (rec.get("delivery") or {}).get("state") == "verified"
+                if (rec.get("job") == "review" or started) and _ended_trees(rec):
+                    # A legacy claim matches by ticket alone. The old attempt
+                    # must never satisfy a claim on its replacement.
+                    rec.pop("ticket", None)
+                    rec.pop("ticket_claim", None)
+                    rec["requeued_as"] = requeue["id"]
+                    rec["result"] = dict(verdict="failed", cause="launch requeued",
+                                         summary=f"Requeued as {requeue['id']}", at=rec["torn_down_at"])
+                    write(root, rec)
+                else:
+                    _path(root, name).unlink()
+                requeue = None
                 review_target_path(root, name).unlink(missing_ok=True)
         if "terminal_scope" in rec:
             # A crash or refusal here leaves DONE without a final receipt;
@@ -8136,7 +8213,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 # First, so that a shortened summary still says why.
                 from . import pr_hold
                 ending = current['end_publication']
-                if (current.get('forge') == 'forgejo' and ending.get('state') == 'published'
+                if (providers.for_record(current).title_drafts and ending.get('state') == 'published'
                         and ending.get('final') is True and ending.get('pr') and held.get('draft') is True):
                     if held.get('controller') != 'queued':
                         summary = f"hold missing on PR #{ending['pr']}, still a draft\n" + summary
