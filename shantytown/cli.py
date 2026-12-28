@@ -8413,6 +8413,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
         # the selection before UID binding, or at reservation for attended jobs.
+        from . import queue_startup
         balance = admitted = None
         auto = not req.harness and recruitment is None and recruiter_scope is None
         if auto:
@@ -8442,10 +8443,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             queued = [] if ticket else eph.tickets(a.root)
             rooms = eph.harness_rooms(policy, eph.live(a.root), queued,
                                       _spawn_place(a, request, ticket))
-            if ticket and not admitted:
+            if ticket and admitted:
+                allowed = admitted - queue_startup.held(a.root)
+            else:
+                allowed = admitted
+            if ticket and not allowed:
                 return replace(request, harness=ticket["harness"])
             harness = eph.harness_for(request, policy, profile=profile, room=rooms,
-                                      admitted=admitted, balance=balance)
+                                      admitted=allowed, balance=balance)
             return replace(request, harness=harness)
 
         if unattended:
@@ -8832,6 +8837,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # run without it. Before, they ran inside it and queued every spawn
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
+                if ticket is not None and not a._launcher_lock.enter_context(
+                        queue_startup.reserve(a.root, rec["harness"])):
+                    eph.give_back(a.root, ticket)
+                    a._ticket_yielded = f"{rec['harness']} queue startup held or in progress"
+                    return OK
                 rec["launcher"] = a._launcher_lock.enter_context(eph.launching_here(a.root))
                 if (req.job != "apply" and "terminal_scope" not in rec and not uid_launch
                         and recruitment is None and recruiter_scope is None and workflow is None):
@@ -9207,6 +9217,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._admission_requeues = False
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
+        if queue_startup.record(a.root, rec["harness"], queued=ticket is not None,
+                                delivered=a._startup_delivered, failure=a._startup_failure):
+            _spawn_startup_notice(a, cfg, rec)
         from . import launch_health
         launch_health.launch_ended(a.root, a)
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
@@ -9677,7 +9690,7 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip, host_hold: str
     if pool["paused"] or pool["draining"] or disk_hold:
         return {}
     now, states = time.time(), {}
-    queue = eph.tickets(a.root)
+    queue = eph.drain_candidates(a.root)
     jobs = eph.records(a.root)
     eph.release_usage_holds(queue, jobs, now)
     candidates = eph.route(queue, eph.live_jobs(jobs), cap=r["cap"],
@@ -12023,6 +12036,25 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
             wake(to, f"[st spawn queue] {message}")
 
 
+def _spawn_startup_notice(a, cfg, rec):
+    from . import notice_bundle
+    message = (f"{rec['harness']} queue paused after two consecutive startup composer refusals. "
+               "Pending tickets still expire normally. Check the composer, then launch a real "
+               "job directly on this harness. Verified startup releases the queue.")
+    print(f"  queue: {message}", file=sys.stderr)
+    try:
+        routes = _spawn_result_route(a, _panes(a))
+        to = rec["administrator"]
+        if to in cfg.notice_bundle.agents:
+            notice_bundle.submit(a.root, cfg.notice_bundle, routes, to,
+                                 f"startup:{rec['name']}:{rec['spawned_at']}", "queue",
+                                 "Needs a decision", message, rec["item"], lost=True)
+        elif routes[2] is not None:
+            routes[2](to, f"[st spawn queue] {message}")
+    except Exception as exc:  # A notice failure must not interrupt launch teardown.
+        print(f"queue startup notice UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
 def _spawn_notify_dropped(a):
     """Tell each requester, once, why its ticket is gone and how to queue it again."""
     from . import ephemeral as eph
@@ -12382,7 +12414,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         disk_hold = _launch_hold(a, policy, host_cfg)
         now = time.time()
         order = ([] if pool["paused"] or pool["draining"] or disk_hold
-                 else eph.drain_plan([t for t in queued if not eph.on_hold(t, now)], eph.live(a.root), **eph.routing(policy)))
+                 else eph.drain_plan([t for t in eph.drain_candidates(a.root) if not eph.on_hold(t, now)], eph.live(a.root), **eph.routing(policy)))
         for reason in (eph.pool_refusal(pool), disk_hold):
             if reason:
                 print(f"  {reason}")

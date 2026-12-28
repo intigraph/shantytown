@@ -81,7 +81,7 @@ def yields_slot(root, ticket, policy, skip, now, *, host_hold=False, disk_hold=F
     from . import host_admission
     from .investigate_alert import alert_ticket
     jobs = eph.records(root)
-    others = [t for t in eph.tickets(root) if t["id"] not in skip
+    others = [t for t in eph.drain_candidates(root) if t["id"] not in skip
               and t["id"] != ticket["id"] and not alert_ticket(t)
               and (not host_hold or host_admission.overridden(t))
               and (not disk_hold or eph.reclaims(t))]
@@ -125,7 +125,7 @@ def follow(root, rows: dict, at: float, now: float, *, wanted=()) -> list[dict]:
     number. Returns the tickets that may start now and could not before: they became P0,
     or their item stopped waiting."""
     freed = []
-    for t in eph.tickets(root):
+    for t in eph.drain_candidates(root):
         if t.get("state") != eph.QUEUED or at < (t.get("item_priority_at") or 0):
             continue            # launching already, or this listing is older than what it knows
         source = _source(t)
@@ -220,7 +220,7 @@ def refresh(root, policy, read, *, now: float | None = None) -> bool:
         last = max(state.get("tried_at") or 0, state.get("read_at") or 0)
         if last and now - last < READ_EVERY_S:
             return False
-        waiting = [t for t in eph.tickets(root)
+        waiting = [t for t in eph.drain_candidates(root)
                    if t.get("state") == eph.QUEUED and not alert_ticket(t)]
         if not waiting or not _slot_free(root, policy, waiting, now):
             return False

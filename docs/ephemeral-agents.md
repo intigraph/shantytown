@@ -1779,6 +1779,15 @@ one live notice attempt. Uncertain submissions are never resent. An unverified s
 queued once in a fresh pane, ahead of its priority peers. A second unverified
 submission ends terminally. The original pane never receives a second body.
 
+**Repeated composer refusals.** After two consecutive queued startups on the
+same harness refuse input before Enter because of the composer, the drain
+leaves that harness's remaining tickets in place and alerts the administrator
+once. Other harnesses continue. The hold survives restarts and gives no credit
+against the queue age limit. Inspect the composer and start a real job directly
+on the affected harness through normal admission. Verified startup clears the
+hold. The next drain uses the usual queue order. Clearing the hold does not
+replay failed jobs.
+
 **Pane without its own scope.** With MCP limits enabled, a launch is refused
 while its pane still shares a systemd scope. st keeps the pane and waits up to
 15 seconds for the scope. Nothing has been typed by then, so after that st

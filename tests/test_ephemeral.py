@@ -9467,3 +9467,74 @@ def test_codex_report_only_own_plain_file(codex_report):
     path.write_text(summary)
     assert _st(root, *args, str(path)) in (cli.OK, cli.CANNOT_TELL)
     assert eph.read(root, rec["name"])["result"]["summary"].split("\nend publication:")[0] == summary
+
+
+def test_queue_startup_guard_survives_drains_until_verified_direct_start(store, monkeypatch):
+    from shantytown import queue_startup
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
+    notices = []
+    monkeypatch.setattr(cli, "_spawn_startup_notice", lambda a, cfg, rec: notices.append(rec["harness"]))
+    why = "startup composer is not confirmed empty; nothing typed"
+    panes.behaviour.update(delivered=False, during=lambda a: setattr(a, "_startup_failure", why))
+    for i in range(4):
+        req = eph.Request(job="task", item=f"it-{i}", repo="o/n", harness="codex")
+        eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=1, requester="boss",
+                                        now=time.time() - 60 + i))
+    assert _st(root, "--drain") == cli.CANNOT_TELL
+    assert len(launched) == 2
+    assert queue_startup.held(root) == {"codex"}
+    pending = eph.tickets(root)
+    assert sorted(t["item"] for t in pending) == ["it-2", "it-3"]
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == pending
+    direct = ("--ephemeral", "--job", "task", "--repo", "o/n", "--harness", "codex", "--item")
+    assert _st(root, *direct, "it-failed") == cli.CANNOT_TELL
+    assert notices == ["codex"] and queue_startup.held(root) == {"codex"}
+    panes.behaviour.update(delivered=True, during=None)
+    assert _st(root, *direct, "it-good") == cli.OK
+    assert queue_startup.held(root) == set()
+    assert eph.tickets(root) == pending
+    assert _st(root, "--stop", eph.live(root)[0]["name"]) == cli.OK
+    assert _st(root, "--drain") == cli.OK
+    assert eph.live(root)[0]["item"] == "it-2"
+
+
+def test_queue_startup_concurrent_reservations_and_lane_isolation(tmp_path):
+    from shantytown import queue_startup as guard
+    why = "startup composer is not confirmed empty; nothing typed"
+
+    def result(harness="codex", failure=why, delivered=False):
+        return guard.record(tmp_path, harness, queued=True, delivered=delivered, failure=failure)
+
+    assert not result()
+    assert not result(failure="startup marker never read back")
+    assert not result()
+    assert not result("claude", "", True)
+    with guard.reserve(tmp_path, "codex") as first:
+        assert first
+        with guard.reserve(tmp_path, "codex") as second, guard.reserve(tmp_path, "claude") as other:
+            assert not second and other
+        assert result()
+    with guard.reserve(tmp_path, "codex") as later:
+        assert not later
+    assert not result()
+    assert not result("claude", "", True)
+    assert guard.held(tmp_path) == {"codex"}
+
+
+def test_queue_startup_hold_preserves_other_lane_and_expiry(tmp_path):
+    from shantytown import queue_startup as guard
+    for _ in range(2):
+        guard.record(tmp_path, "claude", queued=True, delivered=False,
+                     failure="no composer on screen; nothing typed")
+    old = _ticket(tmp_path, "it-old", 0, NOW, "1" * 12)
+    req = eph.Request(job="task", item="it-ready")
+    eph.enqueue(tmp_path, eph.ticket_for(req, harness="codex", priority=2, requester="boss", now=NOW))
+    def claim(at):
+        return eph.claim_next(tmp_path, cap=2, item_state=lambda i: "open", now=at, age_limit_s=60)
+    assert claim(NOW + 59)[0]["item"] == "it-ready"
+    assert eph.read_ticket(tmp_path, old["id"]) == old
+    assert "queue age limit" in " ".join(claim(NOW + 60)[1])
+    assert eph.read_ticket(tmp_path, old["id"]) is None

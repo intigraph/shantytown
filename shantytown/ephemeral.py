@@ -2603,7 +2603,7 @@ def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
              if t["id"] != me["id"] and _order(t) < mine]
     if policy is not None:
         from .investigate_alert import alert_ticket
-        queued = [t for t in tickets(root) if t.get("state") == QUEUED and _order(t) < mine
+        queued = [t for t in drain_candidates(root) if t.get("state") == QUEUED and _order(t) < mine
                   and (t.get("not_before") or 0) <= now and not alert_ticket(t)]
         ahead += drain_plan(queued, [*live_jobs(jobs), *ahead], **routing(policy))
     return ahead
@@ -3120,6 +3120,12 @@ def reclaim_holder(jobs, queue, *, own_ticket=None) -> str:
     return ""
 
 
+def drain_candidates(root):
+    from .queue_startup import held
+    blocked = held(root)
+    return [t for t in tickets(root) if t.get("harness") not in blocked]
+
+
 def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
@@ -3196,7 +3202,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             lines.append(drop(root, t["id"], f"queue age limit: waited {age_limit_s / 3600:g}h "
                               "without launching", now, lost=True))
     # Disabling alerts must also hold existing claims and queued tickets.
-    queue = [t for t in tickets(root) if selected(t)]
+    queue = [t for t in drain_candidates(root) if selected(t)]
     if disk_hold:
         # Claiming any other ticket would only bounce off plan()'s disk gate.
         holder = reclaim_holder(records(root), tickets(root)) if disk_reclaim else "held"
