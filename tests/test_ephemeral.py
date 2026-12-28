@@ -2786,7 +2786,9 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(store, monkeypatch
         assert _st(root, *spawn, "it-2") == cli.CANNOT_TELL
     result = eph.read(root, launched[-1].name)["result"]
     assert result["cause"] == "launch failed"
-    assert result["summary"].splitlines()[0] == (
+    line, _, log = result["summary"].splitlines()[0].partition("; launcher log: ")
+    assert bool(log) is queued
+    assert line == (
         "job not started: startup composer is not confirmed empty; nothing typed"
         " (state=unknown capture=no-attributes look=1)")
     assert sentinel not in json.dumps(result) + str(capsys.readouterr())
