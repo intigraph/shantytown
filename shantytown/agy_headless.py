@@ -96,7 +96,10 @@ def _terminal(raw, model, target, spec, reads):
               for line in raw.decode("utf-8").split("\n") if line.strip()]
     if (len(events) < 2 or any(not isinstance(e, dict) for e in events)
             or events[0].get("event") != "init" or events[-1].get("event") != "result"
+            or any(e.get("error") for e in events)
             or any(e.get("event") != "step_update" or not isinstance(e.get("step_update"), dict)
+                   or not isinstance(e["step_update"].get("step_type"), str)
+                   or e["step_update"]["step_type"] == "error" or e["step_update"].get("error")
                    for e in events[1:-1])):
         raise ValueError("expected one init and one final result")
     # A tool step with no matching native guard observation is unqualified.
@@ -106,7 +109,8 @@ def _terminal(raw, model, target, spec, reads):
     init, result = events[0].get("init"), events[-1].get("result")
     if (not isinstance(init, dict) or init.get("model") != model
             or not isinstance(result, dict) or result.get("status") != "SUCCESS"
-            or result.get("denied_actions") or result.get("finished_reason") in ("error", "print_timeout")
+            or result.get("denied_actions", []) != [] or result.get("error")
+            or result.get("finished_reason") not in (None, "stop", "NO_TOOL_CALL")
             or not isinstance(result.get("response"), str)):
         raise ValueError("unproved agy completion")
     value = json.loads(result["response"], object_pairs_hook=_unique)

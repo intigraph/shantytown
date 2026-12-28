@@ -38,6 +38,8 @@ assert json.loads(answer)["decision"] == ("deny" if case in ("write","outside","
 print(json.dumps(dict(event="init",init=dict(model="other" if case=="model" else "test"))))
 for _ in range(2 if case == "unguarded" else 1):
     print(json.dumps(dict(event="step_update", step_update=dict(step_type="tool"))))
+if case == "bad-step":
+    print(json.dumps(dict(event="step_update", step_update={})))
 if case == "missing":
     sys.exit()
 if case == "malformed":
@@ -52,6 +54,12 @@ response = json.dumps(value)
 if case == "duplicate-key":
     response = '{"verdict":"approve",' + response[1:]
 result = dict(status="SUCCESS",response=response)
+if case == "signed-out-result":
+    result["finished_reason"] = "signed_out"
+if case == "denied":
+    result["denied_actions"] = ["write"]
+if case == "invalid-response":
+    result["response"] = "{} trailing data"
 for _ in range(2 if case == "duplicate" else 1):
     print(json.dumps(dict(event="result",result=result)))
 '''
@@ -116,6 +124,7 @@ def test_one_accepted_report(review):
 
 
 @pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
+                                  "bad-step", "signed-out-result", "denied", "invalid-response",
                                   "unguarded", "duplicate", "duplicate-key", "missing", "malformed", "signed-out", "verdict"])
 def test_no_report(review, case):
     run, root, rec, reports = review
