@@ -231,7 +231,10 @@ def clear(panes, pane: str, awaiting: bool = False) -> Report:
             "REFUSED: a BLOCKING option-picker is up. Clearing would send C-u "
             "into a prompt that is waiting on a decision, and the ❯ on screen "
             "is the selected OPTION, not typed input. Answer it, or attach."))
-    if _codex_box(screen) is not None and _codex_busy(screen):
+    # A stripped capture can prove ongoing work even when it cannot
+    # identify a live composer. This is only a veto, never permission.
+    if _codex_busy(screen) and (_codex_box(screen) is not None or
+                                re.search(r"(?m)^\s*›", triage.strip_attrs(screen))):
         return Report(BUSY, raw, text, detail="REFUSED: Codex is busy; no editing keys sent.")
     if verdict == GHOST:
         return Report(verdict, raw, text, detail=(
