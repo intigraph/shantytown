@@ -209,3 +209,16 @@ def test_non_codex_prompt_after_long_output(glyph):
 def test_clipped_start_above_capture_with_model_footer(glyph):
     screen = "wrap\n" * 100 + glyph + "\n\n" + FOOTER
     assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN
+
+
+@pytest.mark.parametrize('height', [24, 80, 88, 89])
+@pytest.mark.parametrize('glyph', ['›', '❯', '>'])
+@pytest.mark.parametrize('stripped', [False, True])
+def test_only_continuation_visible(monkeypatch, height, glyph, stripped):
+    full = SCREEN.replace('first', 'first' + '\nwrap' * 100).replace('last', glyph)
+    if stripped:
+        full = triage.strip_attrs(full)
+    visible = '\n'.join(full.splitlines()[-height:])
+    test_continuation_prompt_cannot_authorize_keys(monkeypatch, visible)
+    test_conflict_after_transient_ownership_blocks_submit(monkeypatch, visible)
+    test_conflict_blocks_clear(monkeypatch, visible)

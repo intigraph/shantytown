@@ -467,13 +467,15 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
     # Scan that entire range even if the footer is displaced or invalid.
     limit = _CODEX_COMPOSER_ROWS + _TAIL_LINES
     rows = lines[-limit:]
-    # A clipped Codex body can end with *any* fallback glyph. The model
-    # footer identifies that frame even if the chevron is off screen.
-    # Never adopt a prompt from outside the bounded composer window.
+    # tmux captures only visible rows. Even a short capture can start in
+    # the middle of a draft. A model footer requires a real live prompt,
+    # never a bare fallback glyph or a dim transcript row.
+    model_footer = any(
+        re.match(r'\s*(?:GPT-|gpt-|codex\b)', strip_attrs(line))
+        for line in rows[-_TAIL_LINES:])
     clipped_codex = len(lines) > limit and (
-        any('›' in line and strip_attrs(line).lstrip().startswith('›') for line in lines)
-        or any(re.match(r'\s*(?:GPT-|gpt-|codex\b)', strip_attrs(line))
-               for line in rows[-_TAIL_LINES:]))
+        model_footer or any('›' in line and strip_attrs(line).lstrip().startswith('›')
+                            for line in lines))
     history = False
     first = None
     for i, raw in enumerate(rows):
@@ -482,6 +484,17 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
             continue
         if clipped_codex:
             return True
+        # The version banner starts with >_ and can precede a live prompt.
+        if first is None and re.match(r">_\s+OpenAI Codex\b", row):
+            continue
+        if model_footer and not _bold_codex_prompt(raw):
+            # Legacy inspection also accepts a nonempty, plain Codex row
+            # with separate shortcut chrome. Never infer an empty prompt
+            # from a bare continuation, even on a stripped capture.
+            if not (row.startswith('›') and row[1:].strip() and '\x1b' not in raw
+                    and any(strip_attrs(line).strip() == '? for shortcuts'
+                            for line in rows[-_TAIL_LINES:])):
+                return True
         # Codex also draws earlier user turns with a bold *dim* chevron.
         # Only discard a prefix of those rows when a bold, non-dim live
         # glyph follows. Never skip a continuation inside an active draft.
