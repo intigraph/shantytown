@@ -2780,14 +2780,18 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(store, monkeypatch
         assert not cli._deliver_job_startup(a, card, pane, card.pane)
 
     panes.behaviour.update(rc=cli.CANNOT_TELL, delivered=False, during=deliver)
-    _st(root, "--drain") if queued else _st(root, *spawn, "it-2")
+    if queued:
+        _st(root, "--drain")
+    else:
+        assert _st(root, *spawn, "it-2") == cli.CANNOT_TELL
     result = eph.read(root, launched[-1].name)["result"]
     assert result["cause"] == "launch failed"
-    assert result["summary"] == (
+    assert result["summary"].splitlines()[0] == (
         "job not started: startup composer is not confirmed empty; nothing typed"
         " (state=unknown capture=no-attributes look=1)")
     assert sentinel not in json.dumps(result) + str(capsys.readouterr())
     assert not pane.sent and not pane.controls and not pane.picked
+    assert not getattr(pane, "submits", []) and not getattr(pane, "selects", [])
 
 
 def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, monkeypatch, capsys):

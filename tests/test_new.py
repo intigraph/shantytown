@@ -1062,6 +1062,7 @@ def test_codex_startup_composer_matrix(codex_startup, monkeypatch, frames, refus
     assert len(panes.sent) == int(delivered)
     if refusal:
         assert not panes.controls and not panes.picked
+        assert not getattr(panes, "submits", []) and not getattr(panes, "selects", [])
         assert args._startup_failure == (
             "startup composer is not confirmed empty; nothing typed"
             f" (state={refusal} look={len(frames)})")
@@ -1079,6 +1080,7 @@ def test_codex_startup_sign_out_precedes_composer_refusal(codex_startup, monkeyp
     assert marked == [card.pane]
     assert args._startup_failure.startswith("Codex is signed out")
     assert not panes.sent and not panes.controls and not panes.picked
+    assert not getattr(panes, "submits", []) and not getattr(panes, "selects", [])
 
 
 def test_unverified_ephemeral_startup_records_failure_before_return(codex_startup, monkeypatch):
