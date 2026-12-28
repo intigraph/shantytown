@@ -282,6 +282,34 @@ def _age(at, now):
     return f"{minutes}m ago" + (" (stale)" if now - at >= STALE_SECONDS else "")
 
 
+def _admission_times(root, jobs, queued):
+    from . import pr_events
+
+    def ready_event(record):
+        recruit = record.get("recruit")
+        return isinstance(recruit, dict) and recruit.get("source") == READY_WORK_SOURCE
+
+    needs_receipt = [job for job in jobs if ready_event(job)]
+    for record in queued:
+        if not ready_event(record):
+            continue
+        # Capacity retries keep the event identity but reset both the enqueue
+        # time and the wait clock. A launched job loses the capacity marker.
+        if "capacity_ready_at" in record or "attempt" in record or record.get("retry_of"):
+            needs_receipt.append(record)
+        else:
+            yield record.get("enqueued_at")
+    requests = {r["request_id"] for r in needs_receipt if isinstance(r.get("request_id"), str)}
+    if requests:
+        receipts = pr_events.settled(root)
+        for request in requests:
+            receipt = receipts.get(request, {})
+            # Recovery can settle an existing haul again without admitting work.
+            if (receipt.get("outcome") == "admitted"
+                    and str(receipt.get("detail", "")).startswith("ready-work queued ")):
+                yield receipt.get("at")
+
+
 def status_lines(root, policy, pool, jobs, queued, now):
     """Event admissions and ranked reads are independent evidence of recruitment."""
     free = free_slots(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
@@ -289,14 +317,11 @@ def status_lines(root, policy, pool, jobs, queued, now):
     lines = [f"recruiter: {source}; {max(0, free)} recruitable slot(s) after queue "
              f"and explicit reserve {policy.recruit_reserve}"]
     try:
-        # A launch replaces its ticket. Prefer the original queue time over launch time.
-        times = [r.get("queued_since") or r.get("enqueued_at") or r.get("spawned_at")
-                 for r in (*jobs, *queued) if isinstance(r.get("recruit"), dict)
-                 and r["recruit"].get("source") == READY_WORK_SOURCE]
+        times = list(_admission_times(root, jobs, queued))
         latest = max(times) if times else None
         event = _age(latest, now) if times else "UNKNOWN (no local admission)"
         check_feed = latest is None or now - latest >= STALE_SECONDS
-    except (ValueError, TypeError, OverflowError):
+    except (OSError, ValueError, TypeError, OverflowError):
         event = "UNKNOWN (invalid admission time)"
         check_feed = True
     lines.append(f"last local ready-work admission: {event}"

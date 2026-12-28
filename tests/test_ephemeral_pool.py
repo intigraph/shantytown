@@ -359,3 +359,41 @@ def test_pending_p0_uses_last_reserved_slot(tmp_path):
     out = _status(tmp_path, max_agents=2, priority_slots=1)
     assert "unused after 1 pending claim(s): 0 general, 0 P0 only" in out
     assert "priority slots: 1 only for P0, 0 free" in out
+
+
+@pytest.mark.parametrize("relaunched", [False, True])
+@pytest.mark.parametrize("receipt", [False, True])
+def test_capacity_retry_does_not_refresh_event(tmp_path, relaunched, receipt):
+    from shantytown import pr_events, recruit
+
+    event_id = "a" * 64
+    original = _rec(tmp_path, now=NOW - 7100, queued_since=NOW - 7200,
+                    request_id=event_id, spawned_by=recruit.REQUESTER,
+                    recruit={"requester": "chaski", "source": recruit.READY_WORK_SOURCE},
+                    ended_at=NOW - 60, usage_limit={"reset_at": NOW - 30})
+    retry = eph._usage_ticket(original)
+    if receipt:
+        event = dict(original, event_id=event_id, reason=pr_events.READY_WORK, revision=1)
+        pr_events.settle(tmp_path, event, "admitted", NOW - 7200, "ready-work queued original (claude)")
+    # A relaunch can outlive the original job in the hot ledger.
+    jobs, queued = [], [retry]
+    if relaunched:
+        jobs = [dict(original, queued_since=eph._waits_since(retry), spawned_at=NOW - 10,
+                     ticket=retry["id"], ended_at=None)]
+        queued = []
+    lines = recruit.status_lines(tmp_path, config.Ephemeral(max_agents=3),
+                                 eph.pool_state(tmp_path), jobs, queued, NOW)
+    expected = "120m ago (stale)" if receipt else "UNKNOWN"
+    assert expected in lines[1]
+    assert "check the event feed" in lines[1]
+
+
+def test_recruitable_room_with_live_p0_and_waiting_tickets(tmp_path):
+    _rec(tmp_path, priority=0)
+    waiting = _ticket(tmp_path, "waiting", 2, NOW, "1" * 12)
+    eph._put(tmp_path, dict(waiting, waits_on={"until": NOW + 60, "why": "dependency"}))
+    held = _ticket(tmp_path, "held", 2, NOW, "2" * 12)
+    eph._put(tmp_path, dict(held, held="busy", not_before=NOW + 60))
+    assert "1 recruitable slot" in _status(tmp_path, max_agents=2, priority_slots=1)
+    eph._put(tmp_path, dict(held, not_before=NOW + 60))
+    assert "0 recruitable slot" in _status(tmp_path, max_agents=2, priority_slots=1)
