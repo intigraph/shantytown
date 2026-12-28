@@ -8649,11 +8649,20 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                          or (ticket or {}).get("requester") == pool_requester
                          or recruitment is not None or recruiter_scope is not None)
             findings = []
+            consolidated = []
             if req.job in ("task", "triage", "review") and (automatic or req.pr or req.job == "task"):
                 target = pe.scope(vars(req)) if req.pr else None
                 reviews = eph.review_history(a.root, {req.item}, {target})
                 if automatic and pe.change_rounds(reviews, req.item, target) >= pe.MAX_REVIEW_ROUNDS:
                     raise eph.Refused("review cap reached; lead intervention required")
+                if req.job == "review" and not automatic and actor and target:
+                    from . import review_scope
+                    consolidated = review_scope.consolidated_heads(
+                        reviews.get(target, ()), head, pe.MAX_REVIEW_ROUNDS)
+                    if consolidated and (dup or eph.review_holders(
+                            a.root, req.repo, req.pr, head, forge=req.forge,
+                            ticket=ticket, superseded=retry_of, any_head=True)):
+                        raise eph.Refused("consolidated review already held or head already reviewed")
                 if req.job in ("task", "triage"):
                     findings = [r for r in reviews.get(target or req.item, [])
                                 if r.get("repo") == req.repo and (r.get("forge") or "github") == req.forge]
@@ -8732,6 +8741,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             from . import review_scope
             if req.job == "review":
                 rec.update(review_scope.brief(snapshot))
+                if consolidated:
+                    rec["consolidated_heads"] = consolidated
             if findings:
                 rec["review_findings"] = [
                     {"head": r.get("head"), "summary": review_scope.repair_summary(r)}
