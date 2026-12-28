@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""Report direct forge comparisons in tracked source files."""
+"""Report direct forge comparisons in tracked source files.
+
+Literal membership checks require parseable Python. YAML and template files
+are outside the scan.
+"""
 
 import argparse
+import ast
 import os
 from pathlib import Path
 import re
@@ -30,7 +35,39 @@ SHELL_COMPARE = re.compile(
 )
 
 
+def python_memberships(source):
+    # Only comparisons count. Loops and comprehensions also spell iteration "in".
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        # A newer Python dialect can still receive the lexical checks below.
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        for op, right in zip(node.ops, node.comparators):
+            if not isinstance(op, (ast.In, ast.NotIn)):
+                continue
+            if isinstance(right, ast.Dict):
+                items = right.keys
+            elif isinstance(right, (ast.Tuple, ast.List, ast.Set)):
+                items = right.elts
+            else:
+                continue
+            if any(isinstance(item, ast.Constant) and isinstance(item.value, str)
+                   and re.fullmatch(NAME, item.value, re.I) for item in items):
+                yield node.lineno
+
+
 def findings(source, suffix):
+    lines = lexical_findings(source, suffix)
+    if suffix == ".py" and re.search(NAME, source, re.I):
+        yield from sorted([*lines, *python_memberships(source)])
+    else:
+        yield from lines
+
+
+def lexical_findings(source, suffix):
     """Mask comments and string contents while preserving line numbers."""
     shell = suffix in SHELL
     lexer = PYTHON if suffix == ".py" else HASH if shell else SLASH

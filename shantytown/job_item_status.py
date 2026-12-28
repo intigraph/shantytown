@@ -32,7 +32,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import config, ephemeral as eph
+from . import config, ephemeral as eph, publication_providers as providers
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
@@ -194,7 +194,7 @@ def pull_request(rec) -> str:
     repo, pr, _head = eph.reported_pr_head(rec)
     if not repo or not pr:
         return ""
-    if rec.get("forge") in (None, "github"):
+    if rec.get("forge") in (None, providers.DEFAULT):
         return f"https://github.com/{repo}/pull/{pr}"
     url = (rec.get("publication") or {}).get("url")
     return url if isinstance(url, str) and _PR_REF.fullmatch(url) else f"{repo}#{pr}"
