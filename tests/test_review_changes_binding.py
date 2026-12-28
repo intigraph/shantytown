@@ -124,17 +124,50 @@ def test_changes_verdict_posts_a_real_review_and_disarms_with_read_back(tmp_path
     assert any("disarmed" in n for n in notes)
 
 
-def test_own_pr_review_refusal_is_reported_and_never_skips_the_disarm():
+def test_same_account_skips_only_review_and_reports_merge_controls(tmp_path):
     f = ReviewForge()
-    f.post_reply = "HTTP 422: Can not request changes on your own pull request"
-    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
+    f.info["user"]["login"] = f.login.upper()
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "a bug", gh=f.gh, run=f.run,
+                                                root=tmp_path)
+    assert problem == "" and not f.posted
+    (note,) = [n for n in notes if "same account" in n]
+    assert "no binding review" in note and "hold and disarm" in note
+    assert any("hold:" in n and "read back" in n for n in notes)
+    assert any("disarmed" in n and "read back" in n for n in notes)
+    assert f.node["autoMergeRequest"] is None
+
+
+@pytest.mark.parametrize("identity", ["different", "missing-author", "missing-login",
+                                      "blank", "malformed", "unavailable"])
+def test_other_or_unknown_identity_reports_review_refusal_and_disarms(identity):
+    f = ReviewForge()
+    if identity == "missing-author":
+        del f.info["user"]
+    elif identity == "missing-login":
+        f.login = None
+    elif identity == "blank":
+        f.info["user"]["login"] = f.login = " "
+    elif identity == "malformed":
+        f.info["user"]["login"] = f.login = 1
+
+    def gh(path):
+        if identity == "unavailable" and path == "user":
+            raise TimeoutError
+        return f.gh(path)
+
+    f.post_reply = "HTTP 422: Unprocessable Entity"
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=gh, run=f.run)
+    assert len(f.posted) == 1
     assert "REQUEST_CHANGES review NOT posted" in problem and "422" in problem
     assert len(f.disarms) == 1 and f.node["autoMergeRequest"] is None
     assert any("disarmed" in n for n in notes)
 
 
-def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success():
+@pytest.mark.parametrize("same_account", [False, True])
+def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success(same_account):
     f = ReviewForge()
+    if same_account:
+        f.login = f.info["user"]["login"]
     real = f.run
     def stuck(argv, **kw):
         if "--disable-auto" in argv:
