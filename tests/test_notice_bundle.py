@@ -429,3 +429,57 @@ def test_tracker_wait_is_bounded(world, monkeypatch):
         assert len(sent) == 1 and "timeout" in sent[0][1]
     finally:
         release.set()
+
+
+def test_unknown_pane_recovers_on_empty_turn_once(world):
+    root, routes, sent = world
+    rec = dict(name="review", job="review", item="task", repo="org/project", pr=42,
+               review_capped=True, result=dict(verdict="failed"),
+               report_evidence={"item": "record-7"})
+    notices.result(root, POLICY, (None, None, lambda *_: None), "boss", rec, True)
+    notices.time.time = lambda: NOW + 119
+    notices.on_turn(root, "boss", routes[2])
+    assert not sent
+    notices.time.time = lambda: NOW + 120
+    notices.sweep(root, POLICY, routes)
+    result(world, "urgent", "blocked")
+    assert len(sent) == 1 and "urgent" in sent[0][1] and "earlier bundle" not in sent[0][1]
+    notices.on_turn(root, "boss", lambda *_: False)
+
+    def emit(to, body):
+        notices.on_turn(root, "boss", routes[2])
+        return routes[2](to, body)
+
+    assert notices.on_turn(root, "boss", emit)
+    notices.on_turn(root, "boss", routes[2])
+    result(world, "fresh")
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 3 and "earlier bundle" not in sent[2][1]
+    assert "earlier bundle of 1 entries not confirmed" in sent[1][1]
+    assert ("Needs a decision\ntask org/project#42 review failed (review cap reached) "
+            "evidence record-7") in sent[1][1]
+    with closing(notices.connect(root)) as db:
+        row = db.execute("SELECT state,channel,attempted FROM notices WHERE id='result:review'").fetchone()
+        assert tuple(row) == ("UNKNOWN", "pane", NOW)
+
+
+def test_interrupted_turn_releases_pane_evidence_after_grace(world):
+    root, routes, sent = world
+    quiet = (None, None, None)
+    for key in ("one", "two"):
+        notices.submit(root, POLICY, quiet, "boss", key, "stop", "Done", "task lead stopped", "task")
+    result(world, "approved", "approve")
+    notices.time.time = lambda: NOW + 1800
+    notices.sweep(root, POLICY, (None, None, lambda *_: None))
+    notices.time.time = lambda: NOW + 1920
+    notices.on_turn(root, "boss", lambda *_: None)
+    notices.on_turn(root, "boss", routes[2])
+    assert not sent
+    notices.time.time = lambda: NOW + 2040
+    result(world, "new")
+    notices.on_turn(root, "boss", routes[2])
+    body = sent[0][1]
+    assert "new done" in body and "Approved\ntask org/project#42 approved approve" in body
+    assert body.count("task lead stopped") == 1 and "(2x, last " in body
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 1

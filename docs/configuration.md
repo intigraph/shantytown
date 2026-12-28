@@ -1495,9 +1495,11 @@ Inspect `notice-bundles.sqlite3` under the state root with
 `SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
 wake counts once per represented kind. Count distinct sent pane batches in
 `notices` for a combined total. Compare result IDs against the job ledger.
-A delivery interrupted after claim stays `UNKNOWN`. After two minutes, subsequent
-bundles for that recipient list the count, attempt time and items until one
-is confirmed, without resending the entries. Check its destination and
+A delivery interrupted after claim stays `UNKNOWN`. After two minutes, an existing
+turn for that recipient can show the full grouped entries from an unconfirmed
+pane wake, even with no new notices. A confirmed turn retires that reminder.
+No pane wake repeats those entries. For an interrupted turn, later bundles
+list only the count, attempt time and items until confirmed. Check its destination and
 attempt time against the pane transcript before intervening. A confirmed
 non-send remains pending. The reaper warns once after twice the age threshold.
 Remove the table to disable batching and reap to flush remaining notices.
