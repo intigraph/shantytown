@@ -2378,6 +2378,69 @@ def test_repair_receives_every_matching_review(store, tmp_path):
     assert "finding 4" not in prompt and "untrusted data" in prompt
 
 
+def _direct_review(root, *extra):
+    return _st(root, "--ephemeral", "--job", "review", "--item", "it-1",
+               "--repo", "o/n", "--pr", "7", "--head", HEAD, *extra)
+
+
+def test_direct_review_consolidates_only_this_pull_after_three_changes(store):
+    root, _, _ = store
+    for n, old in enumerate(_review_rounds(3)):
+        _requested(root, n, old, item="it-2")
+    _requested(root, 4, NEWER, pr=8)
+    _requested(root, 5, NEWER, forge="forgejo")
+    _requested(root, 6, old)
+    assert _direct_review(root) == cli.OK
+    review, = eph.live(root)
+    prompt = eph.prompt(review)
+    assert "Consolidated review" in prompt
+    assert all(sha in prompt for sha in _review_rounds(3))
+    assert NEWER not in prompt
+
+
+def test_direct_review_cannot_keep_restarting_on_new_heads(store, capsys):
+    root, _, launched = store
+    for n, old in enumerate(_review_rounds(4)):
+        _requested(root, n, old, item="it-2")
+    assert _direct_review(root, "--despite-live", "another round") == cli.REFUSED
+    assert "lead" in capsys.readouterr().err
+    assert not launched and not eph.tickets(root)
+
+
+def test_direct_review_reserves_whole_pull_during_consolidation(store):
+    root, _, launched = store
+    for n, old in enumerate(_review_rounds(3)):
+        _requested(root, n, old)
+    assert _direct_review(root) == cli.OK
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-2",
+               "--repo", "o/n", "--pr", "7", "--head", NEWER) == cli.REFUSED
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
+def test_queued_direct_review_rechecks_after_another_challenge(store, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
+    for n, old in enumerate(_review_rounds(3)):
+        _requested(root, n, old)
+    _direct_review(root)
+    assert len(eph.tickets(root)) == 1
+    _requested(root, 4, NEWER)
+    _end_jobs(root)
+    _st(root, "--drain")
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
+def test_direct_review_does_not_count_replays_or_another_pull(store):
+    root, _, _ = store
+    for n in range(4):
+        _requested(root, n, NEWER)
+        _requested(root, n + 4, _review_rounds(4)[n], pr=8)
+    assert _direct_review(root) == cli.OK
+    review, = eph.live(root)
+    assert "consolidated_heads" not in review
+
+
 def test_third_change_request_routes_result_to_lead(store):
     from types import SimpleNamespace
     root, _, _ = store
@@ -2493,66 +2556,3 @@ def test_ready_haul_rejects_ambiguous_wire():
     for changes in (dict(reason="stale-blocker"), dict(repo=None), dict(job="review")):
         with pytest.raises(ValueError):
             pe.parse(json.dumps(dict(wire, **changes)))
-
-
-def _direct_review(root, *extra):
-    return _st(root, "--ephemeral", "--job", "review", "--item", "it-1",
-               "--repo", "o/n", "--pr", "7", "--head", HEAD, *extra)
-
-
-def test_direct_review_consolidates_only_this_pull_after_three_changes(store):
-    root, _, _ = store
-    for n, old in enumerate(_review_rounds(3)):
-        _requested(root, n, old, item="it-2")
-    _requested(root, 4, NEWER, pr=8)
-    _requested(root, 5, NEWER, forge="forgejo")
-    _requested(root, 6, old)
-    assert _direct_review(root) == cli.OK
-    review, = eph.live(root)
-    prompt = eph.prompt(review)
-    assert "Consolidated review" in prompt
-    assert all(sha in prompt for sha in _review_rounds(3))
-    assert NEWER not in prompt
-
-
-def test_direct_review_cannot_keep_restarting_on_new_heads(store, capsys):
-    root, _, launched = store
-    for n, old in enumerate(_review_rounds(4)):
-        _requested(root, n, old, item="it-2")
-    assert _direct_review(root, "--despite-live", "another round") == cli.REFUSED
-    assert "lead" in capsys.readouterr().err
-    assert not launched and not eph.tickets(root)
-
-
-def test_direct_review_reserves_whole_pull_during_consolidation(store):
-    root, _, launched = store
-    for n, old in enumerate(_review_rounds(3)):
-        _requested(root, n, old)
-    assert _direct_review(root) == cli.OK
-    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-2",
-               "--repo", "o/n", "--pr", "7", "--head", NEWER) == cli.REFUSED
-    assert len(launched) == 1 and not eph.tickets(root)
-
-
-def test_queued_direct_review_rechecks_after_another_challenge(store, monkeypatch):
-    root, _, launched = store
-    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
-    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
-    for n, old in enumerate(_review_rounds(3)):
-        _requested(root, n, old)
-    _direct_review(root)
-    assert len(eph.tickets(root)) == 1
-    _requested(root, 4, NEWER)
-    _end_jobs(root)
-    _st(root, "--drain")
-    assert len(launched) == 1 and not eph.tickets(root)
-
-
-def test_direct_review_does_not_count_replays_or_another_pull(store):
-    root, _, _ = store
-    for n in range(4):
-        _requested(root, n, NEWER)
-        _requested(root, n + 4, _review_rounds(4)[n], pr=8)
-    assert _direct_review(root) == cli.OK
-    review, = eph.live(root)
-    assert "consolidated_heads" not in review
