@@ -1025,6 +1025,64 @@ def test_codex_waits_for_anchor_idle_before_startup(
         assert 'startup' in args._startup_failure
 
 
+_PROMPT = "\x1b[1m›\x1b[0m "
+_DIM = "\x1b[2msuggestion\x1b[0m"
+_WORKING = "Working (1s) · esc to interrupt\n"
+
+
+@pytest.mark.parametrize("frames,refusal", [
+    ([_PROMPT], None),
+    ([_PROMPT + _DIM], None),
+    (["loading", _PROMPT], None),
+    ([_WORKING + _PROMPT + _DIM, _PROMPT], None),
+    ([_PROMPT + "private"], "queued capture=observed-attributes"),
+    ([_PROMPT + "private" + _DIM], "queued capture=observed-attributes"),
+    ([_WORKING + _PROMPT + "private"], "queued capture=observed-attributes"),
+    (["› suggestion"], "unknown capture=no-attributes"),
+    ([_PROMPT + "private\n" + _PROMPT], "unknown capture=observed-attributes"),
+    (["\x1b[K\n› private"], "unknown capture=indeterminate"),
+    (["loading"] * 120 + ["› private"], "unknown capture=no-attributes"),
+])
+def test_codex_startup_composer_matrix(codex_startup, monkeypatch, frames, refusal):
+    args, card, _ = codex_startup
+    panes = CodexStartupPanes()
+    waits, looks = [], []
+    monkeypatch.setattr(cli.time, "sleep", waits.append)
+    monkeypatch.setattr(cli.time, "monotonic", lambda: 1)
+
+    def capture(session, *, history, attrs, timeout):
+        looks.append((history, attrs, timeout))
+        return frames[len(looks) - 1]
+
+    monkeypatch.setattr(panes, "capture", capture)
+    delivered = cli._deliver_startup_inbox(args, card, panes, card.pane)
+    assert delivered is (refusal is None)
+    assert looks == [(200, True, 2)] * len(frames)
+    assert waits == [0.5] * (len(frames) - 1)
+    assert len(panes.sent) == int(delivered)
+    if refusal:
+        assert not panes.controls and not panes.picked
+        assert not getattr(panes, "submits", []) and not getattr(panes, "selects", [])
+        assert args._startup_failure == (
+            "startup composer is not confirmed empty; nothing typed"
+            f" (state={refusal} look={len(frames)})")
+
+
+def test_codex_startup_sign_out_precedes_composer_refusal(codex_startup, monkeypatch):
+    from shantytown import codex_auth
+    args, card, _ = codex_startup
+    panes = CodexStartupPanes()
+    marked = []
+    monkeypatch.setattr(panes, "capture", lambda *a, **kw: _PROMPT + "private")
+    monkeypatch.setattr(codex_auth, "signed_out", lambda screen: True)
+    monkeypatch.setattr(cli, "_mark_codex_signed_out", lambda a, job, pane: marked.append(pane))
+    assert cli._deliver_startup_inbox(args, card, panes, card.pane) is False
+    assert marked == [card.pane]
+    assert args._startup_failure.startswith("Codex is signed out")
+    assert not panes.sent and not panes.controls and not panes.picked
+    assert not getattr(panes, "submits", []) and not getattr(panes, "selects", [])
+
+
 def test_unverified_ephemeral_startup_records_failure_before_return(codex_startup, monkeypatch):
     from dataclasses import replace
     from shantytown import ephemeral
