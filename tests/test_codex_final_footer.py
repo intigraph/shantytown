@@ -3,6 +3,7 @@ import pytest
 
 from tests.test_codex_input_box import Panes
 from shantytown import input_box, input_observation, tmux, triage
+from tests.test_codex_submission import BODY as SUBMITTED
 from tests.test_codex_submission import BUSY, OWNED, READY, keys, transport
 
 PROMPT = '\x1b[1m›\x1b[0m '
@@ -81,15 +82,27 @@ def test_settled_long_paste_can_submit(monkeypatch):
     assert [c[-1] for c in keys(calls) if '-l' not in c] == ['Enter']
 
 
-@pytest.fixture(params=['~/project', '~/my project', '~/project extra output',
-                        '~/project\nextra output'])
-def footer_path(request):
+@pytest.fixture(params=[
+    SCREEN,
+    SCREEN.replace('~/project', '~/my project'),
+    SCREEN.replace('~/project', '~/project extra output'),
+    SCREEN.replace(FOOTER, FOOTER + '\nextra output'),
+    SCREEN.replace('first', 'first\nwrap1\nwrap2'),
+    SCREEN.replace(FOOTER, FOOTER + '\nextra output\nmore output'),
+    SCREEN.replace('first', 'first' + '\nwrap' * 71),
+    SCREEN.replace('first', 'first' + '\nwrap' * 72),
+    SCREEN.replace('first', 'first' + '\nwrap' * 79),
+    SCREEN.replace('first', 'first' + '\nwrap' * 80),
+    SCREEN.replace('first', 'first' + '\nwrap' * 100),
+], ids=['original', 'space', 'suffix', 'trailing', 'wrap2', 'output2',
+        '80-rows', '81-rows', 'at-bound', 'past-bound', 'clipped'])
+def layout(request):
     return request.param
 
 
 @pytest.fixture(params=['›', '› other'])
-def conflict(request, footer_path):
-    return SCREEN.replace('last', request.param).replace('~/project', footer_path)
+def conflict(request, layout):
+    return layout.replace('last', request.param)
 
 
 @pytest.fixture(params=['styled', 'stripped'])
@@ -123,9 +136,16 @@ def test_conflict_blocks_clear(monkeypatch, ambiguous_screen):
     assert result.verdict == input_box.UNKNOWN
 
 
-def test_clear_stops_when_conflicting_prompt_appears(monkeypatch):
+def test_conflict_cannot_authorize_retry(monkeypatch, ambiguous_screen):
+    panes, calls = transport(monkeypatch, [READY, ambiguous_screen])
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        panes.send('worker', SUBMITTED)
+    assert [c[-1] for c in keys(calls) if '-l' not in c] == ['Enter']
+
+
+def test_clear_stops_when_conflicting_prompt_appears(monkeypatch, ambiguous_screen):
     monkeypatch.setattr(input_box, '_SETTLE_S', 0)
-    panes = Panes([OWNED, SCREEN.replace('last', '› other')])
+    panes = Panes([OWNED, ambiguous_screen])
     result = input_box.clear(panes, 'worker')
     assert result.verdict == input_box.UNKNOWN
     assert panes.keys == ['C-e', 'C-u', 'BSpace']
@@ -135,3 +155,17 @@ def test_clean_empty_prompt_is_still_empty():
     screen = PROMPT + '\n\n' + FOOTER
     assert triage.input_state(screen) == triage.INPUT_EMPTY
     assert input_box.show(Panes([screen]), 'worker').verdict == input_box.EMPTY
+
+
+@pytest.mark.parametrize('glyph', ['›', '❯', '>'])
+def test_prompt_inside_body_before_long_tail_is_ambiguous(glyph):
+    # The continuation can itself be outside the last eight rows.
+    screen = SCREEN.replace('second', glyph + '\n' + 'wrapped\n' * 32)
+    assert triage.input_state(screen) == triage.INPUT_UNKNOWN
+    assert input_box.show(Panes([screen]), 'worker').verdict == input_box.UNKNOWN
+
+
+def test_quoted_model_and_rule_do_not_separate_prompts():
+    screen = SCREEN.replace('third', FOOTER + '\n' + '─' * 40).replace('last', PROMPT)
+    assert triage.input_state(screen) == triage.INPUT_UNKNOWN
+    assert not triage.input_evidence(screen)

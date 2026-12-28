@@ -93,12 +93,12 @@ def _codex_box(screen: str) -> tuple[str, str, str] | None:
         text = triage.strip_attrs(composer).lstrip()[1:].strip()
         return state, composer, '' if state == EMPTY else text
     plain = [triage.strip_attrs(row) for row in rows]
-    footers = [i for i in range(max(0, len(rows) - 8), len(rows))
+    footers = [i for i in range(max(0, len(rows) - triage._TAIL_LINES), len(rows))
                if re.match(r"\s*(?:GPT|gpt|codex)[\w.-]*(?:\s+\S+){0,3}\s+·\s+(?:~|/)", plain[i])]
     if not footers:
         return None
     end = footers[-1]
-    for start in range(end - 1, max(-1, end - 81), -1):
+    for start in range(end - 1, max(-1, end - triage._CODEX_COMPOSER_ROWS - 1), -1):
         if not plain[start].lstrip().startswith("›"):
             continue
         stop = triage.codex_body_end(rows, start, end)

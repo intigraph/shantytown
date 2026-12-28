@@ -48,6 +48,7 @@ INFLIGHT_MARKERS = ("esc to interrupt", "Running…", "Running...", "tokens · e
 # an agent TALKING about a state, not being in it — and this repo's own source
 # contains every one of these strings.
 _TAIL_LINES = 8
+_CODEX_COMPOSER_ROWS = 80
 
 # --- attributes: the one bit `capture-pane -p` throws away (aegis-x6xh) ------
 #
@@ -356,7 +357,7 @@ def codex_composer(screen: str) -> str | None:
         # A composer body that merely mentions "codex" is not a footer; the
         # strict rule-framed reader still decides whether a composer is there.
         return _codex_footerless_composer(lines)
-    for start in range(footer - 1, max(-1, len(lines) - 81), -1):
+    for start in range(footer - 1, max(-1, len(lines) - _CODEX_COMPOSER_ROWS - 1), -1):
         if _bold_codex_prompt(lines[start]):
             return '\n'.join(lines[start:codex_body_end(lines, start, footer)]).rstrip()
     return None
@@ -403,7 +404,7 @@ def _codex_footerless_composer(lines) -> str | None:
     if not lines or not _CODEX_RULE.fullmatch(strip_attrs(lines[-1])):
         return None
     bottom = len(lines) - 1
-    for start in range(bottom - 1, max(0, bottom - 81), -1):
+    for start in range(bottom - 1, max(0, bottom - _CODEX_COMPOSER_ROWS - 1), -1):
         if not strip_attrs(lines[start]).lstrip().startswith('›'):
             continue
         if not (_bold_codex_prompt(lines[start])
@@ -433,17 +434,51 @@ def codex_body_end(lines, start: int, footer: int) -> int:
     return end
 
 
+def _separate_codex_frames(rows: list[str], first: int, second: int) -> bool:
+    """Recognize completed frames without trusting a footer quoted in prose."""
+    if not (_bold_codex_prompt(rows[first]) and _bold_codex_prompt(rows[second])):
+        return False
+
+    def shortcuts(end: int) -> bool:
+        return (end >= 2 and '\x1b[' in rows[end - 2] and '\x1b[' in rows[end - 1]
+                and re.fullmatch(r'\s*(?:GPT|gpt)-[\w.-]+\s*', strip_attrs(rows[end - 2]))
+                and strip_attrs(rows[end - 1]).strip() == '? for shortcuts')
+
+    if (shortcuts(second) and shortcuts(len(rows))
+            and rows[second - 2:second] == rows[-2:]):
+        return True
+    # A historical queue preview can leave two identical empty composers
+    # with transcript output between them. Require both dim placeholders
+    # and the same immediately adjacent model/path footer.
+    if second != len(rows) - 2 or rows[first:first + 2] != rows[second:]:
+        return False
+    prior = '\n'.join(rows[:first + 1])
+    if _without_codex_queue(prior) == prior:
+        return False
+    typed, ghost = _split_dim(rows[first].split('›', 1)[1])
+    return (not typed.strip() and ghost.strip() == 'Ask Codex to do anything'
+            and bool(re.fullmatch(r'\s*(?:GPT|gpt)-[\w.-]+(?:\s+[\w-]+){0,3}'
+                                  r'\s+·\s+(?:~/|/)\S+\s*', strip_attrs(rows[-1]))))
+
+
 def conflicting_codex_prompts(lines: list[str]) -> bool:
-    """Reject competing prompts in the wrapped layout even with an invalid footer."""
-    # The first prompt falls just outside the narrow reader. A second one
-    # inside its tail could otherwise look like a fresh empty input box.
-    # One extra output row can also push the entire frame up a line.
-    for size in (9, 10):
-        if len(lines) < size or not strip_attrs(lines[-size]).lstrip().startswith('›'):
+    """Veto ambiguous input before either reader can adopt a continuation."""
+    # Recovery can look 80 rows above a footer anywhere in the tail.
+    # Scan that entire range even if the footer is displaced or invalid.
+    limit = _CODEX_COMPOSER_ROWS + _TAIL_LINES
+    rows = lines[-limit:]
+    first = None
+    for i, raw in enumerate(rows):
+        row = strip_attrs(raw).lstrip()
+        if not row.startswith(_PROMPT_GLYPHS):
             continue
-        if any(strip_attrs(row).lstrip().startswith(_PROMPT_GLYPHS)
-               for row in lines[1-size:8-size]):
+        if first is not None and not _separate_codex_frames(rows, first, i):
             return True
+        if row.startswith('›'):
+            # The real prompt could be just above a truncated window.
+            if len(lines) > limit:
+                return True
+            first = i
     return False
 
 
