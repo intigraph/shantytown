@@ -9473,6 +9473,7 @@ def test_busy_worktree_config_keeps_one_ticket_until_retry(store, monkeypatch):
     from shantytown import workspace
 
     root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     assert _task(root, "it-1") == cli.OK
     assert _task(root, "it-2") == cli.OK
