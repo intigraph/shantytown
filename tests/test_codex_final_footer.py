@@ -23,6 +23,7 @@ def test_wrapped_input_is_visible_but_not_owned():
     SCREEN.replace(PROMPT, '› '),
     SCREEN.replace(PROMPT, ''),
     SCREEN.replace('first', ''),
+    SCREEN.replace(PROMPT, '\x1b[1;2m› '),
     SCREEN.replace('first', '\x1b[2msuggestion\x1b[0m'),
     SCREEN.replace(FOOTER, triage.strip_attrs(FOOTER)),
     SCREEN.replace(FOOTER, '\x1b[0mGPT-6 default · ~/project'),
@@ -39,6 +40,13 @@ def test_weak_or_stale_evidence_cannot_authorize_typing(monkeypatch, screen):
     with pytest.raises(tmux.PaneSubmissionUnverified):
         panes.send('worker', 'new text')
     assert not keys(calls)
+
+
+def test_mixed_text_with_dim_footer_still_blocks_typing():
+    screen = SCREEN.replace('first', 'typed\x1b[2m suggestion\x1b[0m')
+    screen = screen.replace(FOOTER, '\x1b[2mGPT-6 default · /workspace\x1b[0m')
+    assert triage.input_state(screen) == triage.INPUT_QUEUED
+    assert triage.input_evidence(screen).endswith('last')
 
 
 def test_matching_observation_cannot_authorize_resend(monkeypatch):

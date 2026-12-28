@@ -447,15 +447,13 @@ def _wrapped_codex_observation(lines: list[str]) -> str | None:
                         r'\s+·\s+(?:~/|/)\S+\s*', strip_attrs(footer)):
         return None
     # A reset or an escape appended to plain prose is not a styled model.
-    model = re.match(r'\s*(?:\x1b\[[0-9;:]*m\s*)+(?:GPT|gpt)-', footer)
-    if not model:
+    if not re.match(r'\s*(?:\x1b\[[0-9;:]*m\s*)*\x1b\[(?:0;)*'
+                    r'(?:1|2|3[0-7]|9[0-7]|38;5;\d+|38;2;\d+;\d+;\d+)m\s*(?:GPT|gpt)-',
+                    footer):
         return None
-    style = list(_SGR.finditer(model.group()))[-1].group(1)
-    if not re.fullmatch(r'(?:0;)*(?:1|2|3[0-7]|9[0-7]|38[;:][25][;:][0-9;:]+)', style):
-        return None
-    prompt = lines[-9]
-    typed, _ = _split_dim(prompt.split('›', 1)[1])
-    if not typed.strip():
+    # Dim may already be active on the glyph and carry into the first word.
+    typed, _ = _split_dim(lines[-9])
+    if not typed.lstrip().removeprefix('›').strip():
         return None
     body = [strip_attrs(row).strip() for row in lines[-8:-1]]
     if [i for i, row in enumerate(body) if row] != [1, 2, 3, 5]:
