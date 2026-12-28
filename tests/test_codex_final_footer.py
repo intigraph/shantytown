@@ -100,7 +100,7 @@ def layout(request):
     return request.param
 
 
-@pytest.fixture(params=['›', '› other'])
+@pytest.fixture(params=['›', '› other', '❯', '>'])
 def conflict(request, layout):
     return layout.replace('last', request.param)
 
@@ -197,3 +197,15 @@ def test_dim_history_alone_is_not_a_ready_composer():
     screen = '\x1b[1;2m›\x1b[0m earlier input\n' + FOOTER
     assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN
     assert input_box._classify(screen)[0] == input_box.UNKNOWN
+
+
+@pytest.mark.parametrize("glyph", ["❯", ">"])
+def test_non_codex_prompt_after_long_output(glyph):
+    screen = "normal › output\n" * 100 + glyph
+    assert triage.input_state(screen) == triage.INPUT_EMPTY
+
+
+@pytest.mark.parametrize("glyph", ["❯", ">"])
+def test_clipped_start_above_capture_with_model_footer(glyph):
+    screen = "wrap\n" * 100 + glyph + "\n\n" + FOOTER
+    assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN

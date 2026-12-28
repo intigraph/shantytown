@@ -467,12 +467,21 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
     # Scan that entire range even if the footer is displaced or invalid.
     limit = _CODEX_COMPOSER_ROWS + _TAIL_LINES
     rows = lines[-limit:]
+    # A clipped Codex body can end with *any* fallback glyph. The model
+    # footer identifies that frame even if the chevron is off screen.
+    # Never adopt a prompt from outside the bounded composer window.
+    clipped_codex = len(lines) > limit and (
+        any('›' in line and strip_attrs(line).lstrip().startswith('›') for line in lines)
+        or any(re.match(r'\s*(?:GPT-|gpt-|codex\b)', strip_attrs(line))
+               for line in rows[-_TAIL_LINES:]))
     history = False
     first = None
     for i, raw in enumerate(rows):
         row = strip_attrs(raw).lstrip()
         if not row.startswith(_PROMPT_GLYPHS):
             continue
+        if clipped_codex:
+            return True
         # Codex also draws earlier user turns with a bold *dim* chevron.
         # Only discard a prefix of those rows when a bold, non-dim live
         # glyph follows. Never skip a continuation inside an active draft.
@@ -487,9 +496,6 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
         if first is not None and not _separate_codex_frames(rows, first, i):
             return True
         if row.startswith('›'):
-            # The real prompt could be just above a truncated window.
-            if len(lines) > limit:
-                return True
             first = i
     return history
 
