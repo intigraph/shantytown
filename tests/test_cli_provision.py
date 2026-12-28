@@ -281,7 +281,9 @@ def test_manifest_follows_launch_home(rig, monkeypatch, named, receiver):
     card = Agent(name="ada", role="worker", workspace=str(ws), harness="codex")
     registry.set(card)
     if receiver:
-        registry.set(Agent(name="report", role="worker", reports_to="ada"))
+        registry.set(Agent(name="report", role="worker", reports_to="ada", host="remote"))
+        worker = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+        worker_before = worker.read_bytes()
     role = "lead" if receiver else "worker"
     base = cli._emit_role_settings(root, {role}, harness_name="codex")[0]
     actual = base
@@ -304,15 +306,21 @@ action = "drain"
         actual = root / "settings/accounts/sample/ada/config.toml"
     clean = base.read_bytes()
     assert run(root, "ada") == cli.OK
+    if receiver:
+        assert worker.read_bytes() == worker_before
+        cli._check_switch_hooks(cli.harness_mod.get("codex"), actual, "lead", root)
     assert provision.codex_servers_in(actual) == sorted(data["mcpServers"])
     if named:
         assert base.read_bytes() == clean
     cards = registry.all().exact()
+    gaps = cli._tend_kit_gaps(root, cards)
+    assert not gaps(card)
     report, broken = provision.uniformity_report(cards, root)
     assert not broken, report
     if named:
         base.write_bytes(actual.read_bytes())
     actual.write_bytes(clean)
+    assert "codex-mcp(Quipu drift)" in gaps(card)
     report, broken = provision.uniformity_report(cards, root)
     assert broken and "codex-mcp(Quipu drift)" in report
     assert actual.read_bytes() == clean

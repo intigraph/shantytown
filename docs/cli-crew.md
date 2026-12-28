@@ -265,7 +265,10 @@ Before saving, conversion checks the executable, prepares missing role settings,
 checks the startup commands and stop routing for the selected role, and composes
 the target launch. For Codex, `--now` requires local evidence of authentication
 in the selected home or a configured provider key. Both immediate and deferred
-switches check that a provider key is present and survives account isolation.
+switches check that a provider key reaches the child after identity isolation
+and account filtering. For an isolated standing agent, declare a credential
+with the provider key name, `deliver = "env"` and `to = ["crew"]`. An ambient
+provider key alone is discarded when the launcher resets the environment.
 Named accounts reject unexpected credential links, even to valid login files.
 A link to the configured file reference is allowed. These local checks cannot
 detect a remotely revoked token. After launch admission, conversion

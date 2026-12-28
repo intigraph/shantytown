@@ -93,13 +93,14 @@ def provider_key(config: Path) -> str | None:
     return key
 
 
-def login_available(config: Path, *, account=None) -> bool:
+def login_available(config: Path, *, card, root, account=None) -> bool:
     """Check local evidence only. Revocation can still surface at launch."""
     if key := provider_key(config):
         from .account_auth import STRIPPED_ENV
         if account is not None and key in STRIPPED_ENV:
             return False
-        return bool(os.environ.get(key, "").strip())
+        from .credentials import provider_key_available
+        return provider_key_available(card, root, key)
     login = auth_file(config)
     try:
         if not login.is_file():

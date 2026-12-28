@@ -779,3 +779,65 @@ def test_render_keeps_absence_distinct_from_empty_and_inherited(conversion):
     with pytest.raises(FileNotFoundError):
         codex.publish_rendered(dest, original, rendered)
     assert not dest.exists()
+
+
+@pytest.mark.parametrize("now", [(), ("--now",)])
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("delivery", ["none", "jobs", "crew"])
+def test_isolated_provider_delivery(live_admin, profile_state, monkeypatch, now, named, delivery, capsys):
+    import os
+    import shlex
+    import subprocess
+    from shantytown import account_auth, actor_identity, credentials
+
+    root, reg, switch, panes = live_admin
+    role = cli._emit_role_settings(root, {"administrator"}, harness_name="codex")[0]
+    role.write_text('model_provider = "sample"\n' + role.read_text()
+                    + '\n[model_providers.sample]\nenv_key = "SAMPLE_KEY"\n')
+    login = named_login(root) if named else role.with_name("auth.json")
+    login.write_text('{}')
+    row = dict(uid=os.geteuid(), home=str(root), principal="scratch")
+    monkeypatch.setattr(actor_identity, "_policy",
+                        lambda *a, **kw: row if kw.get("for_principal") == "scratch" else None)
+    monkeypatch.setenv("SAMPLE_KEY", "ambient")
+    monkeypatch.setenv("TEST_SOURCE", "synthetic")
+    if delivery != "none":
+        with (root / "shantytown.toml").open("a") as stream:
+            stream.write(f'\n[[credentials]]\nname="SAMPLE_KEY"\nsource="env:TEST_SOURCE"\n'
+                         f'deliver="env"\nto=["{delivery}"]\n')
+    if delivery != "crew":
+        card = root / "crew/scratch.json"
+        before = card.read_bytes(), role.read_bytes(), login.read_bytes()
+        monkeypatch.setattr(cli, "_panes", lambda *_: pytest.fail("unexpected pane access"))
+        assert switch("codex", *now) == cli.REFUSED
+        assert "authentication" in capsys.readouterr().err
+        assert before == (card.read_bytes(), role.read_bytes(), login.read_bytes())
+        assert not list(card.parent.glob("scratch.json.bak-harness-*"))
+        assert not (root / "settings/accounts").exists()
+        assert not panes.sent
+        return
+
+    monkeypatch.delenv("SAMPLE_KEY")
+    monkeypatch.setattr(panes, "respawn", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_observe_live", lambda *a, **kw: True)
+    monkeypatch.setattr(cli, "_verify_live_hooks", lambda *a: cli.OK)
+    monkeypatch.setattr(cli, "_deliver_job_startup", lambda *a: True)
+    assert switch("codex", *now) == cli.OK
+    card = reg.get("scratch")
+    # Substitute a presence probe for the harness and skip account initialization.
+    # Keep the real account unset list and run the resulting shell in the child.
+    probe = 'test -n "$SAMPLE_KEY" && test -z "$TEST_SOURCE"'
+    command = account_auth.wrap(card, probe, root)
+    if named:
+        command = command.split(" && ", 1)[1]
+    argv = shlex.split(credentials.wrap(card, command, root))
+    assert "synthetic" not in str(argv) + str(panes.sent)
+
+    results = []
+
+    def child(path, args, env):
+        results.append(subprocess.run(args, env=env, check=True).returncode)
+
+    monkeypatch.setattr(os, "execve", child)
+    credentials.main(argv[argv.index("--root"):])
+    assert results == [0]

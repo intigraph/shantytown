@@ -171,6 +171,26 @@ def _require_ordinary_job(root, name):
         raise DeliveryError('alert triage requires a protected job slot')
 
 
+def provider_key_available(card, root, key):
+    """Check only the requested key, without materializing files or unrelated secrets."""
+    from . import actor_identity, isolated_launch
+    from .config import load
+    from .ephemeral import is_ephemeral_name
+
+    rows = load(root).credentials
+    target = 'jobs' if is_ephemeral_name(card.name) else 'crew'
+    row = actor_identity._policy(actor_identity.POLICY_PATH, for_principal=card.name)
+    matching = [item for item in rows if item['name'] == key and target in item['to']]
+    if matching and matching[0]['deliver'] != 'env':
+        return False
+    payloads = resolve_rows(matching, target)
+    environment = {key: payloads[key]['value'] if key in payloads else os.environ.get(key, '')}
+    # With no credential declarations standing sessions use the reset wrapper.
+    keys = tuple(payloads) if rows or target == 'jobs' else None
+    child = isolated_launch.inherited_environment(row, environment, credential_keys=keys)
+    return bool(child.get(key, '').strip())
+
+
 def wrap(card, launch, root):
     _require_ordinary_job(root, card.name)
     from .config import load

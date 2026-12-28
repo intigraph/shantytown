@@ -13046,7 +13046,8 @@ def _check_switch_auth(root, card, config, *, require_login):
     # Deferred switches may bootstrap a normal login later. A provider key
     # stripped by the account wrapper can never reach the selected provider.
     key = codex_auth.provider_key(config)
-    if (key or require_login) and not codex_auth.login_available(config, account=account):
+    if (key or require_login) and not codex_auth.login_available(
+            config, card=card, root=root, account=account):
         raise SettingsError("Codex authentication unavailable in the selected home")
 
 
@@ -15422,11 +15423,12 @@ def _cmd_provision(a) -> int:
         if a.registry == "files" and not (a.root / "crew").exists():
             raise ValueError("no crew on this rig yet - run st fleet init / st agent new first")
         cards = _registry(a).all().exact()
+        # A remote report still routes its stop event to a local receiver.
+        settings = _default_settings(a.root, cards)
         host = local_host(a.root)
         cards = [card for card in cards if card.host in (None, host)]
         if not cards:
             raise ValueError("no crew on this rig yet - run st fleet init / st agent new first")
-        settings = _default_settings(a.root, cards)
         if a.agent:
             cards = [card for card in cards if card.name == a.agent]
             if not cards:
@@ -25542,6 +25544,11 @@ def _admission_denied_duties(a, cfg, reg, panes, runtime, verdict_for):
     return CANNOT_TELL
 
 
+def _tend_kit_gaps(root, agents):
+    receivers = {agent.reports_to for agent in agents if agent.reports_to}
+    return lambda card: prov_mod.missing_kit(card, Path(root), receivers=receivers)
+
+
 @_tend_read_scope
 def _tend_once(a, quiet: bool = False) -> int:
     from . import account_state
@@ -25857,7 +25864,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         refresh_trees=(None if a.dry_run
                        else lambda card: _refresh_agent_worktrees(
                            a, card, deadline=refresh_deadline)),
-        gaps=lambda card: prov_mod.missing_kit(card, Path(a.root)),
+        gaps=_tend_kit_gaps(a.root, agents),
         # USAGE-LIMIT FAILOVER. Both resolvers walk the same card -> role ->
         # fleet ladder, bound HERE because this is the only layer that holds the
         # root; tend takes them as injected functions so a hermetic test can
@@ -26757,7 +26764,7 @@ def _tend_reauth(a) -> int:
         panes, runtime, _launches(a),
         spawn=_spawn,
         refresh=_refresh_clone,
-        gaps=lambda card: prov_mod.missing_kit(card, Path(a.root)),
+        gaps=_tend_kit_gaps(a.root, agents),
         # USAGE-LIMIT FAILOVER. Both resolvers walk the same card -> role ->
         # fleet ladder, bound HERE because this is the only layer that holds the
         # root; tend takes them as injected functions so a hermetic test can
