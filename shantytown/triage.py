@@ -467,11 +467,23 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
     # Scan that entire range even if the footer is displaced or invalid.
     limit = _CODEX_COMPOSER_ROWS + _TAIL_LINES
     rows = lines[-limit:]
+    history = False
     first = None
     for i, raw in enumerate(rows):
         row = strip_attrs(raw).lstrip()
         if not row.startswith(_PROMPT_GLYPHS):
             continue
+        # Codex also draws earlier user turns with a bold *dim* chevron.
+        # Only discard a prefix of those rows when a bold, non-dim live
+        # glyph follows. Never skip a continuation inside an active draft.
+        if first is None and _bold_codex_prompt(raw):
+            glyph = raw[:raw.index('›') + 1]
+            if '›' in _split_dim(glyph)[1]:
+                history = True
+                continue
+            history = False
+        if history:
+            return True
         if first is not None and not _separate_codex_frames(rows, first, i):
             return True
         if row.startswith('›'):
@@ -479,7 +491,7 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
             if len(lines) > limit:
                 return True
             first = i
-    return False
+    return history
 
 
 def _wrapped_codex_body(lines: list[str]) -> list[str] | None:

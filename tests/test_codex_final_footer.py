@@ -169,3 +169,31 @@ def test_quoted_model_and_rule_do_not_separate_prompts():
     screen = SCREEN.replace('third', FOOTER + '\n' + '─' * 40).replace('last', PROMPT)
     assert triage.input_state(screen) == triage.INPUT_UNKNOWN
     assert not triage.input_evidence(screen)
+
+
+@pytest.mark.parametrize('history_count', [1, 2])
+@pytest.mark.parametrize('live,expected', [
+    (SCREEN, triage.INPUT_QUEUED),
+    (READY, triage.INPUT_PLACEHOLDER),
+])
+def test_dim_transcript_before_live_composer(history_count, live, expected):
+    history = '\x1b[1;2m›\x1b[0m prior request\n  response\n' * history_count
+    screen = history + live
+    assert triage.input_state(screen) == expected
+    if live == SCREEN:
+        assert input_box._classify(screen)[2] == BODY
+        assert not tmux._codex_owned_input(screen, BODY)
+
+
+@pytest.mark.parametrize('second', ['›', '› other', '\x1b[1;2m›\x1b[0m prior'])
+def test_dim_history_does_not_hide_conflicting_continuation(second):
+    history = '\x1b[1;2m›\x1b[0m prior request\n  response\n'
+    for screen in (history + SCREEN.replace('last', second), history + second + '\n' + FOOTER):
+        assert triage.input_state(screen) == triage.INPUT_UNKNOWN
+        assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN
+
+
+def test_dim_history_alone_is_not_a_ready_composer():
+    screen = '\x1b[1;2m›\x1b[0m earlier input\n' + FOOTER
+    assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN
+    assert input_box._classify(screen)[0] == input_box.UNKNOWN
