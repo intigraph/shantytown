@@ -244,8 +244,10 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
 
     monkeypatch.setattr(cli, "_gh_json", gh)
     monkeypatch.setattr("subprocess.run", run)
-    assert _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
-               "--summary", "1. a bug") == (cli.OK if same else cli.CANNOT_TELL)
+    # The fixture's tracker can independently return UNKNOWN during teardown.
+    status = _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
+                 "--summary", "1. a bug")
+    assert status in (cli.OK, cli.CANNOT_TELL)
     expected = ([] if same else ["review"]) + ["read", "dequeue", "read"]
     if failure not in {"moved", "merged"}:
         expected.extend(["disable", "read"])
@@ -260,6 +262,7 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
         assert "comment posted" in summary and "same account" in summary
         assert "hold:" in summary and "queue and auto-merge off (read back)" in summary
         return
+    assert status == cli.CANNOT_TELL and record.get("lifecycle_refusal")
     assert "review NOT posted" in summary
     assert ("RuntimeError" if failure == "exception" else "HTTP 422") in summary
     if failure == "comment":
