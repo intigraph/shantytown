@@ -129,13 +129,15 @@ def queue(root, jobs, policy, now) -> tuple[int, int, dict, set]:
     return queued, len(starting) + len(ready), dict(waiting), no_account
 
 
-def _queue(root, jobs, policy, now):
+def _queue(root, jobs, policy, now, *, successors=False):
     from .investigate_alert import alert_ticket
     tickets = eph.tickets(root, strict=True)
     waiting: Counter = Counter()
     starting, candidates = [], []
     queued = 0
     for t in tickets:
+        if successors and t.get("state") not in (eph.QUEUED, eph.CLAIMED):
+            raise ValueError("unknown ticket state")
         claimed = t.get("state") == eph.CLAIMED
         if claimed and eph.claim_record(t, jobs) is not None:
             continue
@@ -163,8 +165,10 @@ def _queue(root, jobs, policy, now):
     no_account = _account_waits(candidates, jobs)
     routes = eph.routing(policy)
     routes["harness_caps"].update(dict.fromkeys(no_account, 0))
-    running = eph.live_jobs(jobs)
-    full = len(eph.slot_holders([*running, *starting])) >= policy.max_agents
+    # A successor must fit once holders turn over, even at a full pool.
+    running = [] if successors else eph.live_jobs(jobs)
+    reserved = [] if successors else starting
+    full = len(eph.slot_holders([*running, *reserved])) >= policy.max_agents
     ready = []
     for t in candidates:
         if max(t.get("not_before") or 0, (t.get("waits_on") or {}).get("until") or 0) > now:
@@ -173,7 +177,7 @@ def _queue(root, jobs, policy, now):
             # Tried itself. One that may use either harness was refused the other
             # one too, by its priority, which the caps below do not show.
             waiting[NO_ACCOUNT] += 1
-        elif eph.claimable([dict(t, state=eph.QUEUED)], running, starting, now, **routes):
+        elif eph.claimable([dict(t, state=eph.QUEUED)], running, reserved, now, **routes):
             ready.append(dict(t, state=eph.QUEUED))
         elif full:
             waiting[NO_SLOT] += 1
@@ -232,3 +236,31 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
     return Pool(size=policy.max_agents, used=used, queued=queued, planned=len(starting) + len(plan),
                 ordinary=ordinary, p0=p0, waiting=dict(waiting), hold=hold,
                 recruits=bool(policy.recruit))
+
+
+def refill_line(root, cfg, now):
+    """None for a held pool, empty for replenished, otherwise one local advisory."""
+    state = eph.pool_state(root, strict=True)
+    policy = eph.pooled(cfg.ephemeral, state)
+    if policy.max_agents <= 0 or eph.pool_refusal(state) or launch_gate(root, cfg):
+        return None
+    for directory in (eph.ledger_dir(root), eph.queue_dir(root)):
+        eph._listed(directory, lambda name: False)
+    jobs = eph.records(root, strict=True)
+    _, starting, eligible, _, blocked = _queue(root, jobs, policy, now, successors=True)
+    routes = eph.routing(policy)
+    routes["harness_caps"].update(dict.fromkeys(blocked, 0))
+    running = [*eph.slot_holders(eph.live_jobs(jobs)), *starting]
+    # Charge immediate starts only once. The rest are successive launches,
+    # so they need not all fit under the same concurrent harness cap at once.
+    plan = eph.drain_plan(eligible, running, now=now, **routes)
+    running.extend(plan)
+    general = _task_room(policy, running, 2, blocked)
+    reserve = _task_room(policy, running, 0, blocked) - general
+    remaining = len(eligible) - len(plan)
+    short = max(0, 3 - remaining)
+    if not (general or reserve or short):
+        return ""
+    return (f"Refill job pool: {len(running)}/{policy.max_agents} slots used or planned, "
+            f"open after harness and task limits: {general} general, {reserve} P0-only. "
+            f"{remaining} locally eligible successors, short by {short} for a buffer of 3.")

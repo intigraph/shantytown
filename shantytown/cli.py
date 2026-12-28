@@ -12365,9 +12365,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
-    host_cfg, _err = config.load_or_default(Path(a.root))
+    host_cfg, host_error = config.load_or_default(Path(a.root))
     if (not a.dry_run and alert_readers is None and getattr(a, "slot_released", False)
-            and not _err and host_cfg.ephemeral.ready_capacity):
+            and not host_error and host_cfg.ephemeral.ready_capacity):
         _release_ready_capacity(a, host_cfg.ephemeral.ready_capacity)
     if alert_readers is None and not a.dry_run:
         with eph.lock(a.root):
@@ -12398,6 +12398,15 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     seen = set()
     full = set()        # harnesses that had no room for a ticket in this pass
     recruited = alert_readers is not None
+
+    def drained():
+        # Reuse this pass's admission readings. Sampling IO again would
+        # take the pressure lock on behalf of a best-effort notice.
+        if rc == OK and not (host_error or disk_hold or host_hold):
+            from . import notice_bundle
+            notice_bundle.pool_refill(Path(a.root), host_cfg)
+        return rc
+
     from . import disk as disk_mod
     while True:
         if alert_readers is None and _code_stamp() != code:
@@ -12451,7 +12460,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             # process, then drain what it queued. Once, so a recruit the launch
             # refuses cannot loop back into the same pass.
             if recruited or not policy.recruit:
-                return rc
+                return drained()
             recruited = True
             try:
                 cfg, _err = config.load_or_default(Path(a.root))
@@ -12499,7 +12508,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             return CANNOT_TELL
         if getattr(ns, "_ticket_requeued", False):
             if (harness := getattr(ns, "_ticket_wait_harness", None)) is None:
-                return rc                 # no slot after all; the next end drains
+                return drained()          # no slot after all; the next end drains
             # That harness has no room, or nobody is signed in to it. Another
             # harness may have both: one waiting ticket must not stop the line.
             full.add(harness)
