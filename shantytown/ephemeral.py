@@ -3131,7 +3131,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None, priority_slots: int = 0,
                disk_hold: str = "", host_hold: str = "", skip=(),
-               alert_ids=None, disk_reclaim: bool = False,
+               alert_ids=None, disk_reclaim: bool = False, startup=None,
                age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
     track share, rank, age; within its harness's capacity) whose item is open, if
@@ -3217,9 +3217,11 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     routes = dict(cap=cap, harness_caps=harness_caps or {}, shares=shares or {},
                   job_caps=job_caps or {}, priority_slots=priority_slots)
     reserved = starting(root, jobs, now, pid_alive=pid_alive)
+    from . import queue_startup
+    busy = set()
     for t in claimable(queue, running, reserved, now, **routes):
         # Already tried this pass: try the next ticket, never stop the drain.
-        if t["id"] in skip:
+        if t["id"] in skip or t["harness"] in busy:
             continue
         if host_hold and not host_admission.overridden(t):
             held = True
@@ -3242,6 +3244,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             continue
         if state != "open":
             lines.append(f"{t['id']}: item {t['item']} state unknown; kept queued")
+            continue
+        if startup is not None and not startup.enter_context(queue_startup.reserve(root, t["harness"])):
+            busy.add(t["harness"])
             continue
         claimed = dict(t, state=CLAIMED, claimed_by=os.getpid() if pid is None else pid,
                        claimed_at=now, claim_id=secrets.token_hex(16))

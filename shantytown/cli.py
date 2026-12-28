@@ -8837,8 +8837,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # run without it. Before, they ran inside it and queued every spawn
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
-                if ticket is not None and not a._launcher_lock.enter_context(
-                        queue_startup.reserve(a.root, rec["harness"])):
+                # Balancing can change the harness after the drain reserved
+                # the ticket's original lane. Fence the final choice too.
+                if (ticket is not None and rec["harness"] != ticket["harness"]
+                        and not a._launcher_lock.enter_context(
+                            queue_startup.reserve(a.root, rec["harness"]))):
                     eph.give_back(a.root, ticket)
                     a._ticket_yielded = f"{rec['harness']} queue startup held or in progress"
                     return OK
@@ -12373,18 +12376,18 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     Every drain used to stop at a held queue, and nothing announces that pressure
     cleared, so free slots stayed empty until the next tend tick."""
     if a.dry_run:
-        return _spawn_drain_pass(a, policy, alert_readers=alert_readers)
+        return _spawn_drain_pass(a, policy, alert_readers=alert_readers, startup=None)
     from . import drain_log, job_caller, queue_wake
     from . import ephemeral as eph
     if why := job_caller.drain_refusal(a.root):
         raise eph.Refused(why)
-    with drain_log.keep(a.root), eph.storage_once(a.root):
-        rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
+    with drain_log.keep(a.root), eph.storage_once(a.root), contextlib.ExitStack() as startup:
+        rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers, startup=startup)
         queue_wake.start_if_held(a.root)
     return rc
 
 
-def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
+def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
     """Launch queued tickets while slots are free (aegis-cui). Run by the job
     end paths through eph.kick_drain; there is no poller. Each ticket goes
     through the full spawn path as its requester; see ephemeral.py for the
@@ -12429,6 +12432,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     recruited = alert_readers is not None
     from . import disk as disk_mod
     while True:
+        # Release the previous claim's lane on every continue, including
+        # early refusals. The outer stack covers exceptions and returns.
+        startup.close()
         if alert_readers is None and _code_stamp() != code:
             print("  queue: st was updated while this drain ran; a fresh process goes on",
                   file=sys.stderr)
@@ -12446,7 +12452,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         r = eph.routing(policy)
         # A job launched seconds ago is not in the CPU reading yet. Wait for it, with
         # no lock held, so one low reading cannot admit the whole queue.
-        if (any(t["id"] not in seen for t in eph.tickets(a.root))
+        if (any(t["id"] not in seen for t in eph.drain_candidates(a.root))
                 and (wait := host_admission.settle_wait(host_cfg, eph.live(a.root), time.time()))):
             time.sleep(wait)
         host_hold = _host_verdict(host_cfg).refusal
@@ -12462,7 +12468,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         states = _drain_prefetch_item_states(a, r, disk_hold, skip, host_hold)
         with eph.lock(a.root):
             ticket, notes = eph.claim_next(
-                a.root, cap=r["cap"], now=time.time(),
+                a.root, cap=r["cap"], now=time.time(), startup=startup,
                 harness_caps=r["harness_caps"], shares=r["shares"],
                 job_caps=r["job_caps"], priority_slots=r["priority_slots"],
                 disk_hold=disk_hold, host_hold=host_hold,

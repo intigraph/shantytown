@@ -37,7 +37,7 @@ def state(root) -> str:
         return NOTHING
     policy = eph.pooled(cfg.ephemeral, pool)
     now = time.time()
-    ready = [t for t in eph.tickets(root) if (t.get("not_before") or 0) <= now]
+    ready = [t for t in eph.drain_candidates(root) if (t.get("not_before") or 0) <= now]
     if not eph.route(ready, eph.live(root), **eph.routing(policy)):
         return NOTHING
     held = disk.read(policy, root).refusal() or host_admission.read(cfg).refusal

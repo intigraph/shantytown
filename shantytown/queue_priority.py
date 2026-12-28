@@ -188,7 +188,7 @@ def listed(root, rows, at: float, *, now: float | None = None) -> list[dict]:
             return []
         items = {str(r["id"]): r for r in rows if isinstance(r, dict) and r.get("id")}
         freed = _accept(root, state, items, at, now)
-        return freed + [t for t in eph.tickets(root) if t.get("state") == eph.QUEUED
+        return freed + [t for t in eph.drain_candidates(root) if t.get("state") == eph.QUEUED
                         and t.get("waits_on") and t["waits_on"]["until"] <= now]
 
 

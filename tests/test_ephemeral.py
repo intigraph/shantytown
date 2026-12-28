@@ -9470,12 +9470,17 @@ def test_codex_report_only_own_plain_file(codex_report):
 
 
 def test_queue_startup_guard_survives_drains_until_verified_direct_start(store, monkeypatch):
-    from shantytown import queue_startup
+    from shantytown import notice_bundle, queue_startup
     root, panes, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
     notices = []
-    monkeypatch.setattr(cli, "_spawn_startup_notice", lambda a, cfg, rec: notices.append(rec["harness"]))
+    with (root / "shantytown.toml").open("a") as settings:
+        settings.write('[notice_bundle]\nagents = ["boss"]\n')
+    def submit(root, policy, routes, recipient, key, kind, heading, line, item, **kwargs):
+        if key.startswith("startup:"):
+            notices.append((recipient, heading, line))
+    monkeypatch.setattr(notice_bundle, "submit", submit)
     why = "startup composer is not confirmed empty; nothing typed"
     panes.behaviour.update(delivered=False, during=lambda a: setattr(a, "_startup_failure", why))
     for i in range(4):
@@ -9491,7 +9496,10 @@ def test_queue_startup_guard_survives_drains_until_verified_direct_start(store, 
     assert eph.tickets(root) == pending
     direct = ("--ephemeral", "--job", "task", "--repo", "o/n", "--harness", "codex", "--item")
     assert _st(root, *direct, "it-failed") == cli.CANNOT_TELL
-    assert notices == ["codex"] and queue_startup.held(root) == {"codex"}
+    assert queue_startup.held(root) == {"codex"}
+    (notice,) = notices
+    assert notice[:2] == ("boss", "Needs a decision")
+    assert "codex" in notice[2] and "directly" in notice[2]
     panes.behaviour.update(delivered=True, during=None)
     assert _st(root, *direct, "it-good") == cli.OK
     assert queue_startup.held(root) == set()
@@ -9538,3 +9546,33 @@ def test_queue_startup_hold_preserves_other_lane_and_expiry(tmp_path):
     assert eph.read_ticket(tmp_path, old["id"]) == old
     assert "queue age limit" in " ".join(claim(NOW + 60)[1])
     assert eph.read_ticket(tmp_path, old["id"]) is None
+
+
+
+def test_competing_drain_leaves_reserved_lane_untouched(store, monkeypatch):
+    from shantytown import queue_startup
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    for i, harness in enumerate(("codex", "claude")):
+        req = eph.Request(job="task", item=f"it-{i}", repo="o/n", harness=harness)
+        eph.enqueue(root, eph.ticket_for(req, harness=harness, priority=i, requester="boss",
+                                        now=time.time()))
+    from shantytown import queue_priority
+    monkeypatch.setattr(queue_priority, "refresh", lambda *args: False)
+    pending = next(t for t in eph.tickets(root) if t["harness"] == "codex")
+    with queue_startup.reserve(root, "codex") as reserved:
+        assert reserved
+        assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [pending]
+    assert len(launched) == 1 and eph.live(root)[0]["harness"] == "claude"
+
+
+@pytest.mark.parametrize("why", [
+    "startup delivery failed (PaneSubmissionUnverified: Codex submission in pane not observed)",
+    "startup input stranded in the composer",
+    "Codex is signed out on this host (sign-in screen, no composer); nothing typed",
+    "unknown composer failure",
+])
+def test_queue_startup_ignores_unconfirmed_composer_refusals(why):
+    from shantytown import queue_startup
+    assert not queue_startup.composer_refused(why)
