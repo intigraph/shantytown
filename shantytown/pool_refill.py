@@ -89,7 +89,8 @@ def _request(root, rec):
     if (not cfg.ephemeral.declared or cfg.ephemeral.recruit or admin in cfg.ephemeral.paused_agents
             or rec.get("host") not in (None, cfg.host_name)):
         return
-    cards = FilesRegistry(root / "crew").all().exact()
+    registry = FilesRegistry(root / "crew")
+    cards = registry.all().exact()
     owners = [c for c in cards if c.role == "administrator"
               and c.host in (None, cfg.host_name)]
     if len(owners) != 1 or owners[0].name != admin:
@@ -125,6 +126,17 @@ def _request(root, rec):
         if not old or old.to != admin or old.id != previous["receipt"] or old.read is not True:
             return
 
+    def blocked():
+        # Inbox I/O can outlast a card rotation or a governor change. Check
+        # the pinned recipient by name, never redirect an in-flight request.
+        current = config.load(root)
+        return (current.host_name != cfg.host_name
+                or not current.ephemeral.declared or current.ephemeral.recruit
+                or admin in current.ephemeral.paused_agents
+                or eph.harness_off(current.ephemeral, rec["harness"])
+                or not _admitted(args, current, admin, rec["harness"])
+                or _held(root) or registry.get(admin) != owner)
+
     body = (f"Last job exited. 0 live, 0 queued, {pool.free} free slots, "
             f"{pool.startable} task openings ({pool.ordinary} ordinary). "
             "Check ready work and refill eligible slots through normal admission. "
@@ -136,26 +148,29 @@ def _request(root, rec):
         # Reserve before crossing the inbox boundary. A lost reply must not
         # authorize a second send, even after a controller restart.
         write_json_atomic(path, claim)
-        # Only a known unsent claim can be rolled back. Keep the lock until
-        # that decision, but never hold it across the inbox operation.
-        allowed = False
-        try:
-            allowed = not _held(root)
-        finally:
-            if not allowed:
-                if previous is None:
-                    path.unlink()
-                else:
-                    write_json_atomic(path, previous)
+
+    # Evaluate admission outside the lock. Only undo our own known-unsent
+    # reservation; after deliver_once starts even a lost reply must stand.
+    allowed = False
+    try:
+        allowed = not blocked()
+    finally:
         if not allowed:
-            return
+            with eph.lock(root):
+                if _previous(path) == claim:
+                    if previous is None:
+                        path.unlink()
+                    else:
+                        write_json_atomic(path, previous)
+    if not allowed:
+        return
     msg = box.deliver_once(admin, body, key, frm="st job pool")
     if not msg or not msg.id or msg.to != admin or msg.body != body:
         raise ValueError("refill receipt mismatch")
     write_json_atomic(path, dict(claim, receipt=msg.id))
     inbox_count_cache.invalidate(admin)
     if msg.read is False:
-        cli._wake_result_card(cli._panes(args), owner, body, held=lambda: _held(root))
+        cli._wake_result_card(cli._panes(args), owner, body, held=blocked)
 
 
 def request(root, rec):

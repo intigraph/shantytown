@@ -94,8 +94,10 @@ st agent                      one agent
                               the live nudge. A pending or unconfirmed request suppresses repeats
                               for that administrator on the same inbox backend. Routes without
                               keyed delivery (beads and br) report unsupported and skip the
-                              request. A hold before delivery cancels the reservation. A hold
-                              before the nudge leaves the delivered request in the inbox.
+                              request. Before delivery and again before the live nudge, the
+                              pool checks the original local administrator card, governor
+                              and holds. A failed check cancels an unsent reservation or
+                              leaves an already delivered request in the inbox without a nudge.
                               Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
                               A queued job follows its item's priority. --priority N puts it above

@@ -143,7 +143,7 @@ def test_local_governor_refuses_without_fleet_census(pool, monkeypatch):
     assert probes == [False]
 
 
-def test_wake_uses_authorized_local_card_without_graph_roster(pool, monkeypatch):
+def test_demoted_local_card_gets_no_wake_without_graph_roster(pool, monkeypatch):
     root, box, wakes = pool
     monkeypatch.setenv("SHANTY_REGISTRY", "quipu")
     monkeypatch.setattr(cli.QuipuRegistry, "all", lambda *_: pytest.fail("roster read"))
@@ -157,7 +157,64 @@ def test_wake_uses_authorized_local_card_without_graph_roster(pool, monkeypatch)
     monkeypatch.setattr(FilesInbox, "deliver_once", deliver)
     end(root, job(root, 1))
     assert len(box.unread("boss")) == 1
-    assert [pane for pane, _ in wakes] == ["st-boss"]
+    assert not wakes
+
+
+@pytest.mark.parametrize("stage", ["lookup", "delivery", "pane"])
+@pytest.mark.parametrize("change", ["rotation", "retirement", "freeze", "missing"])
+def test_revalidate_refill_route(pool, monkeypatch, stage, change):
+    root, box, wakes = pool
+    end(root, job(root, 1))
+    previous, = box.unread("boss")
+    box.mark_read("boss", [previous.id])
+    wakes.clear()
+    path = eph.ledger_dir(root) / "pool-refill-files-boss.json"
+    card = root / "crew/boss.json"
+    frozen = False
+
+    def change_route():
+        nonlocal frozen
+        if change == "freeze":
+            frozen = True
+        elif change == "missing":
+            card.unlink()
+        else:
+            data = json.loads(card.read_text())
+            if change == "rotation":
+                data["pane"] = "replacement"
+            else:
+                data["retired"] = True
+            card.write_text(json.dumps(data))
+
+    def admit(*_):
+        if eph.lock_held(root):
+            pytest.fail("governor evaluated under ledger lock")
+        return not frozen
+
+    monkeypatch.setattr(pool_refill, "_admitted", admit)
+    if stage == "pane":
+        panes = cli._panes(None)
+        panes.exists = lambda _: change_route() or True
+        monkeypatch.setattr(cli, "_panes", lambda _: panes)
+    else:
+        method = "get_message" if stage == "lookup" else "deliver_once"
+        original = getattr(FilesInbox, method)
+
+        def intercept(*args, **kwargs):
+            result = original(*args, **kwargs)
+            change_route()
+            return result
+
+        monkeypatch.setattr(FilesInbox, method, intercept)
+
+    end(root, job(root, 2))
+    assert not wakes
+    receipt = json.loads(path.read_text())["receipt"]
+    if stage == "lookup":
+        assert receipt == previous.id and not box.unread("boss")
+    else:
+        delivered, = box.unread("boss")
+        assert receipt == delivered.id
 
 
 @pytest.mark.parametrize("read", [True, False])
