@@ -583,6 +583,11 @@ def _job_kit_constraints(card, root, servers, profile):
         from .job_ssh import without_remote_exec
         servers = {k: without_remote_exec(v) for k, v in servers.items()}
     result = restrict_servers(servers, previous, profile)
+    # First publication and re-projection must agree even when the manifest
+    # alone supplied restrictions before the runtime denial was added.
+    for name, entry in result.items():
+        if "disabled_tools" in entry:
+            result[name] = dict(entry, disabled_tools=sorted(set(entry["disabled_tools"])))
     for name, names in profile["mcp_tools"].items():
         result[name] = dict(result[name], enabled_tools=names)
     return result
