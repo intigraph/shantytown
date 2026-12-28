@@ -116,6 +116,24 @@ MAIN_RED_SOURCE = "chaski:main-red"
 RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
 
 
+def peer_recruit_pick(record: dict) -> bool:
+    """A changes-requested event names an explicit PR, even on retry.
+
+    Only its verified task attribution was added to formerly explicit jobs.
+    Keep the existing admission rule for every other source or incomplete row.
+    """
+    recruit = record.get("recruit")
+    if not recruit:
+        return False
+    if (record.get("job") != "task" or not record.get("pr") or not record.get("repo")
+            or not record.get("head") or recruit != {
+                "requester": "chaski", "source": RECRUIT_SOURCES["task", "changes-requested"]}):
+        return True
+    provider = providers.lookup(record.get("forge", "github"))
+    return provider is None or record.get("request_id") != event_id(
+        provider.event_repo(record["repo"]), record["pr"], record["head"], "task")
+
+
 def recruit_source(ev: dict) -> str | None:
     """`chaski:<condition>` for an event the fh6 contract attributes, else None.
     A main-red event recruits its fix job under `chaski:main-red`; thread events

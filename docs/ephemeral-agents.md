@@ -2198,7 +2198,9 @@ chaski or a timer, as an administrator or lead) recruits the job:
 For a `changes-requested` task, the drain copies the validated consumer event
 ID into `request_id` and records `recruit.requester` as `chaski` and
 `recruit.source` as `chaski:pr-changes-requested`. Queue tickets retain these
-fields through launch. The authenticated actor remains in `spawned_by`.
+fields through launch and retry. The authenticated actor remains in `spawned_by`.
+The event selects a specific PR. Unknown peer holdings trigger the explicit
+launch warning. A known holder still blocks launch at either admission check.
 A matching PR and head alone cannot establish the source of an older job.
 
 An `auto-merge` event (`review-satisfied`) is handled directly by code before

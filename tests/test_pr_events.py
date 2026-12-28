@@ -1928,6 +1928,71 @@ def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_p
 TASK_SOURCES = {"ci-red": "chaski:pr-ci-red", "changes-requested": "chaski:pr-changes-requested"}
 
 
+@pytest.fixture
+def peer_checks(monkeypatch, store):
+    from types import SimpleNamespace
+    from shantytown import peer_items
+
+    # The store fakes the entire launch. Exercise its second admission check
+    # against the persisted record, with a fresh peer snapshot on each call.
+    checks = []
+    snapshots = {}
+    launch = cli._launch
+
+    def check(a, item, *, members=(), recruit=False):
+        rows = snapshots.get((item, len(checks)))
+        fleet = SimpleNamespace(local="here", estimates={}, snapshots=[
+            {"hosts": ["peer"]}, {"host": "peer", peer_items.KEY: rows}])
+        refusal, warning = peer_items.admission(fleet, item, members=members, recruit=recruit)
+        checks.append((item, recruit, refusal, warning))
+        return refusal
+
+    def checked_launch(a, card, *args, **kwargs):
+        if cli._peer_job_refusal(a, card):
+            return cli.REFUSED
+        return launch(a, card, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_peer_item_refusal", check)
+    monkeypatch.setattr(cli, "_launch", checked_launch)
+    return checks, snapshots
+
+
+@pytest.mark.parametrize("case", ["unknown", "clear", "held", "late", "member", "ci-red"])
+def test_task_event_peer_admission(store, tmp_path, peer_checks, case):
+    root, _, launched = store
+    checks, snapshots = peer_checks
+    ev = _ev(reason="ci-red" if case == "ci-red" else "changes-requested")
+    if case in ("clear", "held", "late", "member"):
+        snapshots["it-1", 0] = []
+        snapshots["it-1", 1] = []
+        if case != "clear":
+            row = dict(name="peer-task", state="live", item="it-1")
+            if case == "member":
+                row.update(item="group", members=["it-1"])
+            snapshots["it-1", int(case == "late")] = [row]
+    _st(root, "--drain-events", str(_write(tmp_path / "events", ev)))
+    assert len(checks) == (2 if case in ("unknown", "clear", "late") else 1)
+    assert all(pick == (case == "ci-red") for _, pick, _, _ in checks)
+    if case in ("unknown", "clear"):
+        assert len(launched) == 1
+        assert all(not refusal and ("UNKNOWN" in warning) == (case == "unknown")
+                   for _, _, refusal, warning in checks)
+    else:
+        assert not launched
+        assert ("UNKNOWN" if case == "ci-red" else "peer-task") in checks[-1][2]
+
+
+def test_changes_requested_peer_selection_requires_matching_attribution():
+    row = dict(_ev(reason="changes-requested", forge=FORGEJO))
+    row["request_id"] = row.pop("event_id")
+    row["recruit"] = dict(requester="chaski", source=TASK_SOURCES["changes-requested"])
+    assert not pe.peer_recruit_pick(row)
+    assert pe.peer_recruit_pick(dict(row, request_id=None))
+    assert pe.peer_recruit_pick(dict(row, head=NEWER))
+    assert pe.peer_recruit_pick(dict(row, recruit=dict(row["recruit"], requester="pool")))
+    assert not pe.peer_recruit_pick({"job": "task"})
+
+
 @pytest.mark.parametrize("reason", TASK_SOURCES)
 def test_task_source_is_forge_independent(reason):
     assert pe.recruit_source(_ev(reason=reason, forge=FORGEJO)) == TASK_SOURCES[reason]
@@ -1966,7 +2031,13 @@ def test_manual_pr_task_has_no_attribution(store):
 
 
 @pytest.mark.parametrize("reason", TASK_SOURCES)
-def test_queued_task_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch, reason):
+def test_queued_task_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch, reason,
+                                                              peer_checks):
+    checks, snapshots = peer_checks
+    for index in range(8):
+        snapshots["it-1", index] = []
+        if reason == "ci-red":
+            snapshots["it-2", index] = []
     expected = {"requester": "chaski", "source": TASK_SOURCES[reason]}
     root, _panes, launched = store                       # max_agents = 1
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
@@ -1989,6 +2060,8 @@ def test_queued_task_keeps_attribution_through_launch_and_retry(store, tmp_path,
     assert _st(root, "--retry", active["name"]) == cli.OK
     (again,) = eph.live(root)
     assert again["recruit"] == expected and again["request_id"] == second["event_id"]
+    decisions = [(pick, "UNKNOWN" in warning) for item, pick, _, warning in checks if item == "it-2"]
+    assert decisions == [(reason == "ci-red", reason == "changes-requested")] * 5
 
 
 TRIAGE_SOURCES = {"pr-old": "chaski:pr-old", "pr-dirty": "chaski:pr-dirty",

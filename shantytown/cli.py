@@ -1129,8 +1129,9 @@ def _peer_job_refusal(a, card) -> str:
     rec = eph.read(a.root, card.name)
     if not rec or not eph.source_job(rec) or rec.get('despite_live') or not rec.get('item'):
         return ''
+    from . import pr_events
     return _peer_item_refusal(a, rec['item'], members=rec.get('bound_members') or (),
-                              recruit=bool(rec.get('recruit') or rec.get('recruiter')))
+                              recruit=bool(rec.get('recruiter') or pr_events.peer_recruit_pick(rec)))
 
 
 def _governor_windows(g) -> dict:
@@ -8355,8 +8356,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     check_holders()
                 # Before a worktree or ticket exists; the launch checks again
                 # under the admission lock. Outside the ledger lock: SSH.
+                from . import pr_events
                 recruit_pick = bool(recruitment is not None or recruiter_scope is not None
-                                    or getattr(req, "recruit", None)
+                                    or pr_events.peer_recruit_pick(vars(req))
                                     or (ticket or {}).get("requester") == pool_requester)
                 if refusal := _peer_item_refusal(a, req.item, members=req.bound_members,
                                                  recruit=recruit_pick):
