@@ -280,7 +280,8 @@ def test_inbox_construction_pins_backend(pool, monkeypatch):
     assert len(box.unread("boss")) == len(wakes) == 1
 
 
-def test_backend_rotation_preserves_pending_receipts(pool, monkeypatch):
+@pytest.mark.parametrize("legacy", [None, "seed", "message-graph", "unconfirmed"])
+def test_backend_rotation_preserves_pending_receipts(pool, monkeypatch, legacy):
     from shantytown.sd import SdTracker
 
     root, box, wakes = pool
@@ -308,13 +309,24 @@ def test_backend_rotation_preserves_pending_receipts(pool, monkeypatch):
                         lambda self, key: SimpleNamespace(exact=lambda: windows[0]))
     config = root / "shantytown.toml"
     original = config.read_text()
+    ledger = eph.ledger_dir(root)
+    old_path = ledger / "pool-refill-seeds-boss.json"
     for number, backend in enumerate(("files", "seeds", "forgejo", "seeds", "seeds", "seeds"), 1):
         store = "message-graph" if number in (4, 6) else "seed"
         config.write_text(original + f'[inbox]\nstore = "{store}"\n')
         monkeypatch.setenv("SHANTY_BACKEND", backend)
         end(root, job(root, number))
-    assert len(box.unread("boss")) == len(sent) == len(windows) == 1
-    assert len(wakes) == 3
+        if number == 1 and legacy == "unconfirmed":
+            old_path.write_text(json.dumps(dict(admin="boss", backend="seeds", key="old")))
+        if (number == 2 and legacy == "seed") or (number == 4 and legacy == "message-graph"):
+            # Simulate restart with a receipt written before the stores split.
+            path = ledger / f"pool-refill-{store}-boss.json"
+            row = json.loads(path.read_text())
+            old_path.write_text(json.dumps(dict(row, backend="seeds")))
+            path.unlink()
+    assert len(box.unread("boss")) == 1
+    assert len(sent) == len(windows) == int(legacy != "unconfirmed")
+    assert len(wakes) == (1 if legacy == "unconfirmed" else 3)
 
 
 @pytest.mark.parametrize("backend", ["beads", "br", None])
