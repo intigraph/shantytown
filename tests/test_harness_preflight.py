@@ -406,10 +406,9 @@ def test_builtin_provider_needs_no_custom_table(conversion, name):
     assert codex_auth.provider_key(config) is None
 
 
-def named_login(root, monkeypatch, reference="secret:TEST_ACCOUNT"):
+def named_login(root, reference="secret:TEST_ACCOUNT"):
     from shantytown import account_auth, config
 
-    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
     (root / "shantytown.toml").write_text(f"""
 [accounts.sample]
 harness = "codex"
@@ -433,11 +432,11 @@ action = "drain"
 
 @pytest.mark.parametrize("now", [(), ("--now",)])
 @pytest.mark.parametrize("failure", ["profile-link", "stripped", "missing-role-key"])
-def test_auth_refusal_precedes_projection(live_admin, monkeypatch, now, failure, capsys):
+def test_auth_refusal_precedes_projection(live_admin, profile_state, monkeypatch, now, failure, capsys):
     root, reg, switch, panes = live_admin
     role = cli._emit_role_settings(root, {"administrator"}, harness_name="codex")[0]
     login = (role.with_name("auth.json") if failure == "missing-role-key"
-             else named_login(root, monkeypatch))
+             else named_login(root))
     source = root / "other.json"
     source.write_text('{"OPENAI_API_KEY":"fixture"}')
     if failure == "profile-link":
@@ -468,7 +467,7 @@ def test_auth_refusal_precedes_projection(live_admin, monkeypatch, now, failure,
     ("admin", True), ("lead-only", True), ("both", True), ("account-denied", True),
     ("deferred", True), ("file", True), ("provider", True), ("provider", False), ("deferred-denied", False), ("deferred-denied", True),
 ])
-def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named, capsys):
+def test_switch_delivers_projected_home(live_admin, profile_state, monkeypatch, receiver, named, capsys):
     root, reg, switch, panes = live_admin
     if receiver in ("lead-only", "both"):
         reg.set(replace(reg.get("scratch"), role="worker"))
@@ -484,10 +483,10 @@ def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named
         if receiver == "file":
             source = root / "reference.json"
             source.write_text('{"OPENAI_API_KEY":"fixture"}')
-            login = named_login(root, monkeypatch, f"file:{source}")
+            login = named_login(root, f"file:{source}")
             login.symlink_to(source)
         else:
-            login = named_login(root, monkeypatch)
+            login = named_login(root)
         role_config = selected
         original = role_config.read_bytes()
         selected = root / "settings/accounts/sample/scratch/config.toml"

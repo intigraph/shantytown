@@ -140,9 +140,8 @@ def test_legacy_deployment_has_no_account_effect():
     assert accounts.lane(card, c) == 'codex'
 
 
-def test_native_auth_projects_once_and_never_overwrites_refresh(tmp_path, monkeypatch):
+def test_native_auth_projects_once_and_never_overwrites_refresh(tmp_path, profile_state):
     from shantytown import account_auth
-    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     account = replace(cfg().accounts['backup'], credential_ref='env:TEST_NATIVE_AUTH')
     home = account_auth.initialize(tmp_path / 'store', account,
                                    environ={'TEST_NATIVE_AUTH': '{"fake_token":"fixture"}'})
@@ -315,9 +314,8 @@ def test_automatic_switch_waits_for_positive_durable_checkpoint(tmp_path, monkey
     assert account_switch.Requests(tmp_path).get('alice')['phase'] == 'completed'
 
 
-def test_unexpected_auth_symlink_refuses_without_following_it(tmp_path, monkeypatch):
+def test_unexpected_auth_symlink_refuses_without_following_it(tmp_path, profile_state):
     from shantytown import account_auth
-    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     account = replace(cfg().accounts['backup'], credential_ref='env:FIXTURE')
     home = account_auth.profile(tmp_path, account)
     home.mkdir(parents=True)
@@ -511,3 +509,12 @@ def test_account_restart_refuses_identity_change_before_preparation(tmp_path, mo
                               cycle.Plan(cycle.RESPAWN, 'fixture'), object())[0] == cli.REFUSED
     assert reg.get('alice').workspace == '/changed/fixture'
     assert reg.get('alice').account == 'primary'
+
+
+def test_profile_in_checkout_refused_without_creation(tmp_path, profile_state):
+    from shantytown import account_auth
+
+    (tmp_path / '.git').mkdir()
+    with pytest.raises(accounts.AccountError, match='Git checkout'):
+        account_auth.check_profile(tmp_path, cfg().accounts['backup'])
+    assert not profile_state.exists()
