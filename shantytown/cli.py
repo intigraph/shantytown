@@ -9043,13 +9043,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec['workspace'] = uid_launch[0]['workspace']
             rec['worktree_of'] = str(shared) if shared else None
         elif shared is not None:
-            from .workspace import ensure_worktree
+            from .workspace import WorktreeConfigBusy, ensure_worktree
             # Persist ownership before Git or settings provisioning can fail.
             rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
             rec["worktree_of"] = str(shared)
             rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
             save_launch()
-            rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+            try:
+                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+            except WorktreeConfigBusy as error:
+                raise eph.Passing("Git config busy during worktree setup") from error
         else:
             scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
             scratch.mkdir(parents=True, exist_ok=True)

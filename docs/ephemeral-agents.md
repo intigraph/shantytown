@@ -1420,7 +1420,10 @@ How to use it:
 - It is evidence for readers, not a permission. No check of st uses it.
 
 Names are generated as `eph-<job>-<6 hex>`. Each agent has its own worktree on
-branch `wt/<name>` when `--repo` names a checkout. A review, merge or triage
+branch `wt/<name>` when `--repo` names a checkout. New worktree branches
+start without an upstream so parallel launches avoid writing shared Git
+configuration. Reusing an existing branch preserves its tracking settings.
+A review, merge or triage
 job without `--repo` gets a scratch directory under the ledger; a task job
 without `--repo` is refused (below).
 

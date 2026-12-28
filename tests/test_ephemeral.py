@@ -9467,3 +9467,34 @@ def test_codex_report_only_own_plain_file(codex_report):
     path.write_text(summary)
     assert _st(root, *args, str(path)) in (cli.OK, cli.CANNOT_TELL)
     assert eph.read(root, rec["name"])["result"]["summary"].split("\nend publication:")[0] == summary
+
+
+def test_busy_worktree_config_keeps_one_ticket_until_retry(store, monkeypatch):
+    from shantytown import workspace
+
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2") == cli.OK
+    (ticket,) = eph.tickets(root)
+    _two_slots(root)
+    run = subprocess.run
+
+    def busy(args, *rest, **kwargs):
+        if args[3:5] == ["worktree", "add"]:
+            return subprocess.CompletedProcess(
+                args, 255, "", "error: could not lock config file .git/config: File exists")
+        return run(args, *rest, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace.subprocess, "run", busy)
+        assert _st(root, "--drain") == cli.OK
+    (held,) = eph.tickets(root)
+    assert held["id"] == ticket["id"] and "Git config busy" in held["held"]
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1 and len(eph.live(root)) == 1
+    eph._put(root, dict(held, not_before=0))
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [] and len(launched) == 2
+    assert sorted(r["item"] for r in eph.live(root)) == ["it-1", "it-2"]
