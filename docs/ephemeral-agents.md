@@ -303,7 +303,8 @@ reviews at the approved head stand. Each dismissal is read back before arming.
 With a shared token, GitHub rejects change requests on agent PRs opened by
 the same account (HTTP 422). In that case `st` records a same-account note,
 keeps the signed verdict and comment, and reports the hold and disarm
-read-back. The hold and verdict veto prevent `st` from re-arming auto-merge. Command prefix deny rules can be bypassed
+read-back. The hold and verdict veto prevent `st` from re-arming auto-merge.
+Command prefix deny rules can be bypassed
 with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
 `st` can therefore re-arm the PR. A follow-up should enforce the veto through
 a required GitHub check that stays red until the blocking review is resolved.

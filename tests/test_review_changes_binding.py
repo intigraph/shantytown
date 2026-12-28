@@ -178,7 +178,8 @@ def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success(same_accoun
     assert not any("disarmed" in n for n in notes)
 
 
-@pytest.mark.parametrize("failure", ["422", "exception", "comment", "graphql", "moved", "missing", "stuck", "merged"])
+@pytest.mark.parametrize("failure", ["same-account", "422", "exception", "comment", "graphql",
+                                     "moved", "missing", "stuck", "merged"])
 def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch, failure):
     from test_ephemeral import _attended_review, _st
     root, rec = _attended_review(store, monkeypatch)
@@ -193,10 +194,15 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("changes never arms"))
     f = ReviewForge()
     f.info.update(number=3)
+    same = failure == "same-account"
+    if same:
+        f.info.update(user={"login": f.login}, labels=[{"name": "hold"}])
     f.node.update(number=3, isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
     events = []
 
     def gh(path):
+        if path == "user":
+            return f.gh(path)
         assert path == "repos/o/n/pulls/3"
         return f.info
 
@@ -239,15 +245,22 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
     monkeypatch.setattr(cli, "_gh_json", gh)
     monkeypatch.setattr("subprocess.run", run)
     assert _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
-               "--summary", "1. a bug") == cli.CANNOT_TELL
-    expected = ["review", "read", "dequeue", "read"]
+               "--summary", "1. a bug") == (cli.OK if same else cli.CANNOT_TELL)
+    expected = ([] if same else ["review"]) + ["read", "dequeue", "read"]
     if failure not in {"moved", "merged"}:
         expected.extend(["disable", "read"])
     assert events == expected
-    result = eph.read(root, rec["name"])["result"]
+    record = eph.read(root, rec["name"])
+    result = record["result"]
     assert result["verdict"] == "request-changes"
     summary = result["summary"]
-    assert "signed changes" in summary and "review NOT posted" in summary
+    assert "signed changes" in summary
+    if same:
+        assert not record.get("lifecycle_refusal")
+        assert "comment posted" in summary and "same account" in summary
+        assert "hold:" in summary and "queue and auto-merge off (read back)" in summary
+        return
+    assert "review NOT posted" in summary
     assert ("RuntimeError" if failure == "exception" else "HTTP 422") in summary
     if failure == "comment":
         assert "comment unproved" in summary
