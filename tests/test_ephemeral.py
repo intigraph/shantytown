@@ -9623,3 +9623,36 @@ def test_queue_startup_changed_admission(store, monkeypatch, mode):
     assert _st(root, "--drain") == cli.OK
     (job,) = eph.live(root)
     assert (job["item"], job["harness"]) == ("it-0", "codex")
+
+
+def test_queue_startup_auto_ticket_leaves_held_lane_for_direct_recovery(store, monkeypatch, capsys):
+    from shantytown import queue_startup as guard
+    root, panes, launched = store
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text().replace("max_agents = 1", "max_agents = 2")
+                    + "[ephemeral.max_agents_by_harness]\nclaude = 1\ncodex = 1\n")
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
+    direct = ("--ephemeral", "--job", "task", "--repo", "o/n", "--harness")
+    assert _st(root, *direct, "claude", "--item", "it-live") == cli.OK
+    why = "no composer on screen; nothing typed"
+    for _ in range(2):
+        guard.record(root, "codex", queued=True, delivered=False, failure=why)
+    req = eph.Request(job="task", item="it-older", repo="o/n")
+    ticket = eph.ticket_for(req, harness="claude", priority=0, requester="boss",
+                            now=time.time() - 60)
+    eph.enqueue(root, eph.released_ticket(dict(ticket, auto_harness=True)))
+    pending = eph.tickets(root)
+    panes.behaviour.update(delivered=False, during=lambda a: setattr(a, "_startup_failure", why))
+    assert _st(root, *direct, "codex", "--item", "it-failed") == cli.CANNOT_TELL
+    assert len(launched) == 2
+    assert guard.held(root) == {"codex"}
+    assert eph.tickets(root) == pending
+    assert _st(root, "--drain", "--dry-run") == cli.OK
+    assert "would drain 0 of 1 queued ticket(s)" in capsys.readouterr().out
+    panes.behaviour.update(delivered=True, during=None)
+    assert _st(root, *direct, "codex", "--item", "it-good") == cli.OK
+    assert {(j["item"], j["harness"]) for j in eph.live(root)} == {
+        ("it-live", "claude"), ("it-good", "codex")}
+    assert guard.held(root) == set()
+    assert eph.tickets(root) == pending

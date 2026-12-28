@@ -2603,9 +2603,9 @@ def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
              if t["id"] != me["id"] and _order(t) < mine]
     if policy is not None:
         from .investigate_alert import alert_ticket
-        queued = [t for t in drain_candidates(root) if t.get("state") == QUEUED and _order(t) < mine
+        queued = [t for t in tickets(root) if t.get("state") == QUEUED and _order(t) < mine
                   and (t.get("not_before") or 0) <= now and not alert_ticket(t)]
-        ahead += drain_plan(queued, [*live_jobs(jobs), *ahead], **routing(policy))
+        ahead += drain_plan(queued, [*live_jobs(jobs), *ahead], **queue_routing(root, policy))
     return ahead
 
 
@@ -2977,7 +2977,7 @@ def automatic_task(ticket):
 
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
           shares: dict, job_caps: dict | None = None, priority_slots: int = 0,
-          now: float | None = None) -> list[dict]:
+          now: float | None = None, held_harnesses=()) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
     the queue and the live jobs. Automatic tasks can use either enabled lane.
     With only reserved slots free, that is the P0 tickets (room). A ticket whose item
@@ -2995,9 +2995,10 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
     def fits(t, held, limit):
         return room(held, limit, priority_slots, t) > 0
     ready = [t for t in ts if t.get("state") == QUEUED and fits(t, running, cap)
+             and t.get("harness") not in held_harnesses
              # Its item may not start. Past this time the item is asked again.
              and ((t.get("waits_on") or {}).get("until") or 0) <= now
-             and any(fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
+             and any(h not in held_harnesses and fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              # Only a cap of its own: the pool's cap was checked above, on every job.
              and (t.get("job") not in job_caps
@@ -3048,6 +3049,12 @@ def routing(policy) -> dict:
             "job_caps": {job: b["max_concurrent"]
                          for job, b in (getattr(policy, "limits", {}) or {}).items()
                          if isinstance(b, dict) and b.get("max_concurrent") is not None}}
+
+
+def queue_routing(root, policy) -> dict:
+    """A held lane cannot take automatic overflow or reserve a slot ahead of recovery."""
+    from .queue_startup import held
+    return dict(routing(policy), held_harnesses=held(root))
 
 
 def _waits_since(t: dict) -> float:
@@ -3218,6 +3225,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                   job_caps=job_caps or {}, priority_slots=priority_slots)
     reserved = starting(root, jobs, now, pid_alive=pid_alive)
     from . import queue_startup
+    routes["held_harnesses"] = queue_startup.held(root)
     busy = set()
     for t in claimable(queue, running, reserved, now, **routes):
         # Already tried this pass: try the next ticket, never stop the drain.

@@ -161,7 +161,7 @@ def _queue(root, jobs, policy, now):
 
     eph.release_usage_holds(candidates, jobs, now)  # only the drain writes these changes
     no_account = _account_waits(candidates, jobs)
-    routes = eph.routing(policy)
+    routes = eph.queue_routing(root, policy)
     routes["harness_caps"].update(dict.fromkeys(no_account, 0))
     running = eph.live_jobs(jobs)
     full = len(eph.slot_holders([*running, *starting])) >= policy.max_agents
@@ -215,7 +215,7 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
         # Individually eligible tickets can compete for the same harness or
         # job limit. Replay the drain so each launch uses its actual lane.
         running.extend(starting)
-        routes = eph.routing(policy)
+        routes = eph.queue_routing(root, policy)
         routes["harness_caps"].update(dict.fromkeys(no_account, 0))
         plan = eph.drain_plan(ready, running, now=now, **routes)
         running.extend(plan)

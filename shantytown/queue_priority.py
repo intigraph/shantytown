@@ -87,7 +87,7 @@ def yields_slot(root, ticket, policy, skip, now, *, host_hold=False, disk_hold=F
               and (not disk_hold or eph.reclaims(t))]
     reserved = [t for t in eph.starting(root, jobs, now) if t["id"] != ticket["id"]]
     ready = eph.claimable([dict(ticket, state=eph.QUEUED), *others],
-                          eph.live_jobs(jobs), reserved, now, **eph.routing(policy))
+                          eph.live_jobs(jobs), reserved, now, **eph.queue_routing(root, policy))
     return not ready or ready[0]["id"] != ticket["id"]
 
 
@@ -205,7 +205,7 @@ def _slot_free(root, policy, waiting: list[dict], now: float) -> bool:
     asked = [{**t, "priority": 0, "waits_on": None} for t in waiting
              if (t.get("not_before") or 0) <= now]
     return bool(eph.route(asked, [*eph.live_jobs(jobs), *eph.starting(root, jobs, now)],
-                          **eph.routing(policy)))
+                          **eph.queue_routing(root, policy)))
 
 
 def refresh(root, policy, read, *, now: float | None = None) -> bool:

@@ -7164,7 +7164,7 @@ def _haul_ticket(a, policy, live, others, queue, reserved, level):
     now, states = time.time(), {}
 
     def first(running):
-        for ticket in eph.claimable(queue, running, reserved, now, **eph.routing(policy)):
+        for ticket in eph.claimable(queue, running, reserved, now, **eph.queue_routing(a.root, policy)):
             if eph._priority(ticket) >= level:
                 return None  # Sorted by priority: nothing behind it is more urgent.
             key = ticket["item"]
@@ -9705,9 +9705,7 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip, host_hold: str
     queue = eph.drain_candidates(a.root)
     jobs = eph.records(a.root)
     eph.release_usage_holds(queue, jobs, now)
-    candidates = eph.route(queue, eph.live_jobs(jobs), cap=r["cap"],
-                           harness_caps=r["harness_caps"], shares=r["shares"],
-                           job_caps=r["job_caps"], priority_slots=r["priority_slots"])
+    candidates = eph.route(queue, eph.live_jobs(jobs), **r)
     for t in candidates:
         if t["id"] in skip or (t.get("not_before") or 0) > now or t["item"] in states:
             continue
@@ -12426,7 +12424,8 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
         disk_hold = _launch_hold(a, policy, host_cfg)
         now = time.time()
         order = ([] if pool["paused"] or pool["draining"] or disk_hold
-                 else eph.drain_plan([t for t in eph.drain_candidates(a.root) if not eph.on_hold(t, now)], eph.live(a.root), **eph.routing(policy)))
+                 else eph.drain_plan([t for t in queued if not eph.on_hold(t, now)],
+                                     eph.live(a.root), **eph.queue_routing(a.root, policy)))
         for reason in (eph.pool_refusal(pool), disk_hold):
             if reason:
                 print(f"  {reason}")
@@ -12458,7 +12457,7 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
         if _spawn_floor_reap(a, policy, reading):
             reading = disk_mod.read(policy, a.root)
             disk_hold = reading.refusal()
-        r = eph.routing(policy)
+        r = eph.queue_routing(a.root, policy)
         # A job launched seconds ago is not in the CPU reading yet. Wait for it, with
         # no lock held, so one low reading cannot admit the whole queue.
         if (any(t["id"] not in seen for t in eph.drain_candidates(a.root))
@@ -12955,7 +12954,7 @@ def _reclaim_waiting(eph, policy, root) -> bool:
         return False
     pool = eph.pool_state(root)
     return not (pool["paused"] or pool["draining"]) and any(
-        eph.reclaims(t) for t in eph.route(queue, eph.live(root), **eph.routing(policy)))
+        eph.reclaims(t) for t in eph.route(queue, eph.live(root), **eph.queue_routing(root, policy)))
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
@@ -12992,7 +12991,7 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     pool = eph.pool_state(a.root)
     if pool["paused"] or pool["draining"]:
         return []
-    if not eph.route(waiting, eph.live(a.root), **eph.routing(policy)):
+    if not eph.route(waiting, eph.live(a.root), **eph.queue_routing(a.root, policy)):
         return []
     if dry_run:
         return ["would kick the queue drain: the host is inside its limits"]
