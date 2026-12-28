@@ -92,8 +92,9 @@ st agent                      one agent
                               offers, an eligible non-recruiting pool asks its local administrator
                               to check ready work. The durable inbox request stays unread after
                               the live nudge. A pending or unconfirmed request suppresses repeats
-                              for that administrator on the same inbox backend. Routes without
-                              keyed delivery (beads and br) report unsupported and skip the
+                              for that administrator in the same inbox. Files and Forgejo share
+                              one file inbox. Seeds and message windows use distinct stores.
+                              Routes without keyed delivery (beads and br) skip the
                               request. Before delivery and again before the live nudge, the
                               pool checks the original local administrator card, governor
                               and holds. A failed check cancels an unsent reservation or

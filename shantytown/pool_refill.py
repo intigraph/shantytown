@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from . import ephemeral as eph, job_names, ready_capacity
 from .files import FilesRegistry, write_json_atomic
+from .inbox import FilesInbox, MessageGraphInbox, TrackerInbox
 
 
 def _empty(root):
@@ -109,21 +110,40 @@ def _request(root, rec):
 
     # Coalesce successive empty periods while the previous request is unread.
     # A named lookup avoids enumerating an administrator's entire inbox.
-    backend = cli._backend(args, "beads")
-    # Keep each route's reservation across rotations, including lost replies.
-    path = eph.ledger_dir(root) / f"pool-refill-{backend}-{admin}.json"
-    previous = _previous(path)
-    key = "pool-refill:" + rec["name"]
+    args.backend = cli._backend(args, "beads")
     box = cli._inbox(args, default="beads")
     if not getattr(box, "supports_keyed_delivery", False):
-        print(f"pool refill: {backend} unsupported for keyed inbox delivery", file=sys.stderr)
+        print(f"pool refill: {args.backend} unsupported for keyed inbox delivery", file=sys.stderr)
         return
-    if previous is not None:
-        if (previous["key"] == key or previous["admin"] != admin
-                or previous["backend"] != backend or not previous.get("receipt")):
+    if isinstance(box.raw, FilesInbox):
+        route, legacy = "files", "forgejo"
+    elif isinstance(box.raw, MessageGraphInbox):
+        route, legacy = "message-graph", "seeds"
+    elif isinstance(box.raw, TrackerInbox):
+        route, legacy = "seed", "seeds"
+    else:
+        raise ValueError("unknown refill inbox route")
+
+    # Older reservations named the tracker. Both file aliases wrote to one
+    # directory, while seeds could write to either store. A lost reply has
+    # no receipt to disambiguate it, so it must still block both stores.
+    path = eph.ledger_dir(root) / f"pool-refill-{route}-{admin}.json"
+    legacy_path = eph.ledger_dir(root) / f"pool-refill-{legacy}-{admin}.json"
+    previous = _previous(path)
+    prior = _previous(legacy_path)
+    key = "pool-refill:" + rec["name"]
+    for name, row in ((route, previous), (legacy, prior)):
+        if row is None:
+            continue
+        if row["admin"] != admin or row["backend"] != name or not row.get("receipt"):
             return
-        old = box.get_message(admin, previous["receipt"])
-        if not old or old.to != admin or old.id != previous["receipt"] or old.read is not True:
+        receipt = row["receipt"]
+        if name == "seeds" and MessageGraphInbox._is_window(receipt) != (route == "message-graph"):
+            continue
+        if row["key"] == key:
+            return
+        old = box.get_message(admin, receipt)
+        if not old or old.to != admin or old.id != receipt or old.read is not True:
             return
 
     def blocked():
@@ -141,9 +161,10 @@ def _request(root, rec):
             f"{pool.startable} task openings ({pool.ordinary} ordinary). "
             "Check ready work and refill eligible slots through normal admission. "
             "Respect current ownership and holds.")
-    claim = dict(key=key, admin=admin, backend=backend)
+    claim = dict(key=key, admin=admin, backend=route)
     with eph.lock(root):
-        if _previous(path) != previous or not _empty(root) or _held(root):
+        if (_previous(path) != previous or _previous(legacy_path) != prior
+                or not _empty(root) or _held(root)):
             return
         # Reserve before crossing the inbox boundary. A lost reply must not
         # authorize a second send, even after a controller restart.

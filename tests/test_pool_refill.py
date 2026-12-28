@@ -238,6 +238,48 @@ def test_successor_has_independent_receipt(pool, read):
     assert len(wakes) == (3 if read else 2)
 
 
+@pytest.mark.parametrize("first,second", [("files", "forgejo"), ("forgejo", "files")])
+def test_file_aliases_share_one_request(pool, monkeypatch, first, second):
+    root, box, wakes = pool
+    monkeypatch.setenv("SHANTY_BACKEND", first)
+    end(root, job(root, 1))
+    msg, = box.unread("boss")
+    monkeypatch.setenv("SHANTY_BACKEND", second)
+    end(root, job(root, 2))
+    assert box.unread("boss") == [msg]
+    assert len(wakes) == 1
+    box.mark_read("boss", [msg.id])
+    end(root, job(root, 3))
+    assert len(box.unread("boss")) == 1 and len(wakes) == 2
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_legacy_forgejo_claim_still_blocks_files(pool, confirmed):
+    root, box, wakes = pool
+    name = job(root, 1)
+    claim = dict(key="pool-refill:old", admin="boss", backend="forgejo")
+    if confirmed:
+        claim["receipt"] = box.deliver_once("boss", "old", claim["key"]).id
+    path = eph.ledger_dir(root) / "pool-refill-forgejo-boss.json"
+    path.write_text(json.dumps(claim))
+    end(root, name)
+    assert json.loads(path.read_text()) == claim
+    assert len(box.unread("boss")) == int(confirmed) and not wakes
+
+
+def test_inbox_construction_pins_backend(pool, monkeypatch):
+    root, box, wakes = pool
+    make = cli._inbox
+
+    def rotate(args, default):
+        monkeypatch.setenv("SHANTY_BACKEND", "br")
+        return make(args, default)
+
+    monkeypatch.setattr(cli, "_inbox", rotate)
+    end(root, job(root, 1))
+    assert len(box.unread("boss")) == len(wakes) == 1
+
+
 def test_backend_rotation_preserves_pending_receipts(pool, monkeypatch):
     from shantytown.sd import SdTracker
 
@@ -246,20 +288,33 @@ def test_backend_rotation_preserves_pending_receipts(pool, monkeypatch):
     sent = []
 
     def create(self, title, *, delivery_key, assignee, **fields):
-        sent.append(SimpleNamespace(id="msg-1", title=title, assignee=assignee, status="open"))
+        sent.append(SimpleNamespace(id="seed-1", title=title, assignee=assignee, status="open"))
         return sent[-1]
 
     def receipts(self, me, ids):
-        assert me == "boss" and ids == ["msg-1"]
+        assert me == "boss" and ids == ["seed-1"]
         return SimpleNamespace(exact=lambda: sent)
 
     monkeypatch.setattr(SdTracker, "create_inbox_message", create)
     monkeypatch.setattr(SdTracker, "inbox_receipts", receipts)
-    for number, backend in enumerate(("files", "seeds", "files", "seeds"), 1):
+    windows = []
+
+    def send(self, to, body, **kwargs):
+        windows.append(dict(id="msg-1", to=to, text=body))
+        return SimpleNamespace(exact=lambda: windows[-1])
+
+    monkeypatch.setattr(SdTracker, "send_message", send)
+    monkeypatch.setattr(SdTracker, "get_message",
+                        lambda self, key: SimpleNamespace(exact=lambda: windows[0]))
+    config = root / "shantytown.toml"
+    original = config.read_text()
+    for number, backend in enumerate(("files", "seeds", "forgejo", "seeds", "seeds", "seeds"), 1):
+        store = "message-graph" if number in (4, 6) else "seed"
+        config.write_text(original + f'[inbox]\nstore = "{store}"\n')
         monkeypatch.setenv("SHANTY_BACKEND", backend)
         end(root, job(root, number))
-    assert len(box.unread("boss")) == len(sent) == 1
-    assert len(wakes) == 2
+    assert len(box.unread("boss")) == len(sent) == len(windows) == 1
+    assert len(wakes) == 3
 
 
 @pytest.mark.parametrize("backend", ["beads", "br", None])
