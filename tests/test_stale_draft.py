@@ -67,7 +67,7 @@ def test_legitimate_task_ids_are_unchanged():
     assert forgejo["event_id"] == hashlib.sha256(
         ("forgejo\n" + pe.event_id("o/n", 7, HEAD, "task")).encode()).hexdigest()
     assert pe.RECRUIT_SOURCES[("task", "ci-red")] == "chaski:pr-ci-red"
-    assert pe.recruit_source(dict(job="task", reason="changes-requested")) is None
+    assert pe.RECRUIT_SOURCES[("task", "changes-requested")] == "chaski:pr-changes-requested"
 
 
 def test_backstop_draft_actions_are_never_a_second_finisher():

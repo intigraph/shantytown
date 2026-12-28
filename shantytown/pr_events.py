@@ -101,9 +101,10 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
-# Without a source, automated triage looks like a manual launch in the ledger.
+# Without a source, automated work looks like a manual launch in the ledger.
 RECRUIT_SOURCES = {
     ("task", "ci-red"): "chaski:pr-ci-red",
+    ("task", "changes-requested"): "chaski:pr-changes-requested",
     # The source also selects the fixed finisher instruction at prompt time.
     ("task", "stale-draft"): "chaski:pr-stale-draft",
     **{
