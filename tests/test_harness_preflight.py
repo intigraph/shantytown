@@ -406,27 +406,15 @@ def test_builtin_provider_needs_no_custom_table(conversion, name):
     assert codex_auth.provider_key(config) is None
 
 
-@pytest.mark.parametrize("receiver,named", [
-    ("admin", False), ("lead-only", False), ("both", False),
-    ("admin", True), ("lead-only", True), ("both", True), ("account-denied", True),
-    ("deferred", True), ("deferred-denied", False), ("deferred-denied", True),
-])
-def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named, capsys):
-    root, reg, switch, panes = live_admin
-    if receiver in ("lead-only", "both"):
-        reg.set(replace(reg.get("scratch"), role="worker"))
-        reg.set(Agent(name="report", role="worker", reports_to="scratch"))
-    role = "lead" if receiver in ("lead-only", "both") else "administrator"
-    selected = cli._emit_role_settings(root, {role}, harness_name="codex")[0]
-    if named:
-        from shantytown import account_auth, config
+def named_login(root, monkeypatch, reference="secret:TEST_ACCOUNT"):
+    from shantytown import account_auth, config
 
-        monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
-        (root / "shantytown.toml").write_text("""
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "shantytown.toml").write_text(f"""
 [accounts.sample]
 harness = "codex"
 model = "model-codex"
-credential_ref = "secret:TEST_ACCOUNT"
+credential_ref = "{reference}"
 default = true
 [accounts.sample.governor]
 source = "stub"
@@ -436,16 +424,77 @@ max_agents = 2
 at = 95
 action = "drain"
 """)
-        account = config.load(root).accounts["sample"]
-        profile = account_auth.profile(root, account)
-        profile.mkdir(parents=True)
-        login = profile / "auth.json"
+    account = config.load(root).accounts["sample"]
+    profile = account_auth.profile(root, account)
+    profile.mkdir(parents=True)
+    login = profile / "auth.json"
+    return login
+
+
+@pytest.mark.parametrize("now", [(), ("--now",)])
+@pytest.mark.parametrize("failure", ["profile-link", "stripped", "missing-role-key"])
+def test_auth_refusal_precedes_projection(live_admin, monkeypatch, now, failure, capsys):
+    root, reg, switch, panes = live_admin
+    role = cli._emit_role_settings(root, {"administrator"}, harness_name="codex")[0]
+    login = (role.with_name("auth.json") if failure == "missing-role-key"
+             else named_login(root, monkeypatch))
+    source = root / "other.json"
+    source.write_text('{"OPENAI_API_KEY":"fixture"}')
+    if failure == "profile-link":
+        login.symlink_to(source)
+    else:
+        login.write_bytes(source.read_bytes())
+        role.write_text('model_provider = "sample"\n' + role.read_text()
+                        + '\n[model_providers.sample]\nenv_key = "OPENAI_API_KEY"\n')
+        if failure == "stripped":
+            monkeypatch.setenv("OPENAI_API_KEY", "ambient")
+        else:
+            monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    card = root / "crew/scratch.json"
+    before = card.read_bytes(), role.read_bytes(), source.read_bytes()
+    monkeypatch.setattr(cli, "_panes", lambda *_: pytest.fail("unexpected pane access"))
+    assert switch("codex", *now) == cli.REFUSED
+    assert ("unexpected symlink" if failure == "profile-link" else "authentication") in capsys.readouterr().err
+    assert before == (card.read_bytes(), role.read_bytes(), source.read_bytes())
+    assert not list(card.parent.glob("scratch.json.bak-harness-*"))
+    assert login.is_symlink() == (failure == "profile-link")
+    assert login.read_bytes() == source.read_bytes()
+    assert not (root / "settings/accounts").exists()
+    assert not panes.sent
+
+
+@pytest.mark.parametrize("receiver,named", [
+    ("admin", False), ("lead-only", False), ("both", False),
+    ("admin", True), ("lead-only", True), ("both", True), ("account-denied", True),
+    ("deferred", True), ("file", True), ("provider", True), ("provider", False), ("deferred-denied", False), ("deferred-denied", True),
+])
+def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named, capsys):
+    root, reg, switch, panes = live_admin
+    if receiver in ("lead-only", "both"):
+        reg.set(replace(reg.get("scratch"), role="worker"))
+        reg.set(Agent(name="report", role="worker", reports_to="scratch"))
+    role = "lead" if receiver in ("lead-only", "both") else "administrator"
+    selected = cli._emit_role_settings(root, {role}, harness_name="codex")[0]
+    if receiver == "provider":
+        key = "SAMPLE_KEY" if named else "OPENAI_API_KEY"
+        monkeypatch.setenv(key, "fixture")
+        selected.write_text('model_provider = "sample"\n' + selected.read_text()
+                            + f'\n[model_providers.sample]\nenv_key = "{key}"\n')
+    if named:
+        if receiver == "file":
+            source = root / "reference.json"
+            source.write_text('{"OPENAI_API_KEY":"fixture"}')
+            login = named_login(root, monkeypatch, f"file:{source}")
+            login.symlink_to(source)
+        else:
+            login = named_login(root, monkeypatch)
         role_config = selected
         original = role_config.read_bytes()
         selected = root / "settings/accounts/sample/scratch/config.toml"
     else:
         login = selected.with_name("auth.json")
-    login.write_text('{"OPENAI_API_KEY":"fixture"}')
+    if receiver != "file":
+        login.write_text('{"OPENAI_API_KEY":"fixture"}')
     if receiver in ("account-denied", "deferred-denied"):
         before = reg.get("scratch")
         card = root / "crew/scratch.json"

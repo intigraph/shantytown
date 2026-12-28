@@ -4041,10 +4041,6 @@ def _run_command(a) -> int:
     return _not_yet(a.cmd)
 
 
-def _hook_profile(card, receivers):
-    return "lead" if card.role == "worker" and card.name in receivers else card.role
-
-
 def _default_settings(root: Path, agents=(), *, prepare_missing=False):
     """Resolve a card -> the settings file that wires its graph role's hooks.
 
@@ -4071,7 +4067,7 @@ def _default_settings(root: Path, agents=(), *, prepare_missing=False):
         # config.toml — a file that does not exist, so every codex launch would
         # refuse for a reason that had nothing to do with the card.
         program = harness_mod.for_card(card, root=root)
-        profile = _hook_profile(card, receivers)
+        profile = prov_mod.hook_profile(card, receivers)
         from .config import load
         capture_stamp = Path(root) / "settings" / f".operator-capture-{card.name}"
         if (program.name in ("claude", "codex")
@@ -12888,6 +12884,20 @@ def _switch_codex_config(root, selected):
     return path
 
 
+def _check_switch_auth(root, card, config, *, require_login):
+    from . import account_auth, accounts, codex_auth
+    from .config import load
+
+    account = accounts.selected(card, load(root))
+    if account is not None:
+        account_auth.check_profile(root, account)
+    # Deferred switches may bootstrap a normal login later. A provider key
+    # stripped by the account wrapper can never reach the selected provider.
+    key = codex_auth.provider_key(config)
+    if (key or require_login) and not codex_auth.login_available(config, account=account):
+        raise SettingsError("Codex authentication unavailable in the selected home")
+
+
 def _prepare_harness_switch(a, card, agents):
     """Resolve the same override and receiver profile as the real launch."""
     import shutil
@@ -12903,11 +12913,11 @@ def _prepare_harness_switch(a, card, agents):
         check_workspace_controls(card.workspace)
     resolve = _default_settings(root, agents, prepare_missing=True)
     base = resolve(card)
-    profile = _hook_profile(card, {agent.reports_to for agent in agents})
+    profile = prov_mod.hook_profile(card, {agent.reports_to for agent in agents})
     _check_switch_hooks(program, base, profile, root)
     # Validate the provider before account preparation can link credentials.
     if program.name == "codex":
-        codex_auth.provider_key(_switch_codex_config(root, base))
+        _check_switch_auth(root, card, _switch_codex_config(root, base), require_login=False)
     command, selected = ClaudeRuntime(None, lambda _: base, root=root).compose_launch(
         card, prepare_account=True)
     if selected != base:
@@ -12924,8 +12934,8 @@ def _prepare_harness_switch(a, card, agents):
     if provision:
         for note in program.provision(selected, root=root):
             print(f"  ⚠ {note}", file=sys.stderr)
-    if config is not None and a.now and not codex_auth.login_available(config):
-        raise SettingsError("Codex authentication unavailable in the selected home")
+    if config is not None:
+        _check_switch_auth(root, card, config, require_login=a.now)
     return profile, command, selected
 
 
@@ -12934,14 +12944,13 @@ def _save_harness_switch(a, reg, original, updated, selected=None):
     from datetime import datetime, timezone
     if reg.get(a.agent) != original:
         raise ValueError("card changed during conversion, retry")
-    if a.now and updated.harness == "codex":
-        from . import codex, codex_auth
+    if updated.harness == "codex":
+        from . import codex
         # Only after admission and the job trust guard. Recheck the actual
         # launch home after workspace provisioning, even on same-card recovery.
         config = _switch_codex_config(a.root, selected)
-        if not codex_auth.login_available(config):
-            raise SettingsError("Codex authentication unavailable in the selected home")
-        if updated.workspace:
+        _check_switch_auth(a.root, updated, config, require_login=a.now)
+        if a.now and updated.workspace:
             codex.trust_switch_workspace(config, str(updated.workspace), rollback=a._switch_rollback)
     if original == updated:
         return
@@ -13047,7 +13056,7 @@ def _switch_under_lock(a, card, current, plan):
                     _check_switch_hooks(harness_mod.get("codex"), selected, profile, Path(a.root))
                     if updated.workspace:
                         check_switch_workspace(config.read_text(), str(updated.workspace))
-                    _save_harness_switch(a, reg, card, updated)
+                    _save_harness_switch(a, reg, card, updated, selected)
             else:
                 _save_harness_switch(a, reg, card, updated)
     except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer, QuipuQueryRejected,
@@ -15326,7 +15335,11 @@ def _cmd_provision(a) -> int:
                 from . import lead_mini
                 extra["mini"] = lead_mini.manage(a.root, card, action, head)
             try:
-                servers = provision_ws(card, a.root, settings_path=settings(card),
+                selected = settings(card)
+                if harness_mod.name_for(card, a.root) == "codex":
+                    from .account_auth import settings_path
+                    selected = settings_path(card, selected, a.root, prepare=True)
+                servers = provision_ws(card, a.root, settings_path=selected,
                                        require_manifest=True)
             except (ValueError, OSError, LookupError, ProvisionError):
                 # Teardown can mark the job ENDING during its own turn, folder

@@ -398,14 +398,20 @@ def _codex_job_skills(card, root, manifest, *, repair=False):
         raise ProvisionError("cannot access Codex job skills") from exc
 
 
-def _codex_config(card: Agent, root, settings_path=None) -> Path | None:
+def hook_profile(card, receivers):
+    return "lead" if card.role == "worker" and card.name in receivers else card.role
+
+
+def _codex_config(card: Agent, root, settings_path=None, *, receivers=()) -> Path | None:
     if settings_path is not None:
         return Path(settings_path)
     from . import codex as codex_mod
+    from .account_auth import settings_path as account_settings
     settings = Path(root) / "settings" / "codex"
     candidates = (settings / f"agent-{card.name}" / codex_mod.CONFIG_FILE,
-                  settings / card.role / codex_mod.CONFIG_FILE)
-    return next((p for p in candidates if p.is_file()), None)
+                  settings / hook_profile(card, receivers) / codex_mod.CONFIG_FILE)
+    base = next((p for p in candidates if p.is_file()), None)
+    return Path(account_settings(card, base, root)) if base else None
 
 
 def _codex_servers(servers: dict) -> dict:
@@ -613,7 +619,8 @@ def preflight_credentials(card: Agent, root, *, check_transport=False) -> None:
         raise ProvisionError(str(exc)) from None
 
 
-def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) -> list[str]:
+def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None, *,
+                   settings_path=None, receivers=()) -> list[str]:
     ws = Path(card.workspace).expanduser()
     from .job_tools import selected as job_profile, filter_manifest
     try:
@@ -667,7 +674,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
     # hooks at a temporary venv. An ephemeral card reads the role file as is.
     if card.harness == "codex" and not is_ephemeral_name(card.name):
         from . import codex as codex_mod
-        config = _codex_config(card, root)
+        config = _codex_config(card, root, settings_path, receivers=receivers)
         want = _codex_servers(rendered["mcpServers"])
         # Include the deployment's existing approval projection in the expected
         # values; endpoint/auth/command drift still must compare exactly.
@@ -713,7 +720,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
     return gaps
 
 
-def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
+def missing_kit(card: Agent, root, *, manifest=_UNREAD, receivers=()) -> list[str]:
     """What this agent's workspace LACKS, by name. Empty = fully equipped.
 
     Cheap enough to run on every supervision pass, which is the point: nothing in
@@ -733,7 +740,7 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         except tooling.ToolingError:
             return ["tooling-source(UNKNOWN)"]
     if manifest is not None:
-        return _manifest_gaps(card, root, manifest)
+        return _manifest_gaps(card, root, manifest, receivers=receivers)
     gaps = []
     want = expected_servers(root)
     have = servers_in(mcp_path(ws, card.name))
@@ -756,7 +763,7 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         codex_unlinked = sorted(want - set(codex_skills_linked(ws)))
         if codex_unlinked:
             gaps.append(f"codex-skills({','.join(codex_unlinked)})")
-        config = _codex_config(card, root)
+        config = _codex_config(card, root, receivers=receivers)
         have = codex_servers_in(config) if config else []
         if expected_servers(root) and have != expected_servers(root):
             gaps.append("codex-mcp(uniformity)")
@@ -788,10 +795,12 @@ def uniformity_report(cards, root) -> tuple[str, bool]:
         manifest = tooling.load(root)
     except tooling.ToolingError as e:
         return f"  TOOLING UNIFORMITY: UNKNOWN — {e}", True
-    for card in sorted(cards, key=lambda c: c.name):
+    cards = sorted(cards, key=lambda c: c.name)
+    receivers = {card.reports_to for card in cards if card.reports_to}
+    for card in cards:
         if card.retired or not card.workspace:
             continue
-        gaps = missing_kit(card, root, manifest=manifest)
+        gaps = missing_kit(card, root, manifest=manifest, receivers=receivers)
         from .harness import name_for
         harness = name_for(card, root)
         unavailable = unavailable_capabilities(card, harness)
@@ -1838,7 +1847,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             f"provisioned {card.name} but the written file lists {got}, not the "
             f"template's {want}. Refusing to report a kit we did not verify.")
     if manifest is not None:
-        gaps = _manifest_gaps(card, root, manifest, secrets)
+        gaps = _manifest_gaps(card, root, manifest, secrets, settings_path=settings_path)
         if gaps:
             raise ProvisionError("provisioned tooling failed verification: " + ", ".join(gaps))
     _refresh_opencode_bridge(card, root, settings_path)

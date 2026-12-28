@@ -270,3 +270,49 @@ def test_conversion_projects_and_verifies_canonical_kit(rig, harness_home, monke
     link.unlink()
     report, broken = provision.uniformity_report([card], root)
     assert broken and "skills(sample)" in report
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("receiver", [False, True])
+def test_manifest_follows_launch_home(rig, monkeypatch, named, receiver):
+    root, ws, data = rig
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    registry = FilesRegistry(root / "crew")
+    card = Agent(name="ada", role="worker", workspace=str(ws), harness="codex")
+    registry.set(card)
+    if receiver:
+        registry.set(Agent(name="report", role="worker", reports_to="ada"))
+    role = "lead" if receiver else "worker"
+    base = cli._emit_role_settings(root, {role}, harness_name="codex")[0]
+    actual = base
+    if named:
+        with (root / "shantytown.toml").open("a") as stream:
+            stream.write("""
+[accounts.sample]
+harness = "codex"
+model = "model-codex"
+credential_ref = "secret:TEST_ACCOUNT"
+default = true
+[accounts.sample.governor]
+source = "stub"
+stub_pct = 20
+max_agents = 2
+[[accounts.sample.governor.tier]]
+at = 95
+action = "drain"
+""")
+        actual = root / "settings/accounts/sample/ada/config.toml"
+    clean = base.read_bytes()
+    assert run(root, "ada") == cli.OK
+    assert provision.codex_servers_in(actual) == sorted(data["mcpServers"])
+    if named:
+        assert base.read_bytes() == clean
+    cards = registry.all().exact()
+    report, broken = provision.uniformity_report(cards, root)
+    assert not broken, report
+    if named:
+        base.write_bytes(actual.read_bytes())
+    actual.write_bytes(clean)
+    report, broken = provision.uniformity_report(cards, root)
+    assert broken and "codex-mcp(Quipu drift)" in report
+    assert actual.read_bytes() == clean

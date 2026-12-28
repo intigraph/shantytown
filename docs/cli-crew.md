@@ -264,8 +264,11 @@ backs up the card and takes effect on the next relaunch unless `--now` is chosen
 Before saving, conversion checks the executable, prepares missing role settings,
 checks the startup commands and stop routing for the selected role, and composes
 the target launch. For Codex, `--now` requires local evidence of authentication
-in the selected home or a configured provider key in the environment. This
-check cannot detect a remotely revoked token. After launch admission, conversion
+in the selected home or a configured provider key. Both immediate and deferred
+switches check that a provider key is present and survives account isolation.
+Named accounts reject unexpected credential links, even to valid login files.
+A link to the configured file reference is allowed. These local checks cannot
+detect a remotely revoked token. After launch admission, conversion
 records and verifies trust for the card’s workspace before replacing the pane.
 An explicit untrusted entry blocks conversion. With `--now`,
 launch admission and workspace provisioning also precede the card write and
@@ -274,7 +277,8 @@ and consent files. For agy, this includes the native hook and MCP files.
 
 The switch uses the same settings path for validation, MCP projection and the
 command sent to the pane. A worker with reports uses the lead hook profile.
-A named Codex account gets its own projected home. A new override appearing
+A named Codex account gets its own projected home. Ops provision and doctor
+use that home for MCP projection and verification. A new override appearing
 during the card save cannot redirect that launch. The command pins the path,
 so later changes to the file itself can still affect what the process reads.
 
