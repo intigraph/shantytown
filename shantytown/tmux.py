@@ -164,7 +164,7 @@ def _codex_owned_input(screen: str, text: str) -> bool:
     retry. Never accept the dim suggestion as typed input.
     """
     from . import triage
-    if not text or triage.input_state(screen) != triage.INPUT_QUEUED:
+    if not text or triage.input_state(screen, for_submission=True) != triage.INPUT_QUEUED:
         return False
     framed = triage.codex_composer(screen)
     if framed is not None:
@@ -1081,7 +1081,7 @@ class Tmux:
                     raise PaneCodexSignedOut(
                         f"Codex signed out in {pane} while its input was typed "
                         f"(sign-in screen replaced the composer); Enter not sent")
-                if triage.input_state(current) == triage.INPUT_QUEUED:
+                if triage.input_state(current, for_submission=True) == triage.INPUT_QUEUED:
                     if not launch:
                         break
                     # Large pastes can keep repainting after the composer

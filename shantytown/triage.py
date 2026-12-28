@@ -433,13 +433,50 @@ def codex_body_end(lines, start: int, footer: int) -> int:
     return end
 
 
-def _input_lines(screen):
+def _wrapped_codex_observation(lines: list[str]) -> str | None:
+    """Recognize only the nine-row layout just beyond the ordinary tail.
+
+    Without a second chrome row, a footer quoted in output could look like a
+    composer. Require the observed spacing and typed prompt, and never use
+    this weaker frame as evidence for submitting or recovering a paste.
+    """
+    if len(lines) < 9 or not _bold_codex_prompt(lines[-9]):
+        return None
+    footer = lines[-1]
+    if not re.fullmatch(r'\s*(?:GPT|gpt)-\d[\w.-]*(?:\s+[\w-]+){0,3}'
+                        r'\s+·\s+(?:~/|/)\S+\s*', strip_attrs(footer)):
+        return None
+    # A reset or an escape appended to plain prose is not a styled model.
+    model = re.match(r'\s*(?:\x1b\[[0-9;:]*m\s*)+(?:GPT|gpt)-', footer)
+    if not model:
+        return None
+    style = list(_SGR.finditer(model.group()))[-1].group(1)
+    if not re.fullmatch(r'(?:0;)*(?:1|2|3[0-7]|9[0-7]|38[;:][25][;:][0-9;:]+)', style):
+        return None
+    prompt = lines[-9]
+    typed, _ = _split_dim(prompt.split('›', 1)[1])
+    if not typed.strip():
+        return None
+    body = [strip_attrs(row).strip() for row in lines[-8:-1]]
+    if [i for i, row in enumerate(body) if row] != [1, 2, 3, 5]:
+        return None
+    if any(row.startswith(_PROMPT_GLYPHS) or _CODEX_RULE.fullmatch(row)
+           or ' · ' in row or 'shortcuts' in row for row in body):
+        return None
+    return '\n'.join(lines[-9:-2])
+
+
+def _input_lines(screen, *, for_submission=False):
     framed = codex_composer(screen)
     if framed is not None:
         return [framed]
     lines = screen.splitlines()
     while lines and not strip_attrs(lines[-1]).strip():
         lines.pop()
+    if not for_submission:
+        wrapped = _wrapped_codex_observation(lines)
+        if wrapped is not None:
+            return [wrapped]
     return lines[-_TAIL_LINES:]
 
 # ABSENT is not EMPTY and UNKNOWN is not EMPTY. Three different not-a-queue
@@ -453,7 +490,7 @@ INPUT_UNKNOWN = "?"                # box on screen with text, attributes strippe
 INPUT_ABSENT = "no-box"            # no prompt line in the tail — does not apply
 
 
-def input_state(screen: str) -> str:
+def input_state(screen: str, *, for_submission: bool = False) -> str:
     """Placeholder or queued? Requires an ATTRIBUTE-CARRYING capture (`-e`).
 
     Answers ONLY about the input box. It deliberately never says "the agent is
@@ -474,7 +511,7 @@ def input_state(screen: str) -> str:
     decision) printed `idle` that way in one coordination session, each needing
     a hand pane-capture to even find.
     """
-    for raw in reversed(_input_lines(screen)):
+    for raw in reversed(_input_lines(screen, for_submission=for_submission)):
         plain = strip_attrs(raw).strip()
         if not plain or plain[0] not in _PROMPT_GLYPHS:
             continue
