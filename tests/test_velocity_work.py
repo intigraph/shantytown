@@ -427,9 +427,9 @@ def test_forgejo_partial_inventory_keeps_raw_rate(tmp_path, bad):
     provider, pages, calls = forgejo_inventory(71)
     rows, total = pages[1]
     if bad == "duplicate":
-        rows[-1] = pages[0][0] | dict(id=1071)
+        rows[-1] = pages[0][0][0] | dict(id=1071)
     elif bad == "duplicate_id":
-        rows[-1]["id"] = pages[0][0]["id"]
+        rows[-1]["id"] = pages[0][0][0]["id"]
     elif bad == "short":
         rows.pop()
     elif bad == "extra":
