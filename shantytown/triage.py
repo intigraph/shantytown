@@ -433,19 +433,27 @@ def codex_body_end(lines, start: int, footer: int) -> int:
     return end
 
 
-def _wrapped_codex_observation(lines: list[str]) -> str | None:
+def _wrapped_codex_body(lines: list[str]) -> list[str] | None:
+    # Check the plain frame first. Stripping attributes must never turn a
+    # second prompt inside this body into permission to append to it.
+    if len(lines) < 9 or not strip_attrs(lines[-9]).lstrip().startswith('›'):
+        return None
+    if not re.fullmatch(r'\s*(?:GPT|gpt)-\d[\w.-]*(?:\s+[\w-]+){0,3}'
+                        r'\s+·\s+(?:~/|/)\S+\s*', strip_attrs(lines[-1])):
+        return None
+    return [strip_attrs(row).strip() for row in lines[-8:-1]]
+
+
+def _wrapped_codex_observation(lines: list[str], body: list[str]) -> str | None:
     """Recognize only the nine-row layout just beyond the ordinary tail.
 
     Without a second chrome row, a footer quoted in output could look like a
     composer. Require the observed spacing and typed prompt, and never use
     this weaker frame as evidence for submitting or recovering a paste.
     """
-    if len(lines) < 9 or not _bold_codex_prompt(lines[-9]):
+    if not _bold_codex_prompt(lines[-9]):
         return None
     footer = lines[-1]
-    if not re.fullmatch(r'\s*(?:GPT|gpt)-\d[\w.-]*(?:\s+[\w-]+){0,3}'
-                        r'\s+·\s+(?:~/|/)\S+\s*', strip_attrs(footer)):
-        return None
     # A reset or an escape appended to plain prose is not a styled model.
     if not re.match(r'\s*(?:\x1b\[[0-9;:]*m\s*)*\x1b\[(?:0;)*'
                     r'(?:1|2|3[0-7]|9[0-7]|38;5;\d+|38;2;\d+;\d+;\d+)m\s*(?:GPT|gpt)-',
@@ -455,10 +463,9 @@ def _wrapped_codex_observation(lines: list[str]) -> str | None:
     typed, _ = _split_dim(lines[-9])
     if not typed.lstrip().removeprefix('›').strip():
         return None
-    body = [strip_attrs(row).strip() for row in lines[-8:-1]]
     if [i for i, row in enumerate(body) if row] != [1, 2, 3, 5]:
         return None
-    if any(row.startswith(_PROMPT_GLYPHS) or _CODEX_RULE.fullmatch(row)
+    if any(_CODEX_RULE.fullmatch(row)
            or ' · ' in row or 'shortcuts' in row for row in body):
         return None
     return '\n'.join(lines[-9:-2])
@@ -471,8 +478,11 @@ def _input_lines(screen, *, for_submission=False):
     lines = screen.splitlines()
     while lines and not strip_attrs(lines[-1]).strip():
         lines.pop()
-    if not for_submission:
-        wrapped = _wrapped_codex_observation(lines)
+    body = _wrapped_codex_body(lines)
+    if body is not None and any(row.startswith(_PROMPT_GLYPHS) for row in body):
+        return None  # Conflicting prompts, even for the narrow submission reader.
+    if body is not None and not for_submission:
+        wrapped = _wrapped_codex_observation(lines, body)
         if wrapped is not None:
             return [wrapped]
     return lines[-_TAIL_LINES:]
@@ -509,7 +519,10 @@ def input_state(screen: str, *, for_submission: bool = False) -> str:
     decision) printed `idle` that way in one coordination session, each needing
     a hand pane-capture to even find.
     """
-    for raw in reversed(_input_lines(screen, for_submission=for_submission)):
+    lines = _input_lines(screen, for_submission=for_submission)
+    if lines is None:
+        return INPUT_UNKNOWN
+    for raw in reversed(lines):
         plain = strip_attrs(raw).strip()
         if not plain or plain[0] not in _PROMPT_GLYPHS:
             continue
@@ -556,7 +569,7 @@ def input_evidence(screen: str) -> str:
     output, saw text in a box, and ran the stranded-input SOP on a suggestion.
     Returns the RAW prompt line (escapes intact, safe-rendered by the caller).
     """
-    for raw in reversed(_input_lines(screen)):
+    for raw in reversed(_input_lines(screen) or []):
         plain = strip_attrs(raw).strip()
         if plain and plain[0] in _PROMPT_GLYPHS:
             return raw

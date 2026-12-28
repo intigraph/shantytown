@@ -2,7 +2,7 @@
 import pytest
 
 from shantytown import input_observation, tmux, triage
-from tests.test_codex_submission import READY, keys, transport
+from tests.test_codex_submission import BUSY, OWNED, READY, keys, transport
 
 PROMPT = '\x1b[1m›\x1b[0m '
 BODY = 'first\n\n  second\n  third\n  fourth\n\n  last'
@@ -61,3 +61,33 @@ def test_observation_after_paste_cannot_authorize_initial_key(monkeypatch):
     with pytest.raises(tmux.PaneSubmissionUnverified):
         panes.send('worker', BODY)
     assert not [c for c in keys(calls) if '-l' not in c]
+
+
+def test_transient_typed_paste_cannot_submit_observation(monkeypatch):
+    panes, calls = transport(monkeypatch, [READY, SCREEN], typed_frame=[OWNED, SCREEN])
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        panes.send('worker', 'x' * 513)
+    assert any('-l' in c for c in keys(calls))
+    assert not [c for c in keys(calls) if '-l' not in c]
+
+
+def test_settled_long_paste_can_submit(monkeypatch):
+    body = 'x' * 513
+    typed = PROMPT + body
+    panes, calls = transport(monkeypatch, [READY, BUSY],
+                             typed_frame=[typed] * (1 + tmux._CODEX_LAUNCH_STABLE_POLLS))
+    panes.send('worker', body)
+    assert [c[-1] for c in keys(calls) if '-l' not in c] == ['Enter']
+
+
+@pytest.mark.parametrize('strip', [False, True])
+def test_continuation_prompt_cannot_authorize_keys(monkeypatch, strip):
+    screen = SCREEN.replace('  last', '  ›')
+    if strip:
+        screen = triage.strip_attrs(screen)
+    panes, calls = transport(monkeypatch, [screen])
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        panes.send('worker', 'new text')
+    assert not [c for c in calls if 'send-keys' in c]
+    assert triage.input_state(screen) == triage.INPUT_UNKNOWN
+    assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN
