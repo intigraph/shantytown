@@ -82,14 +82,16 @@ class Report:
 
 def _codex_box(screen: str) -> tuple[str, str, str] | None:
     """Read only the bounded composer immediately above Codex's model footer."""
+    rows = screen.splitlines()
+    while rows and not triage.strip_attrs(rows[-1]).strip():
+        rows.pop()
+    if triage.conflicting_codex_prompts(rows):
+        return None
     composer = triage.codex_composer(screen)
     if composer is not None:
         state = _FROM_TRIAGE.get(triage.input_state(screen), UNKNOWN)
         text = triage.strip_attrs(composer).lstrip()[1:].strip()
         return state, composer, '' if state == EMPTY else text
-    rows = screen.splitlines()
-    while rows and not triage.strip_attrs(rows[-1]).strip():
-        rows.pop()
     plain = [triage.strip_attrs(row) for row in rows]
     footers = [i for i in range(max(0, len(rows) - 8), len(rows))
                if re.match(r"\s*(?:GPT|gpt|codex)[\w.-]*(?:\s+\S+){0,3}\s+·\s+(?:~|/)", plain[i])]

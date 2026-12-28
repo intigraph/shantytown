@@ -1,7 +1,8 @@
 """Synthetic Codex composer with a lone model/path footer."""
 import pytest
 
-from shantytown import input_observation, tmux, triage
+from tests.test_codex_input_box import Panes
+from shantytown import input_box, input_observation, tmux, triage
 from tests.test_codex_submission import BUSY, OWNED, READY, keys, transport
 
 PROMPT = '\x1b[1m›\x1b[0m '
@@ -80,14 +81,57 @@ def test_settled_long_paste_can_submit(monkeypatch):
     assert [c[-1] for c in keys(calls) if '-l' not in c] == ['Enter']
 
 
-@pytest.mark.parametrize('strip', [False, True])
-def test_continuation_prompt_cannot_authorize_keys(monkeypatch, strip):
-    screen = SCREEN.replace('  last', '  ›')
-    if strip:
-        screen = triage.strip_attrs(screen)
-    panes, calls = transport(monkeypatch, [screen])
+@pytest.fixture(params=['~/project', '~/my project', '~/project extra output',
+                        '~/project\nextra output'])
+def footer_path(request):
+    return request.param
+
+
+@pytest.fixture(params=['›', '› other'])
+def conflict(request, footer_path):
+    return SCREEN.replace('last', request.param).replace('~/project', footer_path)
+
+
+@pytest.fixture(params=['styled', 'stripped'])
+def ambiguous_screen(request, conflict):
+    return triage.strip_attrs(conflict) if request.param == 'stripped' else conflict
+
+
+def test_continuation_prompt_cannot_authorize_keys(monkeypatch, ambiguous_screen):
+    panes, calls = transport(monkeypatch, [ambiguous_screen])
     with pytest.raises(tmux.PaneSubmissionUnverified):
         panes.send('worker', 'new text')
     assert not [c for c in calls if 'send-keys' in c]
-    assert triage.input_state(screen) == triage.INPUT_UNKNOWN
-    assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN
+    assert triage.input_state(ambiguous_screen) == triage.INPUT_UNKNOWN
+    assert triage.input_state(ambiguous_screen, for_submission=True) == triage.INPUT_UNKNOWN
+
+
+def test_conflict_after_transient_ownership_blocks_submit(monkeypatch, ambiguous_screen):
+    panes, calls = transport(monkeypatch, [READY, ambiguous_screen],
+                             typed_frame=[OWNED, ambiguous_screen])
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        panes.send('worker', 'x' * 513)
+    assert any('-l' in c for c in keys(calls))
+    assert not [c for c in keys(calls) if '-l' not in c]
+
+
+def test_conflict_blocks_clear(monkeypatch, ambiguous_screen):
+    monkeypatch.setattr(input_box, '_SETTLE_S', 0)
+    panes = Panes([ambiguous_screen])
+    result = input_box.clear(panes, 'worker')
+    assert panes.keys == []
+    assert result.verdict == input_box.UNKNOWN
+
+
+def test_clear_stops_when_conflicting_prompt_appears(monkeypatch):
+    monkeypatch.setattr(input_box, '_SETTLE_S', 0)
+    panes = Panes([OWNED, SCREEN.replace('last', '› other')])
+    result = input_box.clear(panes, 'worker')
+    assert result.verdict == input_box.UNKNOWN
+    assert panes.keys == ['C-e', 'C-u', 'BSpace']
+
+
+def test_clean_empty_prompt_is_still_empty():
+    screen = PROMPT + '\n\n' + FOOTER
+    assert triage.input_state(screen) == triage.INPUT_EMPTY
+    assert input_box.show(Panes([screen]), 'worker').verdict == input_box.EMPTY

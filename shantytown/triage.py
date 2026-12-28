@@ -433,9 +433,21 @@ def codex_body_end(lines, start: int, footer: int) -> int:
     return end
 
 
+def conflicting_codex_prompts(lines: list[str]) -> bool:
+    """Reject competing prompts in the wrapped layout even with an invalid footer."""
+    # The first prompt falls just outside the narrow reader. A second one
+    # inside its tail could otherwise look like a fresh empty input box.
+    # One extra output row can also push the entire frame up a line.
+    for size in (9, 10):
+        if len(lines) < size or not strip_attrs(lines[-size]).lstrip().startswith('›'):
+            continue
+        if any(strip_attrs(row).lstrip().startswith(_PROMPT_GLYPHS)
+               for row in lines[1-size:8-size]):
+            return True
+    return False
+
+
 def _wrapped_codex_body(lines: list[str]) -> list[str] | None:
-    # Check the plain frame first. Stripping attributes must never turn a
-    # second prompt inside this body into permission to append to it.
     if len(lines) < 9 or not strip_attrs(lines[-9]).lstrip().startswith('›'):
         return None
     if not re.fullmatch(r'\s*(?:GPT|gpt)-\d[\w.-]*(?:\s+[\w-]+){0,3}'
@@ -472,15 +484,15 @@ def _wrapped_codex_observation(lines: list[str], body: list[str]) -> str | None:
 
 
 def _input_lines(screen, *, for_submission=False):
-    framed = codex_composer(screen)
-    if framed is not None:
-        return [framed]
     lines = screen.splitlines()
     while lines and not strip_attrs(lines[-1]).strip():
         lines.pop()
+    if conflicting_codex_prompts(lines):
+        return None
+    framed = codex_composer(screen)
+    if framed is not None:
+        return [framed]
     body = _wrapped_codex_body(lines)
-    if body is not None and any(row.startswith(_PROMPT_GLYPHS) for row in body):
-        return None  # Conflicting prompts, even for the narrow submission reader.
     if body is not None and not for_submission:
         wrapped = _wrapped_codex_observation(lines, body)
         if wrapped is not None:
