@@ -85,3 +85,18 @@ def record(root, name: str, text: str) -> None:
                 eph.write(root, rec)
     except Exception:  # noqa: BLE001 -- an absent field reads as "not measured"
         pass
+
+
+def record_composer_refusal(root, job: dict, screen: str, state: str) -> None:
+    """Keep only the veto category, separate from the counted failure text."""
+    from . import ephemeral as eph
+    from .triage import composer_refusal
+    try:
+        reason = composer_refusal(screen, state)
+        with eph.lock(root):
+            rec = eph.read(root, job["name"])
+            if rec is not None and rec["spawned_at"] == job["spawned_at"]:
+                rec["startup_composer_refusal"] = reason.value
+                eph.write(root, rec)
+    except Exception:  # noqa: BLE001 -- diagnostics must never replace the refusal
+        pass
