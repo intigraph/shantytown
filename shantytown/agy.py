@@ -228,15 +228,24 @@ def _trust_selection(screen, workspace):
     """Match the whole 1.6.4 pane. Extra consent rows change the question."""
     if not workspace or not Path(workspace).is_absolute():
         return None
-    rows = [line.strip(" ") for line in screen.split("\n") if line.strip(" ")]
+    lines = screen.split("\n")
+    occupied = [i for i, line in enumerate(lines) if line.strip(" ")]
+    rows = [lines[i].strip(" ") for i in occupied]
     if (len(rows) < 8 or rows[0] != "Accessing workspace:"
             or rows[-6:-4] != [
                 "Do you trust the contents of this project?",
                 "Antigravity CLI requires permission to read, edit, and execute files here.",
             ] or rows[-2:] != ["↑/↓ Navigate · enter Confirm", "Gemini Neon · high"]):
         return None
-    # Only the path can wrap. Never resolve a prefix, alias or parent traversal.
-    if "".join(rows[1:-6]) != str(workspace):
+    # Only one column is UI padding. A gap or extra space at a wrap
+    # could belong to a different filename, even with a valid job guard.
+    parts = []
+    for line in lines[occupied[1]:occupied[-7] + 1]:
+        part = line[1:]
+        if not line.startswith(" ") or not part or part != part.strip():
+            return None
+        parts.append(part)
+    if "".join(parts) != str(workspace):
         return None
     if rows[-4:-2] == ["Yes, I trust this folder", "> No, exit"]:
         return "no"

@@ -83,6 +83,13 @@ def test_preselected_requires_fresh_confirmation_and_does_not_prove_ready(observ
 
 @pytest.mark.parametrize("screen", [
     NO, "", "ready", "Terms of Service", "Data Use",
+    YES.replace("\n th/checkout", "\n  th/checkout"),
+    YES.replace("\n th/checkout", "\nth/checkout"),
+    YES.replace("\n th/checkout", "\n\tth/checkout"),
+    YES.replace("long-pa\n", "long-pa \n"),
+    YES.replace("long-pa\n", "long-pa\n   \n"),
+    YES.replace(" /work", "  /work"),
+    YES.replace("checkout\n", "checkout \n"),
     YES.replace("checkout", "checkout-other"),
     YES.replace("checkout", "other/../checkout"),
     YES.replace("folder", "folder and home"),
