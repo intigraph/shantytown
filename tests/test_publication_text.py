@@ -1848,3 +1848,49 @@ def test_release_pin_other_hits_still_refuse(pins_repo, extra, kind):
     stage(_PINS + extra + "\n")
     with pytest.raises(guard.Refused, match=kind):
         guard.staged(read, "pin", public=True, repo=_TAMBO)
+
+
+@pytest.mark.parametrize("repo,allowed", [(_TAMBO, True), ("other/tambo", False)])
+def test_release_pin_commit_hook_uses_job_binding(script_repo, tmp_path, monkeypatch,
+                                                  publication_policy, repo, allowed):
+    from shantytown import job_commit
+
+    read, *_ = script_repo
+    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    job = tmp_path / "job"
+    read("worktree", "add", "-b", "pins", str(job))
+    assert job_commit.install(job, public=True, repo=repo) == "installed"
+    pins = job / "builtins/pins.toml"
+    pins.parent.mkdir()
+    pins.write_text(_PINS)
+    read("-C", str(job), "add", "builtins/pins.toml")
+    result = git("-C", job, "commit", "-m", "pin")
+    if allowed:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode and "digest" in result.stderr
+
+
+def test_release_pin_configured_digest_still_refuses(pins_repo, publication_policy):
+    read, stage = pins_repo
+    stage(_PINS)
+    with (publication_policy / "shantytown.toml").open("a") as config:
+        config.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match="configured-digest"):
+        guard.staged(read, "pin", public=True, repo=_TAMBO)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_release_pin_requires_matching_post_image(pins_repo, missing):
+    read, stage = pins_repo
+    stage(_PINS)
+
+    def inconsistent(*args):
+        if args[0] == "show":
+            if missing:
+                raise OSError
+            return "\n" + read(*args)
+        return read(*args)
+
+    with pytest.raises(guard.Refused, match="unreadable release pins|digest"):
+        guard.staged(inconsistent, "pin", public=True, repo=_TAMBO)
