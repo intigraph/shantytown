@@ -1036,3 +1036,85 @@ def test_inbox_busy_deferral_with_saved_ceiling(tmp_path, monkeypatch, capsys, f
         assert 'graph: UNKNOWN (ValueError)' in result.err
     else:
         assert 'stopped-owner' not in result.err
+
+
+def pool_admin(root, monkeypatch, proxy='lead', *, pool=True):
+    panes, calls, _, reg, box = fixtures(root, monkeypatch, state=None)
+    config = '[ephemeral]\nmax_agents = 2\n' if pool else ''
+    if proxy:
+        config += f'[escalation]\nhuman_proxy = "{proxy}"\n'
+    (root / 'shantytown.toml').write_text(config)
+    return panes, calls, reg.get('admin'), reg, box
+
+
+def test_dead_admin_preserves_private_mail_and_pages_backup_once_across_restart(tmp_path, monkeypatch):
+    from shantytown import inbox_recovery
+    panes, calls, card, reg, box = pool_admin(tmp_path, monkeypatch)
+    msg = box.deliver('admin', 'private original')
+    events = FilesEvents(tmp_path / 'events')
+
+    def sweep():
+        inbox_recovery.sweep([card], panes, FilesInbox(tmp_path / 'inbox'),
+                             root=tmp_path, reg=reg, log=pytest.fail)
+
+    sweep()
+    [original] = events.pending('admin')
+    [page] = events.drain('lead')
+    assert original.reason == page.reason == 'delivery-stalled'
+    assert page.frm == 'admin' and 'unconfirmed' in page.detail
+    assert 'private' not in page.detail and msg.id not in page.detail
+    assert 'st inbox' not in page.detail and 'unread=' not in page.detail
+    sweep()
+    assert events.pending('lead') == [] and box.unread('admin') == [msg]
+    assert events.pending('admin') == [original] and not keys(calls)
+    box.mark_read('admin', ids=[msg.id])
+    sweep()
+    assert not events.pending('lead')
+    box.deliver('admin', 'new outage')
+    sweep()
+    [again] = events.pending('lead')
+    assert again.id != page.id
+
+
+@pytest.mark.parametrize('proxy,pool', [(None, True), ('admin', True), ('worker', True),
+                                        ('missing', True), ('lead', False)])
+def test_no_authorized_pool_backup_keeps_original_without_self_wake(tmp_path, monkeypatch,
+                                                                   proxy, pool):
+    f = pool_admin(tmp_path, monkeypatch, proxy, pool=pool)
+    monkeypatch.setattr(f[0], 'exists', lambda _: True)
+    msg = f[-1].deliver('admin', 'private')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    events = FilesEvents(tmp_path / 'events')
+    assert len(events.pending('admin')) == 1
+    assert not events.pending('worker') and not events.pending('lead')
+    assert f[-1].unread('admin') == [msg] and not keys(f[1])
+
+
+def test_busy_admin_queue_unconfirmed_until_receipt(tmp_path, monkeypatch):
+    f = pool_admin(tmp_path, monkeypatch)
+    with delivery.Custody(tmp_path, 'admin') as c:
+        c.begin(BODY, 17.0)
+        c.finish('queued')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, QUEUED, 100)
+    assert not events.pending('lead')
+    observe(tmp_path, f, QUEUED, 100 + delivery.MAX_PENDING_SECONDS)
+    [page] = events.drain('lead')
+    assert BODY not in page.detail and records(tmp_path)[0]['state'] == 'queued'
+    [pointer] = f[-1].unread('admin')
+    observe(tmp_path, f, IDLE_QUEUE, 4000)
+    assert not events.pending('lead')
+    f[-1].mark_read('admin', ids=[pointer.id])
+    observe(tmp_path, f, READY, 4100)
+    assert records(tmp_path)[0]['state'] == 'acknowledged'
+    assert not list((tmp_path / 'delivery').glob('watch-*.json'))
+    assert not events.pending('lead')
+
+
+def test_confirmed_admin_delivery_never_escalates(tmp_path, monkeypatch):
+    f = pool_admin(tmp_path, monkeypatch)
+    with delivery.Custody(tmp_path, 'admin') as c:
+        c.begin(BODY, 17.0)
+        c.finish('delivered')
+    observe(tmp_path, f, READY, 10000)
+    assert not FilesEvents(tmp_path / 'events').pending('lead')

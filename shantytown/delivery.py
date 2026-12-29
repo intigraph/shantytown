@@ -460,13 +460,7 @@ def _orphan(custody, dead, *, card, box, messages, readable):
         custody.save(record)
 
 
-def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
-    """One bounded existing-tend observation; no agent is woken to poll mail."""
-    from . import triage
-    from .events import FilesEvents
-    from .tier import route_stop, deployment_catalog
-    from .tmux import _codex_owned_input, _codex_submission_busy
-    now = time.time() if now is None else now
+def _unread(box, card):
     try:
         read = getattr(box, 'supervision_unread', box.unread)
         rows = read(card.name)
@@ -476,6 +470,49 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
         # A failed inbox read must not disable the independent local alert.
         # The empty working list below is NOT an empty-inbox observation.
         messages, readable, partial = [], False, False
+    return messages, readable, partial
+
+
+def observe_administrator(root, reg, card, panes, box, *, down):
+    """Observe backlog without exercising Codex recovery on a missing or other runtime."""
+    from .job_first import pool
+    if reg is None or getattr(card, 'role', None) != 'administrator' or not pool(root):
+        return
+    messages, readable, _ = _unread(box, card)
+    socket = getattr(panes, 'socket', None)
+    with Custody(root, card.pane, socket) as custody:
+        pending = [r for r in custody.records() if r['state'] not in TERMINAL]
+    _backlog_watch(root, reg, card, panes, socket, '', time.time(), pending,
+                   messages, readable, down=down)
+
+
+def _pool_backup(root, reg, card):
+    """Only the configured second hop, and only if it can absorb local stops."""
+    from . import config, deployment, tier, traits
+    cfg, error = config.load_or_default(root)
+    name = cfg.escalation_human_proxy
+    if (error or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0
+            or not name or name == card.name):
+        return None
+    try:
+        if tier.local_administrator(reg, root) != card.name:
+            return None
+        backup = reg.get(name)
+    except LookupError:
+        return None
+    if (backup.retired or not backup.pane or backup.pane == card.pane
+            or backup.host not in (None, deployment.local_host(root))
+            or not traits.receives_stops(backup, cfg.catalog())):
+        return None
+    return name
+
+
+def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
+    """One bounded existing-tend observation; no agent is woken to poll mail."""
+    from . import triage
+    from .tmux import _codex_owned_input, _codex_submission_busy
+    now = time.time() if now is None else now
+    messages, readable, partial = _unread(box, card)
     socket = getattr(panes, 'socket', None)
     pending = []
     complete = readable
@@ -609,11 +646,22 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
             pending.remove(record)
         break
 
+    stranded = False
     if reg is not None:
         # An unreadable inbox is not an empty one: let a blocked composer page.
         backlog = bool(pending) or bool(messages) or not readable
-        _stranded_watch(root, reg, card, panes, socket, screen, observed, now,
-                        backlog=backlog)
+        stranded = _stranded_watch(root, reg, card, panes, socket, screen, observed, now,
+                                   backlog=backlog)
+    _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
+                   messages, readable, stranded=stranded)
+
+
+def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
+                   messages, readable, *, down=False, stranded=False):
+    from . import triage
+    from .events import FilesEvents
+    from .tier import route_stop, deployment_catalog
+
 
     # Age means observed unresolved, not an invented creation timestamp for a
     # legacy inbox row. A continuous backlog retains its first observation even
@@ -643,13 +691,19 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
         idle_queue = idle and bool(_codex_queue(screen))
         absolute = now - watch['since'] >= MAX_PENDING_SECONDS
         idle_expired = idle and now - watch['idle_since'] >= STALL_SECONDS
-        if watch.get('alerted') or not (idle_queue or absolute or idle_expired) or reg is None:
+        admin = getattr(card, 'role', None) == 'administrator'
+        if reg is None or not (idle_queue or absolute or idle_expired or down
+                               or admin and (stranded or watch.get('alerted'))):
+            return
+        if watch.get('alerted') and (not admin or watch.get('backup')):
             return
         catalog = deployment_catalog(root)
         recipient = route_stop(reg, card.name, catalog=catalog).to
         observation = ('cannot-tell' if state in (triage.INPUT_ABSENT, triage.INPUT_UNKNOWN)
                        else 'busy' if busy else 'idle' if idle else 'occupied')
-        reason = ('idle Codex queue remains unsubmitted' if idle_queue else
+        reason = ('administrator pane unavailable' if down else
+                  'stranded delivery' if stranded else
+                  'idle Codex queue remains unsubmitted' if idle_queue else
                   'absolute pending ceiling' if absolute else 'idle grace expired')
         # The continuous backlog can predate every body still in custody.
         ages = []
@@ -664,11 +718,25 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
                   f'{"".join(ages)}unread={len(messages) if readable else "UNKNOWN"}. '
                   f'Inspect `st agent input {card.name} --show` and `st inbox {card.name}`. '
                   'No foreign draft was cleared; queued input is not delivery.')
-        FilesEvents(Path(root) / 'events').persist(
-            recipient, card.name, 'delivery-stalled', False, detail=detail,
-            key=f'delivery-stalled:{card.name}:{watch["since"]}')
-        watch['alerted'] = True
-        custody.save(watch)
+        events = FilesEvents(Path(root) / 'events')
+        key = f'delivery-stalled:{card.name}:{watch["since"]}'
+        if not watch.get('alerted'):
+            events.persist(recipient, card.name, 'delivery-stalled', False,
+                           detail=detail, key=key)
+            watch['alerted'] = True
+            custody.save(watch)
+        if recipient == card.name:
+            # Never feed a failed wake back into its own custody. A stop event
+            # survives a down backup and cannot itself grow the inbox backlog.
+            backup = _pool_backup(root, reg, card) if admin else None
+            if backup:
+                event = events.persist(
+                    backup, card.name, 'delivery-stalled', False, key=key + ':backup',
+                    detail='Pool administrator delivery is unconfirmed. Check pool '
+                           'supervision and administrator availability. Original retained.')
+                watch['backup'] = event.to
+                custody.save(watch)
+            return
     # One incident wake on the normal coordinator path, not a poll that wakes
     # the stalled agent to check its mail. A queued/failed wake retains the
     # durable event and never burns another send on the next tend pass.
@@ -773,7 +841,7 @@ def _stranded_watch(root, reg, card, panes, socket, screen, records, now, *, bac
         else:
             custody.save(watch)
     if not alerts:
-        return
+        return False
     catalog = deployment_catalog(root)
     recipient = route_stop(reg, card.name, catalog=catalog).to
     for key, summary in alerts:
@@ -781,8 +849,11 @@ def _stranded_watch(root, reg, card, panes, socket, screen, records, now, *, bac
                   f'`st agent input {card.name} --show`. No foreign draft was cleared.')
         FilesEvents(Path(root) / 'events').persist(
             recipient, card.name, 'delivery-stalled', False, detail=detail, key=key)
+        if recipient == card.name:
+            continue
         try:
             from .notify import wake_recipient
             wake_recipient(reg, panes, card.name, detail, catalog=catalog)
         except Exception:
             pass
+    return True
