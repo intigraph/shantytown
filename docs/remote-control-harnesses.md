@@ -16,18 +16,21 @@ SHANTY_REMOTE_CONTROL = "false"
 ```
 
 Check which changes your installed `st` contains. The AGY launcher
-([#1844](https://github.com/intigraph/shantytown/pull/1844)) and remote list
-([#1846](https://github.com/intigraph/shantytown/pull/1846)) are independent
+([#1844](https://github.com/intigraph/shantytown/pull/1844)), remote list
+([#1846](https://github.com/intigraph/shantytown/pull/1846)) and OpenCode adapter
+([#1847](https://github.com/intigraph/shantytown/pull/1847)) are independent
 proposals. Treat each as pending until verified in your build.
 
-| Effective value | Claude Code | Codex | AGY before #1844 | AGY with #1844 | OpenCode |
-| --- | --- | --- | --- | --- | --- |
-| Unset | On | Off | Ignored | Off | Ignored |
-| `"false"` | Off | Off | Ignored | Off | Ignored |
-| `"true"` | On | On, subject to prerequisites | Ignored | On | Ignored |
+| Effective value | Claude Code | Codex | AGY before #1844 | AGY with #1844 | OpenCode before #1847 | OpenCode with #1847 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Unset | On | Off | Ignored | Off | Ignored | Off |
+| `"false"` | Off | Off | Ignored | Off | Ignored | Off |
+| `"true"` | On | On, subject to prerequisites | Ignored | On | Ignored | Refused at security gate |
 
 The switch controls what `st` requests at launch. Review all affected
-harnesses before opting in. A nonempty file value takes precedence over the
+harnesses before opting in. With #1847, OpenCode reads only the deployment
+file. A shell export cannot enable it. For the other launchers, a nonempty
+file value takes precedence over the
 ambient environment. Check both sources if the file cannot be read or parsed.
 An unrecognized nonempty boolean refuses the affected launch.
 
@@ -112,6 +115,32 @@ server access. Client syntax and authentication defaults can vary by release.
   server authentication and an approved private transport, stay local.
   Do not start another server to discover a running card.
 
+#### OpenCode security gate (pending #1847)
+
+**Keep OpenCode local.** In the reviewed proposal, an unset deployment
+switch defaults to off. An invalid value blocks a standing launch. An
+explicit opt-in refuses the launch before reading a binding or probing a
+binary. This includes enabling the shared switch for another harness.
+Jobs skip the setting. Do not work around a refusal with a separate server.
+
+The earlier same-session design has these prerequisites. They do not
+unlock the gated build.
+
+- The deployment must pin a trusted OpenCode 1.18.35 executable at an
+  absolute path outside workspace control. A PATH lookup or matching
+  version string alone cannot establish trust. Server credentials must
+  stay out of hooks, tool subprocesses, shell text and process arguments.
+- The proposed `opencode-remote.json` is an owner-only file in the
+  deployment root. Each standing card needs its own loopback port, existing
+  session ID and strong server password. Reject missing or duplicate
+  bindings and reused values. Keep automatic approval off.
+- Require an approved authenticated tunnel to the card's loopback listener
+  with mDNS disabled. The proposed `authenticated_transport` declaration
+  cannot create or verify a tunnel. Require server authentication as well.
+  Only after the gate clears, use the client's local tunnel endpoint with
+  `attach` and select the bound session with `--session`. Verify the same
+  conversation on the host and device. Never put credentials in the URL.
+
 ## Compare settings with the running session
 
 Before #1846, local Claude, AGY and OpenCode rows in
@@ -119,6 +148,22 @@ Before #1846, local Claude, AGY and OpenCode rows in
 launch evidence. Missing fields say nothing about the running session.
 With #1846, the list skips jobs, leaves foreign cards unprobed and reports
 local OpenCode as `unsupported`. Only Codex has a live connection check.
+
+**OpenCode discovery is separate from launch support.** An `unsupported`
+row in #1846 gives no evidence about the switch or the running process.
+For a build with the pending OpenCode inventory extension, read three
+signals independently.
+
+1. `remote_configured` describes the deployment file only. An opt-in can
+   coexist with a refused launch or an older local TUI.
+2. `launch_flag` describes the selected OpenCode process. The proposed
+   signature requires loopback hostname, explicit port, `--no-mdns` and
+   a selected session together. Expect false for a plain local launch and
+   null for ambiguous or unreadable evidence. Inventory should neither
+   read the private binding nor print port, session or credential values.
+3. `availability: unavailable` and `connection: unknown` leave reachability
+   unverified even with matching arguments. Inventory does not probe the
+   listener. Verify the tunnel and device separately after approval.
 
 For local Claude and AGY with #1846, check these independently on an
 authorized inventory. Both retain `availability: unavailable` and
@@ -177,4 +222,6 @@ In #1844, `tests/test_agy_remote_control.py` compares composed commands with
 the setting unset and enabled, checks file overrides and rejects malformed
 crew settings. In #1846, `tests/test_remote_discovery.py` uses fixtures to
 check both mismatches above, missing observations and argument boundaries.
-Neither suite verifies a device.
+In the gated #1847 revision, `tests/test_opencode_remote.py` checks refusal
+before probing, local job launches and hook credential removal. These
+offline tests cannot verify device access.

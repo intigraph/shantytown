@@ -37,6 +37,7 @@
 - [Workflows & events](workflows.md)
 - [Roles](roles.md)
 - [Harnesses](harnesses.md)
+  - [Remote control for standing agents](remote-control-harnesses.md)
   - [Phone access to crew conversations](android-crew-sessions.md)
     - [Phone acceptance evidence](demos/android-crew-sessions/record.md)
   - [Local models and OpenCode](local-models.md)
