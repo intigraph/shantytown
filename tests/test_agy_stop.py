@@ -119,4 +119,15 @@ def test_only_emitted_continuation_arms_guard(settings):
 
 def test_unavailable_state_cannot_force_continuation(settings, tmp_path):
     (tmp_path / '.agy-stop').symlink_to(tmp_path)
-    assert stop(settings) == {}
+    group = [{'hooks': [{'command': 'fixture'}]}]
+    settings.write_text(json.dumps({'hooks': {'Stop': group, 'UserPromptSubmit': group}}))
+    events = []
+
+    def observe(command, payload, timeout, env):
+        events.append(payload['hook_event_name'])
+        return block()
+
+    prompt = dict(conversationId='session', invocationNum=0, lastUserInput='next')
+    agy_hooks.dispatch('PreInvocation', prompt, settings, runner=observe)
+    assert stop(settings, observe) == {}
+    assert events == ['UserPromptSubmit', 'Stop']

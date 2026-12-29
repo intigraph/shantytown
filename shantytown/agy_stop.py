@@ -8,7 +8,7 @@ import re
 import stat
 
 
-def _marker(settings_path, native):
+def _session(native):
     if not isinstance(native, dict):
         raise ValueError('invalid agy event')
     session = native.get('conversationId')
@@ -20,12 +20,16 @@ def _marker(settings_path, native):
             or native.get('toolCall') is not None):
         raise ValueError('invalid agy lifecycle payload')
 
+    return session
+
+
+def _marker(settings_path, session):
     settings = Path(settings_path).resolve()
     directory = settings.parent / '.agy-stop'
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError('unsafe agy stop directory')
+        raise OSError('unsafe agy stop directory')
     key = hashlib.sha256(f'{settings.name}\0{session}'.encode()).hexdigest()
     return directory / key
 
@@ -38,23 +42,33 @@ def new_prompt(settings_path, native):
     number = native.get('invocationNum')
     if type(number) is not int or number != 0:
         return False
-    path = _marker(settings_path, native)
-    if not native.get('lastUserInput', '').strip():
-        return False
-    path.unlink(missing_ok=True)
+    session = _session(native)
+    if native.get('lastUserInput', '').strip():
+        try:
+            _marker(settings_path, session).unlink(missing_ok=True)
+        except OSError:
+            # A stale claim can suppress a retry, but must not skip prompt hooks.
+            pass
     return True
 
 
 def state(settings_path, native):
-    path = _marker(settings_path, native)
+    session = _session(native)
     if (type(native.get('fullyIdle')) is not bool
             or not isinstance(native.get('terminationReason'), str)
             or not native['terminationReason'].strip()):
         raise ValueError('invalid agy stop')
     try:
+        path = _marker(settings_path, session)
+    except OSError:
+        # Keep running observers but disallow a continuation we cannot track.
+        return None, True
+    try:
         path.lstat()
     except FileNotFoundError:
         return path, False
+    except OSError:
+        return None, True
     return path, True
 
 
