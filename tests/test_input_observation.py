@@ -129,11 +129,16 @@ def history_screen(previous, body=GHOST):
      "ambiguous-codex-prompts", input_box.UNKNOWN, "Ambiguous Codex prompts"),
     ("output\n" * 90 + history_screen(""), triage.INPUT_UNKNOWN,
      "ambiguous-codex-prompts", input_box.UNKNOWN, "Ambiguous Codex prompts"),
+    ("\x1b[2moutput\x1b[0m\n" * 90 + triage.strip_attrs(history_screen("")),
+     triage.INPUT_UNKNOWN, "ambiguous-codex-prompts", input_box.UNKNOWN,
+     "Ambiguous Codex prompts"),
     (PROMPT + "private draft\nGPT-6\n? for shortcuts\n" + frame(GHOST),
      triage.INPUT_UNKNOWN, "ambiguous-codex-prompts", input_box.UNKNOWN,
      "Ambiguous Codex prompts"),
     (triage.strip_attrs(history_screen("")), triage.INPUT_UNKNOWN,
      "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
+    (triage.strip_attrs(history_screen("")).replace("output", "\x1b[2moutput\x1b[0m", 1),
+     triage.INPUT_UNKNOWN, "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
     ("\x1b[2moutput\x1b[0m\n❯ private", triage.INPUT_UNKNOWN,
      "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
     ("private output", triage.INPUT_ABSENT, "no-composer-frame", input_box.ABSENT,
@@ -145,7 +150,8 @@ def history_screen(previous, body=GHOST):
      "typed-composer", input_box.TYPED, ""),
     (frame("private wrapped\n" * 10), triage.INPUT_QUEUED,
      "typed-composer", input_box.TYPED, ""),
-], ids=["conflict", "clipped", "forged-footer", "stripped", "plain-prompt",
+], ids=["conflict", "clipped", "clipped-plain", "forged-footer", "stripped",
+        "stripped-with-styled-output", "plain-prompt",
         "absent", "dim-history", "no-history", "typed", "wrapped"])
 def test_diagnostics_explain_one_capture(screen, state, reason, verdict, detail):
     captures = iter([screen, screen])

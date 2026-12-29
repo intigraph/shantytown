@@ -8,6 +8,7 @@ from __future__ import annotations
 from functools import lru_cache
 import hashlib
 from pathlib import Path
+import re
 import subprocess
 import time
 
@@ -25,13 +26,25 @@ def classifier_digest():
 
 def unknown_reason(screen: str) -> str:
     """Explain INPUT_UNKNOWN using the same capture and prompt veto as triage."""
-    # A fully stripped frame can itself trip the veto. Even on a styled
-    # screen the selected prompt alone can lack attributes.
-    if "\x1b" not in screen:
+    if "\x1b" not in screen or triage._input_lines(screen) is not None:
         return "stripped-attributes"
-    if triage._input_lines(screen) is None:
+
+    # A model footer makes triage veto even a single plain chevron.
+    # Styling on unrelated output cannot supply the missing prompt evidence.
+    lines = screen.splitlines()
+    while lines and not triage.strip_attrs(lines[-1]).strip():
+        lines.pop()
+    if len(lines) > triage._CODEX_COMPOSER_ROWS + triage._TAIL_LINES:
         return "ambiguous-codex-prompts"
-    return "stripped-attributes"
+    plain = [triage.strip_attrs(line).lstrip() for line in lines]
+    prompts = [i for i, row in enumerate(plain) if row.startswith(triage._PROMPT_GLYPHS)]
+    if len(prompts) == 1:
+        index = prompts[0]
+        tail = plain[max(index + 1, len(lines) - triage._TAIL_LINES):]
+        if (plain[index].startswith("›") and "\x1b" not in lines[index]
+                and any(re.match(r"(?:GPT-|gpt-|codex\b)", row) for row in tail)):
+            return "stripped-attributes"
+    return "ambiguous-codex-prompts"
 
 
 def classify(screen, *, started_at, observed_at, elapsed_seconds):
