@@ -381,10 +381,15 @@ the matching pane process has the remote-control flag. Either field can be
 null when evidence is missing. Even a present flag leaves `connection` unknown.
 The legacy `availability` value stays `unavailable` for these two harnesses.
 
-OpenCode builds with local launch only report `unsupported` and configured
-off. With loopback launch support, `remote_configured` follows the deployment
-file’s `[env] SHANTY_REMOTE_CONTROL` setting (default off) and `availability`
-stays `unavailable`. Independently, `launch_flag` is true for the selected
+Local-only OpenCode builds report `availability: unsupported` and
+`remote_configured: false`. On builds that read the deployment file’s
+`[env] SHANTY_REMOTE_CONTROL` setting, `remote_configured` records the request
+(default off). Even when requested, policy refuses remote launch because
+same-session attach requires a trusted executable and credentials isolated
+from hooks and tools. The listing explains the refusal in `detail` and keeps
+`availability` at `unavailable`.
+
+Independently, OpenCode’s `launch_flag` is true for the selected
 process’s loopback launch with an explicit port, mDNS disabled and a session,
 false for a local launch, and null for ambiguous or unreadable arguments.
 Discovery leaves `connection` unknown. It reads no private binding or credentials,

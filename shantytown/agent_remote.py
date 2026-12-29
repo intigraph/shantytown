@@ -230,6 +230,13 @@ def launch_posture(args, card, program):
     result = {"remote_configured": configured, "launch_flag": observed, "connection": "unknown"}
     if local_only:
         result.update(availability="unsupported", detail="Remote Control unsupported")
+    elif program == "opencode" and configured is True:
+        # The opt-in reader records intent even when launch policy refuses it.
+        # Never run the launcher to obtain a diagnostic.
+        result["detail"] = (
+            "OpenCode remote launch refused by policy. Same-session attach "
+            "requires a trusted executable and credential isolation from hooks and tools."
+        )
     return result
 
 
@@ -328,7 +335,8 @@ def run(args, registry, *, control_factory=Control):
                 if "launch_flag" in row:
                     labels = {True: "on", False: "off", None: "unknown"}
                     flags = {True: "present", False: "absent", None: "unknown"}
-                    print(f"  Remote Control configured: {labels[row['remote_configured']]}, "
+                    setting = "requested" if row["harness"] == "opencode" else "configured"
+                    print(f"  Remote Control {setting}: {labels[row['remote_configured']]}, "
                           f"launch flag: {flags[row['launch_flag']]}, connection: unknown")
                 if "manual_pairing_code" in row:
                     print(f"Manual code: {row['manual_pairing_code']}\nExpires: {row['expires_at']} (UTC)")

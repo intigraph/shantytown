@@ -263,8 +263,15 @@ def test_opencode_posture(enabled, argv, observed, tmp_path, monkeypatch, capsys
             assert row["launch_flag"] is observed
             assert row["connection"] == "unknown"
             assert row["availability"] == "unavailable"
+            detail = row.get("detail", "")
         else:
             assert "connection: unknown" in output.out
+            assert f"Remote Control requested: {'on' if enabled else 'off'}" in output.out
+            detail = output.out
+        assert ("remote launch refused" in detail) is enabled
+        if enabled:
+            assert "trusted executable" in detail
+            assert "credential isolation" in detail
 
 
 @pytest.mark.parametrize("argv", [
