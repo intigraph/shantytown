@@ -1398,52 +1398,6 @@ def _retry_deferred_projection(function):
     return read
 
 
-SHED_RETRIES = 2  # per read, across all candidate queries
-
-
-def _shed_retry(call, deadline, retries, server):
-    """Run call(time_left); re-send it once quipu stops shedding (aegis-zknv).
-
-    A 429, or this host's busy gate refusing a background read because of one
-    (QuipuBusy), means the query never ran, so the same query re-sent returns
-    the same candidate set; certification still fences the snapshot. The wait
-    is the longer of the response's Retry-After and the recorded busy window;
-    it and the retry come out of the caller's deadline, never extending it. When
-    the retry would not fit, the refusal stands and the read stays UNKNOWN."""
-    from urllib.error import HTTPError
-
-    from . import quipu_busy
-    while True:
-        time_left = deadline - time.monotonic()
-        if time_left <= 0:
-            raise ValueError("deferral candidate time budget reached")
-        try:
-            return call(time_left)
-        except (HTTPError, quipu_busy.QuipuBusy) as error:
-            if isinstance(error, HTTPError) and error.code != 429:
-                raise
-            if retries["left"] <= 0:
-                raise
-            # The longer of the server's Retry-After and the recorded busy
-            # window. If the busy file could not be written, remaining() is 0;
-            # the response's own Retry-After (else quipu_busy's default) still
-            # holds, so a retry never lands inside the server's cooldown.
-            advertised = 0.0
-            if isinstance(error, HTTPError):
-                header = error.headers.get("Retry-After") if error.headers is not None else None
-                try:
-                    advertised = float(header) if header is not None else quipu_busy.DEFAULT_SECONDS
-                except (TypeError, ValueError):
-                    advertised = quipu_busy.DEFAULT_SECONDS
-            wait = max(advertised, quipu_busy.remaining(server), 0.0) + 0.05
-            # Leave room for the query itself, not just the wait. A wait that
-            # does not fit leaves the refusal standing: UNKNOWN, no retry.
-            if time.monotonic() + wait + 1.0 > deadline:
-                raise
-            retries["left"] -= 1
-            time.sleep(wait)
-
-
 @declared_read_operation("deferred-rows")
 @_retry_deferred_projection
 def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=None) -> Answer[list[dict]]:
@@ -1533,15 +1487,14 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
         # refuse the whole read; never hydrate a partially collected candidate set.
         groups = [branches] if target_ids is not None else [[branch] for branch in branches]
         candidates = []
-        retries = {"left": SHED_RETRIES}
         for group in groups:
-            left("candidate")
             trace["queries"] += 1
             remaining = 10000 - len(candidates)
-            rows = _shed_retry(lambda time_left, remaining=remaining, group=group: _query(
+            # Busy ends this sweep. The background gate owns the cooldown,
+            # and only a changed snapshot warrants restarting the projection.
+            rows = _query(
                 proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
-                + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left),
-                deadline, retries, proof.quipu_url)["rows"]
+                + " UNION ".join(group) + f" }} LIMIT {remaining}", left("candidate"))["rows"]
             if time.monotonic() >= deadline:
                 raise ValueError("deferral candidate time budget reached")
             candidates.extend(rows)
