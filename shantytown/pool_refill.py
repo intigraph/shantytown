@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -80,8 +82,81 @@ def _held(root):
             or bool(eph.pool_refusal(eph.pool_state(root, strict=True))))
 
 
+_SENDER = "st job pool"
+
+
+def _file_receipt(admin, key):
+    # Match FilesInbox.deliver_once without invoking a write on a lookup miss.
+    identity = json.dumps([_SENDER, admin, key], separators=(",", ":")).encode()
+    return "msg-" + hashlib.sha256(identity).hexdigest()
+
+
+def _marker(key):
+    return "[refill-" + hashlib.sha256(key.encode()).hexdigest()[:32] + "]"
+
+
+def _recover(box, row, body):
+    admin, key, route = row["admin"], row["key"], row["backend"]
+    if not re.fullmatch("pool-refill:" + job_names.ANY, key):
+        raise ValueError("invalid refill key")
+    receipt = row.get("receipt")
+    if row.get("wake", "pending") != "pending":
+        raise ValueError("ambiguous wake status")
+    if route == "files":
+        expected = _file_receipt(admin, key)
+        if receipt is not None and receipt != expected:
+            raise ValueError("different refill receipt")
+        receipt = expected
+    elif "content" not in row:
+        # Old remote claims had neither an opaque marker nor a known id.
+        raise ValueError("no keyed receipt lookup")
+    msg = (box.get_message(admin, receipt) if receipt
+           else box.find_delivery(admin, _marker(key)))
+    if (not msg or not isinstance(msg.id, str) or not msg.id or msg.to != admin
+            or (receipt and msg.id != receipt)
+            or (route == "files" and msg.frm != _SENDER)
+            or (route != "files" and not msg.body.startswith(_marker(key) + " "))
+            or (route != "files" and MessageGraphInbox._is_window(msg.id)
+                != (route == "message-graph"))
+            or hashlib.sha256(msg.body.encode()).hexdigest() != row.get(
+                "content", hashlib.sha256(body.encode()).hexdigest())):
+        raise ValueError("unconfirmed refill receipt")
+    return msg
+
+
+def _wake(root, path, claim, msg, args, owner, blocked):
+    from . import cli, inbox_count_cache
+
+    inbox_count_cache.invalidate(owner.name)
+    if msg.read is not False:
+        return
+    attempted = dict(claim, wake="unconfirmed")
+    reserved = False
+
+    def reserve_or_block():
+        nonlocal reserved
+        if blocked():
+            return True
+        # The pane probe can race another recovery. Take custody only at
+        # the last pre-send check, leaving a missing pane retryable.
+        with eph.lock(root):
+            if _previous(path) != claim or not _empty(root) or _held(root):
+                return True
+            write_json_atomic(path, attempted)
+            reserved = True
+        return False
+
+    sent = cli._wake_result_card(cli._panes(args), owner, msg.body, held=reserve_or_block)
+    # A queued or interrupted submission belongs to native delivery custody.
+    # Only a proven refusal before typing releases our attempt.
+    if reserved and sent is not None:
+        with eph.lock(root):
+            if _previous(path) == attempted:
+                write_json_atomic(path, dict(claim, wake="sent") if sent else claim)
+
+
 def _request(root, rec):
-    from . import cli, config, inbox_count_cache, job_caller, stop_pool
+    from . import cli, config, job_caller, stop_pool
 
     if job_caller.drain_refusal(root, source=rec["name"]):
         return
@@ -132,19 +207,6 @@ def _request(root, rec):
     previous = _previous(path)
     prior = _previous(legacy_path)
     key = "pool-refill:" + rec["name"]
-    for name, row in ((route, previous), (legacy, prior)):
-        if row is None:
-            continue
-        if row["admin"] != admin or row["backend"] != name or not row.get("receipt"):
-            return
-        receipt = row["receipt"]
-        if name == "seeds" and MessageGraphInbox._is_window(receipt) != (route == "message-graph"):
-            continue
-        if row["key"] == key:
-            return
-        old = box.get_message(admin, receipt)
-        if not old or old.to != admin or old.id != receipt or old.read is not True:
-            return
 
     def blocked():
         # Inbox I/O can outlast a card rotation or a governor change. Check
@@ -161,7 +223,41 @@ def _request(root, rec):
             f"{pool.startable} task openings ({pool.ordinary} ordinary). "
             "Check ready work and refill eligible slots through normal admission. "
             "Respect current ownership and holds.")
-    claim = dict(key=key, admin=admin, backend=route)
+    if route != "files":
+        # These stores allocate receipt IDs remotely. Bind a searchable
+        # marker before the first write so recovery needs no second create.
+        body = f"{_marker(key)} {body}"
+    for name, row in ((legacy, prior), (route, previous)):
+        if row is None:
+            continue
+        if row["admin"] != admin or row["backend"] != name:
+            return
+        receipt = row.get("receipt")
+        if name == route and (not receipt or row.get("wake") == "pending"):
+            old = _recover(box, row, body)
+            pending = dict(row, receipt=old.id, wake="pending")
+            with eph.lock(root):
+                if _previous(path) != row or _previous(legacy_path) != prior:
+                    return
+                if pending != row:
+                    write_json_atomic(path, pending)
+            if old.read is not True:
+                _wake(root, path, pending, old, args, owner, blocked)
+                return
+            previous = pending
+        else:
+            if not receipt:
+                return
+            if name == "seeds" and MessageGraphInbox._is_window(receipt) != (route == "message-graph"):
+                continue
+            old = box.get_message(admin, receipt)
+            if not old or old.to != admin or old.id != receipt or old.read is not True:
+                return
+        if row["key"] == key:
+            return
+
+    claim = dict(key=key, admin=admin, backend=route, wake="pending",
+                 content=hashlib.sha256(body.encode()).hexdigest())
     with eph.lock(root):
         if (_previous(path) != previous or _previous(legacy_path) != prior
                 or not _empty(root) or _held(root)):
@@ -185,13 +281,16 @@ def _request(root, rec):
                         write_json_atomic(path, previous)
     if not allowed:
         return
-    msg = box.deliver_once(admin, body, key, frm="st job pool")
-    if not msg or not msg.id or msg.to != admin or msg.body != body:
+    msg = box.deliver_once(admin, body, key, frm=_SENDER)
+    if (not msg or not msg.id or msg.to != admin or msg.body != body
+            or msg.frm != _SENDER or (route == "files" and msg.id != _file_receipt(admin, key))):
         raise ValueError("refill receipt mismatch")
-    write_json_atomic(path, dict(claim, receipt=msg.id))
-    inbox_count_cache.invalidate(admin)
-    if msg.read is False:
-        cli._wake_result_card(cli._panes(args), owner, body, held=blocked)
+    pending = dict(claim, receipt=msg.id)
+    with eph.lock(root):
+        if _previous(path) != claim:
+            return
+        write_json_atomic(path, pending)
+    _wake(root, path, pending, msg, args, owner, blocked)
 
 
 def request(root, rec):
