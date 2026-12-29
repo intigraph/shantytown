@@ -275,6 +275,43 @@ def test_linux_observation_uses_only_pane_argv(tmp_path, monkeypatch, capsys, ch
             assert row["launch_flag"] is expected
 
 
+@pytest.mark.parametrize("target,rows,pid,expected", [
+    ("custom", "100 custom %2\n101 custom %3\n", None, None),
+    ("custom", "101 custom %3\n100 custom %2\n", None, None),
+    ("custom", "100 custom extra %2\n", None, None),
+    ("custom extra", "100 custom extra %2\n", "100", True),
+    ("custom", "100 custom extra %2\n101 custom %3\n", "101", False),
+    ("%3", "100 custom %2\n101 custom %3\n", "101", False),
+    ("%3", "100 %3 %2\n101 custom %3\n", "101", False),
+])
+def test_discovery_requires_one_exact_pane(tmp_path, monkeypatch, capsys, target, rows, pid, expected):
+    from shantytown import cli, tmux
+
+    args = SimpleNamespace(remote_action="list", root=tmp_path, json=True, timeout=1)
+    card = Agent("alice", harness="claude", pane=target)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(remote, "local_host", lambda _: "here")
+    monkeypatch.setattr(cli, "_panes", lambda _: tmux.Tmux())
+    monkeypatch.setattr(tmux.Tmux, "_launch_line", forbidden)
+
+    def panes(command, **kwargs):
+        assert command[:3] == ["tmux", "list-panes", "-a"]
+        return SimpleNamespace(returncode=0, stdout=rows)
+
+    reads = []
+
+    def cmdline(root):
+        reads.append(root)
+        return ["claude", "--remote-control"] if root == "100" else ["claude"]
+
+    monkeypatch.setattr(tmux.subprocess, "run", panes)
+    monkeypatch.setattr(remote, "_cmdline", cmdline)
+    assert remote.run(args, Registry([card]), control_factory=forbidden) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert reads == ([] if pid is None else [pid])
+    assert row["launch_flag"] is expected
+
+
 LOOPBACK = ["/bin/opencode", "--hostname", "127.0.0.1", "--port", "43561",
             "--no-mdns", "--session", "ses_private"]
 

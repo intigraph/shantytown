@@ -547,7 +547,7 @@ class Tmux:
             return None
         return hashlib.sha256(f'{pid}:{started}:{line}'.encode()).hexdigest()
 
-    def _runtime_pane_pid(self, pane):
+    def _runtime_pane_pid(self, pane, *, require_unique=False):
         try:
             r = subprocess.run(
                 self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
@@ -557,6 +557,21 @@ class Tmux:
             return None
         if r.returncode != 0:
             return None
+        if require_unique:
+            # Discovery cannot attribute a flag to a session's first pane.
+            # Only the outer fields have fixed syntax. Keep session spaces intact.
+            explicit = re.fullmatch(r"%[0-9]+", pane)
+            match = None
+            for line in r.stdout.splitlines():
+                row = re.fullmatch(r"([0-9]+) (.+) (%[0-9]+)", line)
+                if not row:
+                    return None
+                pid, session, pane_id = row.groups()
+                if pane == (pane_id if explicit else session):
+                    if match is not None:
+                        return None
+                    match = pid
+            return match
         pids = [ln.split()[0] for ln in r.stdout.splitlines()
                 if len(ln.split()) > 1 and pane in ln.split()[1:3]]
         if not pids:

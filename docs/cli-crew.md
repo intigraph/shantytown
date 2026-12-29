@@ -381,7 +381,9 @@ For AGY, `remote_configured` is false when off, true when the interactive
 launcher honors the request, and null when the setting is invalid or the
 build cannot apply the request.
 On Linux, `launch_flag` reports whether
-the matching pane process has the remote-control flag. Discovery checks
+the matching pane process has the remote-control flag. Discovery requires
+an exact session name with one pane or an explicit pane ID such as `%3`
+before reading any process arguments. It checks
 the pane executable or a shell’s sole child without reading process
 environments. Missing or ambiguous evidence leaves the flag null. Even a present flag leaves `connection` unknown.
 The legacy `availability` value stays `unavailable` for these two harnesses.

@@ -161,7 +161,7 @@ def _launch_argv(args, card):
     # evidence of that flag, so require the original, delimited arguments.
     if not sys.platform.startswith("linux") or getattr(args, "root", None) is None:
         return None
-    root = _panes(args)._runtime_pane_pid(_session_for(card))
+    root = _panes(args)._runtime_pane_pid(_session_for(card), require_unique=True)
     if not root:
         return None
     # The general runtime selector recovers settings from process environments.
