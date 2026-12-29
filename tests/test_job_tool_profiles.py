@@ -620,6 +620,35 @@ def test_compose_refuses_inherited_agy_read_only_task_without_profile(tmp_path, 
         runtime.compose(Agent(name=card.name, role=card.role, workspace=card.workspace))
 
 
+@pytest.mark.parametrize("job", [None, "review"])
+def test_compose_checks_plain_agy_read_only_record_before_job_kind(tmp_path, monkeypatch, job):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    card = Agent(name="raptor-3f9a1c", role="worker", harness="agy", workspace=str(tmp_path / "ws"))
+    rec = {"name": card.name, "harness": "agy", "read_only": True, "workspace": card.workspace}
+    if job is not None:
+        rec["job"] = job
+    eph.write(tmp_path, rec)
+    base = tmp_path / "base.json"
+    base.write_text("{}")
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+
+    class ReachedLaunch(Exception):
+        pass
+
+    def launch(self, card, settings_path, **kwargs):
+        assert settings_path == str(base)
+        raise ReachedLaunch
+
+    monkeypatch.setattr(type(get_harness("agy")), "launch", launch)
+    with pytest.raises(SettingsError, match="not enforceable on harness agy"):
+        runtime.compose(card)
+
+    eph.write(tmp_path, dict(rec, job="task", read_only=False))
+    with pytest.raises(ReachedLaunch):
+        runtime.compose(card)
+
+
 def test_agy_task_hook_rejects_input_past_limit_even_after_valid_json(tmp_path, monkeypatch, capsys):
     import io
     import sys

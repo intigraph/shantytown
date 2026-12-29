@@ -399,13 +399,16 @@ def _ambient_opencode_mcp(card):
     return found
 
 
+def _require_agy_writable(rec):
+    if rec.get("read_only", False) is not False:
+        raise ValueError("read-only task protection is not enforceable on harness agy")
+
+
 def _require_agy_task(rec, name):
     from . import ephemeral as eph
     if (not eph.record_is_job(rec, "task") or rec.get("name") != name
             or rec.get("harness") != "agy"):
         raise ValueError("agy task identity is unproved")
-    if rec.get("read_only", False) is not False:
-        raise ValueError("read-only task protection is not enforceable on harness agy")
 
 
 def prepare_settings(root, card, base):
@@ -415,8 +418,9 @@ def prepare_settings(root, card, base):
         rec = eph.read(root, card.name) if root else None
         if not rec:
             raise ValueError("agy job record is missing")
-        # A saved card can reach compose without going through spawn again.
-        # Check even legacy jobs with no profile to project.
+        # A plain name cannot recover a damaged job kind, and saved cards
+        # without a profile would otherwise fall through to base settings.
+        _require_agy_writable(rec)
         agy_task = rec.get("job") == "task" or eph.is_job_name(card.name, "task")
         if agy_task:
             _require_agy_task(rec, card.name)
@@ -661,6 +665,7 @@ def tool_decision(root, name, payload, *, agy_task=False):
         try:
             rec = eph.read(root, name)
             _require_agy_task(rec, name)
+            _require_agy_writable(rec)
             spec = _selected(rec, name)
             if (spec is None or not isinstance(payload, dict)
                     or payload.get("hook_event_name") != "PreToolUse"
