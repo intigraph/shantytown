@@ -444,6 +444,56 @@ def test_busy_pane_foreign_draft_or_empty_composer_never_pages(tmp_path, monkeyp
     assert stranded_events(tmp_path) == [] and wakes == []
 
 
+def test_busy_mixed_backlog_pages_only_at_pending_ceiling(tmp_path, monkeypatch):
+    f, wakes = stranded(tmp_path, monkeypatch, state=None)
+    start = 10000
+    # Interleave native queue acceptance with notices held before typing.
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        for n in range(32):
+            kind = 'bundle' if n < 22 else 'notice'
+            for offset, state in enumerate(('queued', 'deferred')):
+                custody.begin(f'{kind} {n} {state}', 17.0)
+                custody.record['created'] = start + 84 * n + offset
+                custody.finish(state)
+    events = FilesEvents(tmp_path / 'events')
+    for elapsed in (45 * 60, delivery.MAX_PENDING_SECONDS - 1):
+        observe(tmp_path, f, BUSY, start + elapsed)
+        assert events.pending('lead') == [] and wakes == []
+    for extra in (0, 60):
+        observe(tmp_path, f, BUSY, start + delivery.MAX_PENDING_SECONDS + extra)
+    [event] = events.pending('lead')
+    assert 'absolute pending ceiling' in event.detail
+    assert 'queued=32 (oldest 3600s)' in event.detail
+    assert 'deferred=32 (oldest 3599s)' in event.detail
+    assert 'bundle' not in event.detail
+    assert len(wakes) == 1 and keys(f[1]) == []
+    retained = records(tmp_path)
+    assert len(retained) == len(f[-1].unread('worker')) == 64
+    assert all(r['state'] == r['text'].split()[-1] and not r['recovery_attempted']
+               for r in retained)
+
+
+def test_queue_acceptance_interrupts_failures_but_deferral_is_no_attempt(tmp_path, monkeypatch):
+    f, wakes = stranded(tmp_path, monkeypatch, state=None)
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        for n, state in enumerate(['unknown'] * 4 + ['queued', 'unknown', 'deferred']):
+            custody.begin(f'notice {n}', 17.0)
+            custody.record['created'] = 1000 + n
+            custody.finish(state)
+    observe(tmp_path, f, BUSY, 2000)
+    assert wakes == []
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        for n in range(4):
+            custody.begin(f'failure {n}', 17.0)
+            custody.record['created'] = 2001 + n
+            custody.finish('unknown')
+    observe(tmp_path, f, BUSY, 2010)
+    observe(tmp_path, f, BUSY, 2020)
+    [event] = stranded_events(tmp_path)
+    assert '5 consecutive sends not delivered over 1005s' in event.detail
+    assert len(wakes) == 1
+
+
 def test_repeated_undelivered_sends_page_once_and_rearm_after_a_delivery(tmp_path, monkeypatch):
     import time
     f, wakes = stranded(tmp_path, monkeypatch, state=None)
