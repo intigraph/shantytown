@@ -1,0 +1,96 @@
+# Worker hook contracts and receipts
+
+Use this page to distinguish a hook that st configured from an event the
+provider delivered and an action the controller accepted. The offline cases in
+`tests/test_harness_hook_parity.py` render fresh worker settings, parse synthetic
+transcripts and exercise the AGY bridge with a fake command runner. They use
+a fixture Bash guard and no deployment bundles. They establish adapter behavior
+only. For launch options and historical provider probes, see [Harnesses](harnesses.md).
+
+## What reaches the worker
+
+Claude Code combines role or agent JSON with workspace settings. Codex uses
+the selected home’s `config.toml` after workspace provisioning. Reading only
+the Codex role template misses capture hooks. AGY uses a separate native
+`launch-settings.json` for options. Its workspace `.agents/hooks.json` group
+calls `shantytown.agy_hooks` with the canonical worker JSON. Only the five
+events in that projection can reach the bridge.
+
+| Boundary | Claude Code | Codex | AGY interactive |
+| --- | --- | --- | --- |
+| Startup | `SessionStart` includes the resume brief and session anchor | Same event and builders | `SessionStart` writes a receipt before command execution. Context returns through `injectSteps`. |
+| User prompt | `UserPromptSubmit` runs incident recall | Same event with Codex recall | `PreInvocation` maps to `UserPromptSubmit` only at `invocationNum == 0`. It takes `lastUserInput` and inherits the Claude recall command. |
+| Before a tool | `PreToolUse` matches Bash, edits and configured MCP guards | Bash guard. No equivalent default edit or MCP policy matcher. | Catch-all `PreToolUse` translates native names and arguments before applying canonical matchers. |
+| Result | Capture on `PostToolUse` and `PostToolUseFailure` | Both capture events added during provisioning | Only `PostToolUse`. Native `error` becomes `tool_response.error`. No distinct failure event reaches the bridge. |
+| Stop | Worker sends before haul. Blocking drain supported for receiving roles. | Same routing. A block needs a nonempty reason. | Worker only. A block can produce `continue` with a reason only for `fullyIdle: true` and `terminationReason: NO_TOOL_CALL`. |
+| Recovery | Workspace `PreCompact` checkpoint and async `StopFailure` notification | Pre-cycle gate, no equivalent default events | Neither event is projected. No qualified automatic clear or blocking drain. |
+| Job report | Explicit report to the controller | Same controller | Same ledger semantics after admission. Headless review uses a separate wrapper. |
+
+AGY inherits Claude’s capture commands and appends another capture on both
+`PostToolUse` and `Stop`. The bridge can run two captures for one event. Count
+distinct native calls before drawing conclusions about tool or turn counts.
+The outcome recorder pairs on session, agent and `tool_use_id` or
+`tool_call_id`. AGY translation supplies neither ID, so even two captures
+cannot produce a paired outcome. Codex shell hooks can use an inner execution
+ID and lose exit status. Keep native transcript IDs separate and leave missing
+process status unknown. Never join on command text or timing.
+The canonical `PostToolUseFailure` and `StopFailure` entries have no native route.
+
+### Workspace trust failure in AGY 1.6.4
+
+The reported launch stopped at workspace trust with the accepting row **above**
+the selected exit row. The fixture preserves that order and selection.
+
+```text
+  Yes, I trust this folder
+❯ No, exit
+```
+
+The shared launcher recognizes the wording. Its unnumbered picker moves down
+and checks the selected row again. With this screen unchanged it exhausts the
+moves, sends no digit or Enter and cannot establish readiness. Enter on the
+selected row would exit. The fixture makes no assumption about cursor wrapping
+or a successful key sequence. No session start, prompt delivery, tool execution
+or report follows from seeing this dialog. Earlier AGY 1.4.12 bridge evidence
+does not qualify 1.6.4 startup. Record the blocked state and require a separate
+authorized observation of startup and the native receipt before claiming success.
+
+## Evidence needed for a live claim
+
+1. **Startup.** Record provider version, workspace, session, running process
+   and selected artifacts. For Claude and Codex require a native event and
+   matching hook output for that launch. A settings pointer alone shows
+   configuration. For AGY verify the receipt pointer, conversation ID,
+   workspace, PID and process start identity, and current hashes of canonical
+   settings, native settings and workspace hooks. A stale receipt leaves
+   readiness unknown. Even a valid receipt precedes the individual commands.
+2. **Prompt and recovery.** Require a unique exact input in the expected
+   session after dispatch. Claude’s `native_proof` accepts a top-level user
+   message with UUID or a matched enqueue, absorbed removal and human command
+   attachment. Codex requires a unique started turn and a completed
+   `UserMessage` on that thread and turn. Reject duplicates, stale records and
+   quotes. AGY injection and startup receipts prove no equivalent consumption.
+   Before replaying an uncertain delivery, reconcile native evidence. For a
+   resume claim, also match the checkpoint or handoff to the new session’s
+   resume output.
+3. **Allow, deny and result.** Correlate session, tool identity, call ID,
+   guard decision and native execution records. For Claude and Codex a silent
+   guard permits normal permission handling. Require a blocked event and no
+   execution for denial, and an execution plus matching success or failure for
+   allowance. AGY maps `run_command.CommandLine` to `Bash` input `command`.
+   Successful guard completion without a refusal returns `allow`. A nonzero
+   exit, block or permission denial returns `deny`. Unknown pre-tool identities
+   fail closed at the adapter. Check native enforcement separately, including
+   whether errors actually reach the post hook.
+4. **Stop.** Require the native termination reason, hook decision and observed
+   next turn carrying the reason for a continuation claim. An error, cancellation
+   or busy AGY stop cannot qualify a normal idle drain. Verify persisted send
+   and recipient delivery separately.
+5. **Reporting.** A Stop can increment the job turn count while the result is
+   empty. Require controller acceptance and a matching persisted result with
+   cause `report`, verdict and summary for the same job. The first result wins
+   even if a timeout races the report. Reconcile an uncertain acknowledgement
+   before any retry. The AGY headless review wrapper also checks the unchanged
+   review binding and the reviewed head for a non-blocked verdict. Provider
+   success output alone cannot establish acceptance. See
+   `tests/test_agy_headless.py` for refusal and moved-target cases.

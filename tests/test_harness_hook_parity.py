@@ -1,13 +1,15 @@
 """Offline worker contracts. Never run an emitted hook or start a provider."""
 import json
 import shlex
+import sqlite3
+from contextlib import closing
 import tomllib
 from unittest.mock import Mock
 
 import pytest
 
 from shantytown import (agy, agy_hooks, claude_submission, cli, codex,
-                        codex_submission, ephemeral, job_usage, provision)
+                        codex_submission, ephemeral, job_usage, provision, tool_outcomes)
 from shantytown.harness import get
 from shantytown.protocols import Agent
 from shantytown.runtime import ClaudeRuntime
@@ -218,3 +220,31 @@ def test_stop_counts_a_turn_only_first_result_wins(tmp_path, monkeypatch, name):
     assert reported["result"]["cause"] == "report"
     ephemeral.record_result(tmp_path, job, "failed", "late", "timeout", 3)
     assert ephemeral.read(tmp_path, job)["result"] == reported["result"]
+
+
+@pytest.mark.parametrize("key", ["tool_use_id", "tool_call_id"])
+@pytest.mark.parametrize("event, response, state", [
+    ("PostToolUse", {"exit_code": 0}, "success"),
+    ("PostToolUseFailure", None, "failed"),
+    ("PostToolUse", None, "unknown"),
+])
+def test_capture_requires_matching_call_identity(key, event, response, state):
+    base = {"session_id": "session", "tool_name": "Bash", key: "call"}
+    pre = dict(base, hook_event_name="PreToolUse")
+    post = dict(base, hook_event_name=event, tool_response=response)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        tool_outcomes.capture(conn, pre, 1, "local")
+        tool_outcomes.capture(conn, {**post, key: "other"}, 2, "local")
+        query = "SELECT started, ended, state FROM tool_outcomes WHERE call_id='call'"
+        assert conn.execute(query).fetchone() == (1, None, "open")
+        tool_outcomes.capture(conn, post, 3, "local")
+        assert conn.execute(query).fetchone() == (1, 3, state)
+
+        # AGY translation drops call identity even when the input carries an ID.
+        native = {"conversationId": "session", key: "agy-call",
+                  "toolCall": {"name": "run_command", "args": {"CommandLine": "true"}}}
+        for phase in ("PreToolUse", "PostToolUse"):
+            payload = agy_hooks.translated(phase, native)
+            assert not (payload.get("tool_use_id") or payload.get("tool_call_id"))
+            tool_outcomes.capture(conn, payload, 4, "local")
+        assert conn.execute("SELECT count(*) FROM tool_outcomes").fetchone() == (2,)
