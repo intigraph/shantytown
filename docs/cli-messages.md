@@ -275,7 +275,10 @@ no effect on this choice. If the lead goes down before receipt, tend moves
 the same pending alert to the next eligible lead without revisiting previous
 recipients. With no eligible lead, tend retains the original and retries on
 a later observation. A missing
-administrator pane triggers this path immediately for pending mail or custody.
+administrator pane triggers this path immediately for pending mail, custody,
+or an unconsumed startup incident with a pending or unconfirmed wake.
+The alert leaves the incident with the administrator. An interrupted pane
+send stays unconfirmed and is never automatically retyped.
 Other runtimes outside Codex recovery use the absolute ceiling. The backup
 event neither acknowledges mail nor confirms submission.
 

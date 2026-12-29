@@ -220,6 +220,19 @@ class FilesEvents:
         )
         return f"ev-{n}"
 
+    @staticmethod
+    def _key_id(key):
+        import hashlib
+        return "ev-key-" + hashlib.sha256(key.encode()).hexdigest()
+
+    def pending_key(self, me, key):
+        """Check one producer receipt without scanning unrelated event history."""
+        try:
+            event = self._read(self.root / (self._key_id(key) + ".json"))
+        except FileNotFoundError:
+            return False
+        return event.to == me and not event.delivered
+
     def persist(self, to: str, frm: str, reason: str | None, rose: bool,
                 shells: int | None = None, item: str | None = None,
                 item_status: str | None = None,
@@ -232,8 +245,7 @@ class FilesEvents:
         # A stable producer key makes a retried terminal notification idempotent,
         # including after its consumer has marked the first event delivered.
         if key is not None:
-            import hashlib
-            event_id = "ev-key-" + hashlib.sha256(key.encode()).hexdigest()
+            event_id = self._key_id(key)
         else:
             event_id = self._next_id()
         ev = StopEvent(id=event_id, to=to, frm=frm, reason=reason, rose=rose,

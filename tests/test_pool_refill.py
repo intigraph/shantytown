@@ -257,3 +257,28 @@ def test_legacy_sent_warning_escalates_for_priority_room_only(tmp_path):
     assert old["line"] == "arbitrary legacy text"
     assert "0 general, 1 P0-only" in new["line"]
     assert new["state"] == "sent" and new["urgent"] == 0
+
+
+def test_interrupted_refill_retains_receipt_and_allows_escalation(tmp_path):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+
+    def crash(*_):
+        raise SystemExit
+
+    with pytest.raises(SystemExit):
+        notices.on_turn(tmp_path, "boss", crash)
+    original, = rows(tmp_path)
+    assert original["state"] == "UNKNOWN"
+    observe(tmp_path)
+    notices.on_turn(tmp_path, "boss", lambda *_: pytest.fail("replayed interrupted warning"))
+    _ticket(tmp_path, 1, not_before=time.time() + 600)
+    observe(tmp_path)
+    retained, escalation = rows(tmp_path)
+    assert dict(retained) == dict(original)
+    assert escalation["state"] == "pending" and "1/2 slots" in escalation["line"]
+    _ticket(tmp_path, 1)
+    observe(tmp_path)
+    assert [dict(row) for row in rows(tmp_path)] == [dict(original)]

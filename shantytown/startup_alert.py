@@ -4,6 +4,7 @@
 """
 from contextlib import closing
 from pathlib import Path
+import sqlite3
 import re
 import sys
 import time
@@ -94,3 +95,20 @@ def flush(root, wake):
                 notice_bundle.startup(root, db, cfg.notice_bundle, row[0], wake, time.time())
     except Exception as exc:
         print(f"startup incident delivery UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def unresolved(root, recipient):
+    """Startup wakes bypass inbox custody. A consumed event ends the incident
+    even if a killed sender left its pane receipt permanently ambiguous.
+    """
+    path = notice_bundle.database(root)
+    if not path.exists():
+        return False
+    events = FilesEvents(Path(root) / "events")
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        rows = db.execute("""SELECT id FROM notices WHERE recipient=? AND kind='startup'
+                             AND state IN ('pending','UNKNOWN')
+                             AND NOT EXISTS (SELECT 1 FROM pane_recovery
+                                             WHERE batch=notices.batch AND confirmed)""",
+                          (recipient,))
+        return any(events.pending_key(recipient, key) for key, in rows)

@@ -1253,3 +1253,52 @@ def test_live_agent_panes_excludes_dead_shell_and_ambiguous_sessions(monkeypatch
         '%1': '%1', 'one': '%1', '%4': '%4', '%5': '%5'}
     result.returncode = 1
     assert tmux.Tmux().live_agent_panes() == {}
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_startup_without_inbox_pages_live_lead_after_restart(tmp_path, monkeypatch, interrupted):
+    from shantytown import cli, ephemeral as eph, inbox_recovery, notice_bundle, startup_alert
+    from test_startup_alert import states
+
+    panes, calls, card, reg, box = pool_admin(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, '_registry', lambda _: reg)
+    routes = cli._spawn_result_route(SimpleNamespace(root=tmp_path), panes)
+    ticket = dict(id='q-000000000001', job='task', item='it-1', administrator='admin')
+    with eph.lock(tmp_path):
+        eph.enqueue(tmp_path, ticket)
+        eph.drop(tmp_path, ticket['id'], 'nothing typed: private', 10, refused=True)
+
+    def crash(*_):
+        raise SystemExit
+
+    if interrupted:
+        with pytest.raises(SystemExit):
+            startup_alert.flush(tmp_path, crash)
+    else:
+        startup_alert.flush(tmp_path, routes[2])
+    assert not list(startup_alert.directory(tmp_path).glob('*.json'))
+    assert states(tmp_path) == ['UNKNOWN' if interrupted else 'pending']
+    assert not box.unread('admin') and not keys(calls)
+    events = FilesEvents(tmp_path / 'events')
+    incident, = events.pending('admin')
+    assert incident.reason == 'ephemeral-startup-failed'
+
+    def restart():
+        inbox_recovery.sweep([card], panes, FilesInbox(tmp_path / 'inbox'),
+                             root=tmp_path, reg=reg, log=pytest.fail)
+
+    restart()
+    page, = events.drain('lead')
+    assert page.reason == 'delivery-stalled' and page.frm == 'admin'
+    assert 'it-1' not in page.detail and 'private' not in page.detail
+    restart()
+    assert not events.pending('lead') and incident in events.pending('admin')
+    monkeypatch.setattr(notice_bundle.time, 'time', lambda: incident.ts + 180)
+    wakes = []
+    notice_bundle.sweep(tmp_path, notice_bundle.Policy(),
+                        (None, None, lambda to, text: wakes.append(to) or True))
+    assert wakes == ([] if interrupted else ['admin'])
+    assert states(tmp_path) == ['UNKNOWN' if interrupted else 'sent']
+    assert startup_alert.unresolved(tmp_path, 'admin') is interrupted
+    events.drain('admin')
+    assert not startup_alert.unresolved(tmp_path, 'admin')

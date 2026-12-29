@@ -94,3 +94,23 @@ def test_concurrent_batch_and_later_attempt(tmp_path, monkeypatch):
     assert states(tmp_path) == ["sent"] * 7
     for n in range(7):
         assert sum(f"it-{n} " in text for text in wakes) == 1
+
+
+def test_reap_after_transfer_before_first_wake(tmp_path, monkeypatch):
+    stage(tmp_path)
+
+    def crash(*_):
+        raise SystemExit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(notices, "startup", crash)
+        with pytest.raises(SystemExit):
+            alerts.flush(tmp_path, pytest.fail)
+    assert not list(alerts.directory(tmp_path).glob("*.json"))
+    assert states(tmp_path) == ["pending"]
+    wakes = []
+    routes = (None, None, lambda to, text: wakes.append(to) or True)
+    for _ in range(2):
+        alerts.flush(tmp_path, routes[2])
+        notices.sweep(tmp_path, notices.Policy(), routes)
+    assert wakes == ["boss"] and states(tmp_path) == ["sent"]

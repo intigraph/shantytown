@@ -700,9 +700,14 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
         path = custody.root / (name + '.json')
         if path.is_symlink():
             raise OSError('delivery observation is a symlink')
-        if readable and not pending and not messages:
-            path.unlink(missing_ok=True)
-            return
+        admin = getattr(card, 'role', None) == 'administrator'
+        startup_only = readable and not pending and not messages
+        if startup_only:
+            from .job_first import pool
+            from .startup_alert import unresolved
+            if not admin or not pool(root) or not unresolved(root, card.name):
+                path.unlink(missing_ok=True)
+                return
         first = min([now] + [r['created'] for r in pending])
         watch = json.loads(path.read_text()) if path.exists() else dict(id=name, since=first)
         state = triage.input_state(screen)
@@ -720,7 +725,6 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
         idle_queue = idle and bool(_codex_queue(screen))
         absolute = now - watch['since'] >= MAX_PENDING_SECONDS
         idle_expired = idle and now - watch['idle_since'] >= STALL_SECONDS
-        admin = getattr(card, 'role', None) == 'administrator'
         if reg is None:
             return
         if watch.get('alerted'):
@@ -746,7 +750,8 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
             if created:
                 age = max(0, int(now - min(created)))
                 ages.append(f'{state_name}={len(created)} (oldest {age}s); ')
-        detail = (f'{card.name}: undelivered inbox/custody: {reason}; '
+        source = 'startup notice' if startup_only else 'inbox/custody'
+        detail = (f'{card.name}: undelivered {source}: {reason}; '
                   f'observed unresolved for {int(now - watch["since"])}s; box={state}; '
                   f'busy={busy}; observation={observation}; retained={len(pending)}; '
                   f'{"".join(ages)}unread={len(messages) if readable else "UNKNOWN"}. '
