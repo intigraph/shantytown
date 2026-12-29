@@ -756,19 +756,23 @@ Unmeasured tool identities are refused; readiness/paste auto-clear markers remai
 empty until a qualified TUI session establishes them. Fresh isolated TUI profiles
 can require interactive Terms/Data Use setup; st never accepts it automatically.
 
-To record completions in an initialized Desire Path store, opt in with one
-`PostToolUse` bundle hook for `agy` running `dp ingest --source agy` directly.
-The bridge also routes the legacy direct `dp ingest --source claude-code`
-registration to the native source. It checks `dp sources --json` before
-sending a call and verifies the invocation returned by `--json`. Missing
-support, missing session or call ID, and dropped or mismatched invocations
-produce a nonzero hook exit and a diagnostic. No other source is tried.
+A provider can register one matching completion hook through a hook bundle.
+Use this entry in the bundle's `hooks` array, replacing the example command
+with the provider's executable.
 
-The bridge passes the conversation ID, tool call ID, workspace, normalized
-tool name and input, and trimmed error. A nonblank error selects
-`PostToolUseFailure` for ingestion. Raw results, prompts and transcript paths
-stay out of the ingest payload. Desire Path applies its input and error
-redaction policy.
+```json
+{"event":"PostToolUse","harnesses":["agy"],"payload":"agy-completion-v1","command":"example-provider record"}
+```
+
+The provider receives JSON on stdin with `session_id`, `tool_use_id`, `cwd`,
+`tool_name`, `tool_input`, `tool_response.error` and `hook_event_name`.
+A nonblank trimmed error selects `PostToolUseFailure`, otherwise `PostToolUse`.
+Raw results, prompts and transcript paths are excluded. The provider must
+verify native support, redact sensitive input and errors, and exit nonzero
+if it cannot confirm recording. The bridge reports failure without retrying
+or forwarding provider output. Missing identity, duplicate matching providers
+and legacy direct ingestion commands fail closed. Ordinary hooks retain their
+existing payload. No provider is enabled by default.
 
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.

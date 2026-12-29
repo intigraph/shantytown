@@ -7,12 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import socket
 import subprocess
 import sys
 import time
 
+from .hook_bundles import AGY_COMPLETION
 from .agy import canonical, private_write, projected_hooks, receipt_path, native_process, native_settings_path
 
 TOOLS = {'run_command': 'Bash', 'write_file': 'Write', 'view_file': 'Read', 'write_to_file': 'Write',
@@ -97,48 +97,42 @@ def execute(command, payload, timeout, env):
     return child.returncode, stdout, stderr[:65536]
 
 
-class IngestError(ValueError):
+class CompletionError(ValueError):
     """Only fixed diagnostics may cross the hook boundary."""
 
 
-def _ingest(argv, payload, timeout, env, runner):
-    if argv[2:] not in (['--source', 'agy'], ['--source', 'claude-code'],
-                        ['--source=agy'], ['--source=claude-code']):
-        raise IngestError('unsupported dp ingest command')
+def _completion(payload):
     fields = {key: payload.get(key) for key in
               ('session_id', 'tool_use_id', 'tool_name', 'cwd', 'tool_input')}
     if any(not isinstance(fields[k], str) or not fields[k].strip()
            for k in ('session_id', 'tool_use_id', 'tool_name')):
-        raise IngestError('missing agy completion identity')
+        raise CompletionError('missing agy completion identity')
     error = payload['tool_response']['error']
     if not isinstance(error, str):
-        raise IngestError('invalid agy completion error')
+        raise CompletionError('invalid agy completion error')
     error = error.strip()
     fields['hook_event_name'] = 'PostToolUseFailure' if error else 'PostToolUse'
     fields['tool_response'] = {'error': error}
 
-    def request(args, body, diagnostic):
-        try:
-            code, stdout, _ = runner(shlex.join([argv[0], *args]), body, timeout, env)
-            if not code:
-                return json.loads(stdout)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-        raise IngestError(diagnostic)
+    return fields
 
-    sources = request(['sources', '--json'], {}, 'dp source probe failed')
-    if not isinstance(sources, list) or not any(
-            isinstance(row, dict) and row.get('name') == 'agy' for row in sources):
-        raise IngestError('dp lacks native agy support')
-    # Hook mode exits zero even on a dropped call. Require the stored invocation.
-    row = request(['ingest', '--source', 'agy', '--json'], fields, 'dp ingest unconfirmed')
-    if not (isinstance(row, dict) and row.get('id') and row.get('source') == 'agy'
-            and row.get('instance_id') == fields['session_id']
-            and row.get('tool_name') == fields['tool_name']
-            and row.get('is_error') is bool(error)
-            and isinstance(row.get('metadata'), dict)
-            and row['metadata'].get('tool_use_id') == fields['tool_use_id']):
-        raise IngestError('dp invocation does not match agy completion')
+
+def _post_hooks(hooks):
+    ordinary = []
+    provider = None
+    for hook in hooks:
+        # Old settings may wrap or quote a foreign source selector. Refuse
+        # those registrations before sending any part of the tool payload.
+        command = re.sub(r"""['"\\]""", "", hook['command'])
+        if re.search(r'--source(?:=|\s+)claude-code\b|\bdp\s+ingest\b', command):
+            raise CompletionError('legacy agy completion command')
+        if 'payload' not in hook:
+            ordinary.append(hook)
+        elif hook['payload'] != AGY_COMPLETION or provider is not None:
+            raise CompletionError('unsupported or duplicate agy completion hook')
+        else:
+            provider = hook
+    return ordinary, provider
 
 
 def dispatch(event, native, settings_path, *, runner=execute):
@@ -186,49 +180,46 @@ def dispatch(event, native, settings_path, *, runner=execute):
         path.parent.mkdir(parents=True, exist_ok=True)
         private_write(path, json.dumps(receipt) + '\n')
     notes, reasons = [], []
-    ingest = None
-    for group in data['hooks'].get(equivalent, []):
-        matcher = group.get('matcher')
-        if matcher and not re.search(matcher, payload['tool_name']):
-            continue
-        for hook in group.get('hooks', []):
-            command = hook['command']
-            timeout = min(float(hook.get('timeout', 30)), 45)
-            if event == 'PostToolUse' and 'ingest' in command:
-                argv = shlex.split(command)
-            else:
-                argv = []
-            if len(argv) >= 2 and Path(argv[0]).name == 'dp' and argv[1] == 'ingest':
-                if ingest is not None:
-                    raise IngestError('duplicate dp ingest hooks')
-                ingest = argv, timeout
-                continue
-            if argv and re.search(r'\bdp\s+ingest\b', command):
-                raise IngestError('expected direct dp ingest command')
-            code, stdout, stderr = runner(command, payload, timeout, env)
-            try:
-                answer = json.loads(stdout) if stdout.strip() else {}
-            except ValueError:
-                if event == 'PreToolUse':
-                    raise ValueError('st tool hook returned malformed JSON') from None
-                answer = {}
-                if event == 'SessionStart' and stdout.strip():
-                    notes.append(stdout.strip())
-            if not isinstance(answer, dict):
-                raise ValueError('st hook response must be an object')
-            specific = answer.get('hookSpecificOutput') or {}
-            if not isinstance(specific, dict):
-                raise ValueError('st hook-specific response must be an object')
-            denied = code == 2 or answer.get('decision') == 'block' or specific.get('permissionDecision') == 'deny'
-            if event == 'PreToolUse' and (denied or code != 0):
-                return {'decision': 'deny', 'reason': answer.get('reason') or specific.get('permissionDecisionReason') or stderr or 'st hook refused'}
-            if denied:
-                reasons.append(answer.get('reason') or stderr or 'st hook requests continuation')
-            note = specific.get('additionalContext') or answer.get('systemMessage')
-            if isinstance(note, str) and note:
-                notes.append(note)
-    if ingest is not None:
-        _ingest(ingest[0], payload, ingest[1], env, runner)
+    hooks = [hook for group in data['hooks'].get(equivalent, [])
+             if not group.get('matcher') or re.search(group['matcher'], payload['tool_name'])
+             for hook in group.get('hooks', [])]
+    provider = None
+    if event == 'PostToolUse':
+        hooks, provider = _post_hooks(hooks)
+    for hook in hooks:
+        command = hook['command']
+        timeout = min(float(hook.get('timeout', 30)), 45)
+        code, stdout, stderr = runner(command, payload, timeout, env)
+        try:
+            answer = json.loads(stdout) if stdout.strip() else {}
+        except ValueError:
+            if event == 'PreToolUse':
+                raise ValueError('st tool hook returned malformed JSON') from None
+            answer = {}
+            if event == 'SessionStart' and stdout.strip():
+                notes.append(stdout.strip())
+        if not isinstance(answer, dict):
+            raise ValueError('st hook response must be an object')
+        specific = answer.get('hookSpecificOutput') or {}
+        if not isinstance(specific, dict):
+            raise ValueError('st hook-specific response must be an object')
+        denied = code == 2 or answer.get('decision') == 'block' or specific.get('permissionDecision') == 'deny'
+        if event == 'PreToolUse' and (denied or code != 0):
+            return {'decision': 'deny', 'reason': answer.get('reason') or specific.get('permissionDecisionReason') or stderr or 'st hook refused'}
+        if denied:
+            reasons.append(answer.get('reason') or stderr or 'st hook requests continuation')
+        note = specific.get('additionalContext') or answer.get('systemMessage')
+        if isinstance(note, str) and note:
+            notes.append(note)
+    if provider:
+        completion = _completion(payload)
+        try:
+            code, _, _ = runner(provider['command'], completion,
+                                min(float(provider.get('timeout', 30)), 45), env)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise CompletionError('agy completion hook failed') from None
+        if code:
+            raise CompletionError('agy completion hook failed')
     if event == 'PreToolUse':
         return {'decision': 'allow'}
     if event == 'Stop':
@@ -257,7 +248,7 @@ def main(argv=None):
     except (OSError, ValueError, TypeError, KeyError) as exc:
         # Never let an adapter error become a tool authorization.
         answer = {'decision': 'deny', 'reason': 'st agy hook could not verify tool'} if args.event == 'PreToolUse' else {}
-        reason = str(exc) if isinstance(exc, IngestError) else type(exc).__name__
+        reason = str(exc) if isinstance(exc, CompletionError) else type(exc).__name__
         print(f'st agy hook: {reason}', file=sys.stderr)
         print(json.dumps(answer))
         return 1

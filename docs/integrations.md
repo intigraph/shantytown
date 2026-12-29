@@ -4,8 +4,7 @@
 > of these tools now live under the `intigraph` organization. Since the survey: the OpenCode and
 > Antigravity harnesses shipped ([Harnesses](harnesses.md)); the Seeds, `br` and self-hosted forge trackers
 > shipped ([Adapters](adapters.md)); `st fleet dashboard` exists as a read of the tracker and the
-> cards; and the Desire Path integration reads `dp stats` and supports opt-in
-> [Antigravity completion recording](harnesses.md#antigravity-cli-agy-experimental).
+> cards; and the Desire Path integration reads `dp stats` instead of recording misses.
 
 > The survey asked which existing tools could integrate with the crew, and how
 > to build a pluggable dashboard with a useful default implementation.
