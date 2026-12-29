@@ -315,7 +315,7 @@ This declaration does not authenticate the agent or change signing policy.
 Existing sessions receive it on their next normal launch.
 
 [Ephemeral jobs](ephemeral-agents.md#the-session-process) ignore
-`SHANTY_REMOTE_CONTROL` for both Claude and Codex. Codex jobs skip the managed
+`SHANTY_REMOTE_CONTROL` for Claude, Codex and AGY. Codex jobs skip the managed
 package check and apply the job sandbox directly to the local process.
 
 For crew with `[env] SHANTY_REMOTE_CONTROL = "true"`, Codex first starts the
@@ -388,7 +388,7 @@ launch behavior; passing this check does not prove account access to a model.
 
 Unlike Claude's compatibility default, an absent `SHANTY_REMOTE_CONTROL` does not
 opt Codex into this new binary prerequisite. Set the deployment value explicitly to
-enable or disable both harnesses.
+enable or disable Remote Control for Claude, Codex and AGY.
 
 `--dangerously-bypass-hook-trust` is a **default** here, and it is the only `dangerously-` flag in
 this repo that is not opt-in per card. It does not widen what the model may do — that is
@@ -735,6 +735,14 @@ required. The normal harness-switch command preserves other harness profiles;
 `harness_options.agy.model` and `harness_options.agy.effort` select its model and
 reasoning effort. The browser option remains a Claude preference. Agy launches
 with its sandbox and `useG1Credits = false`; st never enables paid credit fallback.
+
+Remote Control is off by default for AGY. If your deployment already sets
+`SHANTY_REMOTE_CONTROL = "true"` under `[env]`, the next interactive AGY crew
+launch or resume opts in without any configuration change. `st` adds only
+`--remote-control` to that session. It never passes `--remote-agent`, adds
+credentials or starts a global daemon. AGY uses the same boolean parser as
+Codex. An invalid value refuses interactive crew launch. Bound jobs and
+headless reviews ignore the setting and stay local.
 
 The session settings pointer is `settings/agy/<role>/settings.json` (or an
 independent `agent-<name>` override). Those settings carry st's canonical hook

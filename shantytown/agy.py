@@ -252,12 +252,22 @@ def make_harness(base):
             return True if '--remote-control' in shlex.split(line) else None
 
         def launch(self, card, settings_path, root=None):
-            from .harness import resolve_model, _crew_launch_identity, Unsupported
+            from . import ephemeral
+            from .harness import (CodexHarness, Unsupported, _bound_job,
+                                  _crew_launch_identity, resolve_model)
             from .runtime import _settings_env
             from .harness_options import warn_unsupported
             warn_unsupported(card, self.name)
             if not card.workspace:
                 raise Unsupported('agy requires an isolated workspace for hooks')
+            # Only the interactive session opts in. A bound job must stay local
+            # even when the deployment's crew setting is malformed.
+            job = None
+            if root and ephemeral.is_ephemeral_name(card.name):
+                try:
+                    job = ephemeral.read(root, card.name)
+                except (OSError, ValueError, TypeError) as error:
+                    raise Unsupported('job launch identity unreadable') from error
             model = resolve_model(card, root)
             if settings_path is flags_only:
                 line = 'agy'
@@ -294,6 +304,8 @@ def make_harness(base):
                 line += ' --effort ' + effort
             if card.dangerous:
                 line += ' --dangerously-skip-permissions'
+            if not _bound_job(job, card.name, self.name) and CodexHarness._remote_control(root):
+                line += ' --remote-control'
             return 'cd ' + shlex.quote(card.workspace) + ' && ' + line
 
         def settings_in_cmdline(self, cmdline):
