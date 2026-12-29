@@ -873,6 +873,12 @@ prompts without a clear frame boundary or a Codex prompt in a clipped search
 window give an unknown result. Automation must withhold typing, submission
 and clearing until the composer can be identified.
 
+When Codex refuses input before typing, the ephemeral job record can retain
+`startup_composer_refusal`. Its values are `prompt-style-absent` (even when
+other rows have styling), `conflicting-cues`, `clipped-view`, `queued` or
+`unknown`. The field contains no terminal text. A busy timeout alone leaves
+it absent. The failure summary stays unchanged for existing counters.
+
 Codex live delivery uses Tab to queue during a turn, including when a tall
 composer hides `Working` but the current model footer still advertises
 `tab to queue message`. Idle composers use Enter. A quoted hint in message

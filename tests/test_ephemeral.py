@@ -2756,8 +2756,20 @@ def test_over_cap_spawn_queues_lists_and_drains_on_job_end(store, monkeypatch, c
     assert eph.tickets(root) == []
 
 
+_LIVE_PROMPT = "\x1b[1m›\x1b[0m "
+
+
 @pytest.mark.parametrize("queued", [False, True])
-def test_codex_startup_unknown_state_stays_private_in_receipt(store, monkeypatch, capsys, queued):
+@pytest.mark.parametrize("screen,category", [
+    ("› private-sentinel", "unknown"),
+    ("\x1b[2mhistory\x1b[0m\n› private-sentinel" + "\n " * 90, "prompt-style-absent"),
+    (_LIVE_PROMPT + "private-sentinel\n" + _LIVE_PROMPT, "conflicting-cues"),
+    ("history\n" * 88 + _LIVE_PROMPT + "private-sentinel", "clipped-view"),
+    (_LIVE_PROMPT + "private-sentinel", "queued"),
+    ("Working (1s) · esc to interrupt\n" + _LIVE_PROMPT, None),
+])
+def test_codex_startup_unknown_state_stays_private_in_receipt(
+        store, monkeypatch, capsys, queued, screen, category):
     from dataclasses import replace
     from shantytown import triage
 
@@ -2772,8 +2784,11 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(store, monkeypatch
         assert _st(root, "--stop", first["name"]) == cli.OK
 
     sentinel = "private-sentinel"
-    pane = NullPanes(screen="› " + sentinel)
-    monkeypatch.setattr(triage, "input_state", lambda screen: "future-" + sentinel)
+    pane = NullPanes(screen=screen)
+    if category == "unknown":
+        monkeypatch.setattr(triage, "input_state", lambda screen: "future-" + sentinel)
+    if category is None:
+        monkeypatch.setattr(cli.time, "sleep", lambda _: None)
 
     def deliver(a):
         card = replace(launched[-1], harness="codex")
@@ -2784,13 +2799,22 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(store, monkeypatch
         _st(root, "--drain")
     else:
         assert _st(root, *spawn, "it-2") == cli.CANNOT_TELL
-    result = eph.read(root, launched[-1].name)["result"]
+    record = eph.read(root, launched[-1].name)
+    assert record.get("startup_composer_refusal") == category
+    assert sentinel not in json.dumps(record)
+    result = record["result"]
     assert result["cause"] == "launch failed"
     line, _, log = result["summary"].splitlines()[0].partition("; launcher log: ")
     assert bool(log) is queued
-    assert line == (
-        "job not started: startup composer is not confirmed empty; nothing typed"
-        " (state=unknown capture=no-attributes look=1)")
+    if category is None:
+        assert line == "job not started: startup composer not ready after 60s; nothing typed"
+        assert "startup_composer_refusal" not in record
+    else:
+        state = "queued" if category == "queued" else "unknown"
+        capture = "no-attributes" if category == "unknown" else "observed-attributes"
+        assert line == (
+            "job not started: startup composer is not confirmed empty; nothing typed"
+            f" (state={state} capture={capture} look=1)")
     assert sentinel not in json.dumps(result) + str(capsys.readouterr())
     assert not pane.sent and not pane.controls and not pane.picked
     assert not getattr(pane, "submits", []) and not getattr(pane, "selects", [])
