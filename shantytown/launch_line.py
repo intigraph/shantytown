@@ -16,6 +16,7 @@ first launch, and the owner's lock takes them as they come.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -112,11 +113,23 @@ if not poll.poll(seconds * 1000):
 """
 
 
+def _launcher_handle(pid):
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return None
+    try:
+        return os.pidfd_open(pid)
+    except OSError as exc:
+        # Python may have been built against a newer kernel than this host runs.
+        if exc.errno != errno.ENOSYS:
+            raise
+        return None
+
+
 @contextmanager
 def _bounded_launch():
     pid = os.getpid()
-    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-        fd = os.pidfd_open(pid)
+    fd = _launcher_handle(pid)
+    if fd is not None:
         try:
             guard = Popen([sys.executable, "-I", "-S", "-c", _WATCH,
                            str(fd), str(HANG_S), str(pid)], stdin=PIPE, pass_fds=(fd,))

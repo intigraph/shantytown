@@ -1,16 +1,25 @@
 """Launch contention and recovery with local processes only."""
+import errno
+import multiprocessing
 import os
-import select
 import signal
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
-from shantytown import cli, ephemeral as eph, fleet_governor as fg, launch_line
+from shantytown import cli, ephemeral as eph, fleet_governor as fg, launch_line, recruit
 from test_launch_line import _claim, _entry, _tk
+from test_recruit import policy, row
+
+
+@pytest.fixture(autouse=True)
+def disable_runner_watchdog(monkeypatch):
+    # A competing turn must never arm a kill deadline on the test runner.
+    monkeypatch.setattr(launch_line, "_bounded_launch", nullcontext)
 
 
 def test_track_share_winner_keeps_the_last_general_slot(tmp_path):
@@ -23,35 +32,71 @@ def test_track_share_winner_keeps_the_last_general_slot(tmp_path):
     assert _claim(tmp_path, **routes)["item"] == "urgent"
 
 
-@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires a process handle")
-def test_stopped_front_releases_both_locks_only_after_death(tmp_path, capfd, monkeypatch):
-    monkeypatch.setattr(launch_line, "HANG_S", 1, raising=False)
-    read, write = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        try:
-            os.close(read)
-            with (launch_line.turn(tmp_path, _entry(0, 1), time.monotonic() + 30),
-                  fg._local_lock(tmp_path)):
-                os.write(write, b"x")
-                os.kill(os.getpid(), signal.SIGSTOP)
-        finally:
-            os._exit(1)
-    os.close(write)
+@pytest.mark.parametrize("shares", [{}, {"ops": 80, "roadmap": 20}])
+def test_ready_recruit_respects_claimed_task_slot(tmp_path, shares):
+    pol = policy(max_agents=3, track_shares=shares, limits={"task": {"max_concurrent": 1}})
+    _tk(tmp_path, "peer", rank="2", track="ops")
+    assert _claim(tmp_path, cap=3, shares=shares)["item"] == "peer"
+    event = dict(item="ready", event_id="ready", revision="v1")
+    ticket, why = recruit.enqueue_ready_work(
+        tmp_path, pol, event, row("ready", rank="1"), admits=lambda h: True, capacity=True)
+    if shares:
+        assert (ticket, why) == (None, "task concurrency cap")
+        assert [t["item"] for t in eph.tickets(tmp_path)] == ["peer"]
+    else:
+        assert ticket and ticket["item"] == "ready", why
+
+
+def _hang_at_front(root, ready, unsupported):
+    def unavailable(pid):
+        raise OSError(errno.ENOSYS, "pidfd_open unavailable")
+
+    launch_line.HANG_S = 1
+    if unsupported:
+        os.pidfd_open = unavailable
+    with (launch_line.turn(root, _entry(0, 1), time.monotonic() + 30),
+          fg._local_lock(root)):
+        ready.set()
+        if unsupported:
+            time.sleep(10)
+        else:
+            os.kill(os.getpid(), signal.SIGSTOP)
+
+
+@pytest.mark.parametrize("unsupported", [False, True], ids=["stopped", "enosys"])
+def test_hung_front_releases_both_locks(tmp_path, capfd, unsupported):
+    if not unsupported:
+        fd = launch_line._launcher_handle(os.getpid())
+        if fd is None:
+            pytest.skip("requires a process handle")
+        os.close(fd)
+
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    child = ctx.Process(target=_hang_at_front, args=(tmp_path, ready, unsupported))
+    child.start()
     try:
-        assert select.select([read], [], [], 5)[0] and os.read(read, 1)
+        assert ready.wait(5)
         with pytest.raises(fg.AdmissionBusy):
             with launch_line.turn(tmp_path, _entry(1, 2), time.monotonic()):
                 pytest.fail("passed a live lock holder")
         with launch_line.turn(tmp_path, _entry(1, 2), time.monotonic() + 4):
-            assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             with fg._local_lock(tmp_path):
                 assert [e["id"] for e in launch_line.waiting(tmp_path)] == ["q-2"]
-        assert f"hung launcher pid={pid}" in capfd.readouterr().err
+        # Lock release can precede both waitability and the guard's stderr write.
+        child.join(timeout=4)
+        assert child.exitcode == (1 if unsupported else -signal.SIGKILL)
+        deadline = time.monotonic() + 4
+        diagnostics = ""
+        while f"hung launcher pid={child.pid}" not in diagnostics:
+            assert time.monotonic() < deadline, diagnostics
+            time.sleep(0.01)
+            diagnostics += capfd.readouterr().err
     finally:
-        os.close(read)
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
+        if child.is_alive():
+            child.kill()
+            child.join(timeout=4)
+        child.close()
 
 
 @pytest.mark.parametrize("remote", [False, True])
