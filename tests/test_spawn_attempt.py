@@ -51,3 +51,16 @@ def test_attempt_scopes_only_sdk_children_and_counts_failed_reads(tmp_path, monk
     assert start["attempt_id"] == end["attempt_id"] == outer.identifier
     assert end["item_reads"] == end["sd_shows"] == 2
     assert end["disposition"] == "error"
+
+
+def test_release_attempt_reads(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from shantytown import cli
+
+    tracker = Mock()
+    tracker.get.side_effect = [SimpleNamespace(assignee="old", revision=3), None]
+    monkeypatch.setattr(cli, "_tracker", lambda a: tracker)
+    with spawn_attempt.observe(tmp_path, dry_run=False) as attempt:
+        assert cli._spawn_clear_assignee(None, dict(item="private", name="old")) is None
+    assert attempt.item_reads == tracker.get.call_count == 2

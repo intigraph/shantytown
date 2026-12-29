@@ -9580,3 +9580,25 @@ def test_spawn_attempt_log_failure_cannot_block_launch(store, tmp_path):
     (directory / "spawn-attempts.jsonl").symlink_to(target)
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
     assert len(launched) == 1 and not target.exists()
+
+
+@pytest.mark.parametrize("flags", [(), ("--harness", "codex")])
+def test_drain_attempt_loses_slot(store, monkeypatch, flags):
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2", *flags) == cli.OK
+    ticket, = eph.tickets(root)
+    _two_slots(root)
+
+    def lose_slot(*args, **kwargs):
+        raise eph.OverCap("private capacity detail")
+
+    monkeypatch.setattr(eph, "plan", lose_slot)
+    assert _st(root, "--drain") == cli.OK
+    kept, = eph.tickets(root)
+    assert kept["id"] == ticket["id"] and len(launched) == 1
+    log = (eph.ledger_dir(root) / "spawn-attempts.jsonl").read_text()
+    assert "private capacity detail" not in log
+    assert json.loads(log.splitlines()[-1])["disposition"] == "requeued"

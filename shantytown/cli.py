@@ -6855,10 +6855,12 @@ def _spawn_clear_assignee(a, rec):
         return None
     try:
         tracker = _tracker(a)
+        spawn_attempt.item_read()
         current = tracker.get(item)
         if current is None or (getattr(current, "assignee", None) or "").strip() != name:
             return None
         tracker.update(item, assignee="", if_revision=current.revision)
+        spawn_attempt.item_read()
         if (getattr(tracker.get(item), "assignee", None) or "").strip() == name:
             return f"{item}: assignee {name} release unproven"
     except Exception as error:  # noqa: BLE001 - reported, never fatal to the ending
@@ -7325,7 +7327,11 @@ def _with_launcher_lock(spawn):
                 return spawn(a, **kwargs)
             attempt = stack.enter_context(spawn_attempt.observe(a.root, dry_run=a.dry_run))
             rc = spawn(a, **kwargs)
-            if rc == REFUSED:
+            # Losing a slot refuses the launch but returns the claim to the queue.
+            if getattr(a, "_ticket", None) is not None and (
+                    getattr(a, "_ticket_requeued", False) or getattr(a, "_ticket_lane_wait", False)):
+                attempt.disposition = "requeued"
+            elif rc == REFUSED:
                 attempt.disposition = "refused"
             elif rc != OK:
                 attempt.disposition = "unknown"
