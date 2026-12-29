@@ -1950,7 +1950,8 @@ class ClaudeRuntime:
                 # substitute the stale source when the controller cannot read it.
                 from .memory_lifecycle import launch_settings
                 try:
-                    return launch_settings(spec['settings'], prepare=False)
+                    effective = launch_settings(spec['settings'], prepare=False)
+                    return effective if Path(effective).is_file() else None
                 except (OSError, ValueError):
                     return None
             return spec['settings']

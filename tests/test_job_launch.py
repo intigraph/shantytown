@@ -425,6 +425,17 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
         assert events == ['groups', 'gid', 'uid', 'cwd', 'fds', 'exec']
 
 
+def test_isolated_claude_stamp_is_unknown_before_private_copy_exists(tmp_path, monkeypatch):
+    from shantytown.runtime import ClaudeRuntime
+    settings = tmp_path / 'job.json'
+    settings.write_text('{"autoMemoryEnabled":true}')
+    spec = dict(settings=str(settings), harness='claude', argv=['/bin/claude'])
+    monkeypatch.setattr(jobs, 'for_card', lambda root, card: (spec, 'fixture'))
+    runtime = ClaudeRuntime(None, lambda card: None, root=tmp_path)
+    assert runtime.settings_path(None) is None
+    assert list(tmp_path.glob('.claude-launch-*')) == []
+
+
 def test_preview_never_executes_a_privileged_probe(capability, monkeypatch):
     spec, _, _ = capability
     monkeypatch.setattr(jobs.subprocess, 'run', lambda *a, **k: pytest.fail('preview executed a helper'))

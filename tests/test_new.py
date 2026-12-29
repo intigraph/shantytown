@@ -434,6 +434,25 @@ def test_new_launches_and_stamps_the_repaired_private_settings(tmp_path, monkeyp
         stop_failure_hooks(root)[0]["hooks"][0]["command"]]
 
 
+def test_dry_run_does_not_regenerate_capture_settings(tmp_path, monkeypatch):
+    root = _world(tmp_path, harness="claude")
+    marker = root / "settings/.operator-capture-ellie"
+    marker.write_text("previous")
+    monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: NullPanes(live=set()))
+    assert cli._cmd_new(_Args(root=root, dry_run=True)) == cli.OK
+    assert marker.read_text() == "previous"
+    assert not (marker.parent / "agent-ellie.settings.json").exists()
+
+
+@pytest.mark.parametrize("missing", [None, "missing.json"])
+def test_unobservable_launch_does_not_inherit_a_previous_stamp(tmp_path, missing):
+    args = _Args(root=_world(tmp_path))
+    launches = cli._launches(args)
+    assert launches.record("ellie", tmp_path / "settings/worker.settings.json")
+    cli._launched_now(args, "ellie", missing)
+    assert launches.get("ellie") is None
+
+
 def test_new_dry_run_prints_and_creates_nothing(tmp_path, monkeypatch, capsys):
     root = _world(tmp_path)
     role = root / "settings/worker.settings.json"

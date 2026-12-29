@@ -4045,7 +4045,7 @@ def _run_command(a) -> int:
     return _not_yet(a.cmd)
 
 
-def _default_settings(root: Path, agents=()):
+def _default_settings(root: Path, agents=(), *, preview=False):
     """Resolve a card -> the settings file that wires its graph role's hooks.
 
     The file is EMITTED by `role set` / #6; #5 owns the launch seam,
@@ -4077,6 +4077,8 @@ def _default_settings(root: Path, agents=()):
         if (program.name in ("claude", "codex")
                 and (card.name in load(root).operator_capture_by_agent
                      or capture_stamp.is_file())):
+            if preview:
+                return str(Path(root) / "settings" / program.agent_settings_name(card.name))
             p, _, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
             write_text_atomic(p, rendered)
             # Remember ownership so removing an opt-in restores the role default.
@@ -4267,8 +4269,11 @@ def _launched_now(a, card_name: str, settings_path=None) -> None:
     (the stop is over — a record left behind would make its next real crash read as
     intentional, which is a fabricated decision and worse than no record).
     """
-    if settings_path:
-        _launches(a).record(card_name, settings_path)
+    launches = _launches(a)
+    if not settings_path or launches.record(card_name, settings_path) is None:
+        # A job may still be creating its private settings under another UID.
+        # An earlier session's stamp cannot establish what this one loaded.
+        launches.forget(card_name)
     cfg, _err = config.load_or_default(a.root)
     if cfg.accounts:
         from . import account_state
@@ -4446,7 +4451,8 @@ def _runtime(a, panes):
         agents = _registry(a).all().exact()
     except Exception:
         agents = []
-    return ClaudeRuntime(panes, _default_settings(a.root, agents), root=a.root)
+    resolve = _default_settings(a.root, agents, preview=getattr(a, "dry_run", False))
+    return ClaudeRuntime(panes, resolve, root=a.root)
 
 
 def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
@@ -13932,11 +13938,12 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     from .roster_events import mutation
+    reuse_launch = (not uid_launch and isinstance(runtime, ClaudeRuntime)
+                    and harness_mod.name_for(card, root=a.root) == "claude")
     with mutation(a.root, launched=card.name):
         # Rebuilding Claude's private copy here would undo the StopFailure
         # repair. Other providers can depend on the newly provisioned kit.
-        if (not uid_launch and isinstance(runtime, ClaudeRuntime)
-                and harness_mod.name_for(card, root=a.root) == "claude"):
+        if reuse_launch:
             runtime.start(card, session, launch=launch)
         else:
             runtime.start(card, session)
@@ -13947,7 +13954,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # rather than silently unapplied. Best-effort on purpose: a stamp that cannot
     # be written leaves the agent reporting `unknown`, which is the truth. It must
     # never turn a successful launch into a failure.
-    _launched_now(a, card.name, runtime.settings_path(card))
+    _launched_now(a, card.name, selected_settings if reuse_launch else runtime.settings_path(card))
     ledger_ok = _record_launch_unretirement(a, card)
     def note(why):
         if not getattr(a, "_startup_failure", ""):
