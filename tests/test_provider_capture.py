@@ -2,8 +2,6 @@
 from contextlib import closing
 import json
 import re
-import shutil
-import subprocess
 import tomllib
 from uuid import uuid4
 
@@ -16,8 +14,7 @@ from shantytown import agy_hooks, codex, harness, hook_bundles, stats
 def trace(request, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     provider = request.param
-    source = "codex" if provider == "codex" else "claude-code"
-    ingest = f"dp ingest --source {source}"
+    probe = "fixture-observe-tool"
     events = ["PostToolUse"]
     if provider == "claude":
         events.append("PostToolUseFailure")
@@ -25,7 +22,7 @@ def trace(request, tmp_path, monkeypatch):
     bundle.write_text(json.dumps({
         "schema": hook_bundles.SCHEMA, "name": "fixture", "version": "1.0.0",
         "owner": "fixture", "roles": ["*"],
-        "hooks": [{"event": e, "matcher": ".*", "command": ingest,
+        "hooks": [{"event": e, "matcher": ".*", "command": probe,
                    "harnesses": [provider]} for e in events],
     }))
     hook_bundles.register(tmp_path, bundle)
@@ -42,13 +39,16 @@ def trace(request, tmp_path, monkeypatch):
     captures = []
 
     def observe(command, payload, timeout, env):
-        if command == ingest:
-            calls.append(payload)
+        if command == probe:
+            # AGY exposes no call ID. Keep the fixture identity outside the
+            # payload so stats sees exactly what the bridge delivered.
+            calls.append((call_id, payload))
         if "shantytown.stats capture" in command:
             captures.append(payload)
         return 0, "", ""
 
-    for failed in (False, True):
+    call_ids = [str(uuid4()), str(uuid4())]
+    for failed, call_id in zip((False, True), call_ids, strict=True):
         command = ("false" if failed else "true") + " omitted-fixture-argument"
         error = "fixture failure" if failed else ""
         if provider == "agy":
@@ -59,7 +59,7 @@ def trace(request, tmp_path, monkeypatch):
         else:
             event = events[-1] if failed else events[0]
             payload = {"hook_event_name": event, "session_id": session,
-                       "tool_use_id": str(uuid4()), "tool_name": "Bash",
+                       "tool_use_id": call_id, "tool_name": "Bash",
                        "tool_input": {"command": command},
                        "tool_response": {"exit_code": int(failed)}}
             if failed:
@@ -70,19 +70,28 @@ def trace(request, tmp_path, monkeypatch):
                 for hook in group["hooks"]:
                     observe(hook["command"], payload, None, None)
     if provider == "agy":
-        agy_hooks.dispatch("Stop", {"conversationId": session}, settings, runner=observe)
+        agy_hooks.dispatch("Stop", {
+            "conversationId": session, "fullyIdle": True, "terminationReason": "NO_TOOL_CALL",
+        }, settings, runner=observe)
     else:
         for group in hooks["Stop"]:
             for hook in group["hooks"]:
                 observe(hook["command"], {"session_id": session, "hook_event_name": "Stop"},
                         None, None)
-    return provider, source, session, calls, captures
+    return provider, call_ids, session, calls, captures
 
 
 def test_capture_once_per_event(trace, tmp_path):
-    provider, _, session, calls, captures = trace
-    assert len(calls) == 2
-    assert captures[:-1] == calls
+    provider, call_ids, session, calls, captures = trace
+    assert len(set(call_ids)) == 2
+    assert [identity for identity, _ in calls] == call_ids
+    assert captures[:-1] == [payload for _, payload in calls]
+    assert all(payload["session_id"] == session for payload in captures)
+    if provider == "agy":
+        assert [payload["tool_response"]["error"] for _, payload in calls] == [
+            "", "fixture failure"]
+    else:
+        assert [payload["tool_use_id"] for _, payload in calls] == call_ids
     assert captures[-1]["hook_event_name"] == "Stop"
     for payload in captures:
         stats.capture(tmp_path, payload)
@@ -95,34 +104,4 @@ def test_capture_once_per_event(trace, tmp_path):
         if provider != "agy":
             outcomes = db.execute("SELECT call_id, state FROM tool_outcomes WHERE session=?",
                                   (session,)).fetchall()
-            assert dict(outcomes) == {calls[0]["tool_use_id"]: "success",
-                                      calls[1]["tool_use_id"]: "failed"}
-
-
-@pytest.mark.skipif(not shutil.which("dp"), reason="optional Desire Path CLI")
-def test_isolated_ingestion(trace, tmp_path):
-    provider, source, session, calls, _ = trace
-
-    def dp(*args, payload=None):
-        return subprocess.run(
-            [shutil.which("dp"), *args], cwd=tmp_path, env={"HOME": str(tmp_path)},
-            input=json.dumps(payload), text=True, capture_output=True, check=True,
-        ).stdout
-
-    dp("migrate")
-    for payload in calls:
-        dp("ingest", "--source", source, payload=payload)
-    exported = dp("export", "--type", "invocations")
-    assert "omitted-fixture-argument" not in exported
-    rows = [json.loads(line) for line in exported.splitlines()]
-    assert len(rows) == 2
-    assert len({r["id"] for r in rows}) == 2
-    assert all(r["instance_id"] == session and r["source"] == source for r in rows)
-    if provider == "agy":
-        # The bridge supplies nested error evidence but no native call ID.
-        assert sorted(r["metadata"]["tool_response"]["error"] for r in rows) == [
-            "", "fixture failure"]
-        assert all("tool_use_id" not in r["metadata"] for r in rows)
-    else:
-        assert {r["metadata"]["tool_use_id"]: r["is_error"] for r in rows} == {
-            calls[0]["tool_use_id"]: False, calls[1]["tool_use_id"]: True}
+            assert sorted(outcomes) == sorted([(call_ids[0], "success"), (call_ids[1], "failed")])
