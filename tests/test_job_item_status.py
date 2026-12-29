@@ -1154,3 +1154,15 @@ def test_board_binding_enabled_mid_haul(tmp_path, board, monkeypatch):
     assert step["state"] == "left" and "first completed" in step["reason"]
     assert not jis.open_step(saved)
     assert not any(row(board, p.stem).get("notes") for p in board.root.glob("*.json"))
+
+
+@pytest.mark.parametrize("forge", [None, "github", "forgejo", "", "unknown"])
+def test_pull_request_legacy_default_and_receipt(forge):
+    url = "https://forge.example/o/n/pulls/7"
+    rec = dict(repo="o/n", pr=7, forge=forge, publication=dict(url=url))
+    legacy = {None, "github"}
+    assert jis.pull_request(rec) == (PR if forge in legacy else url)
+    rec.pop("publication")
+    assert jis.pull_request(rec) == (PR if forge in legacy else "o/n#7")
+    rec.pop("forge")
+    assert jis.pull_request(rec) == PR

@@ -372,7 +372,8 @@ def _backend(a, default="files") -> str:
                          "tracker; refusing a guessed backend")
     declared = _deployment_default(a, "SHANTY_BACKEND")
     if declared:
-        if declared not in ("files", "beads", "br", "seeds", "forgejo"):
+        from .relay_doctor import BACKENDS
+        if not isinstance(declared, str) or declared not in BACKENDS:
             raise SystemExit(f"  refused: SHANTY_BACKEND={declared!r} is not a "
                              "supported backend. Fix [env] in "
                              "shantytown.toml (or the environment); a typo must "
@@ -5613,7 +5614,12 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     account opened, so the review can fail where the disarm still holds: a
     failed review post never skips the disarm, and both outcomes are reported."""
     import subprocess
-    if providers.for_record(rec).native_landing:
+    from . import publication_text
+    try:
+        provider = providers.for_record(rec)
+    except publication_text.Refused as error:
+        return [], f"REQUEST_CHANGES refused: {error}"
+    if provider.native_landing:
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run

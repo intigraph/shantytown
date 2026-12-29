@@ -521,3 +521,13 @@ def test_unproved_scrub_withholds_findings_and_still_blocks(monkeypatch, tmp_pat
                                             root=tmp_path)
     assert not problem and f.disarms
     assert "[redacted]" in f.posted[0]["body"] and "private" not in f.posted[0]["body"]
+
+
+def test_request_changes_reports_unsupported_forge_without_contact():
+    def unexpected(*args, **kwargs):
+        pytest.fail("unsupported forge must never reach a client")
+
+    notes, problem = cli._spawn_request_changes(
+        dict(JOB, forge="unknown"), HEAD, "changes", gh=unexpected, run=unexpected)
+    assert notes == []
+    assert "unsupported forge" in problem
