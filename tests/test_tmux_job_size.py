@@ -12,11 +12,11 @@ from shantytown import tmux, tmux_scope
 @pytest.mark.parametrize("override,default,expected", [
     ("200x120", "80x24", (200, 120)),
     ("120x60", "80x24", (120, 60)),
-    ("", "210x24", (210, 100)),
+    ("", "210x24", (210, 88)),
     ("", "80x140", (160, 140)),
-    ("0x200", "80x24", (160, 100)),
-    ("300x301", "80x24", (160, 100)),
-    ("200x80 -d", "invalid", (160, 100)),
+    ("0x200", "80x24", (160, 88)),
+    ("300x301", "80x24", (160, 88)),
+    ("200x80 -d", "invalid", (160, 88)),
 ])
 def test_job_dimensions(monkeypatch, override, default, expected):
     monkeypatch.setenv("SHANTY_JOB_TMUX_SIZE", override)
@@ -30,7 +30,13 @@ def test_job_dimensions(monkeypatch, override, default, expected):
 
 
 @pytest.mark.skipif(not shutil.which("tmux"), reason="tmux unavailable")
-def test_private_job_viewport(tmp_path, monkeypatch):
+@pytest.mark.parametrize("override,expected,owned", [
+    ("", "160x88", True),
+    ("160x100", "160x100", False),
+])
+def test_private_job_viewport(tmp_path, monkeypatch, override, expected, owned):
+    if override:
+        monkeypatch.setenv("SHANTY_JOB_TMUX_SIZE", override)
     panes = tmux.Tmux("test-" + uuid.uuid4().hex, root=tmp_path)
     monkeypatch.setattr(panes, "_bound_memory", lambda name: None)
     monkeypatch.setattr(tmux_scope, "launch_argv", lambda argv: argv)
@@ -57,7 +63,7 @@ def test_private_job_viewport(tmp_path, monkeypatch):
     try:
         panes.new_session("st-worker")
         panes.new_session(job, str(tmp_path))
-        assert size(job) == "160x100"
+        assert size(job) == expected
         assert panes.owns(job)
         assert run("show-options", "-wv", "-t", job, "remain-on-exit") == "on"
         with pytest.raises(RuntimeError, match="already exists"):
@@ -65,18 +71,19 @@ def test_private_job_viewport(tmp_path, monkeypatch):
         assert size("existing") == size("st-worker") == "80x24"
         assert run("show-options", "-gv", "default-size") == "80x24"
 
-        lines = [str(i) for i in range(1, 91)]
-        visible = display("\n".join(lines) + "\n", "89\n90")
+        lines = [str(i) for i in range(1, 81)]
+        visible = display("\n".join(lines) + "\n", "79\n80")
         assert "\n".join(lines) in visible
 
         # The first row wraps at a space, including the two prompt cells.
         body = "start " + "a" * 151 + " continuation\n" + "more words\n" * 45
         footer = "\nGPT-6.1\n? for shortcuts\n"
         prompt = "\033[1m›\033[0m "
-        # A full screen exceeds the conflict scanner's safety bound even
-        # when the last prompt fits. A fresh composer can prove ownership.
+        # A taller override can exceed the conflict scan even when the
+        # complete prompt fits. Clearing the screen isolates that limit.
         full = display(prompt + body + footer, "shortcuts")
-        assert not tmux._codex_owned_input(full, body)
+        assert "\ncontinuation" in full
+        assert tmux._codex_owned_input(full, body) is owned
         fresh = "\033[2J\033[H" + prompt + body + footer.replace("6.1", "6.2")
         visible = display(fresh, "GPT-6.2\n? for shortcuts")
         assert "\ncontinuation" in visible

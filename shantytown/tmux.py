@@ -1467,7 +1467,7 @@ class Tmux:
                        check=True)
 
     def _job_size(self) -> tuple[int, int]:
-        width, height = 160, 100
+        width, height = 160, 88
         override = os.environ.get("SHANTY_JOB_TMUX_SIZE", "")
         if re.fullmatch(r"[0-9]{1,3}x[0-9]{1,3}", override):
             cols, rows = map(int, override.split("x"))

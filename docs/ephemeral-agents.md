@@ -4508,7 +4508,8 @@ untagged bytecode, unknown tag text and redirects still refuse.
 
 ### Detached job size
 
-New ephemeral jobs start at 160 columns by 100 rows across harnesses.
+New ephemeral jobs start at 160 columns by 88 rows across harnesses. This keeps
+a full default viewport within the Codex conflict check.
 Set `SHANTY_JOB_TMUX_SIZE` in the launcher to choose another size, such as
 `200x120`. Larger dimensions on a running server are preserved. Standing
 crew, existing sessions and global tmux options stay unchanged. Attaching a

@@ -119,7 +119,7 @@ def test_only_new_ephemeral_sessions_retain_native_death(tmp_path, monkeypatch, 
     assert launch[launch.index('-c') + 1] == str(tmp_path.resolve())
     assert any('default-size' in argv for argv in calls) is retain
     if retain:
-        assert launch[launch.index('-x'):launch.index('-x') + 4] == ['-x', '160', '-y', '100']
+        assert launch[launch.index('-x'):launch.index('-x') + 4] == ['-x', '160', '-y', '88']
     else:
         assert '-x' not in launch and '-y' not in launch
     assert any('remain-on-exit' in argv for argv in calls) is retain
