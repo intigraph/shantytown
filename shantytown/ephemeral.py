@@ -8069,7 +8069,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     # removals, TMPDIR removal and external cleanup run OUTSIDE it: measured,
     # a teardown holding it across that I/O delayed admissions up to 6.3 s.
     # A per-job lock serializes two teardowns of the same job instead.
-    with _teardown_lock(root, name):
+    with _teardown_lock(root, name), parse_once():
         # Freeze: a provisioner may have held the ledger lock while the pane was
         # killed. Re-read AFTER it is released, and leave LAUNCHING/LIVE so no
         # provisioner can add a destination after this snapshot (it refuses
@@ -8167,11 +8167,17 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                     _path(root, name).unlink()
                 requeue = None
                 review_target_path(root, name).unlink(missing_ok=True)
-        if "terminal_scope" in rec:
-            # A crash or refusal here leaves DONE without a final receipt;
-            # reap replays only this check, never the disposal above.
-            finalize(root, rec)
-            rec = read(root, name)
+            from . import pool_refill
+            last = snapshot["state"] == ENDING and pool_refill.last_release(root, rec)
+        try:
+            if "terminal_scope" in rec:
+                # A crash or refusal here leaves DONE without a final receipt;
+                # reap replays only this check, never the disposal above.
+                finalize(root, rec)
+                rec = read(root, name)
+        finally:
+            if last:
+                pool_refill.request(root, rec)
     if requeue is not None and rec.get("result"):
         raise Refused("job ended during teardown; no replacement queued")
     return rec
