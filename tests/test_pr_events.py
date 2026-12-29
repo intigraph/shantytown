@@ -2808,7 +2808,8 @@ def test_capacity_crash_after_enqueue(capacity_case, monkeypatch):
     assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "admitted"
 
 
-def test_capacity_real_pool_release_runs_normal_queue(capacity_case, monkeypatch):
+@pytest.fixture
+def full_ready_pool(capacity_case, monkeypatch):
     from shantytown import recruit
     case = capacity_case
     monkeypatch.setattr(recruit, "free_slots", case.real_free_slots)
@@ -2817,10 +2818,48 @@ def test_capacity_real_pool_release_runs_normal_queue(capacity_case, monkeypatch
                            priority=1, requester="pool", now=cli.time.time())
     with eph.lock(case.root):
         eph.enqueue(case.root, other)
+    return other
+
+
+@pytest.mark.parametrize("revision, outcome", [(3, "admitted"), (4, "superseded")])
+def test_capacity_single_observation_on_slot_release(
+        capacity_case, full_ready_pool, tmp_path, monkeypatch, revision, outcome):
+    from shantytown import ready_capacity
+
+    case = capacity_case
+    feed = _write(tmp_path / "single.jsonl", _ready(item="demo-1"))
+    assert _st(case.root, "--drain-events", str(feed)) == cli.CANNOT_TELL
+    feed.unlink()
+    assert ready_capacity.read(case.marker, case.binding) == case.ev
+    assert case.marker.with_suffix(".slot").is_file()
+    assert not pe.settled(case.root) and not eph.records(case.root)
+    assert [t["id"] for t in eph.tickets(case.root)] == [full_ready_pool["id"]]
+
+    case.rows[0]["revision"] = revision
+    with eph.lock(case.root):
+        eph.settle(case.root, full_ready_pool["id"])
+    # Two wakes can be scheduled before either drain consumes the wait.
+    wakes = []
+    with monkeypatch.context() as patch:
+        patch.setattr(eph.subprocess, "Popen", lambda argv, **kw: wakes.append(argv))
+        eph.account_slot_released(case.root)
+        eph.account_slot_released(case.root)
+    assert len(wakes) == 2
+    for argv in wakes:
+        assert cli.main(argv[argv.index("--root"):]) == cli.OK
+        assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == outcome
+        assert not case.marker.exists() and not case.marker.with_suffix(".slot").exists()
+        assert not eph.tickets(case.root)
+        expected = [case.ev["event_id"]] if outcome == "admitted" else []
+        assert [job["request_id"] for job in eph.records(case.root)] == expected
+
+
+def test_capacity_real_pool_release_runs_normal_queue(capacity_case, full_ready_pool):
+    case = capacity_case
     case.offer()
     assert case.marker.exists()
     with eph.lock(case.root):
-        eph.settle(case.root, other["id"])
+        eph.settle(case.root, full_ready_pool["id"])
     assert _st(case.root, "--drain") == cli.OK
     assert not eph.records(case.root)
     assert _st(case.root, "--slot-released", "--drain") == cli.OK
