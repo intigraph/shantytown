@@ -120,7 +120,7 @@ GHOST = "\x1b[2mprivate suggestion\x1b[0m"
 def history_screen(previous, body=GHOST):
     return "\n".join([
         previous, *(["output"] * 17), RULE, PROMPT + body, RULE,
-        "\x1b[2mGPT-6 · ~/private\x1b[0m", "? for shortcuts", "status",
+        "\x1b[2mGPT-6 · ~/private\x1b[0m", "⚠ 3 warnings · f2 to view", "status",
     ])
 
 
