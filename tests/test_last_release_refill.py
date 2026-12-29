@@ -434,7 +434,8 @@ def test_advance_notice_does_not_repeat_last_release_wake(pool):
     notice_bundle.pool_refill(root, cfg)
     end(root, name)
     msg, = box.unread("boss")
-    assert wakes == [("st-boss", attribute(msg.body, ST_JOB_RESULT))]
+    (pane, body), = wakes
+    assert pane == "st-boss" and body.startswith(attribute(msg.body, ST_JOB_RESULT) + " [notice ")
 
 
 def test_lost_receipt_recovers_on_concurrent_release(pool, monkeypatch, capsys):
@@ -565,3 +566,139 @@ def test_remote_lost_reply_uses_original_marker(pool, monkeypatch, route):
     assert len(rows) == len(wakes) == 1
     path = eph.ledger_dir(root) / f"pool-refill-{route}-boss.json"
     assert json.loads(path.read_text())["wake"] == "sent"
+
+
+@pytest.mark.parametrize("first", ["release", "sweep", "inflight"])
+def test_one_idle_wake_per_refill_episode(pool, monkeypatch, first):
+    from shantytown import config, notice_bundle as notices
+
+    root, box, wakes = pool
+    with (root / "shantytown.toml").open("a") as stream:
+        stream.write('[notice_bundle]\nagents = ["boss"]\ncount = 1\n')
+    cfg = config.load(root)
+
+    def sweep():
+        notices.pool_refill(root, cfg)
+        notices.sweep(root, cfg.notice_bundle, (None, None, send))
+
+    def send(to, body):
+        wakes.append((to, body))
+        return True
+
+    name = job(root, 1)
+    sweep()
+    assert len(wakes) == 1 and "1/3 slots" in wakes.pop()[1]
+    if first == "sweep":
+        request = pool_refill.request
+
+        def sweep_first(root, rec):
+            sweep()
+            request(root, rec)
+
+        monkeypatch.setattr(pool_refill, "request", sweep_first)
+    if first == "inflight":
+        def during_send(to, body):
+            sweep()
+            send(to, body)
+
+        monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(
+            exists=lambda _: True, send=during_send))
+    end(root, name)
+    sweep()
+    assert len(box.unread("boss")) == 1
+    assert len(wakes) == 1, wakes
+
+
+@pytest.mark.parametrize("outcome", [False, None, True])
+def test_idle_claim_receipt_and_independent_failure(pool, monkeypatch, outcome):
+    from contextlib import closing
+    from shantytown import config, notice_bundle as notices
+    from shantytown.tmux import PaneSubmissionUnverified
+
+    root, box, wakes = pool
+    with (root / "shantytown.toml").open("a") as stream:
+        stream.write('[notice_bundle]\nagents = ["boss"]\ncount = 1\n')
+    cfg = config.load(root)
+
+    def attempt(to, body):
+        wakes.append(body)
+        if outcome is None:
+            raise PaneSubmissionUnverified("submission uncertain")
+
+    monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(
+        exists=lambda _: outcome is not False, send=attempt))
+    name = job(root, 1)
+    notices.pool_refill(root, cfg)
+    with closing(notices.connect(root)) as db, db:
+        db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
+                      VALUES ('failure','boss','result','Needs a decision','job failed',1,1)""")
+    end(root, name)
+    msg, = box.unread("boss")
+    with closing(notices.connect(root)) as db:
+        row, = db.execute("SELECT * FROM notices WHERE kind='refill'")
+        assert row["state"] == {False: "pending", None: "UNKNOWN", True: "sent"}[outcome]
+        if outcome is not False:
+            assert row["line"] == msg.body
+        assert db.execute("SELECT state FROM notices WHERE id='failure'").fetchone()[0] == "pending"
+    notices.pool_refill(root, cfg)
+    notices.sweep(root, cfg.notice_bundle, (None, None, lambda _, body: wakes.append(body) or True))
+    assert len(wakes) == 2
+    assert sum("job failed" in body for body in wakes) == 1
+    assert box.unread("boss") == [msg]
+
+
+def test_idle_wake_keeps_the_planner_request(pool):
+    from contextlib import closing
+    from shantytown import config, notice_bundle as notices
+
+    root, box, wakes = pool
+    (root / "crew/plan.json").write_text('{"role":"lead","pane":"st-plan"}')
+    with (root / "shantytown.toml").open("a") as stream:
+        stream.write('[notice_bundle]\nagents = ["boss", "plan"]\n'
+                     '[triage]\nrecipient_role = "lead"\n')
+    name = job(root, 1)
+    notices.pool_refill(root, config.load(root))
+
+    def planned():
+        with closing(notices.connect(root)) as db:
+            return [tuple(row) for row in db.execute(
+                "SELECT id, line, state FROM notices WHERE recipient='plan'")]
+
+    before = planned()
+    assert len(before) == 1 and before[0][2] == "pending"
+    end(root, name)
+    assert planned() == before
+    assert len(box.unread("boss")) == len(wakes) == 1
+
+
+@pytest.mark.parametrize("seen", [True, False])
+def test_prompt_receipt_settles_an_unconfirmed_idle_wake(pool, monkeypatch, seen):
+    from contextlib import closing
+    import io
+    from shantytown import config, notice_bundle as notices
+    from shantytown.tmux import PaneSubmissionUnverified
+
+    root, box, wakes = pool
+    with (root / "shantytown.toml").open("a") as stream:
+        stream.write('[notice_bundle]\nagents = ["boss"]\n')
+
+    def send(pane, body):
+        wakes.append(body)
+        raise PaneSubmissionUnverified("submission uncertain")
+
+    monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: True, send=send))
+    end(root, job(root, 1))
+    body, = wakes
+    shown = []
+
+    def turn(prompt):
+        event = dict(hook_event_name="UserPromptSubmit", session_id="s1", prompt=prompt)
+        notices.on_turn(root, "boss", lambda _, text: shown.append(text) or True,
+                        receipt=notices.prompt_receipt(io.StringIO(json.dumps(event))))
+
+    turn(body if seen else "unrelated")
+    with closing(notices.connect(root)) as db, db:
+        db.execute("UPDATE notices SET attempted=attempted-600")
+    turn("later")
+    assert len(wakes) == 1 and len(box.unread("boss")) == 1
+    assert len(shown) == int(not seen)

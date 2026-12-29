@@ -124,7 +124,7 @@ def _recover(box, row, body):
     return msg
 
 
-def _wake(root, path, claim, msg, args, owner, blocked):
+def _wake(root, path, claim, msg, args, owner, blocked, cfg):
     from . import cli, inbox_count_cache
 
     inbox_count_cache.invalidate(owner.name)
@@ -146,13 +146,21 @@ def _wake(root, path, claim, msg, args, owner, blocked):
             reserved = True
         return False
 
-    sent = cli._wake_result_card(cli._panes(args), owner, msg.body, held=reserve_or_block)
-    # A queued or interrupted submission belongs to native delivery custody.
-    # Only a proven refusal before typing releases our attempt.
-    if reserved and sent is not None:
-        with eph.lock(root):
-            if _previous(path) == attempted:
-                write_json_atomic(path, dict(claim, wake="sent") if sent else claim)
+    def send(text):
+        sent = cli._wake_result_card(cli._panes(args), owner, text, held=reserve_or_block)
+        # A queued or interrupted submission belongs to native delivery custody.
+        # Only a proven refusal before typing releases our attempt.
+        if reserved and sent is not None:
+            with eph.lock(root):
+                if _previous(path) == attempted:
+                    write_json_atomic(path, dict(claim, wake="sent") if sent else claim)
+        return sent
+
+    if owner.name in cfg.notice_bundle.agents:
+        from . import notice_bundle
+        notice_bundle.wake_idle(root, cfg, owner.name, msg.body, send)
+    else:
+        send(msg.body)
 
 
 def _request(root, rec):
@@ -242,7 +250,7 @@ def _request(root, rec):
                 if pending != row:
                     write_json_atomic(path, pending)
             if old.read is not True:
-                _wake(root, path, pending, old, args, owner, blocked)
+                _wake(root, path, pending, old, args, owner, blocked, cfg)
                 return
             previous = pending
         else:
@@ -290,7 +298,7 @@ def _request(root, rec):
         if _previous(path) != claim:
             return
         write_json_atomic(path, pending)
-    _wake(root, path, pending, msg, args, owner, blocked)
+    _wake(root, path, pending, msg, args, owner, blocked, cfg)
 
 
 def request(root, rec):
