@@ -7317,6 +7317,15 @@ def _spawn_run_apply(a) -> int | None:
     return REFUSED
 
 
+def _spawn_give_back(root, ticket, **kwargs) -> bool:
+    from . import ephemeral as eph
+
+    # Drain flags steer the next claim even if this one was removed or replaced.
+    kept = eph.give_back(root, ticket, **kwargs)
+    spawn_attempt.disposition("requeued" if kept else "unknown")
+    return kept
+
+
 def _with_launcher_lock(spawn):
     """Let go of the launcher lock when the launch is over, however it ended."""
     @functools.wraps(spawn)
@@ -7327,14 +7336,8 @@ def _with_launcher_lock(spawn):
                 return spawn(a, **kwargs)
             attempt = stack.enter_context(spawn_attempt.observe(a.root, dry_run=a.dry_run))
             rc = spawn(a, **kwargs)
-            # Losing a slot refuses the launch but returns the claim to the queue.
-            if getattr(a, "_ticket", None) is not None and (
-                    getattr(a, "_ticket_requeued", False) or getattr(a, "_ticket_lane_wait", False)):
-                attempt.disposition = "requeued"
-            elif rc == REFUSED:
-                attempt.disposition = "refused"
-            elif rc != OK:
-                attempt.disposition = "unknown"
+            if rc != OK and attempt.disposition != "requeued":
+                attempt.disposition = "refused" if rc == REFUSED else "unknown"
             return rc
     return run
 
@@ -8732,13 +8735,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
                     # next ticket. The drain skips this claim for this pass.
-                    eph.give_back(a.root, ticket, not_before=getattr(over, "not_before", None))
+                    _spawn_give_back(a.root, ticket, not_before=getattr(over, "not_before", None))
                     a._ticket_lane_wait = True
                     a._ticket_lane_wait_reason = str(over)
                     raise
                 if ticket is not None:
                     # Raced for the slot and lost: the same ticket, same age.
-                    eph.give_back(a.root, ticket)
+                    _spawn_give_back(a.root, ticket)
                     a._ticket_requeued = True
                     a._ticket_wait_harness = eph.harness_for(req, policy)
                     raise
@@ -8911,9 +8914,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     check_launch()
                     eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
-                        eph.give_back(a.root, ticket, account_wait=(rec["harness"], str(refusal)))
+                        _spawn_give_back(a.root, ticket, account_wait=(rec["harness"], str(refusal)))
                         a._ticket_requeued = True
-                        spawn_attempt.disposition("requeued")
                         a._ticket_wait_harness = rec["harness"]
                         return OK
                     return _spawn_enqueue(a, req, policy, actor, refusal, reservation=rec)
@@ -9374,13 +9376,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # task with only a FAILED event. Keep it queued at its age; the
             # next launch skips the taken name.
             with eph.lock(a.root):
-                eph.give_back(a.root, ticket)
+                _spawn_give_back(a.root, ticket)
             a._ticket_kept = str(e)
         elif (isinstance(e, eph.Passing) and ticket is not None and not end_launch
               and _spawn_keeps(ticket)):
             due = time.time() + eph.HOLD_RETRY_S
             with eph.lock(a.root):
-                kept = eph.give_back(a.root, ticket, not_before=due, held=e.reason)
+                kept = _spawn_give_back(a.root, ticket, not_before=due, held=e.reason)
                 same = eph.hold_red_base(a.root, ticket, e.reason, due) if e.red_base else []
             if kept:
                 a._ticket_held = e.reason + (f"; {len(same)} more ticket(s) wait for the same base"

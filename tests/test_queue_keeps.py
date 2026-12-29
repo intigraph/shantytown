@@ -159,6 +159,8 @@ def test_an_unread_answer_at_launch_keeps_the_ticket(pull):
     _resume(pull.root)
     assert _st(pull.root, "--drain") == cli.OK
     assert "binding refused" in _one(pull.root)["held"] and eph.live(pull.root) == []
+    log = eph.ledger_dir(pull.root) / "spawn-attempts.jsonl"
+    assert json.loads(log.read_text().splitlines()[-1])["disposition"] == "requeued"
     del pull.info["down"]
     _due(pull.root)
     assert _st(pull.root, "--drain") == cli.OK and len(pull.launched) == 1

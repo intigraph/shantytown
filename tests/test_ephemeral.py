@@ -2817,6 +2817,11 @@ def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, mo
     assert eph.tickets(root) == [] and len(launched) == 1
 
 
+def _last_spawn_disposition(root):
+    log = eph.ledger_dir(root) / "spawn-attempts.jsonl"
+    return json.loads(log.read_text().splitlines()[-1])["disposition"]
+
+
 def test_a_drained_ticket_refused_for_a_taken_name_is_kept_queued(store, monkeypatch, capsys):
     root, _panes, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
@@ -2833,6 +2838,7 @@ def test_a_drained_ticket_refused_for_a_taken_name_is_kept_queued(store, monkeyp
     assert _st(root, "--drain") == cli.OK
     err = capsys.readouterr().err
     assert "kept queued for a fresh name" in err and "dropped" not in err
+    assert _last_spawn_disposition(root) == "requeued"
     (kept,) = eph.tickets(root)
     assert kept["item"] == "it-2" and kept["state"] == eph.QUEUED
     assert eph.dropped(root, time.time()) == [] and len(launched) == 1
@@ -4245,6 +4251,7 @@ def test_account_capacity_queues_and_release_starts_priority_once(store, monkeyp
     # A capacity wait during a drain preserves the ticket and terminates the pass.
     assert _st(root, '--drain') == cli.OK
     assert eph.tickets(root)[0]['account_wait']['at'] > waiting['at']
+    assert _last_spawn_disposition(root) == "requeued"
     assert len(eph.tickets(root)) == 3 and not eph.dropped(root, NOW)
     full[0] = False
     monkeypatch.setattr(eph, 'kick_drain', lambda r: _st(r, '--drain'))
@@ -9583,7 +9590,8 @@ def test_spawn_attempt_log_failure_cannot_block_launch(store, tmp_path):
 
 
 @pytest.mark.parametrize("flags", [(), ("--harness", "codex")])
-def test_drain_attempt_loses_slot(store, monkeypatch, flags):
+@pytest.mark.parametrize("lost", [False, True])
+def test_drain_attempt_loses_slot(store, monkeypatch, flags, lost):
     root, _, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
@@ -9593,12 +9601,40 @@ def test_drain_attempt_loses_slot(store, monkeypatch, flags):
     _two_slots(root)
 
     def lose_slot(*args, **kwargs):
+        if lost:
+            eph.drop(root, ticket["id"], "removed", time.time())
         raise eph.OverCap("private capacity detail")
 
     monkeypatch.setattr(eph, "plan", lose_slot)
     assert _st(root, "--drain") == cli.OK
-    kept, = eph.tickets(root)
-    assert kept["id"] == ticket["id"] and len(launched) == 1
+    assert len(launched) == 1
     log = (eph.ledger_dir(root) / "spawn-attempts.jsonl").read_text()
     assert "private capacity detail" not in log
-    assert json.loads(log.splitlines()[-1])["disposition"] == "requeued"
+    if lost:
+        assert not eph.tickets(root)
+        assert _last_spawn_disposition(root) == "refused"
+    else:
+        kept, = eph.tickets(root)
+        assert kept["id"] == ticket["id"]
+        assert _last_spawn_disposition(root) == "requeued"
+
+
+def test_account_wait_cannot_return_a_replaced_claim(store, monkeypatch):
+    from shantytown.fleet_governor import CapacityWait
+
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda *a: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda *a: CapacityWait("full"))
+    assert _task(root, "it-1") == cli.OK
+    give_back = eph.give_back
+
+    def replace_claim(root, ticket, **kwargs):
+        eph._put(root, dict(ticket, claim_id="replacement"))
+        return give_back(root, ticket, **kwargs)
+
+    monkeypatch.setattr(eph, "give_back", replace_claim)
+    assert _st(root, "--drain") == cli.OK
+    kept, = eph.tickets(root)
+    assert kept["claim_id"] == "replacement" and not launched
+    assert _last_spawn_disposition(root) == "unknown"

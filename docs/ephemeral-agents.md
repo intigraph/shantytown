@@ -984,7 +984,11 @@ can leave a gap, so a missing end means the disposition is unknown.
 Dry runs use a temporary ID and write no attempt records.
 
 The end distinguishes launched, queued, requeued, yielded, refused, unknown
-and error. `item_reads` counts attempted exact item lookups, combined item
+and error. A drain records a returned claim as requeued only when the queue
+confirms the return, including a name collision or transient hold. A removed
+or replaced claim yields refused or unknown according to the launch result.
+
+`item_reads` counts attempted exact item lookups, combined item
 and comment reads, and separate grant detail reads. Reusing a snapshot adds
 nothing. `sd_shows` counts SDK show calls separately. Neither count measures
 HTTP requests, which remain `null`. Only the sd child environment receives
