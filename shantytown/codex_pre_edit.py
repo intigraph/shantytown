@@ -11,6 +11,8 @@ import time
 
 from .runtime import PRE_EDIT_PER_CALL_SECS, PRE_EDIT_TOTAL_BUDGET_SECS
 
+MAX_WORKERS = 4
+
 
 def targets(payload):
     if not isinstance(payload, dict) or payload.get("tool_name") != "apply_patch":
@@ -46,9 +48,20 @@ def main():
     env = dict(os.environ, YUPANA_PROJECTION_HTTP_TIMEOUT_SECS=str(PRE_EDIT_PER_CALL_SECS),
                YUPANA_PROJECTION_TOTAL_BUDGET_SECS=str(PRE_EDIT_TOTAL_BUDGET_SECS))
 
-    def check(edit):
-        # A queued guard inherits only the time left when its worker starts.
-        timeout = deadline - time.monotonic()
+    # Patch order must not decide which guards get the earliest cutoff.
+    edits = sorted(targets(payload), key=lambda edit: edit["tool_input"]["file_path"])
+    if not edits:
+        return
+    # Reserve one share for each queued group of four. A free worker can
+    # start the next group early and use the time its predecessor saved.
+    # Slow guards can still time out at their group's cutoff.
+    groups = (len(edits) + MAX_WORKERS - 1) // MAX_WORKERS
+    share = max(0, deadline - time.monotonic()) / groups
+
+    def check(index):
+        edit = edits[index]
+        reserved = (groups - 1 - index // MAX_WORKERS) * share
+        timeout = deadline - reserved - time.monotonic()
         if timeout <= 0:
             return None
         try:
@@ -65,11 +78,8 @@ def main():
             return result.stdout
         return None
 
-    # Dividing time by path count killed slow denials even when other paths
-    # finished early. Bound child count while keeping pending checks alive.
-    # map yields in patch order so simultaneous denials have a stable reason.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for denial in pool.map(check, targets(payload)):
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        for denial in pool.map(check, range(len(edits))):
             if denial:
                 print(denial, end="")
                 return

@@ -176,25 +176,26 @@ def test_patch_body_cannot_fabricate_a_target(worker):
 
 
 @pytest.mark.parametrize("worker", ["codex"], indirect=True)
-def test_slow_source_guard_leaves_time_for_move_destination(worker, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("order", ["source_only", "move_first", "move_last"])
+def test_slow_source_guard_leaves_time_for_move_destination(
+        worker, tmp_path, monkeypatch, capsys, order):
     _, receipt, _ = worker
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("BOBBIN_ROLE", "worker")
     monkeypatch.setattr(codex_pre_edit, "PRE_EDIT_TOTAL_BUDGET_SECS", 2)
-    patch = """*** Begin Patch
-*** Update File: slow
-*** Move to: protected
-@@
--x
-+y
-*** End Patch"""
+    deletes = [] if order == "source_only" else ["a-slow", "b-slow", "c-slow"]
+    source = "slow" if not deletes else "d-slow"
+    move = f"*** Update File: {source}\n*** Move to: protected\n@@\n-x\n+y"
+    changes = [f"*** Delete File: {name}" for name in deletes]
+    changes.insert(0 if order == "move_first" else len(changes), move)
+    patch = "\n".join(["*** Begin Patch", *changes, "*** End Patch"])
     event = {"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
              "tool_input": {"command": patch}, "cwd": str(tmp_path)}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
     codex_pre_edit.main()
     calls = [json.loads(line)[2] for line in receipt.read_text().splitlines()]
-    assert sorted(e["tool_input"]["file_path"] for e in calls) == [
-        str(tmp_path / "protected"), str(tmp_path / "slow")]
+    assert sorted(e["tool_input"]["file_path"] for e in calls) == sorted(
+        str(tmp_path / name) for name in [*deletes, source, "protected"])
     answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
     assert answer["permissionDecision"] == "deny"
     assert answer["permissionDecisionReason"] == str(tmp_path / "protected")
@@ -267,13 +268,14 @@ def test_slow_denial_survives_in_either_order(monkeypatch, names, capsys):
     assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-def test_queued_guard_uses_only_remaining_patch_budget(monkeypatch, capsys):
+@pytest.mark.parametrize("names", [("a", "b", "c", "d", "hung"), ("hung", "d", "c", "b", "a")])
+def test_queued_guard_uses_only_remaining_patch_budget(monkeypatch, capsys, names):
     now = 10.0
     calls = {}
 
     def advance():
         nonlocal now
-        now += 1.25
+        now += 0.75
 
     wave = threading.Barrier(4, action=advance, timeout=5)
 
@@ -287,7 +289,7 @@ def test_queued_guard_uses_only_remaining_patch_budget(monkeypatch, capsys):
         wave.wait()
         return SimpleNamespace(returncode=0, stdout="")
 
-    run_timed_patch(monkeypatch, ["a", "b", "c", "d", "hung"], lambda: now, run)
-    assert calls == {"/a": 2, "/b": 2, "/c": 2, "/d": 2, "/hung": 0.75}
+    run_timed_patch(monkeypatch, names, lambda: now, run)
+    assert calls == {"/a": 1, "/b": 1, "/c": 1, "/d": 1, "/hung": 1.25}
     assert now == 12
     assert capsys.readouterr().out == ""
