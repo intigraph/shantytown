@@ -14219,6 +14219,9 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                     from .triage import INPUT_QUEUED, _SGR
                     # This reaches the terminal job receipt. Describe only what
                     # the capture shows, never the input or a future enum value.
+                    if job is not None:
+                        from .launch_prompt import record_composer_refusal
+                        record_composer_refusal(a.root, job, before, state)
                     reason = "queued" if state == INPUT_QUEUED else "unknown"
                     if _SGR.search(before):
                         capture = "observed-attributes"

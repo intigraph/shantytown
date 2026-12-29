@@ -24,7 +24,7 @@ every chapter; this page routes by task.
 | Upgrade deprecated deployment keys | [Provider-neutral configuration migration](migration/provider-neutral-config.md) |
 | Every command and exit code | [The CLI](cli.md), [`st prime`](prime.md) |
 | One group of commands in depth | The pages under [The CLI](cli.md#where-each-command-is-described): sessions, dispatch, work items, crews, stops, messages, supervision, tooling and pushes |
-| Choose agent programs and models | [Harnesses](harnesses.md), [local models](local-models.md), [work classes](work-class-routing.md) |
+| Choose agent programs and models | [Harnesses](harnesses.md), [hook contracts](hook-parity.md), [local models](local-models.md), [work classes](work-class-routing.md) |
 | Check remote access to a standing session | [Remote control for standing agents](remote-control-harnesses.md) |
 | Choose roles and reporting lines | [Roles](roles.md), [agent card](agent-card.md) |
 | Reach a crew from a phone | [Phone access](android-crew-sessions.md) |

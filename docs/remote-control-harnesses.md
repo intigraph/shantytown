@@ -15,11 +15,11 @@ Use an explicit off setting when remote access is unwanted.
 SHANTY_REMOTE_CONTROL = "false"
 ```
 
-Check which changes your installed `st` contains. The AGY launcher
-([#1844](https://github.com/intigraph/shantytown/pull/1844)), remote list
-([#1846](https://github.com/intigraph/shantytown/pull/1846)) and OpenCode adapter
-([#1847](https://github.com/intigraph/shantytown/pull/1847)) are independent
-proposals. Treat each as pending until verified in your build.
+This revision includes [remote discovery](https://github.com/intigraph/shantytown/pull/1846).
+Check your installed build separately for the AGY launcher
+([#1844](https://github.com/intigraph/shantytown/pull/1844)) and OpenCode adapter
+([#1847](https://github.com/intigraph/shantytown/pull/1847)). The list can
+report launch evidence even without those changes.
 
 | Effective value | Claude Code | Codex | AGY before #1844 | AGY with #1844 | OpenCode before #1847 | OpenCode with #1847 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -146,22 +146,24 @@ unlock the gated build.
 Before #1846, local Claude, AGY and OpenCode rows in
 `st agent remote list --json` report `availability: unavailable` without
 launch evidence. Missing fields say nothing about the running session.
-With #1846, the list skips jobs, leaves foreign cards unprobed and reports
-local OpenCode as `unsupported`. Only Codex has a live connection check.
+With #1846, the list skips jobs and leaves
+foreign cards unprobed. Only Codex has a live connection check.
 
-**OpenCode discovery is separate from launch support.** An `unsupported`
-row in #1846 gives no evidence about the switch or the running process.
-For a build with the pending OpenCode inventory extension, read three
+**OpenCode discovery is separate from launch support.** Read three
 signals independently.
 
-1. `remote_configured` describes the deployment file only. An opt-in can
-   coexist with a refused launch or an older local TUI.
-2. `launch_flag` describes the selected OpenCode process. The proposed
+1. Local-only builds report `availability: unsupported` and
+   `remote_configured: false` regardless of the shared switch. With #1847,
+   `remote_configured` describes the deployment file only. An opt-in can
+   coexist with a refused launch or an older local TUI. Check `detail`
+   for the refusal.
+2. `launch_flag` describes the selected OpenCode process. The
    signature requires loopback hostname, explicit port, `--no-mdns` and
    a selected session together. Expect false for a plain local launch and
    null for ambiguous or unreadable evidence. Inventory should neither
    read the private binding nor print port, session or credential values.
-3. `availability: unavailable` and `connection: unknown` leave reachability
+3. With #1847, availability stays `unavailable`. In both builds,
+   `connection: unknown` leaves reachability
    unverified even with matching arguments. Inventory does not probe the
    listener. Verify the tunnel and device separately after approval.
 
@@ -169,10 +171,11 @@ For local Claude and AGY with #1846, check these independently on an
 authorized inventory. Both retain `availability: unavailable` and
 `connection: unknown` even when the flag is present.
 
-1. **Effective setting.** Compare `remote_configured` with the table's
-   Claude or **with #1844** AGY column. The list uses AGY's opt-in policy
-   even if the installed launcher predates #1844. An invalid value gives
-   `null`. A true value alone cannot confirm a launch.
+1. **Effective setting.** Claude reports its setting in `remote_configured`.
+   For AGY, `remote_requested` records the opt-in. When requested,
+   `remote_configured` is true only if the installed launcher renders the
+   flag. It is null if the launcher lacks that support or the check fails.
+   An invalid setting gives null. A true value alone cannot confirm a launch.
 2. **Observed launch.** On Linux, `launch_flag` checks the selected pane's
    matching process arguments for `--remote-control` (also `--rc` for Claude).
    Text inside a prompt or after `--` does not count. Expect `false` for
