@@ -196,6 +196,7 @@ def _from_grant(found: dict) -> dict:
     kind = next((k for k in ("task", "review", "triage", "merge", "apply")
                  if eph.is_job_name(found["name"], k)), None)
     return {"item": found["item"], "at": found["at"], "job": kind, "class": "crash",
+            "grant_only": True,
             "reason": f"{found['name']} left only a grant, no job record or ticket",
             "requester": None, "priority": None, "source": found["name"],
             "start": "UNKNOWN, the request was not kept; spawn the job again by hand",
@@ -838,6 +839,8 @@ def line(row: dict, now: float) -> str:
     # The diagnostic can contain arbitrary launcher output. Keep it in the
     # evidence used for classification, out of the list and recurring Stop.
     reason = f"item {row['item']} is closed" if row.get("closed") else "startup failed"
+    if row.get("grant_only"):
+        reason = f"{row['source']} left only a grant, no job record or ticket"
     what = row["class"]
     if what == UNREVIEWED:
         what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
