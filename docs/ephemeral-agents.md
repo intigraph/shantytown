@@ -258,7 +258,10 @@ to run `sudo -n true` and report what happened. The harness refuses the command
 (Claude: a permission deny; Codex: a forbidden rule), and the job reports it.
 
 On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
-review at the reviewed head and reads it back. Even if posting fails, it
+review at the reviewed head and reads it back unless the PR author and the
+authenticated GitHub login are confirmed to match. If either identity is
+unknown, `st` attempts the review and reports any failure as a refusal.
+Even if posting fails or the review is skipped, `st`
 attempts to dequeue the PR and disable auto-merge at its current head.
 After each action, `st` checks the PR identity, base branch and head again.
 Success requires an empty queue entry, queue membership set to false and
@@ -298,8 +301,10 @@ A stale approval leaves the remaining reviews intact. Human reviews and
 reviews at the approved head stand. Each dismissal is read back before arming.
 
 With a shared token, GitHub rejects change requests on agent PRs opened by
-the same account (HTTP 422). The controls then are the one-time disarm and
-the veto when `st` arms auto-merge. Command prefix deny rules can be bypassed
+the same account (HTTP 422). In that case `st` records a same-account note,
+keeps the signed verdict and comment, and reports the hold and disarm
+read-back. The hold and verdict veto prevent `st` from re-arming auto-merge.
+Command prefix deny rules can be bypassed
 with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
 `st` can therefore re-arm the PR. A follow-up should enforce the veto through
 a required GitHub check that stays red until the blocking review is resolved.
