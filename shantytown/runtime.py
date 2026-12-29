@@ -1928,9 +1928,11 @@ class ClaudeRuntime:
             )
         from .job_tools import prepare_settings as prepare_job_settings
         try:
-            if provisioned_settings is None:
+            if preview and provisioned_settings is None:
                 settings_path = prepare_job_settings(
-                    self._root, card, settings_path, preview=preview, source=source)
+                    self._root, card, settings_path, preview=True, source=source)
+            elif provisioned_settings is None:
+                settings_path = prepare_job_settings(self._root, card, settings_path)
         except (OSError, ValueError) as exc:
             raise SettingsError(f"job tool profile not prepared: {exc}") from None
         if preview and program.name == "claude":
