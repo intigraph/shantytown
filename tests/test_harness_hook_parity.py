@@ -168,7 +168,7 @@ def test_agy_stop_translation(bridge, reason, idle):
     native.update(terminationReason=reason, fullyIdle=idle)
 
     def run(command, *args):
-        if "shantytown.stop_event" in command:
+        if "shantytown.stop_event haul" in command:
             return 0, '{"decision":"block","reason":"more"}', ""
         return 0, "", ""
 
