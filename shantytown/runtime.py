@@ -1087,7 +1087,7 @@ def session_start_hooks(root=None) -> list[dict]:
     knows about the item on its hook.
 
     MATCHER-FREE, which is what makes it emittable for a harness whose tool
-    vocabulary we have not measured (codex.MATCHERS_NOT_EMITTED).
+    vocabulary we have not measured.
 
     Plus the RESUME BRIEF (_resume_brief_cmd), which is what makes a cycle
     survivable in place: the clear command fires SessionStart on its way out, so
@@ -1138,14 +1138,8 @@ def bash_guard_group(root=None) -> dict | None:
     translation at all — both were run against a real codex payload and refused
     the two commands they exist to refuse, while benign commands passed.
 
-    DELIBERATELY NOT GENERALISED TO THE OTHER TWO GUARDS. The yupana edit guard
-    (`Edit|Write|MultiEdit`) and the MCP guard (`mcp__.*`) stay Claude-only,
-    because that probe run only ever made codex call a SHELL tool — no edit and
-    no MCP call happened, so those six silent candidates are silent about
-    everything except shell. Absence of an observation is not an observation of
-    absence, and emitting on the strength of it would rebuild the exact defect
-    this function's evidence retires. See codex.MATCHERS_NOT_EMITTED, which now
-    names those two and no longer names PreToolUse itself.
+    The shell probe establishes only the Bash contract. Worker edit and
+    MCP projections have separate payload fixtures.
     """
     guard_cmd = bash_guard_command(root)
     if not guard_cmd:
@@ -1228,9 +1222,6 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     WITHOUT emitting guards that would read as wired and fire zero times
     (aegis-ac5x/18e0 is that exact bill, already paid once).
 
-    Codex now shares the BASH leg of this via bash_guard_group — its vocabulary
-    for that one tool has been measured. The other two legs remain Claude-only;
-    see bash_guard_group for why that is a scope limit and not an oversight.
     """
     pre_tool = [_guard_hook()]
     # NOTE: the untracked-work nudge (PreToolUse, aegis-fv2zc) is NOT here — it
@@ -1247,6 +1238,12 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     # bash_guard_group so the codex emitter and this one cannot drift into two
     # different matchers for one measured fact.
     pre_tool.append(bash_group(root))
+    if group := mcp_guard_group(root):
+        pre_tool.append(group)
+    return pre_tool
+
+
+def mcp_guard_group(root=None) -> dict | None:
     # Deployment MCP guard (aegis-uy8e8). The matcher is a NAME REGEX covering
     # the whole MCP surface, because matchers cannot see ARGUMENTS — the handler
     # filters itself. That is not a style choice: `Bash(pattern)` matchers are
@@ -1255,9 +1252,9 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     # runs is worse than a broad one that does.
     mcp_cmd = mcp_guard_command(root)
     if mcp_cmd:
-        pre_tool.append({"matcher": "mcp__.*",
-                         "hooks": [{"type": "command", "command": mcp_cmd}]})
-    return pre_tool
+        return {"matcher": "mcp__.*",
+                "hooks": [{"type": "command", "command": mcp_cmd}]}
+    return None
 
 
 def notice_prompt_hooks(groups, agent, root):

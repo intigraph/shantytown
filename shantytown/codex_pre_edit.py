@@ -1,0 +1,60 @@
+"""Present each Codex patch target to the existing per-file edit guard."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from .runtime import PRE_EDIT_TOTAL_BUDGET_SECS, pre_edit_guard_command
+
+
+def targets(payload):
+    if payload.get("tool_name") != "apply_patch":
+        return
+    args = payload.get("tool_input")
+    if not isinstance(args, dict):
+        return
+    patch = args.get("command", args.get("input"))
+    if not isinstance(patch, str):
+        return
+    seen = set()
+    for line in patch.splitlines():
+        header, sep, name = line.partition(": ")
+        if not sep or header not in ("*** Add File", "*** Update File", "*** Delete File",
+                                     "*** Move to") or not name.strip():
+            continue
+        path = Path(payload.get("cwd") or Path.cwd()) / name.strip()
+        if path not in seen:
+            seen.add(path)
+            yield {**payload, "tool_name": "Write" if header == "*** Add File" else "Edit",
+                   "tool_input": {"file_path": str(path)}}
+
+
+def main():
+    # Share one total budget across the patch. A child failure must neither
+    # manufacture a refusal from partial stdout nor override a later denial.
+    deadline = time.monotonic() + PRE_EDIT_TOTAL_BUDGET_SECS
+    payload = json.load(sys.stdin)
+    for edit in targets(payload):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = subprocess.run(
+                ["/bin/sh", "-c", pre_edit_guard_command()], input=json.dumps(edit),
+                stdout=subprocess.PIPE, text=True, timeout=remaining, check=False)
+            if result.returncode or not result.stdout.strip():
+                continue
+            answer = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        specific = answer.get("hookSpecificOutput") if isinstance(answer, dict) else None
+        if isinstance(specific, dict) and specific.get("permissionDecision") == "deny":
+            print(result.stdout, end="")
+            return
+
+
+if __name__ == "__main__":
+    main()

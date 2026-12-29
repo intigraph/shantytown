@@ -650,33 +650,14 @@ def test_the_stop_routing_is_the_same_routing_claude_gets(role, expected):
     assert codex.stop_directions(text) == claude
 
 
-def test_the_STILL_unmeasured_matchers_are_NOT_emitted(monkeypatch):
-    """A matcher is a claim about the host program's TOOL NAMES, and emitting one
-    with the wrong vocabulary is not a weaker guard — it is a guard that never
-    runs while reading as wired (aegis-ac5x/18e0, a bill already paid once).
-
-    THIS TEST USED TO COVER THE WHOLE PreToolUse EVENT and now covers only the
-    two matchers still unmeasured. That narrowing is the aegis-610jv change and
-    it is a MEASUREMENT, not a relaxation: probe-codex-pretooluse.sh ran live
-    against codex-cli 0.146.1 and found tool_name `Bash` with tool_input
-    `{"command": …}` — Claude Code's exact shape — with matcher "Bash" firing
-    while "shell", "exec_command", "unified_exec", "local_shell", "bash" and
-    "apply_patch" stayed silent.
-
-    The edit and MCP matchers stay out because that probe only ever made codex
-    call a SHELL tool. It observed nothing about editing, so the six silences are
-    silent about shell and not about `Edit|Write|MultiEdit`. Pinned so nobody
-    "completes" the emitter by copying the remaining Claude Code matchers across
-    on the strength of the Bash one having worked.
-    """
-    monkeypatch.setenv("SHANTY_BASH_GUARD", "/guard.sh")
-    settings = codex.settings_for_role("worker", root="/store/r")
-    rendered = codex.render(settings)
-    for unmeasured in codex.MATCHERS_NOT_EMITTED:
-        matcher = unmeasured.split(":", 1)[1]
-        assert matcher not in rendered, (
-            f"matcher {matcher!r} is unmeasured for codex — see "
-            f"codex.MATCHERS_NOT_EMITTED before emitting it")
+def test_worker_patch_projection_does_not_assume_claude_edit_names(monkeypatch):
+    monkeypatch.setenv("SHANTY_MCP_GUARD", "/guard.sh")
+    for role in ("worker", "lead", "administrator"):
+        groups = codex.settings_for_role(role, root="/store/r")["hooks"]["PreToolUse"]
+        expected = ["Bash"]
+        if role == "worker":
+            expected.extend(["^apply_patch$", "mcp__.*"])
+        assert [g["matcher"] for g in groups] == expected
 
 
 def test_a_codex_role_DOES_carry_the_deployment_bash_guard(monkeypatch):
@@ -695,7 +676,7 @@ def test_a_codex_role_DOES_carry_the_deployment_bash_guard(monkeypatch):
     monkeypatch.setenv("SHANTY_BASH_GUARD", "/guard.sh")
     settings = codex.settings_for_role("worker", root="/store/r")
     groups = settings["hooks"]["PreToolUse"]
-    assert [g["matcher"] for g in groups] == [runtime_mod.BASH_MATCHER]
+    assert [g["matcher"] for g in groups] == [runtime_mod.BASH_MATCHER, "^apply_patch$"]
     # The guard runs FIRST and is unwrapped, exactly as configured. yupana's
     # record-only action trace rides beside it in the same group — one matcher,
     # guard before recorder — so the assertion is on position rather than on the
@@ -721,7 +702,7 @@ def test_the_bash_guard_matcher_is_the_SAME_ONE_claude_emits(monkeypatch):
     claude_bash = [g for g in claude_groups
                    if g.get("matcher") == runtime_mod.BASH_MATCHER]
     codex_bash = codex.settings_for_role("worker", root="/store/r")["hooks"]["PreToolUse"]
-    assert claude_bash == codex_bash
+    assert claude_bash == [g for g in codex_bash if g["matcher"] == runtime_mod.BASH_MATCHER]
 
 
 def test_NO_deployment_guard_still_means_NO_GUARD_COMMAND(monkeypatch):
@@ -742,7 +723,8 @@ def test_NO_deployment_guard_still_means_NO_GUARD_COMMAND(monkeypatch):
     monkeypatch.delenv("SHANTY_BASH_GUARD", raising=False)
     settings = codex.settings_for_role("worker", root="/store/r")
     assert set(settings["hooks"]) == {"SessionStart", "Stop", "PreToolUse", "UserPromptSubmit"}
-    cmds = [h["command"] for g in settings["hooks"]["PreToolUse"] for h in g["hooks"]]
+    cmds = [h["command"] for g in settings["hooks"]["PreToolUse"]
+            if g["matcher"] == runtime_mod.BASH_MATCHER for h in g["hooks"]]
     assert cmds == ["yupana hook pre-bash || exit 0"], cmds
 
 
