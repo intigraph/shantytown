@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from .item_status import PLATE_STATUSES
 from .br import BrTracker, _failure_reason, _unknown_msg_ack
 from . import operator_policy
+from . import spawn_attempt
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
 from .job_names import looks_like_job
@@ -898,6 +899,7 @@ class SdTracker(BrTracker):
             proof_options['env'] = dict(proof_options.get('env') or os.environ, **pinned_config)
         from .mini_dispatch import home_environment
         proof_options['env'] = home_environment(proof_options.get('env'))
+        spawn_attempt.sd_environment(proof_options['env'])
         try:
             r = subprocess.run([self._bin, *loc, "where", "--json"], cwd=self.repo,
                                capture_output=True, text=True, timeout=self.timeout,
@@ -1943,6 +1945,7 @@ class SdTracker(BrTracker):
             from .tracker_result import observe
             observe(result)
             return result
+        spawn_attempt.sd_environment(options['env'], show=verb == "show")
         # Reads retain their original route and budget. Optional signing
         # observation belongs only to the actual Seeds mutation child.
         from .advise_signing import mutation, run

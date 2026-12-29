@@ -333,6 +333,8 @@ def read_seed(tracker, item, *, shown=None):
         if shown is not None:
             raw = shown[1]
         else:
+            from . import spawn_attempt
+            spawn_attempt.item_read()
             response = tracker._bd_for(item, 'show', item, '--json')
             if response.returncode:
                 raise ValueError('grant seed detail unavailable')

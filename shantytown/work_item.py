@@ -18,8 +18,17 @@ def opaque_id(item_id):
     return item_id
 
 
-def exact(tracker, item_id):
+def show_with_comments(tracker, item_id):
+    from . import spawn_attempt
     opaque_id(item_id)
+    spawn_attempt.item_read()
+    return tracker.show_with_comments(item_id)
+
+
+def exact(tracker, item_id):
+    from . import spawn_attempt
+    opaque_id(item_id)
+    spawn_attempt.item_read()
     item = tracker.get(item_id)
     if item.id != item_id:
         raise ValueError("tracker answered a different work item ID")

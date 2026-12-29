@@ -9538,3 +9538,38 @@ def test_busy_worktree_config_keeps_one_ticket_until_retry(store, monkeypatch):
     assert _st(root, "--drain") == cli.OK
     assert eph.tickets(root) == [] and len(launched) == 2
     assert sorted(r["item"] for r in eph.live(root)) == ["it-1", "it-2"]
+
+
+def test_spawn_attempts_cover_gates_launch_and_queue(store):
+    root, panes, launched = store
+    log = eph.ledger_dir(root) / "spawn-attempts.jsonl"
+    args = ("--ephemeral", "--job", "task", "--repo", "o/n", "--item")
+    assert _st(root, *args, "it-1", "-n") == cli.OK
+    assert not log.exists() and not launched
+    assert _st(root, *args, "it-1", "--memory-max", "0") == cli.REFUSED
+    assert not launched
+    assert _st(root, *args, "it-1") == cli.OK
+    assert _st(root, *args, "it-2") == cli.OK
+    assert len(launched) == 1
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["phase"] for r in rows] == ["start", "end"] * 3
+    assert len({r["attempt_id"] for r in rows}) == 3
+    assert [r["disposition"] for r in rows[1::2]] == ["refused", "launched", "queued"]
+    assert rows[1]["item_reads"] == 0
+    assert rows[3]["item_reads"] >= 1
+    assert log.stat().st_mode & 0o077 == 0
+    for start, end in zip(rows[::2], rows[1::2]):
+        assert set(start) == {"phase", "attempt_id", "at_ns"}
+        assert set(end) == set(start) | {"disposition", "item_reads", "sd_shows", "http_requests"}
+        assert start["attempt_id"] == end["attempt_id"]
+        assert end["http_requests"] is None
+
+
+def test_spawn_attempt_log_failure_cannot_block_launch(store, tmp_path):
+    root, _, launched = store
+    directory = eph.ledger_dir(root)
+    directory.mkdir(exist_ok=True)
+    target = tmp_path / "outside"
+    (directory / "spawn-attempts.jsonl").symlink_to(target)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert len(launched) == 1 and not target.exists()
