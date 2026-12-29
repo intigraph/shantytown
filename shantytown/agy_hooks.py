@@ -121,11 +121,6 @@ def _post_hooks(hooks):
     ordinary = []
     provider = None
     for hook in hooks:
-        # Old settings may wrap or quote a foreign source selector. Refuse
-        # those registrations before sending any part of the tool payload.
-        command = re.sub(r"""['"\\]""", "", hook['command'])
-        if re.search(r'--source(?:=|\s+)claude-code\b|\bdp\s+ingest\b', command):
-            raise CompletionError('legacy agy completion command')
         if 'payload' not in hook:
             ordinary.append(hook)
         elif hook['payload'] != AGY_COMPLETION or provider is not None:
@@ -133,6 +128,38 @@ def _post_hooks(hooks):
         else:
             provider = hook
     return ordinary, provider
+
+
+def _record_completion(provider, payload, env, runner):
+    completion = _completion(payload)
+    expected = {
+        'payload': AGY_COMPLETION,
+        'source': 'agy',
+        'session_id': completion['session_id'],
+        'tool_use_id': completion['tool_use_id'],
+        'outcome': 'failure' if completion['tool_response']['error'] else 'success',
+        'recorded': True,
+    }
+    try:
+        code, stdout, _ = runner(provider['command'], completion,
+                                 min(float(provider.get('timeout', 30)), 45), env)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise CompletionError('agy completion hook failed') from None
+    if code:
+        raise CompletionError('agy completion hook failed')
+    # A hook can exit successfully after filtering or dropping the call.
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('duplicate receipt field')
+        return obj
+
+    try:
+        receipt = json.loads(stdout, object_pairs_hook=unique)
+    except (ValueError, TypeError, RecursionError):
+        receipt = None
+    if receipt != expected or receipt['recorded'] is not True:
+        raise CompletionError('invalid agy completion receipt')
 
 
 def dispatch(event, native, settings_path, *, runner=execute):
@@ -212,14 +239,7 @@ def dispatch(event, native, settings_path, *, runner=execute):
         if isinstance(note, str) and note:
             notes.append(note)
     if provider:
-        completion = _completion(payload)
-        try:
-            code, _, _ = runner(provider['command'], completion,
-                                min(float(provider.get('timeout', 30)), 45), env)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise CompletionError('agy completion hook failed') from None
-        if code:
-            raise CompletionError('agy completion hook failed')
+        _record_completion(provider, payload, env, runner)
     if event == 'PreToolUse':
         return {'decision': 'allow'}
     if event == 'Stop':

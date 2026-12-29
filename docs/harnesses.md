@@ -768,11 +768,21 @@ The provider receives JSON on stdin with `session_id`, `tool_use_id`, `cwd`,
 `tool_name`, `tool_input`, `tool_response.error` and `hook_event_name`.
 A nonblank trimmed error selects `PostToolUseFailure`, otherwise `PostToolUse`.
 Raw results, prompts and transcript paths are excluded. The provider must
-verify native support, redact sensitive input and errors, and exit nonzero
-if it cannot confirm recording. The bridge reports failure without retrying
-or forwarding provider output. Missing identity, duplicate matching providers
-and legacy direct ingestion commands fail closed. Ordinary hooks retain their
-existing payload. No provider is enabled by default.
+verify native support before writing, redact sensitive input and errors,
+and exit nonzero if it cannot confirm storage. After recording, exit zero
+and write one JSON receipt to stdout with exactly these fields.
+
+```json
+{"payload":"agy-completion-v1","source":"agy","session_id":"s1","tool_use_id":"c1","outcome":"success","recorded":true}
+```
+
+Echo both identifiers and use `failure` for a failed call. The bridge checks
+the receipt against the completion. Missing or conflicting identity, duplicate
+matching providers, unsupported payloads and invalid receipts fail without
+retry or disclosure of provider output. Hooks without a `payload` retain the
+ordinary hook input. The bridge does not inspect shell commands, so remove
+any legacy forwarding hooks when registering a provider. No provider is
+enabled by default.
 
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.

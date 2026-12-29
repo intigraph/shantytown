@@ -32,6 +32,12 @@ def native(failed=False):
             "output": "private output"}
 
 
+def receipt(**changes):
+    return json.dumps({"payload": "agy-completion-v1", "source": "agy",
+                       "session_id": "session", "tool_use_id": "first",
+                       "outcome": "success", "recorded": True} | changes)
+
+
 def test_canonical_pair(settings):
     calls = []
     captures = []
@@ -44,7 +50,9 @@ def test_canonical_pair(settings):
         assert env["QUIPU_HARNESS"] == "agy"
         assert env["QUIPU_SESSION"] == "session"
         calls.append(payload)
-        return 0, "private", ""
+        failed = payload["hook_event_name"] == "PostToolUseFailure"
+        return 0, receipt(tool_use_id=payload["tool_use_id"],
+                          outcome="failure" if failed else "success"), ""
 
     for failed in (False, True):
         agy_hooks.dispatch("PostToolUse", native(failed), settings, runner=runner)
@@ -69,17 +77,47 @@ def test_bad_identity_or_error_never_ingested(settings, bad):
         agy_hooks.dispatch("PostToolUse", native() | bad, settings, runner=runner)
 
 
-@pytest.mark.parametrize("command", [
-    "dp ingest --source claude-code",
-    "env dp 'ingest' --source claude-code",
-    """sh -c '/bin/dp "ingest" --source="claude-code"'""",
-    "env '/bin/dp' ingest --source agy",
+@pytest.mark.parametrize("stdout", [
+    "", "private", "{}", "null", "[]", receipt(recorded=False), receipt(recorded=1),
+    receipt(session_id="other"), receipt(tool_use_id="second"), receipt(outcome="failure"),
+    receipt(source="foreign"), receipt(payload="unknown"), receipt(extra="private"),
+    '{"source":"foreign",' + receipt()[1:],
 ])
-def test_legacy_registration_refused_before_execution(settings, command):
+def test_zero_exit_requires_matching_receipt(settings, stdout):
+    calls = []
+
+    def runner(command, *args):
+        calls.append(command)
+        return (0, stdout, "private") if command == "fixture record" else (0, "", "")
+
+    with pytest.raises(agy_hooks.CompletionError, match="^invalid agy completion receipt$"):
+        agy_hooks.dispatch("PostToolUse", native(), settings, runner=runner)
+    assert calls.count("fixture record") == 1
+
+
+def test_ordinary_command_is_opaque(settings):
     data = json.loads(settings.read_text())
+    command = """env 'fixture' archive --source claude-code"""
     data["hooks"]["PostToolUse"].append({"hooks": [{"command": command}]})
     settings.write_text(json.dumps(data))
-    with pytest.raises(agy_hooks.CompletionError, match="legacy"):
+    calls = {}
+
+    def runner(cmd, payload, *args):
+        calls[cmd] = payload
+        return 0, receipt() if cmd == "fixture record" else "", ""
+
+    agy_hooks.dispatch("PostToolUse", native(), settings, runner=runner)
+    assert calls[command]["prompt"] == "private prompt"
+    assert "prompt" not in calls["fixture record"]
+    assert any("shantytown.stats capture" in cmd for cmd in calls)
+
+
+@pytest.mark.parametrize("command", ["env 'fixture' record", """sh -c 'fixture "record"'"""])
+def test_unknown_contract_refused_before_execution(settings, command):
+    data = json.loads(settings.read_text())
+    data["hooks"]["PostToolUse"].append({"hooks": [{"command": command, "payload": "legacy"}]})
+    settings.write_text(json.dumps(data))
+    with pytest.raises(agy_hooks.CompletionError, match="unsupported"):
         agy_hooks.dispatch("PostToolUse", native(), settings,
                            runner=lambda *args: pytest.fail("hook executed"))
 
