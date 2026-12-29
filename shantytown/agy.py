@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import time
 
 from .opencode import private_write
 
@@ -215,6 +216,48 @@ def is_agy_command(cmdline):
         while i < len(tokens) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tokens[i]):
             i += 1
     return i < len(tokens) and Path(tokens[i]).name == 'agy'
+
+
+def _trust_selection(screen, workspace):
+    """Match the whole 1.6.4 pane. Extra consent rows change the question."""
+    if not workspace or not Path(workspace).is_absolute():
+        return None
+    rows = [line.strip(" ") for line in screen.split("\n") if line.strip(" ")]
+    if (len(rows) < 8 or rows[0] != "Accessing workspace:"
+            or rows[-6:-4] != [
+                "Do you trust the contents of this project?",
+                "Antigravity CLI requires permission to read, edit, and execute files here.",
+            ] or rows[-2:] != ["↑/↓ Navigate · enter Confirm", "Gemini Neon · high"]):
+        return None
+    # Only the path can wrap. Never resolve a prefix, alias or parent traversal.
+    if "".join(rows[1:-6]) != str(workspace):
+        return None
+    if rows[-4:-2] == ["Yes, I trust this folder", "> No, exit"]:
+        return "no"
+    if rows[-4:-2] == ["> Yes, I trust this folder", "No, exit"]:
+        return "yes"
+    return None
+
+
+def accept_workspace(screen, panes, session, workspace, guard, delay):
+    """Return a refusal or confirm once. Navigation alone proves nothing."""
+    selected = _trust_selection(screen, workspace)
+    if not selected or guard is None:
+        return "unrecognized dialog or unverified workspace"
+    for expected in (("no", "yes") if selected == "no" else ("yes",)):
+        refusal = guard()
+        if refusal != "":
+            return refusal or "workspace verification unavailable"
+        # The guard can take long enough for the pane to change underneath it.
+        if _trust_selection(panes.capture(session), workspace) != expected:
+            return "workspace or selection changed, or Yes was never selected"
+        if expected == "no":
+            panes.select_next(session)
+            if delay:
+                time.sleep(delay)
+        else:
+            panes.submit(session)
+    return ""
 
 
 def make_harness(base):
