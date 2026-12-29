@@ -1208,10 +1208,10 @@ class CodexHarness:
         credential_target = 'jobs' if is_ephemeral_name(card.name) else 'crew'
         has_delivered_credentials = bool(root and any(
             credential_target in row['to'] for row in load_launch_config(root).credentials))
-        capture_flags = (' -c features.shell_snapshot=false -c features.shell_snapshot_v2=false'
-                         if has_delivered_credentials else '')
-        capture_flags += " " + shlex.join(codex_mod().memory_args())
-        flags += capture_flags
+        shared_flags = shlex.join(codex_mod().memory_args())
+        if has_delivered_credentials:
+            shared_flags += " -c features.shell_snapshot=false -c features.shell_snapshot_v2=false"
+        flags += " " + shared_flags
         # A bound job has no human to answer approval (aegis-8et). Tighten
         # approval only; keep its sandbox and exact command rules unchanged.
         # Use the controller ledger, not a name prefix as job authority.
@@ -1406,7 +1406,7 @@ class CodexHarness:
                 f"env -u TMUX_PANE -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}"
                 f"{codex_mod().HOME_VAR}={daemon_home} "
                 "codex remote-control start "
-                f"{daemon_sandbox}{capture_flags + ' ' if capture_flags else ''}"
+                f"{daemon_sandbox}{shared_flags} "
                 "--json"
             )
             stop = (
