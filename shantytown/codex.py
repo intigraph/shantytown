@@ -164,7 +164,11 @@ def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     already carry and the reason `roles set` exists.
 
     Only workers get the patch adapter and optional deployment MCP guard.
-    Synthetic payloads establish dispatch, not live provider delivery.
+    An isolated Codex CLI 0.177.3 exec observed both PreToolUse matchers
+    alongside a catchall. ^apply_patch$ received apply_patch with the sole
+    input key command. Denial left probe.txt unchanged. mcp__.* received
+    mcp__fixture__ping with the sole key label and the call succeeded.
+    test_worker_policy_hooks replays these shapes with sample values.
     """
     from .runtime import bash_group, role_stop_hooks, session_start_hooks, incident_recall_hooks, operator_capture_hooks
     hooks: dict[str, Any] = {

@@ -1,4 +1,5 @@
 """Exercise rendered worker hooks with local receipts, without starting providers."""
+import io
 import json
 import re
 import shlex
@@ -7,7 +8,7 @@ import tomllib
 
 import pytest
 
-from shantytown import agy, agy_hooks, codex, harness, runtime
+from shantytown import agy, agy_hooks, codex, codex_pre_edit, harness, runtime
 from shantytown.protocols import Agent
 
 
@@ -22,7 +23,10 @@ event = json.load(sys.stdin)
 with open("calls", "a") as out:
     print(json.dumps([sys.argv[1:], os.environ["BOBBIN_ROLE"], event]), file=out)
 args = event["tool_input"]
-target = args.get("file_path", args.get("target", ""))
+target = args.get("file_path", args.get("target", args.get("label", "")))
+if target.endswith("slow"):
+    import time
+    time.sleep(10)
 if target.endswith(("protected", "crash")):
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
         "permissionDecision": "deny", "permissionDecisionReason": target}}))
@@ -70,19 +74,28 @@ if target.endswith("crash"):
             monkeypatch.setenv("BOBBIN_ROLE", tenant)
             return agy_hooks.dispatch("PreToolUse", {"toolCall": call,
                 "workspacePaths": [str(tmp_path)]}, config, runner=run)
-        if kind == "mcp":
+        # Replay the exact matcher that fired in Codex CLI 0.177.3.
+        # Sample values exercise both outcomes for each observed input shape.
+        observed = None
+        if request.param == "codex":
+            if kind == "mcp":
+                observed = "mcp__.*"
+                tool, args = "mcp__fixture__ping", {"label": target}
+            else:
+                observed = "^apply_patch$"
+                patch = (target if kind == "patch" else
+                         f"*** Begin Patch\n*** Update File: {target}\n@@\n-x\n+y\n*** End Patch")
+                tool, args = "apply_patch", {"command": patch}
+        elif kind == "mcp":
             tool, args = "mcp__fixture__check", {"target": target}
-        elif kind == "patch":
-            tool, args = "apply_patch", {"command": target}
-        elif request.param == "codex":
-            tool = "apply_patch"
-            args = {"command": f"*** Begin Patch\n*** Update File: {target}\n@@\n-x\n+y\n*** End Patch"}
         else:
             tool, args = "Edit", {"file_path": path}
         event = {"hook_event_name": "PreToolUse", "tool_name": tool,
                  "tool_input": args, "cwd": str(tmp_path)}
         outputs = []
         for group in data["hooks"]["PreToolUse"]:
+            if observed is not None and group["matcher"] != observed:
+                continue
             if re.search(group["matcher"], tool):
                 for hook in group["hooks"]:
                     code, out, err = run(hook["command"], event, 30, {"BOBBIN_ROLE": tenant})
@@ -107,8 +120,12 @@ def test_worker_policy_receipt(worker, tmp_path, kind, target):
         assert event["tool_input"]["file_path"] == str(tmp_path / target)
     else:
         assert argv == ["mcp"]
-        assert event["tool_name"] == "mcp__fixture__check"
-        assert event["tool_input"] == {"target": target}
+        if provider == "codex":
+            assert event["tool_name"] == "mcp__fixture__ping"
+            assert event["tool_input"] == {"label": target}
+        else:
+            assert event["tool_name"] == "mcp__fixture__check"
+            assert event["tool_input"] == {"target": target}
     if target == "protected":
         assert answer.get("decision", answer.get("permissionDecision")) == "deny"
         assert answer.get("reason", answer.get("permissionDecisionReason")).endswith(target)
@@ -154,3 +171,28 @@ def test_patch_body_cannot_fabricate_a_target(worker):
     invoke, receipt, _ = worker
     assert invoke("patch", "*** Begin Patch\n+*** Add File: protected\n*** End Patch") == {}
     assert not receipt.exists()
+
+
+@pytest.mark.parametrize("worker", ["codex"], indirect=True)
+def test_slow_source_guard_leaves_time_for_move_destination(worker, tmp_path, monkeypatch, capsys):
+    _, receipt, _ = worker
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("BOBBIN_ROLE", "worker")
+    monkeypatch.setattr(codex_pre_edit, "PRE_EDIT_TOTAL_BUDGET_SECS", 2)
+    patch = """*** Begin Patch
+*** Update File: slow
+*** Move to: protected
+@@
+-x
++y
+*** End Patch"""
+    event = {"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+             "tool_input": {"command": patch}, "cwd": str(tmp_path)}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    codex_pre_edit.main()
+    calls = [json.loads(line)[2] for line in receipt.read_text().splitlines()]
+    assert [e["tool_input"]["file_path"] for e in calls] == [
+        str(tmp_path / "slow"), str(tmp_path / "protected")]
+    answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "deny"
+    assert answer["permissionDecisionReason"] == str(tmp_path / "protected")

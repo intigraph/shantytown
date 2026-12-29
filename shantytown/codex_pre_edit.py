@@ -41,14 +41,18 @@ def main():
     # Own the child directly so a timeout cannot orphan a shell's subprocess.
     env = dict(os.environ, YUPANA_PROJECTION_HTTP_TIMEOUT_SECS=str(PRE_EDIT_PER_CALL_SECS),
                YUPANA_PROJECTION_TOTAL_BUDGET_SECS=str(PRE_EDIT_TOTAL_BUDGET_SECS))
-    for edit in targets(payload):
+    # Reserve a share for every unchecked path, including move destinations.
+    # Fast guards leave their unused time available to later targets.
+    edits = list(targets(payload))
+    for index, edit in enumerate(edits):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        timeout = remaining / (len(edits) - index)
         try:
             result = subprocess.run(
                 ["yupana", "hook", "pre-edit"], env=env, input=json.dumps(edit),
-                stdout=subprocess.PIPE, text=True, timeout=remaining, check=False)
+                stdout=subprocess.PIPE, text=True, timeout=timeout, check=False)
             if result.returncode or not result.stdout.strip():
                 continue
             answer = json.loads(result.stdout)
