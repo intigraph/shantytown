@@ -397,7 +397,7 @@ def test_late_hold(pool, monkeypatch, stage, hold):
     eph.pool_path(root).unlink(missing_ok=True)
     end(root, job(root, 2))
     assert len(box.unread("boss")) == 1
-    assert len(wakes) == int(stage == "claim")
+    assert len(wakes) == 1
 
 
 def test_cancelled_claim_restores_read_receipt(pool, monkeypatch):
@@ -435,3 +435,133 @@ def test_advance_notice_does_not_repeat_last_release_wake(pool):
     end(root, name)
     msg, = box.unread("boss")
     assert wakes == [("st-boss", attribute(msg.body, ST_JOB_RESULT))]
+
+
+def test_lost_receipt_recovers_on_concurrent_release(pool, monkeypatch, capsys):
+    root, box, wakes = pool
+    deliver = FilesInbox.deliver_once
+    attempts = []
+
+    def lose_reply(*args, **kwargs):
+        attempts.append(deliver(*args, **kwargs))
+        raise TimeoutError("private diagnostic")
+
+    monkeypatch.setattr(FilesInbox, "deliver_once", lose_reply)
+    assert end(root, job(root, 1))["state"] == eph.DONE
+    assert "private diagnostic" not in capsys.readouterr().err
+    msg, = box.unread("boss")
+    assert not wakes
+    names = [job(root, n) for n in (2, 3)]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(lambda name: end(root, name), names))
+    assert all(rec["state"] == eph.DONE for rec in results)
+    end(root, job(root, 4))
+    assert attempts == box.unread("boss") == [msg]
+    assert wakes == [("st-boss", attribute(msg.body, ST_JOB_RESULT))]
+    path = eph.ledger_dir(root) / "pool-refill-files-boss.json"
+    assert json.loads(path.read_text())["receipt"] == msg.id
+
+
+def test_missing_pane_recovers_once(pool, monkeypatch):
+    root, box, wakes = pool
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: False))
+        end(root, job(root, 1))
+    msg, = box.unread("boss")
+    end(root, job(root, 2))
+    end(root, job(root, 3))
+    assert box.unread("boss") == [msg]
+    assert wakes == [("st-boss", attribute(msg.body, ST_JOB_RESULT))]
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_unconfirmed_pane_keeps_custody(pool, monkeypatch, queued, capsys):
+    from shantytown.tmux import PaneSubmissionUnverified
+
+    root, box, wakes = pool
+
+    def send(pane, body):
+        wakes.append((pane, body))
+        if queued:
+            raise PaneSubmissionUnverified("private queued input")
+        raise OSError("private interruption")
+
+    monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: True, send=send))
+    assert end(root, job(root, 1))["state"] == eph.DONE
+    end(root, job(root, 2))
+    msg, = box.unread("boss")
+    assert wakes == [("st-boss", attribute(msg.body, ST_JOB_RESULT))]
+    assert "private" not in capsys.readouterr().err
+    path = eph.ledger_dir(root) / "pool-refill-files-boss.json"
+    assert json.loads(path.read_text())["wake"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("change", ["none", "body", "sender", "read", "legacy"])
+def test_interrupted_receipt_write(pool, monkeypatch, change, capsys):
+    root, box, wakes = pool
+    path = eph.ledger_dir(root) / "pool-refill-files-boss.json"
+    write = pool_refill.write_json_atomic
+
+    def interrupt(target, row):
+        if "receipt" in row:
+            raise OSError("private write error")
+        write(target, row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool_refill, "write_json_atomic", interrupt)
+        assert end(root, job(root, 1))["state"] == eph.DONE
+    msg, = box.unread("boss")
+    claim = json.loads(path.read_text())
+    assert "receipt" not in claim and not wakes
+    if change == "legacy":
+        path.write_text(json.dumps({k: claim[k] for k in ("key", "admin", "backend")}))
+    if change in ("body", "sender"):
+        stored = box._path(msg.id)
+        data = json.loads(stored.read_text())
+        data["frm" if change == "sender" else "body"] = "private mismatch"
+        stored.write_text(json.dumps(data))
+    if change == "read":
+        box.mark_read("boss", [msg.id])
+    end(root, job(root, 2))
+    assert "private" not in capsys.readouterr().err
+    if change in ("body", "sender"):
+        assert json.loads(path.read_text()) == claim and not wakes
+    else:
+        current, = box.unread("boss")
+        assert (current.id != msg.id) == (change == "read")
+        assert json.loads(path.read_text())["receipt"] == current.id
+        assert wakes == [("st-boss", attribute(current.body, ST_JOB_RESULT))]
+
+
+@pytest.mark.parametrize("route", ["seed", "message-graph"])
+def test_remote_lost_reply_uses_original_marker(pool, monkeypatch, route):
+    from shantytown.sd import SdTracker
+
+    root, _, wakes = pool
+    monkeypatch.setenv("SHANTY_BACKEND", "seeds")
+    with (root / "shantytown.toml").open("a") as settings:
+        settings.write(f'[inbox]\nstore = "{route}"\n')
+    rows = []
+
+    def create(self, title, **kwargs):
+        rows.append(SimpleNamespace(id="seed-1", assignee="boss", title=title, status="open"))
+        raise TimeoutError
+
+    def send(self, to, body, **kwargs):
+        rows.append(dict(id="msg-1", to=to, text=body, **kwargs))
+        raise TimeoutError
+
+    def lookup(self, me, *args, **kwargs):
+        assert me == "boss"
+        return SimpleNamespace(exact=lambda: rows)
+
+    monkeypatch.setattr(SdTracker, "create_inbox_message", create)
+    monkeypatch.setattr(SdTracker, "send_message", send)
+    monkeypatch.setattr(SdTracker, "inbox_delivery", lookup)
+    monkeypatch.setattr(SdTracker, "list_messages", lookup)
+    end(root, job(root, 1))
+    assert len(rows) == 1 and not wakes
+    end(root, job(root, 2))
+    assert len(rows) == len(wakes) == 1
+    path = eph.ledger_dir(root) / f"pool-refill-{route}-boss.json"
+    assert json.loads(path.read_text())["wake"] == "sent"
