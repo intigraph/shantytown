@@ -26,12 +26,13 @@ events in that projection can reach the bridge.
 | Recovery | Workspace `PreCompact` checkpoint and async `StopFailure` notification | Pre-cycle gate, no equivalent default events | Neither event is projected. No qualified automatic clear or blocking drain. |
 | Job report | Explicit report to the controller | Same controller | Same ledger semantics after admission. Headless review uses a separate wrapper. |
 
-AGY inherits Claude’s capture commands and appends another capture on both
-`PostToolUse` and `Stop`. The bridge can run two captures for one event. Count
-distinct native calls before drawing conclusions about tool or turn counts.
+AGY inherits Claude’s capture commands. Exactly one capture per result and
+Stop depends on [#1835](https://github.com/intigraph/shantytown/pull/1835).
+Its `tests/test_provider_capture.py` checks the actual invocation count.
+Older builders can register the same command twice for those events.
 The outcome recorder pairs on session, agent and `tool_use_id` or
-`tool_call_id`. AGY translation supplies neither ID, so even two captures
-cannot produce a paired outcome. Codex shell hooks can use an inner execution
+`tool_call_id`. AGY translation supplies neither ID, so capture cannot
+produce a paired outcome. Codex shell hooks can use an inner execution
 ID and lose exit status. Keep native transcript IDs separate and leave missing
 process status unknown. Never join on command text or timing.
 The canonical `PostToolUseFailure` and `StopFailure` entries have no native route.
@@ -46,10 +47,11 @@ the selected exit row. The fixture preserves that order and selection.
 ❯ No, exit
 ```
 
-The shared launcher recognizes the wording. Its unnumbered picker moves down
-and checks the selected row again. With this screen unchanged it exhausts the
-moves, sends no digit or Enter and cannot establish readiness. Enter on the
-selected row would exit. The fixture makes no assumption about cursor wrapping
+The fixture omits the workspace path. The AGY picker refuses an unverified
+workspace before navigating. The older shared picker can move down but never
+sees the accepting row selected on this unchanged screen. Both refuse
+confirmation and send no Enter. Enter on the selected row would exit.
+The fixture makes no assumption about cursor wrapping
 or a successful key sequence. No session start, prompt delivery, tool execution
 or report follows from seeing this dialog. Earlier AGY 1.4.12 bridge evidence
 does not qualify 1.6.4 startup. Record the blocked state and require a separate
@@ -82,7 +84,11 @@ authorized observation of startup and the native receipt before claiming success
    exit, block or permission denial returns `deny`. Unknown pre-tool identities
    fail closed at the adapter. Check native enforcement separately, including
    whether errors actually reach the post hook.
-4. **Stop.** Require the native termination reason, hook decision and observed
+4. **Stop.** Compare `stop_hook_active` on the initial Stop and the Stop
+   after a hook-requested continuation. Claude Code and Codex report `false`
+   then `true`. AGY’s bridge supplies `false` both times, so that flag cannot
+   distinguish a resumed turn. The offline test repeats the AGY dispatch
+   without starting a provider. Require the native termination reason, hook decision and observed
    next turn carrying the reason for a continuation claim. An error, cancellation
    or busy AGY stop cannot qualify a normal idle drain. Verify persisted send
    and recipient delivery separately.

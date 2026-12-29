@@ -67,8 +67,12 @@ def test_worker_carriers(tmp_path, monkeypatch, name):
     assert bool(commands(hooks["PreToolUse"], "Edit|Write|MultiEdit")) == (name != "codex")
     for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop"):
         captures = [c for c in commands(hooks[event]) if "shantytown.stats capture" in c]
-        # AGY appends capture to two groups already populated by the Claude builder.
-        assert len(captures) == (2 if name == "agy" and event in ("PostToolUse", "Stop") else 1)
+        if name == "agy" and event in ("PostToolUse", "Stop"):
+            # Older builders repeat the same command. test_provider_capture
+            # enforces one invocation per event with the deduplicated builder.
+            assert len(set(captures)) == 1
+        else:
+            assert len(captures) == 1
     assert program.read_stop_directions(text) == {"send"}
     assert program.hooks(Agent("local", harness=name)).blocking_stop is (name != "agy")
 
@@ -112,9 +116,9 @@ def test_agy_164_workspace_trust_is_still_blocked(bridge, tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_LIVE_ATTEMPTS", 2)
     notes = []
     assert runtime.trust_prompt(screen) and not runtime.trust_selected(screen)
-    assert not cli._observe_live(runtime, panes, "fixture", Agent("local", harness="agy"),
+    assert not cli._observe_live(runtime, panes, "fixture", Agent("local", harness="agy", workspace=str(tmp_path)),
                                  trust_guard=lambda: "", note=notes.append)
-    assert panes.select_next.called and any("never selected" in note for note in notes)
+    assert any("unverified workspace" in note or "never selected" in note for note in notes)
     panes.submit.assert_not_called()
     panes.send.assert_not_called()
     assert not agy.receipt_path(tmp_path, "local").exists()
@@ -156,11 +160,12 @@ def test_agy_shell_guard_and_result(bridge, reply, expected):
         runner = Mock(return_value=(0, "", ""))
         native["error"] = "failed"
         assert agy_hooks.dispatch("PostToolUse", native, path, runner=runner) == {}
-        for call in runner.call_args_list:
+        captures = [call for call in runner.call_args_list if "shantytown.stats capture" in call.args[0]]
+        assert captures
+        for call in captures:
             payload = call.args[1]
             assert payload["hook_event_name"] == "PostToolUse"
             assert payload["tool_response"] == {"error": "failed"}
-        assert runner.call_count == 2
 
 
 @pytest.mark.parametrize("reason, idle", [("NO_TOOL_CALL", True), ("ERROR", True),
@@ -169,14 +174,20 @@ def test_agy_stop_translation(bridge, reason, idle):
     path, native = bridge
     native.update(terminationReason=reason, fullyIdle=idle)
 
-    def run(command, *args):
+    active = []
+
+    def run(command, payload, *args):
         if "shantytown.stop_event haul" in command:
+            active.append(payload["stop_hook_active"])
             return 0, '{"decision":"block","reason":"more"}', ""
         return 0, "", ""
 
     answer = agy_hooks.dispatch("Stop", native, path, runner=run)
     expected = {"decision": "continue", "reason": "more"} if idle and reason == "NO_TOOL_CALL" else {}
     assert answer == expected
+    if expected:
+        agy_hooks.dispatch("Stop", native, path, runner=run)
+        assert active == [False, False]
 
 
 @pytest.mark.parametrize("provider", [claude_submission, codex_submission])
