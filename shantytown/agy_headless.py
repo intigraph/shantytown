@@ -99,24 +99,19 @@ def _terminal(raw, model, target, spec, reads):
               for line in raw.decode("utf-8").split("\n") if line.strip()]
     if (len(events) < 2 or any(not isinstance(e, dict) for e in events)
             or events[0].get("event") != "init" or events[-1].get("event") != "result"
-            or any(e.get("error") or e.get("denied_actions") for e in events)
-            or any(e.get("event") != "step_update" or not isinstance(e.get("step_update"), dict)
-                   or not isinstance(e["step_update"].get("step_type"), str)
-                   or e["step_update"]["step_type"] in ("error", "denied")
-                   or e["step_update"].get("error") or e["step_update"].get("denied_actions")
-                   for e in events[1:-1])):
+            or any(e.get("error") or e.get("denied_actions") for e in events)):
         raise ValueError("expected one init and one final result")
     # A pre-hook allows an attempt. Only a matching successful post-hook
     # proves the read returned, even when the outer result says SUCCESS.
     expected = []
     seen = set()
     for event in events[1:-1]:
-        step = event["step_update"]
-        if step["step_type"] != "tool":
-            if "toolCall" in step:
-                raise ValueError("unexpected native tool activity")
-            continue
-        if set(step) != {"step_type", "toolCall"}:
+        # Only the fixture's call steps are qualified. Skipping unknown
+        # steps could discard a standalone failure after a valid read.
+        step = event.get("step_update")
+        if (event.get("event") != "step_update" or set(event) != {"event", "step_update"}
+                or not isinstance(step, dict) or step.get("step_type") != "tool"
+                or set(step) != {"step_type", "toolCall"}):
             raise ValueError("unqualified tool step")
         call = step["toolCall"]
         try:

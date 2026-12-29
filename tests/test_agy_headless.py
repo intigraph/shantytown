@@ -42,6 +42,8 @@ if case != "no-read":
     assert invoke("PreToolUse", native) == ("deny" if denied else "allow")
     if not denied and case != "no-post":
         native["toolResult"] = dict(isError=False, content=[dict(type="text", text="facts")])
+        if case == "post-denied":
+            native["status"] = "DENIED"
         if case == "post-error":
             native["error"] = "permission denied"
         if case == "mcp-error":
@@ -60,12 +62,20 @@ if case != "no-read":
 print(json.dumps(dict(event="init",init=dict(model="other" if case=="model" else "test"))))
 if case == "stream-drift":
     call["id"] = "other"
-if case != "no-read":
+if case not in ("no-read", "missing-step"):
     for _ in range(2 if case == "unguarded" else 1):
         step = dict(step_type="tool", toolCall=call)
         if case == "step-denied":
             step["status"] = "DENIED"
         print(json.dumps(dict(event="step_update", step_update=step)))
+if case == "failed-result":
+    step = dict(step_type="tool_result", toolResult=dict(isError=True, content=[]))
+    print(json.dumps(dict(event="step_update", step_update=step)))
+if case == "unexpected-result":
+    step = dict(step_type="message", toolResult=native["toolResult"])
+    print(json.dumps(dict(event="step_update", step_update=step)))
+if case == "unknown-tool":
+    print(json.dumps(dict(event="step_update", step_update=dict(step_type="tool_start"))))
 if case == "bad-step":
     print(json.dumps(dict(event="step_update", step_update={})))
 if case == "missing":
@@ -153,7 +163,8 @@ def test_one_accepted_report(review):
 
 @pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
                                   "step-denied", "no-read", "no-post", "post-error", "mcp-error", "empty", "blank",
-                                  "no-result", "drift", "stream-drift", "duplicate-post",
+                                  "failed-result", "unexpected-result", "unknown-tool",
+                                  "post-denied", "missing-step", "no-result", "drift", "stream-drift", "duplicate-post",
                                   "bad-step", "signed-out-result", "denied", "invalid-response",
                                   "unguarded", "duplicate", "duplicate-key", "missing", "malformed", "signed-out", "verdict"])
 def test_no_report(review, case):

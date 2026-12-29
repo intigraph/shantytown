@@ -42,8 +42,10 @@ if __name__ == "__main__":
         native = json.load(sys.stdin, object_pairs_hook=unique)
         digest = fingerprint(native["toolCall"], json.loads(sys.argv[3]))
         ok = (native["workspacePaths"] == [sys.argv[2]] and not native.get("error")
+              and native.get("status", "SUCCESS") == "SUCCESS"
               and not native.get("denied_actions")
-              and (event == "PreToolUse" or successful(native.get("toolResult"))))
+              and ((event == "PreToolUse" and "toolResult" not in native)
+                   or (event == "PostToolUse" and successful(native.get("toolResult")))))
     except (KeyError, ValueError, TypeError):
         ok = False
     if ok:

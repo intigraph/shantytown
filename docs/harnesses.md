@@ -811,9 +811,13 @@ UID jobs remain unsupported. No dispatcher selects this adapter automatically.
 
 The child receives a fresh HOME without credentials and a stream-json user
 message containing the response contract followed by the full startup brief.
-Only explicit anonymous Quipu reads are supported. The fixture must exercise
-the native PreToolUse guard once per tool step. A denied attempt, missing or
-duplicate terminal event, or changed binding stops the review before reporting.
+Only anonymous Quipu reads explicitly approved by the job and enabled on the
+server are supported. Between init and result, the offline fixture accepts only
+tool call steps. Each must match one PreToolUse and one PostToolUse in order,
+with the same call ID, server, tool and arguments. The post hook requires
+nonblank MCP text and explicit `isError: false`. Any supplied hook status must
+be `SUCCESS`. A standalone result, denied attempt, missing or duplicate terminal
+event, or changed binding stops the review before reporting.
 A successful response must echo the job name, forge, repository, PR number and
 head. The adapter invokes the ordinary spawn report once and checks the stored
 receipt. Tests isolate signing, forge actions and delivery. Live authentication
