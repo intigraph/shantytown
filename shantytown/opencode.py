@@ -117,8 +117,16 @@ def _binding(root, name):
     from .crew_credentials import _private
     from .harness import Unsupported
 
+    def unique_keys(pairs):
+        # Last-key-wins could silently replace a card or its transport decision.
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
     try:
-        entries = json.loads(_private(Path(root) / "opencode-remote.json"))
+        entries = json.loads(_private(Path(root) / "opencode-remote.json"),
+                             object_pairs_hook=unique_keys)
         if not isinstance(entries, dict) or name not in entries:
             raise ValueError
         ports, sessions, passwords = set(), set(), set()
@@ -159,7 +167,7 @@ def _exec_remote():
         raise SystemExit(str(error)) from None
     binary = shutil.which("opencode")
     try:
-        if not binary:
+        if not binary or not os.path.isabs(binary):
             raise ValueError
         version = subprocess.run([binary, "--version"], capture_output=True,
                                  check=True, timeout=10)
@@ -171,7 +179,7 @@ def _exec_remote():
     argv = [binary, "--hostname", "127.0.0.1", "--port", str(row["port"]),
             "--no-mdns", "--session", row["session"]]
     if os.environ.get("SHANTY_MODEL"):
-        argv.extend(["--model", os.environ["SHANTY_MODEL"]])
+        argv.append("--model=" + os.environ["SHANTY_MODEL"])
     os.execve(binary, argv, {**os.environ, "OPENCODE_SERVER_PASSWORD": row["password"]})
 
 
@@ -242,8 +250,6 @@ def make_harness(base):
                 env["ST_REPORTS_TO"] = card.reports_to
             if card.domain:
                 env["ST_ROLE_DOMAIN"] = card.domain
-            # Carry the exact launch selection to tools; absence must clear a
-            # stale parent model rather than claim another card's provenance.
             from .job_names import looks_like_job
             remote = (not looks_like_job(card.name)
                       and not config.parent.name.startswith("job-")
@@ -252,6 +258,7 @@ def make_harness(base):
                 if card.dangerous:
                     raise Unsupported("OpenCode remote control refuses automatic approval")
                 _binding(root, card.name)
+            # A nested launch must not inherit another card’s credentials or model.
             line = ("env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS "
                     "-u OPENCODE_SERVER_PASSWORD -u OPENCODE_SERVER_USERNAME ") + " ".join(
                 f"{k}={shlex.quote(v)}" for k, v in env.items())

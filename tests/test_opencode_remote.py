@@ -53,7 +53,7 @@ def test_authenticated_same_session_in_foreground(binding, tmp_path):
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [
         ["--hostname", "127.0.0.1", "--port", "12345", "--no-mdns",
-         "--session", "ses_alpha1", "--model", "provider/model"],
+         "--session", "ses_alpha1", "--model=provider/model"],
         PASSWORD, None, "alpha", str(tmp_path / "config with spaces.json")]
 
 
@@ -113,4 +113,30 @@ def test_unknown_binary_refuses_before_launch(binding, tmp_path, monkeypatch):
 def test_malformed_opt_in(binding, tmp_path):
     (tmp_path / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "maybe"\n')
     with pytest.raises(Unsupported, match="SHANTY_REMOTE_CONTROL"):
+        launch(tmp_path)
+
+
+def test_revoke_before_pane_start(binding, tmp_path):
+    line = launch(tmp_path)
+    (tmp_path / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "false"\n')
+    result = execute(line)
+    assert result.returncode and not result.stdout
+    assert "no longer enabled" in result.stderr
+    assert "_exec_remote" not in launch(tmp_path)
+
+
+def test_duplicate_card_cannot_replace_transport_decision(binding, tmp_path):
+    binding.write_text('{"alpha": {}, "alpha": ' + json.dumps(ROW) + '}')
+    with pytest.raises(Unsupported):
+        launch(tmp_path)
+
+
+@pytest.mark.parametrize("field", ["port", "session", "password"])
+def test_no_shared_binding_fields(binding, tmp_path, field):
+    beta = dict(ROW, port=23456, session="ses_beta1", password=PASSWORD[::-1])
+    binding.write_text(json.dumps({"alpha": ROW, "beta": beta}))
+    assert "_exec_remote" in launch(tmp_path, "beta")
+    beta[field] = ROW[field]
+    binding.write_text(json.dumps({"alpha": ROW, "beta": beta}))
+    with pytest.raises(Unsupported):
         launch(tmp_path)
