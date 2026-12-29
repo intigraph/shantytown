@@ -1,6 +1,7 @@
 """Present each Codex patch target to the existing per-file edit guard."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -44,27 +45,34 @@ def main():
     # Own the child directly so a timeout cannot orphan a shell's subprocess.
     env = dict(os.environ, YUPANA_PROJECTION_HTTP_TIMEOUT_SECS=str(PRE_EDIT_PER_CALL_SECS),
                YUPANA_PROJECTION_TOTAL_BUDGET_SECS=str(PRE_EDIT_TOTAL_BUDGET_SECS))
-    # Reserve a share for every unchecked path, including move destinations.
-    # Fast guards leave their unused time available to later targets.
-    edits = list(targets(payload))
-    for index, edit in enumerate(edits):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        timeout = remaining / (len(edits) - index)
+
+    def check(edit):
+        # A queued guard inherits only the time left when its worker starts.
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            return None
         try:
             result = subprocess.run(
                 ["yupana", "hook", "pre-edit"], env=env, input=json.dumps(edit),
                 stdout=subprocess.PIPE, text=True, timeout=timeout, check=False)
             if result.returncode or not result.stdout.strip():
-                continue
+                return None
             answer = json.loads(result.stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            continue
+            return None
         specific = answer.get("hookSpecificOutput") if isinstance(answer, dict) else None
         if isinstance(specific, dict) and specific.get("permissionDecision") == "deny":
-            print(result.stdout, end="")
-            return
+            return result.stdout
+        return None
+
+    # Dividing time by path count killed slow denials even when other paths
+    # finished early. Bound child count while keeping pending checks alive.
+    # map yields in patch order so simultaneous denials have a stable reason.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for denial in pool.map(check, targets(payload)):
+            if denial:
+                print(denial, end="")
+                return
 
 
 if __name__ == "__main__":

@@ -4,7 +4,9 @@ import json
 import re
 import shlex
 import sys
+import threading
 import tomllib
+from types import SimpleNamespace
 
 import pytest
 
@@ -161,9 +163,9 @@ def test_later_move_denial_survives_earlier_guard_failure(worker, tmp_path):
     assert answer["permissionDecision"] == "deny"
     assert answer["permissionDecisionReason"] == str(tmp_path / "protected")
     calls = [json.loads(line)[2] for line in receipt.read_text().splitlines()]
-    assert [e["tool_name"] for e in calls] == ["Write", "Edit", "Edit", "Edit"]
-    assert [e["tool_input"]["file_path"] for e in calls] == [
-        str(tmp_path / name) for name in ("safe", "crash", "old", "protected")]
+    assert sorted((e["tool_input"]["file_path"], e["tool_name"]) for e in calls) == sorted(
+        (str(tmp_path / name), kind) for name, kind in (
+            ("safe", "Write"), ("crash", "Edit"), ("old", "Edit"), ("protected", "Edit")))
 
 
 @pytest.mark.parametrize("worker", ["codex"], indirect=True)
@@ -191,8 +193,8 @@ def test_slow_source_guard_leaves_time_for_move_destination(worker, tmp_path, mo
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
     codex_pre_edit.main()
     calls = [json.loads(line)[2] for line in receipt.read_text().splitlines()]
-    assert [e["tool_input"]["file_path"] for e in calls] == [
-        str(tmp_path / "slow"), str(tmp_path / "protected")]
+    assert sorted(e["tool_input"]["file_path"] for e in calls) == [
+        str(tmp_path / "protected"), str(tmp_path / "slow")]
     answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
     assert answer["permissionDecision"] == "deny"
     assert answer["permissionDecisionReason"] == str(tmp_path / "protected")
@@ -223,27 +225,69 @@ def test_patch_preserves_separators_inside_filename(tmp_path):
     assert edit["tool_input"]["file_path"] == str(tmp_path / name)
 
 
-def test_move_guard_uses_only_remaining_patch_budget(monkeypatch, tmp_path):
-    from subprocess import CompletedProcess, TimeoutExpired
-    from types import SimpleNamespace
-
-    patch = "*** Begin Patch\n*** Update File: slow\n*** Move to: protected\n@@\n-x\n+y\n*** End Patch"
-    event = {"tool_name": "apply_patch", "cwd": str(tmp_path), "tool_input": {"command": patch}}
+def run_timed_patch(monkeypatch, names, clock, run):
+    patch = "\n".join(["*** Begin Patch", *(f"*** Delete File: {name}" for name in names),
+                       "*** End Patch"])
+    event = {"tool_name": "apply_patch", "cwd": "/", "tool_input": {"command": patch}}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
     monkeypatch.setattr(codex_pre_edit, "PRE_EDIT_TOTAL_BUDGET_SECS", 2)
+    monkeypatch.setattr(codex_pre_edit, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(codex_pre_edit.subprocess, "run", run)
+    codex_pre_edit.main()
+
+
+@pytest.mark.parametrize("names", [("protected", "safe"), ("safe", "protected")])
+def test_slow_denial_survives_in_either_order(monkeypatch, names, capsys):
     now = 10.0
-    calls = []
+    calls = {}
+
+    def advance():
+        nonlocal now
+        now += 0.05
+
+    # Both guards start together. The safe guard finishes after 50 ms while
+    # the protected one still needs another 1.15 seconds to return its denial.
+    started = threading.Barrier(2, action=advance, timeout=5)
 
     def run(cmd, *, input, timeout, **kwargs):
         nonlocal now
-        calls.append((json.loads(input)["tool_input"]["file_path"], timeout))
-        if len(calls) == 1:
-            # Include cleanup time so a fixed per-file timeout also fails.
-            now += timeout + 0.25
-            raise TimeoutExpired(cmd, timeout)
-        return CompletedProcess(cmd, 0, stdout="")
+        path = json.loads(input)["tool_input"]["file_path"]
+        calls[path] = timeout
+        started.wait()
+        if path == "/safe":
+            return SimpleNamespace(returncode=0, stdout="")
+        if timeout < 1.2:
+            raise codex_pre_edit.subprocess.TimeoutExpired(cmd, timeout)
+        now += 1.15
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            "hookSpecificOutput": {"permissionDecision": "deny"}}))
 
-    monkeypatch.setattr(codex_pre_edit, "time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(codex_pre_edit.subprocess, "run", run)
-    codex_pre_edit.main()
-    assert calls == [(str(tmp_path / "slow"), 1.0), (str(tmp_path / "protected"), 0.75)]
+    run_timed_patch(monkeypatch, names, lambda: now, run)
+    assert calls == {"/safe": 2, "/protected": 2}
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_queued_guard_uses_only_remaining_patch_budget(monkeypatch, capsys):
+    now = 10.0
+    calls = {}
+
+    def advance():
+        nonlocal now
+        now += 1.25
+
+    wave = threading.Barrier(4, action=advance, timeout=5)
+
+    def run(cmd, *, input, timeout, **kwargs):
+        nonlocal now
+        path = json.loads(input)["tool_input"]["file_path"]
+        calls[path] = timeout
+        if path == "/hung":
+            now += timeout
+            raise codex_pre_edit.subprocess.TimeoutExpired(cmd, timeout)
+        wave.wait()
+        return SimpleNamespace(returncode=0, stdout="")
+
+    run_timed_patch(monkeypatch, ["a", "b", "c", "d", "hung"], lambda: now, run)
+    assert calls == {"/a": 2, "/b": 2, "/c": 2, "/d": 2, "/hung": 0.75}
+    assert now == 12
+    assert capsys.readouterr().out == ""
