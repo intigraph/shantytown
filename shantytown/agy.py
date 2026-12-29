@@ -236,14 +236,11 @@ def make_harness(base):
             return f'agy/agent-{agent}/settings.json'
 
         def settings(self, role, root=None):
-            from .runtime import claude_settings_for_role, _capture_cmd
+            from .runtime import claude_settings_for_role
             from .hook_bundles import apply
             data = apply(claude_settings_for_role(role, root), role, 'agy', root)
             # Never allow the operator's credit preference to create paid fallback.
             data['useG1Credits'] = False
-            data['hooks'].setdefault('PostToolUse', []).append(
-                {'matcher': '.*', 'hooks': [_capture_cmd(root)]})
-            data['hooks'].setdefault('Stop', []).append({'hooks': [_capture_cmd(root)]})
             return data
 
         def remote_launch_flag(self, root):
