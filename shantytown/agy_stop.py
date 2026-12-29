@@ -22,7 +22,7 @@ def _session(native):
     if not isinstance(session, str) or not re.fullmatch(r'[a-zA-Z0-9_][-a-zA-Z0-9_.:]{0,255}', session):
         raise ValueError('invalid agy conversation')
     paths = native.get('workspacePaths', [])
-    if (not isinstance(paths, list) or any(not isinstance(p, str) or not p for p in paths)
+    if (not isinstance(paths, list) or any(not isinstance(p, str) or not p.strip() for p in paths)
             or not isinstance(native.get('lastUserInput', ''), str)
             or native.get('toolCall') is not None):
         raise ValueError('invalid agy lifecycle payload')

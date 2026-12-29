@@ -150,19 +150,21 @@ def test_racing_stops_and_independent_sessions(settings):
     None, [], {}, native(conversationId=None), native(conversationId='../bad'),
     native(conversationId=1), native(conversationId=' '), native(fullyIdle=1),
     native(terminationReason=[]), native(workspacePaths='bad'), native(toolCall='bad'),
-    native(lastUserInput=1),
+    native(lastUserInput=1), native(workspacePaths=[' ']),
 ])
 def test_invalid_stop_never_runs_hooks_or_claims(settings, bad):
     def unexpected(*args):
         pytest.fail('invalid Stop reached hook')
 
     assert agy_hooks.dispatch('Stop', bad, settings, runner=unexpected) == {}
+    assert not (settings.parent / '.agy-stop').exists()
     assert stop(settings)['decision'] == 'continue'
 
 
 @pytest.mark.parametrize('changes', [
     {'invocationNum': False}, {'invocationNum': 0.0}, {'invocationNum': 1},
     {'lastUserInput': ''}, {'lastUserInput': ' '}, {'lastUserInput': ['bad']},
+    {'workspacePaths': [' ']},
 ])
 def test_unproven_turn_does_not_rearm(settings, changes):
     assert stop(settings)['decision'] == 'continue'
