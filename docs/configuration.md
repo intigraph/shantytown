@@ -1490,7 +1490,10 @@ for later starts. Delayed and expired tickets do not count. The estimate
 does not check the tracker or authorize launches.
 
 The drain never wakes a pane for this request. A turn or the usual bundle
-dispatch delivers it. A pending request updates in place. After delivery,
+dispatch delivers it. When the last job exits, its immediate inbox nudge
+can claim the same idle notice. Only one path delivers that escalation per
+low period. The inbox message stays unread, and an uncertain pane attempt
+stays unconfirmed. A pending request updates in place. After delivery,
 a low buffer can escalate once when general or P0-only capacity opens,
 and again when no slots are used or planned and work can start. A P0-only
 opening still requires P0 work. The alerts reset when all openings are

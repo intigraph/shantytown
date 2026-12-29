@@ -360,7 +360,8 @@ def _refill_transition(db, recipient, reading, now):
             else:
                 db.execute("DELETE FROM notices WHERE id=?", (latch["notice"],))
                 db.execute("UPDATE refill SET notice=NULL, level=prior WHERE recipient=?", (recipient,))
-            return
+                return
+            return latch["notice"]
         if reading.level <= prior:
             return
 
@@ -371,6 +372,46 @@ def _refill_transition(db, recipient, reading, now):
         db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
                       VALUES(?,?,'refill','Needs a decision',?,?,0)""",
                    (key, recipient, reading.line, now))
+        return key
+
+
+def wake_idle(root, cfg, recipient, body, send):
+    """Compete with sweep and turn for just this recipient's idle escalation."""
+    from .stop_pool import RefillLevel, refill_line
+
+    now = time.time()
+    reading = refill_line(root, cfg, now)
+    if not reading or reading.level != RefillLevel.IDLE:
+        return
+    with closing(connect(root)) as db:
+        key = _refill_transition(db, recipient, reading, now)
+        if not key:
+            return
+        batch = uuid.uuid4().hex
+        with db:
+            # A pending warning can recede, be replaced, or reach a pane
+            # between observation and claim. Never take a different warning.
+            if not db.execute("""UPDATE notices SET state='UNKNOWN', destination=?,
+                                 batch=?, channel='pane', attempted=?, line=?
+                                 WHERE id=? AND state='pending' AND kind='refill'
+                                 AND EXISTS (SELECT 1 FROM refill WHERE recipient=?
+                                             AND notice=? AND level=?)""",
+                              (recipient, batch, now, body, key, recipient, key,
+                               RefillLevel.IDLE)).rowcount:
+                return
+        sent = send()
+        if sent is None:
+            return
+        with db:
+            if sent:
+                db.execute("UPDATE notices SET state='sent' WHERE id=? AND batch=?", (key, batch))
+            else:
+                # A recovered pool must not regain a stale pending warning.
+                db.execute("""DELETE FROM notices WHERE id=? AND batch=? AND NOT EXISTS
+                              (SELECT 1 FROM refill WHERE recipient=? AND notice=?)""",
+                           (key, batch, recipient, key))
+                db.execute("UPDATE notices SET state='pending', line=? WHERE id=? AND batch=?",
+                           (reading.line, key, batch))
 
 
 def result(root, policy, routes, recipient, rec, recorded):
