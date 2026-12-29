@@ -4,7 +4,6 @@ import multiprocessing
 import os
 import signal
 import subprocess
-import sys
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -106,7 +105,7 @@ def test_real_busy_is_retried_and_announced_once(tmp_path, monkeypatch, capsys, 
     if remote:
         popen = subprocess.Popen
         monkeypatch.setattr(fg.subprocess, "Popen", lambda argv, **kw: popen(
-            [sys.executable, "-c", f"raise SystemExit({fg.REMOTE_LOCK_BUSY})"], **kw))
+            ["sh", "-c", f"exit {fg.REMOTE_LOCK_BUSY}"], **kw))
     else:
         ticks = iter(range(0, 1000, 11))
         monkeypatch.setattr(fg, "time", SimpleNamespace(
