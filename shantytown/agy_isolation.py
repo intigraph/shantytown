@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -74,6 +75,12 @@ def interactive(root, card, *, binary):
             or workspace.resolve(strict=True) != workspace):
         raise ValueError("expected a bound local agy job")
     settings = root / "settings" / get("agy").agent_settings_name(card.name)
+    for rel in ephemeral.KIT_FILES:
+        path = workspace / rel
+        if (path.resolve(strict=True) != path or not path.is_file()
+                or hashlib.sha256(path.read_bytes()).hexdigest()
+                != record.get("kit_files_sha256", {}).get(rel)):
+            raise ValueError("missing or changed provisioned agy kit")
     hooks = workspace / ".agents/hooks.json"
     if (hooks.resolve(strict=True) != hooks or settings.resolve(strict=True) != settings
             or not agy.canonical(settings.read_text())

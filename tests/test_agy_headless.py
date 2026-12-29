@@ -249,7 +249,9 @@ def pane(review, tmp_path):
     settings = root / "settings" / program.agent_settings_name(card.name)
     settings.parent.mkdir(parents=True)
     settings.write_text(program.render(program.settings(card.role, root)))
-    agy.project_hooks(card.workspace, settings)
+    body = agy.project_hooks(card.workspace, settings)
+    rec["kit_files_sha256"][".agents/hooks.json"] = hashlib.sha256(body.encode()).hexdigest()
+    eph.write(root, rec)
     binary = tmp_path / "agy"
     binary.write_text(f"#!{sys.executable}\ncase='success'\n" + PARSER)
     binary.chmod(0o700)
@@ -257,9 +259,15 @@ def pane(review, tmp_path):
 
 
 def test_isolated_pane_uses_private_state_and_durable_hooks(pane, monkeypatch):
-    from shantytown import agy, agy_isolation
+    from shantytown import agy, agy_isolation, checkpoint_capture
 
     root, card, binary, settings = pane
+
+    def capture(store, agent, item):
+        assert (store, agent, item) == (root, card.name, "it-1")
+        return {"SHANTY_CAPTURE_LEVEL": "fixture", "SHANTY_CAPTURE_DESTINATION": "spool"}
+
+    monkeypatch.setattr(checkpoint_capture, "environment", capture)
     monkeypatch.setenv("AGY_SERVER", "shared")
     monkeypatch.setenv("XDG_CONFIG_HOME", "inherited")
     hooks = Path(card.workspace) / ".agents/hooks.json"
@@ -270,7 +278,7 @@ def test_isolated_pane_uses_private_state_and_durable_hooks(pane, monkeypatch):
                         "--model", "test", "--settings", str(agy.native_settings_path(settings))]
         assert str(cwd) == card.workspace
         assert "AGY_SERVER" not in env and "XDG_CONFIG_HOME" not in env
-        assert env["SHANTY_AGENT"] == card.name and "SHANTY_CAPTURE_LEVEL" in env
+        assert env["SHANTY_AGENT"] == card.name and env["SHANTY_CAPTURE_LEVEL"] == "fixture"
         assert env["SHANTY_AGY_RECEIPT"] == str(agy.receipt_path(root, card.name))
         home = Path(env["HOME"])
         assert home.stat().st_mode & 0o777 == 0o700
@@ -307,3 +315,13 @@ def test_pane_rejects_foreign_native_settings(pane):
     with pytest.raises(ValueError, match="unexpected agy launch settings"):
         with agy_isolation.interactive(root, card, binary=binary):
             pytest.fail("accepted foreign settings")
+
+
+def test_pane_rejects_replaced_kit(pane):
+    from shantytown import agy_isolation
+
+    root, card, binary, _ = pane
+    (Path(card.workspace) / ".agents/hooks.json").write_text("{}")
+    with pytest.raises(ValueError, match="changed provisioned"):
+        with agy_isolation.interactive(root, card, binary=binary):
+            pytest.fail("accepted replaced hooks")
