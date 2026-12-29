@@ -1860,9 +1860,11 @@ class ClaudeRuntime:
     # text predicate in triage.py uses; the answered shape sits ~5 lines up.
     _QUESTION_TAIL_LINES = 8
 
-    def __init__(self, panes, resolve_settings: SettingsResolver, root=None) -> None:
+    def __init__(self, panes, resolve_settings: SettingsResolver, root=None,
+                 *, preview_settings: SettingsResolver | None = None) -> None:
         self._panes = panes
         self._resolve = resolve_settings
+        self._preview_settings = preview_settings or resolve_settings
         self._root = root
 
     def hooks(self, card: Agent) -> HookSpec:
@@ -1874,7 +1876,7 @@ class ClaudeRuntime:
         from . import harness as harness_mod
         return harness_mod.for_card(card, root=self._root).hooks(card)
 
-    def compose(self, card: Agent, *, preview=False) -> str:
+    def compose(self, card: Agent, *, preview=False, provisioned_settings=None) -> str:
         """Build the launch string, or RAISE. Never returns a settings-less launch.
 
         Order matters. Resolve the harness the CARD names FIRST — an unknown one
@@ -1903,7 +1905,10 @@ class ClaudeRuntime:
         require_capability(program, card, consequence="Nothing launched.",
                            catalog=deployment_catalog(self._root))
         from .account_auth import settings_path as account_settings_path
-        settings_path = account_settings_path(card, self._resolve(card), self._root)
+        settings_path = provisioned_settings
+        if settings_path is None:
+            resolve = self._preview_settings if preview else self._resolve
+            settings_path = account_settings_path(card, resolve(card), self._root)
         if not settings_path:
             # A new store may have a card whose role has never been emitted.
             # Name the generating command, rooted to THIS store, so repair does
@@ -1919,7 +1924,7 @@ class ClaudeRuntime:
             )
         from .job_tools import prepare_settings as prepare_job_settings
         try:
-            if not preview:
+            if not preview and provisioned_settings is None:
                 settings_path = prepare_job_settings(self._root, card, settings_path)
         except (OSError, ValueError) as exc:
             raise SettingsError(f"job tool profile not prepared: {exc}") from None

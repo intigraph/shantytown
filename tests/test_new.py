@@ -1161,3 +1161,63 @@ def test_unverified_ephemeral_startup_records_failure_before_return(codex_startu
     assert diagnostic['pane_tail'] is not None
     assert diagnostic['prompt_chars'] == len(sent[0])
     assert diagnostic['prompt_bytes'] == len(sent[0].encode('utf-8'))
+
+
+def test_refresh_tracks_mcp_before_claude_send(tmp_path, monkeypatch):
+    import subprocess
+    from shantytown import provision
+    from shantytown.protocols import Agent
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = _world(tmp_path)
+    kit = root / "provision"
+    kit.mkdir()
+    (kit / provision.MCP_TEMPLATE).write_text(
+        '{"mcpServers":{"example":{"command":"example"}}}')
+    card = Agent("eph-task-abc123", role="worker", workspace=str(ws), harness="claude")
+    from shantytown import ephemeral
+    ephemeral.write(root, {"name": card.name, "spawned_at": 1, "state": "launching",
+                           "workspace": str(ws), "harness": card.harness})
+    args = _Args(root=root)
+    panes = NullPanes(screen=READY, live=set())
+    runtime = cli._runtime(args, panes)
+    assert "--strict-mcp-config" not in runtime.compose(card, preview=True)
+
+    def refresh(workspace):
+        subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+        (ws / ".mcp.json").write_text('{"mcpServers":{"repo":{}}}')
+        subprocess.run(["git", "add", ".mcp.json"], cwd=workspace, check=True)
+
+    monkeypatch.setattr(cli, "_refresh_clone", refresh)
+    monkeypatch.setattr(cli, "_job_trust_guard", lambda *args: None)
+    monkeypatch.setattr(cli, "_verify_live_hooks", lambda *args: cli.OK)
+    monkeypatch.setattr(cli, "_deliver_job_startup", lambda *args: True)
+    assert cli._launch_admitted(args, card, panes, runtime) == cli.OK
+    wrapper = shlex.split(panes.sent[0][1])
+    argv = shlex.split(wrapper[wrapper.index("--command") + 1])
+    shadow = ws / ".shantytown-mcp.json"
+    assert "example" in json.loads(shadow.read_text())["mcpServers"]
+    assert "--strict-mcp-config" in argv
+    assert argv[argv.index("--mcp-config") + 1] == str(shadow)
+
+
+def test_refused_restart_preserves_capture_settings(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    root = _world(tmp_path, harness="claude")
+    marker = root / "settings/.operator-capture-ellie"
+    marker.write_text("previous")
+    settings = marker.parent / "agent-ellie.settings.json"
+    settings.write_text('{"env":{"EXAMPLE":"previous"}}')
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in marker.parent.iterdir()}
+    args = _Args(root=root)
+    panes = NullPanes(live={"crew-ellie"})
+    card = cli._registry(args).get("ellie")
+    stopped = []
+    monkeypatch.setattr(cli, "_cmd_stop", lambda a: stopped.append(a) or cli.REFUSED)
+    rc, _ = cli._restart_cycle(args, card, card.name, card.pane, panes,
+        cli._runtime(args, panes), SimpleNamespace(mode=cli.cycle_mod.RELAUNCH),
+        SimpleNamespace(checkpoint="ready"))
+    assert rc == cli.REFUSED and stopped and not panes.sent
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in marker.parent.iterdir()} == before

@@ -4452,7 +4452,8 @@ def _runtime(a, panes):
     except Exception:
         agents = []
     resolve = _default_settings(a.root, agents, preview=getattr(a, "dry_run", False))
-    return ClaudeRuntime(panes, resolve, root=a.root)
+    return ClaudeRuntime(panes, resolve, root=a.root,
+                         preview_settings=_default_settings(a.root, agents, preview=True))
 
 
 def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
@@ -13833,6 +13834,16 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             linked = prov_mod.skills_linked(card.workspace)
             if linked:
                 print(f"  linked {len(linked)} skill(s): {', '.join(linked)}")
+    pin_settings = (not uid_launch and isinstance(runtime, ClaudeRuntime)
+                    and harness_mod.name_for(card, root=a.root) == "claude")
+    if pin_settings:
+        # A clone or refresh can introduce a tracked .mcp.json. Recompute the
+        # kit flags while keeping the settings whose StopFailure hook was repaired.
+        try:
+            launch = runtime.compose(card, provisioned_settings=selected_settings)
+        except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
+                harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
+            return _launch_refused(a, e)
     # Spawn preflight runs before the workspace kit exists. Check again after
     # provisioning for every harness, before any session can execute the kit.
     if guard := _job_trust_guard(a, card):
@@ -13938,12 +13949,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     from .roster_events import mutation
-    reuse_launch = (not uid_launch and isinstance(runtime, ClaudeRuntime)
-                    and harness_mod.name_for(card, root=a.root) == "claude")
     with mutation(a.root, launched=card.name):
-        # Rebuilding Claude's private copy here would undo the StopFailure
-        # repair. Other providers can depend on the newly provisioned kit.
-        if reuse_launch:
+        if pin_settings:
             runtime.start(card, session, launch=launch)
         else:
             runtime.start(card, session)
@@ -13954,7 +13961,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # rather than silently unapplied. Best-effort on purpose: a stamp that cannot
     # be written leaves the agent reporting `unknown`, which is the truth. It must
     # never turn a successful launch into a failure.
-    _launched_now(a, card.name, selected_settings if reuse_launch else runtime.settings_path(card))
+    _launched_now(a, card.name, selected_settings if pin_settings else runtime.settings_path(card))
     ledger_ok = _record_launch_unretirement(a, card)
     def note(why):
         if not getattr(a, "_startup_failure", ""):

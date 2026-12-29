@@ -165,8 +165,10 @@ Claude settings set `autoMemoryEnabled` to false and
 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the settings environment. The launch
 environment also sets the switch for existing settings and isolated jobs.
 When a Claude settings file lacks either safeguard, launch uses a private
-copy with both values pinned. A dry run creates no copy. Provisioning repairs
-the StopFailure hook on the copy used for launch. Native isolated jobs use
+copy with both values pinned. Dry runs and restart previews leave
+capture settings and their marker untouched. Provisioning repairs the
+StopFailure hook on the launch copy. Claude uses that copy with the MCP
+configuration selected after workspace refresh. Native isolated jobs use
 their own settings and discard stale duplicate settings flags before the
 prompt delimiter. If the controller cannot read the effective settings when
 it records the launch, the settings verdict is unknown.
