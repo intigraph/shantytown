@@ -343,11 +343,11 @@ def _busy_alert(tmp_path, monkeypatch, state):
 
     monkeypatch.setattr(panes, "send", synthetic_send)
 
-    def sweep():
+    def sweep(dep="dep", status="closed"):
         return BlockedMisstatusAlerter(
             tmp_path, reg, panes, now=NOW, log=logs.append,
             bd_blocked=lambda: [_row("held", 1)],
-            bd_show=lambda bid: _detail(("dep", "closed"))).sweep()
+            bd_show=lambda bid: _detail((dep, status))).sweep()
 
     assert sweep() == []
     [path] = (tmp_path / "delivery").glob("send-*.json")
@@ -378,3 +378,41 @@ def test_misstatus_retries_lost_custody(tmp_path, monkeypatch, state):
     assert len(attempts) == 2
     if state in ("unknown", "missing"):
         assert any("UNKNOWN" in line for line in logs)
+
+
+@pytest.mark.parametrize("state", ["deferred", "queued"])
+def test_misstatus_reentry_keeps_outstanding_send(tmp_path, monkeypatch, state):
+    sweep, attempts, _, path = _busy_alert(tmp_path, monkeypatch, state)
+    assert sweep(status="open") == []
+    assert sweep() == []
+    assert len(attempts) == 1
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), state="delivered")))
+    assert sweep() == ["held"]
+    assert sweep() == []
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("state", ["deferred", "queued"])
+def test_misstatus_receipts_follow_closed_dependencies(tmp_path, monkeypatch, state):
+    sweep, attempts, _, path = _busy_alert(tmp_path, monkeypatch, state)
+    assert sweep("replacement") == []
+    assert len(attempts) == 2 and "(replacement)" in attempts[-1]
+    assert sweep() == []
+    assert len(attempts) == 2
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), state="delivered")))
+    [other] = set(path.parent.glob("send-*.json")) - {path}
+    other.write_text(json.dumps(dict(json.loads(other.read_text()), state="orphaned")))
+    assert sweep("replacement") == []
+    assert len(attempts) == 3 and "(replacement)" in attempts[-1]
+
+
+def test_misstatus_late_delivery_cannot_credit_replacement(tmp_path, monkeypatch):
+    sweep, attempts, _, path = _busy_alert(tmp_path, monkeypatch, "queued")
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), state="delivered")))
+    assert sweep("replacement") == []
+    assert len(attempts) == 2 and "(replacement)" in attempts[-1]
+    [other] = set(path.parent.glob("send-*.json")) - {path}
+    other.write_text(json.dumps(dict(json.loads(other.read_text()), state="delivered")))
+    assert sweep("replacement") == ["held"]
+    assert sweep("replacement") == []
+    assert len(attempts) == 2

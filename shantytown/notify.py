@@ -3059,27 +3059,50 @@ class BlockedMisstatusAlerter:
                 continue
             if gate_kind == "gate":
                 continue    # an active gate holds it; the status is correct
-            last = ledger.get(bid)
-            if not isinstance(last, (int, float)) or now - last >= 86400:
-                due.append((bid, row, [d.get("id", "?") for d in deps]))
+            ids = sorted(d.get("id", "?") for d in deps)
+            due.append((bid, row, ids))
 
-        for bid in [b for b in ledger if b not in live]:
-            del ledger[bid]
+        # Eligibility controls the daily reminder, but a send can outlive
+        # eligibility. Keep independent receipts even if the blockers change
+        # and then change back before either send finishes.
+        current = {bid: json.dumps(ids) for bid, _, ids in due}
+        for bid, entries in list(ledger.items()):
+            if isinstance(entries, (int, float)):
+                # Honor existing daily timestamps through their first expiry.
+                if bid not in live or now - entries >= 86400:
+                    del ledger[bid]
+                continue
+            for key, value in list(entries.items()):
+                if isinstance(value, (int, float)):
+                    if bid not in live or now - value >= 86400:
+                        del entries[key]
+                elif key != current.get(bid):
+                    if self._receipt_state(value) not in ("queued", "deferred"):
+                        del entries[key]
+            if not entries:
+                del ledger[bid]
+
         surfaced = []
         for bid, row, deps in due:
-            last = ledger.get(bid)
-            if isinstance(last, dict):
-                state = self._receipt_state(last.get("pending"))
+            entries = ledger.setdefault(bid, {})
+            if isinstance(entries, (int, float)):
+                continue
+            key = current[bid]
+            last = entries.get(key)
+            if isinstance(last, (int, float)):
+                continue
+            if last is not None:
+                state = self._receipt_state(last)
                 if state in ("queued", "deferred"):
                     continue
                 if state == "delivered":
-                    ledger[bid] = now
+                    entries[key] = now
                     surfaced.append(bid)
                     continue
                 from .delivery import TERMINAL
                 if state not in TERMINAL and state != "cleared":
                     self._log(f"blocked-misstatus: {bid} delivery UNKNOWN")
-                del ledger[bid]
+                del entries[key]
             msg = (f"⚠ MIS-STATUSED BLOCKED item: {bid} has dependencies and "
                    f"EVERY one is closed ({', '.join(deps)}). It is unblocked "
                    f"in fact but blocked on paper, so br ready and every feed "
@@ -3098,12 +3121,14 @@ class BlockedMisstatusAlerter:
                                  pending=pending) if self._push is None
                     else self._push(self._reg, self._panes, msg))
             if sent:
-                ledger[bid] = now
+                entries[key] = now
                 surfaced.append(bid)
             elif pending:
-                ledger[bid] = {"pending": pending[0]}
+                entries[key] = pending[0]
                 self._log(f"blocked-misstatus: {bid} delivery pending")
             else:
+                if not entries:
+                    del ledger[bid]
                 self._log(f"blocked-misstatus: {bid} push did not land — not ledgered")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(self.path, ledger)
