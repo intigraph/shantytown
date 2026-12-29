@@ -133,7 +133,9 @@ def test_all_harnesses_distinguish_defaults_from_launch_and_connection(tmp_path,
     assert set(rows) == {"codex", "agy", "claude", "opencode"}
     assert rows["codex"]["availability"] == "connected"
     assert rows["codex"]["server_name"] == "same-host"
-    assert rows["opencode"]["availability"] == "unsupported"
+    assert rows["opencode"]["availability"] in ("unsupported", "unavailable")
+    assert rows["opencode"]["remote_configured"] is False
+    assert rows["opencode"]["connection"] == "unknown"
     for name, default in (("claude", True), ("agy", False)):
         assert rows[name]["remote_configured"] is default
         assert rows[name]["launch_flag"] is not default
@@ -225,3 +227,67 @@ def test_linux_observation_uses_selected_pane_and_original_arguments(tmp_path, m
     assert remote._launch_argv(args, card) == ["agy", "--settings", "private", "prompt --remote-control"]
     cmdline.write_bytes(b"agy\0--remote-control")
     assert remote._launch_argv(args, card) is None
+
+
+LOOPBACK = ["/bin/opencode", "--hostname", "127.0.0.1", "--port", "43561",
+            "--no-mdns", "--session", "ses_private"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("argv,observed", [
+    (["opencode", "--auto", "--model", "private"], False),
+    (LOOPBACK + ["--model=private"], True),
+    (None, None),
+])
+def test_opencode_posture(enabled, argv, observed, tmp_path, monkeypatch, capsys):
+    from shantytown import opencode
+
+    root, _ = setup_root(tmp_path, str(enabled).lower())
+    monkeypatch.setenv("SHANTY_REMOTE_CONTROL", "off" if enabled else "on")
+    monkeypatch.setattr(opencode, "_binding", forbidden, raising=False)
+    monkeypatch.setattr(remote, "local_host", lambda _: "here")
+    monkeypatch.setattr(remote, "_launch_argv", lambda *_: argv)
+    adapter = remote.harness.get("opencode")
+    # Exercise the opt-in adapter contract even on builds with only local launch.
+    if adapter._remote_control is remote.harness.ClaudeHarness._remote_control:
+        monkeypatch.setattr(adapter, "_remote_control", lambda path: enabled if path == root else None)
+    args = SimpleNamespace(remote_action="list", root=root, json=True, timeout=1)
+    registry = Registry([Agent("alice", harness="opencode")])
+    for args.json in (True, False):
+        assert remote.run(args, registry, control_factory=forbidden) == 0
+        output = capsys.readouterr()
+        assert all(token not in output.out + output.err for token in ("private", "43561"))
+        if args.json:
+            row, = json.loads(output.out)
+            assert row["remote_configured"] is enabled
+            assert row["launch_flag"] is observed
+            assert row["connection"] == "unknown"
+            assert row["availability"] == "unavailable"
+        else:
+            assert "connection: unknown" in output.out
+
+
+@pytest.mark.parametrize("argv", [
+    ["opencode", "--port", "43561"], LOOPBACK[:-1], LOOPBACK + ["--mdns"],
+    ["opencode", "--hostname", "0.0.0.0", *LOOPBACK[3:]],
+    [*LOOPBACK[:4], "0", *LOOPBACK[5:]], ["other", *LOOPBACK[1:]],
+    ["opencode", "--", *LOOPBACK[1:]],
+])
+def test_opencode_ambiguous_launch_is_unknown(monkeypatch, argv):
+    monkeypatch.setattr(remote, "_launch_argv", lambda *_: argv)
+    assert remote._launch_flag(None, Agent("alice"), "opencode") is None
+
+
+def test_local_only_opencode_never_inherits_claude_opt_in(tmp_path, monkeypatch, capsys):
+    root, _ = setup_root(tmp_path)
+    adapter = remote.harness.get("opencode")
+    monkeypatch.setattr(adapter, "_remote_control", remote.harness.ClaudeHarness._remote_control)
+    monkeypatch.setattr(remote, "_launch_argv", lambda *_: ["opencode"])
+    args = SimpleNamespace(remote_action="list", root=root, json=True, timeout=1)
+    registry = Registry([Agent("alice", harness="opencode")])
+    assert remote.run(args, registry, control_factory=forbidden) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert row["availability"] == "unsupported"
+    assert row["remote_configured"] is False
+    assert row["launch_flag"] is False
+    assert row["connection"] == "unknown"

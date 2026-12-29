@@ -380,7 +380,15 @@ For Claude and AGY, `remote_configured` reflects `SHANTY_REMOTE_CONTROL`
 the matching pane process has the remote-control flag. Either field can be
 null when evidence is missing. Even a present flag leaves `connection` unknown.
 The legacy `availability` value stays `unavailable` for these two harnesses.
-OpenCode reports `unsupported`.
+
+OpenCode builds with local launch only report `unsupported` and configured
+off. With loopback launch support, `remote_configured` follows the deployment
+file’s `[env] SHANTY_REMOTE_CONTROL` setting (default off) and `availability`
+stays `unavailable`. Independently, `launch_flag` is true for the selected
+process’s loopback launch with an explicit port, mDNS disabled and a session,
+false for a local launch, and null for ambiguous or unreadable arguments.
+Discovery leaves `connection` unknown. It reads no private binding or credentials,
+prints no arguments and never probes the listener or tunnel.
 
 For Codex, discovery checks the per-card control socket and reports identity,
 host and observed availability. `st agent remote pair NAME

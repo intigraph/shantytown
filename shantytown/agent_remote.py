@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -170,6 +171,27 @@ def _launch_argv(args, card):
     return data[:-1].decode().split("\0")
 
 
+def _opencode_flag(options):
+    # Only the launcher's complete shapes distinguish local from loopback.
+    # Partial flags or a different subcommand cannot establish either.
+    if options[:1] != ["--hostname"]:
+        if options[:1] == ["--auto"]:
+            options = options[1:]
+        if not options or (len(options) == 2 and options[0] == "--model" and options[1]):
+            return False
+        return None
+    if (len(options) == 8 and options[-1].startswith("--model=")
+            and options[-1] != "--model="):
+        options = options[:-1]
+    if (len(options) == 7 and options[:3] == ["--hostname", "127.0.0.1", "--port"]
+            and re.fullmatch(r"[0-9]{4,5}", options[3])
+            and 1024 <= int(options[3]) <= 65535
+            and options[4:6] == ["--no-mdns", "--session"]
+            and re.fullmatch(r"ses_[a-zA-Z0-9]+", options[6])):
+        return True
+    return None
+
+
 def _launch_flag(args, card, program):
     argv = _launch_argv(args, card)
     if not argv:
@@ -178,6 +200,8 @@ def _launch_flag(args, card, program):
         argv = argv[1:]
     if not argv or Path(argv[0]).name != program:
         return None
+    if program == "opencode":
+        return _opencode_flag(argv[1:])
     switches = {"--remote-control", "--rc"} if program == "claude" else {"--remote-control"}
     for arg in argv[1:]:
         if arg == "--":
@@ -191,15 +215,22 @@ def launch_posture(args, card, program):
     # AGY inherits Claude's class, including its incompatible default-on
     # reader. AGY and Codex share the explicit opt-in deployment policy.
     reader = harness.ClaudeHarness if program == "claude" else harness.CodexHarness
+    if program == "opencode":
+        reader = harness.get(program)
+    # Local-only OpenCode inherits Claude's default-on reader unchanged.
+    local_only = program == "opencode" and reader._remote_control is harness.ClaudeHarness._remote_control
     try:
-        configured = reader._remote_control(getattr(args, "root", None))
+        configured = False if local_only else reader._remote_control(getattr(args, "root", None))
     except (OSError, ValueError, LookupError, harness.Unsupported):
         configured = None
     try:
         observed = _launch_flag(args, card, program)
     except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer):
         observed = None
-    return {"remote_configured": configured, "launch_flag": observed, "connection": "unknown"}
+    result = {"remote_configured": configured, "launch_flag": observed, "connection": "unknown"}
+    if local_only:
+        result.update(availability="unsupported", detail="Remote Control unsupported")
+    return result
 
 
 def describe_names(rows):
@@ -247,10 +278,8 @@ def run(args, registry, *, control_factory=Control):
             elif row["harness"] != "codex":
                 if args.remote_action == "pair":
                     raise RemoteError("selected card is not a Codex agent")
-                if row["harness"] in ("claude", "agy"):
+                if row["harness"] in ("claude", "agy", "opencode"):
                     row.update(launch_posture(args, card, row["harness"]))
-                elif row["harness"] == "opencode":
-                    row.update(availability="unsupported", detail="Remote Control unsupported")
                 else:
                     row.update(availability="unknown")
             else:
