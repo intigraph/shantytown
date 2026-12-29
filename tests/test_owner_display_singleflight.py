@@ -40,7 +40,9 @@ def owner_wire(tmp_path, monkeypatch):
     return state
 
 
-def test_eight_display_owner_reads_share_one_complete_projection(owner_wire):
+def test_eight_display_owner_reads_share_one_complete_projection(owner_wire, monkeypatch):
+    from shantytown import owner_display_cache
+
     # Count the actual native candidate/field requests, not a stubbed owner reader.
     plate.owner_rows(PROOF, 'worker').exact()
     per_projection = owner_wire['queries']
@@ -48,10 +50,22 @@ def test_eight_display_owner_reads_share_one_complete_projection(owner_wire):
     for entry in cache._directory().glob('read-*.json'):
         entry.unlink()
     owner_wire['queries'] = 0
-    barrier = threading.Barrier(8)
+    # A timeout on the initial cache lock bypasses sharing entirely. Admit
+    # one lookup at a time, then race all eight misses for the real flight.
+    admission = threading.Semaphore(1)
+    misses = threading.Barrier(8)
+    coalesce = owner_display_cache.coalesce
+
+    def join(*args, **kwargs):
+        admission.release()
+        misses.wait(timeout=5)
+        return coalesce(*args, **kwargs)
+
+    monkeypatch.setattr(owner_display_cache, 'coalesce', join)
+
     def read():
         with display_reads():
-            barrier.wait(timeout=5)
+            assert admission.acquire(timeout=5), 'reader did not reach the owner flight'
             return plate.owner_rows(PROOF, 'worker').exact()
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: read(), range(8)))
