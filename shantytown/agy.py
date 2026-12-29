@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import time
 
 from .opencode import private_write
 
@@ -215,6 +216,63 @@ def is_agy_command(cmdline):
         while i < len(tokens) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tokens[i]):
             i += 1
     return i < len(tokens) and Path(tokens[i]).name == 'agy'
+
+
+def workspace_prompt(screen):
+    """Even a partial dialog must not count as ready."""
+    return ("Accessing workspace:" in screen or "Yes, I trust this folder" in screen
+            or "Do you trust the contents of this project?" in screen)
+
+
+def _trust_selection(screen, workspace):
+    """Match the whole 1.6.4 pane. Extra consent rows change the question."""
+    if not workspace or not Path(workspace).is_absolute():
+        return None
+    lines = screen.split("\n")
+    occupied = [i for i, line in enumerate(lines) if line.strip(" ")]
+    rows = [lines[i].strip(" ") for i in occupied]
+    if (len(rows) < 8 or rows[0] != "Accessing workspace:"
+            or rows[-6:-4] != [
+                "Do you trust the contents of this project?",
+                "Antigravity CLI requires permission to read, edit, and execute files here.",
+            ] or rows[-2:] != ["↑/↓ Navigate · enter Confirm", "Gemini Neon · high"]):
+        return None
+    # Only one column is UI padding. A gap or extra space at a wrap
+    # could belong to a different filename, even with a valid job guard.
+    parts = []
+    for line in lines[occupied[1]:occupied[-7] + 1]:
+        part = line[1:]
+        if not line.startswith(" ") or not part or part != part.strip():
+            return None
+        parts.append(part)
+    if "".join(parts) != str(workspace):
+        return None
+    if rows[-4:-2] == ["Yes, I trust this folder", "> No, exit"]:
+        return "no"
+    if rows[-4:-2] == ["> Yes, I trust this folder", "No, exit"]:
+        return "yes"
+    return None
+
+
+def accept_workspace(screen, panes, session, workspace, guard, delay):
+    """Return a refusal or confirm once. Navigation alone proves nothing."""
+    selected = _trust_selection(screen, workspace)
+    if not selected or guard is None:
+        return "unrecognized dialog or unverified workspace"
+    for expected in (("no", "yes") if selected == "no" else ("yes",)):
+        refusal = guard()
+        if refusal != "":
+            return refusal or "workspace verification unavailable"
+        # The guard can take long enough for the pane to change underneath it.
+        if _trust_selection(panes.capture(session), workspace) != expected:
+            return "workspace or selection changed, or Yes was never selected"
+        if expected == "no":
+            panes.select_next(session)
+            if delay:
+                time.sleep(delay)
+        else:
+            panes.submit(session)
+    return ""
 
 
 def make_harness(base):
