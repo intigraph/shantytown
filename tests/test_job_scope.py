@@ -324,7 +324,7 @@ def test_a_teardown_from_outside_lets_the_report_finish_first(tmp_path, pane, mo
     assert len(list((tmp_path / "events").rglob("*.json"))) == 1
     assert job.alive() == [False]
     (receipt,) = done[0]["scope_stops"]
-    assert receipt["result"] == "stopped" and "reporter" not in receipt
+    assert receipt["result"] == "stopped" and "reporter" not in receipt, receipt
     assert job.children[0] in [p["pid"] for p in receipt["processes"]]
     assert not list(eph.ledger_dir(tmp_path).glob(".reporter-*"))
 
@@ -637,6 +637,36 @@ def test_scope_read_and_stat_both_fail(monkeypatch, code, expected):
     assert calls and receipt["result"] == expected
 
 
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+@pytest.mark.parametrize("exits", [True, False])
+def test_missing_stat_is_unknown_unless_the_pinned_target_exited(monkeypatch, exits):
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+        pids = [child.pid]
+        rec = _fake_scope(monkeypatch, pids, fake_pin=False)
+        monkeypatch.setattr(job_scope, "SETTLE_S", 0)
+        monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
+        sent = []
+
+        def protect(pid, protected):
+            if sent:
+                if exits:
+                    child.communicate(b"done\n", timeout=10)
+                    pids.clear()
+                raise FileNotFoundError("stat disappeared")
+            return False
+
+        monkeypatch.setattr(job_scope, "_protected", protect)
+        monkeypatch.setattr(job_scope, "_signal", lambda pid, *args: sent.append(pid) or True)
+        try:
+            receipt = job_scope.stop_left_over(rec)
+        finally:
+            if child.poll() is None:
+                child.communicate(b"done\n", timeout=10)
+        assert sent == [child.pid]
+        assert receipt["result"] == ("stopped" if exits else "unknown"), receipt
+        assert receipt["unknown_count"] == (0 if exits else 1)
+
+
 def test_unreadable_process_is_named_and_spared(monkeypatch):
     rec = _fake_scope(monkeypatch, [4242])
     monkeypatch.setattr(job_scope, "started", lambda pid: "")
@@ -832,6 +862,9 @@ def test_protection_is_checked_under_pin(monkeypatch, race):
     monkeypatch.setattr(job_scope, "os", SimpleNamespace(
         getpid=lambda: 100, pidfd_open=lambda pid: pinned.append(pid) or 17,
         close=lambda fd: pinned.pop()))
+    # The fake descriptor represents a live target even if its parent vanished.
+    monkeypatch.setattr(job_scope, "select", SimpleNamespace(
+        POLLIN=1, poll=lambda: SimpleNamespace(register=lambda *args: None, poll=lambda ms: [])))
     monkeypatch.setattr(job_scope, "started", lambda pid: started.append(pid) or "replacement")
     monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
