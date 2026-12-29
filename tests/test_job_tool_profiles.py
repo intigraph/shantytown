@@ -1240,3 +1240,38 @@ def test_runtime_deny_checked_before_kit_publication(tmp_path, monkeypatch, prio
             assert kit.read_bytes() == b'{"mcpServers": {}}\n'
         else:
             assert not kit.exists()
+
+
+def test_profile_preview_refuses_symlink_before_overwriting_settings(tmp_path):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    _, card = record(tmp_path, tmp_path / "ws")
+    base = tmp_path / "shared.json"
+    base.write_text("{}")
+    target = jobs.settings_target(tmp_path, card)
+    target.parent.mkdir(exist_ok=True)
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+    assert str(target) in runtime.compose(card, preview=True)
+    assert not target.exists()
+    target.symlink_to(base)
+    before = base.read_bytes(), base.stat().st_mtime_ns
+    with pytest.raises(SettingsError, match="must not alias"):
+        runtime.compose(card, preview=True)
+    assert target.readlink() == base
+    assert (base.read_bytes(), base.stat().st_mtime_ns) == before
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_profile_preview_uses_unwritten_capture_settings(tmp_path):
+    from types import SimpleNamespace
+    from shantytown import cli
+
+    _, card = record(tmp_path, tmp_path / "ws")
+    settings = tmp_path / "settings"
+    settings.mkdir(exist_ok=True)
+    marker = settings / f".operator-capture-{card.name}"
+    marker.write_text("previous")
+    runtime = cli._runtime(SimpleNamespace(root=tmp_path), None)
+    assert str(jobs.settings_target(tmp_path, card)) in runtime.compose(card, preview=True)
+    assert list(settings.iterdir()) == [marker]
+    assert marker.read_text() == "previous"

@@ -4058,7 +4058,7 @@ def _default_settings(root: Path, agents=(), *, preview=False):
     # (drain) without a role/trait change that could affect governor tiers.
     receivers = {a.reports_to for a in agents if a.reports_to}
 
-    def resolve(card):
+    def resolve(card, *, with_source=False):
         # PER-AGENT FIRST (GitHub #17). All workers sharing one file meant nothing
         # could differ per agent — so a card's own model, permissions or hooks had
         # nowhere to land. An agent file is used when it EXISTS; otherwise the
@@ -4077,9 +4077,11 @@ def _default_settings(root: Path, agents=(), *, preview=False):
         if (program.name in ("claude", "codex")
                 and (card.name in load(root).operator_capture_by_agent
                      or capture_stamp.is_file())):
-            if preview:
-                return str(Path(root) / "settings" / program.agent_settings_name(card.name))
             p, _, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
+            if preview:
+                # A job profile needs the proposed bytes even on first launch.
+                return (str(p), rendered) if with_source else str(p)
+            p.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(p, rendered)
             # Remember ownership so removing an opt-in restores the role default.
             write_text_atomic(capture_stamp, "managed\n")
@@ -4452,8 +4454,9 @@ def _runtime(a, panes):
     except Exception:
         agents = []
     resolve = _default_settings(a.root, agents, preview=getattr(a, "dry_run", False))
+    preview = _default_settings(a.root, agents, preview=True)
     return ClaudeRuntime(panes, resolve, root=a.root,
-                         preview_settings=_default_settings(a.root, agents, preview=True))
+                         preview_settings=lambda card: preview(card, with_source=True))
 
 
 def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
@@ -16020,6 +16023,7 @@ def _emit_role_settings(root: Path, roles: set[str],
                   f"matcher={matcher!r} command={command!r}; "
                   "absent from regenerated settings; register intended hooks "
                   "with st ops hooks register before re-emitting", file=sys.stderr)
+        p.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(p, rendered)
         written.append(p)
     return written
@@ -16035,9 +16039,6 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
     program = harness_mod.get(harness_name)
     sdir = Path(root) / "settings"
     p = sdir / (program.agent_settings_name(agent) if agent else program.settings_name(role))
-    # mkdir per artifact, not once for sdir: a harness's name may carry
-    # directories (codex needs a DIRECTORY per role — CODEX_HOME names one).
-    p.parent.mkdir(parents=True, exist_ok=True)
     # Pass the root: the hook must reach THIS store, not cwd/.shanty (the
     # agent's own workspace, which has none) — see _stop_cmd.
     emitted = (settings_for_role(role, root=root, harness_name=harness_name) if agent is None

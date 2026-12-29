@@ -393,7 +393,7 @@ def _ambient_opencode_mcp(card):
     return found
 
 
-def prepare_settings(root, card, base):
+def prepare_settings(root, card, base, *, preview=False, source=None):
     spec = selected(root, card.name)
     if spec is None:
         return base
@@ -406,7 +406,13 @@ def prepare_settings(root, card, base):
     if card.harness not in ("claude", "codex", "agy", "opencode"):
         raise ValueError("job tool profile is not supported by this harness")
     from . import codex
-    source = Path(base).read_text()
+    target = settings_target(root, card)
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError("job settings must not alias another settings artifact")
+    if card.harness == "agy" and not card.workspace:
+        raise ValueError("agy job tool profile requires the job workspace")
+    if source is None:
+        source = Path(base).read_text()
     if card.harness == "opencode":
         from .opencode import PLUGIN_NAME
         if (ambient := _ambient_opencode_mcp(card)):
@@ -479,7 +485,8 @@ def prepare_settings(root, card, base):
         hooks = data.setdefault("hooks", {})
         hooks.setdefault("PreToolUse", []).append(_gate_hook(root, card))
         body = json.dumps(data, sort_keys=True, indent=2) + "\n"
-    target = settings_target(root, card)
+    if preview:
+        return str(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink() or target.parent.is_symlink():
         raise ValueError("job settings must not alias another settings artifact")
@@ -495,8 +502,6 @@ def prepare_settings(root, card, base):
     if card.harness == "agy":
         # Point the workspace hook projection and the native launch file at this
         # job-owned canonical file; agy's SessionStart refuses a mismatch.
-        if not card.workspace:
-            raise ValueError("agy job tool profile requires the job workspace")
         # Record the hooks bytes written here (they replace provisioning's), or
         # the trust guard refuses st's own .agents/hooks.json (eph-task-ed2827).
         from .agy import project_hooks

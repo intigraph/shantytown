@@ -1861,7 +1861,7 @@ class ClaudeRuntime:
     _QUESTION_TAIL_LINES = 8
 
     def __init__(self, panes, resolve_settings: SettingsResolver, root=None,
-                 *, preview_settings: SettingsResolver | None = None) -> None:
+                 *, preview_settings: Callable[[Agent], str | tuple[str, str] | None] | None = None) -> None:
         self._panes = panes
         self._resolve = resolve_settings
         self._preview_settings = preview_settings or resolve_settings
@@ -1906,9 +1906,13 @@ class ClaudeRuntime:
                            catalog=deployment_catalog(self._root))
         from .account_auth import settings_path as account_settings_path
         settings_path = provisioned_settings
+        source = None
         if settings_path is None:
             resolve = self._preview_settings if preview else self._resolve
-            settings_path = account_settings_path(card, resolve(card), self._root)
+            resolved = resolve(card)
+            if isinstance(resolved, tuple):
+                resolved, source = resolved
+            settings_path = account_settings_path(card, resolved, self._root)
         if not settings_path:
             # A new store may have a card whose role has never been emitted.
             # Name the generating command, rooted to THIS store, so repair does
@@ -1924,8 +1928,9 @@ class ClaudeRuntime:
             )
         from .job_tools import prepare_settings as prepare_job_settings
         try:
-            if not preview and provisioned_settings is None:
-                settings_path = prepare_job_settings(self._root, card, settings_path)
+            if provisioned_settings is None:
+                settings_path = prepare_job_settings(
+                    self._root, card, settings_path, preview=preview, source=source)
         except (OSError, ValueError) as exc:
             raise SettingsError(f"job tool profile not prepared: {exc}") from None
         if preview and program.name == "claude":

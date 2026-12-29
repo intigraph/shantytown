@@ -1202,14 +1202,21 @@ def test_refresh_tracks_mcp_before_claude_send(tmp_path, monkeypatch):
     assert argv[argv.index("--mcp-config") + 1] == str(shadow)
 
 
-def test_refused_restart_preserves_capture_settings(tmp_path, monkeypatch):
+@pytest.mark.parametrize("conflict", [False, True])
+def test_refused_restart_preserves_capture_settings(tmp_path, monkeypatch, capsys, conflict):
     from types import SimpleNamespace
 
     root = _world(tmp_path, harness="claude")
     marker = root / "settings/.operator-capture-ellie"
     marker.write_text("previous")
     settings = marker.parent / "agent-ellie.settings.json"
-    settings.write_text('{"env":{"EXAMPLE":"previous"}}')
+    env = {"EXAMPLE": "previous"}
+    if conflict:
+        (root / "shantytown.toml").write_text(
+            '[env]\nDESIRE_PATH_METRICS_PUSHGATEWAY="https://metrics.invalid"\n'
+            'DESIRE_PATH_METRICS_PASSWORD_FILE="/fixture/password"\n')
+        env["DESIRE_PATH_METRICS_PUSHGATEWAY"] = "https://previous.invalid"
+    settings.write_text(json.dumps({"env": env}))
     before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in marker.parent.iterdir()}
     args = _Args(root=root)
     panes = NullPanes(live={"crew-ellie"})
@@ -1219,5 +1226,8 @@ def test_refused_restart_preserves_capture_settings(tmp_path, monkeypatch):
     rc, _ = cli._restart_cycle(args, card, card.name, card.pane, panes,
         cli._runtime(args, panes), SimpleNamespace(mode=cli.cycle_mod.RELAUNCH),
         SimpleNamespace(checkpoint="ready"))
-    assert rc == cli.REFUSED and stopped and not panes.sent
+    assert rc == cli.REFUSED and not panes.sent
+    assert bool(stopped) is not conflict
+    if conflict:
+        assert "DP metrics migration required" in capsys.readouterr().err
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in marker.parent.iterdir()} == before
