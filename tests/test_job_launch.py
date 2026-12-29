@@ -349,7 +349,7 @@ def test_same_uid_spoofed_sudo_environment_never_reaches_loader(monkeypatch):
 @pytest.mark.parametrize('platform', ['darwin', 'linux'])
 @pytest.mark.parametrize('fails', [False, True])
 @pytest.mark.parametrize('provider', ['claude', 'codex'])
-def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, fails, provider):
+def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, fails, provider, tmp_path):
     import ctypes
     import resource
     monkeypatch.setattr(jobs.sys, 'platform', platform)
@@ -378,6 +378,11 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
         assert current == {'uid': 51001, 'gid': 51001, 'groups': []}
         if provider == 'claude':
             assert environment['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] == '1'
+            assert argv[1] == '--settings'
+            assert argv[3:] == ['--resume', 'session', '--', '--settings=prompt']
+            assert json.loads(Path(argv[2]).read_text()) == {
+                'autoMemoryEnabled': False, 'env': {'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1'}}
+            assert settings.read_text() == stale
         else:
             assert argv[-8:] == ['-c', 'features.memories=false', '-c', 'memories.generate_memories=false',
                                  '-c', 'memories.use_memories=false', '--', 'prompt']
@@ -398,6 +403,12 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
                 harness=provider, argv=['/bin/' + provider, 'resume', 'session', '--', 'prompt'],
                 environment={'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '0'},
                 request={'job': 'task', 'item': 'sample-1'})
+    if provider == 'claude':
+        settings = tmp_path / 'job.json'
+        stale = '{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}'
+        settings.write_text(stale)
+        spec.update(settings=str(settings), argv=['/bin/claude', '--settings', 'stale.json',
+                    '--resume', 'session', '--settings=' + stale, '--', '--settings=prompt'])
     if fails:
         with pytest.raises(PermissionError): jobs.execute(spec)
         assert events == ['groups', 'gid', 'uid']

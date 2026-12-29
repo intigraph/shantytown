@@ -1621,3 +1621,17 @@ history.persistence="save-all"
         assert data["features"] == {"memories": False, "other": True}
         assert data["memories"] == {"generate_memories": False, "use_memories": False}
         assert data["history"]["persistence"] == "save-all"
+
+
+def test_managed_resume_overrides_precede_prompt(tmp_path, monkeypatch):
+    import shlex
+    from shantytown import ephemeral
+    args = ["resume", "session", "-c", "features.memories=true", "--", "prompt with spaces"]
+    monkeypatch.setattr(ephemeral, "codex_daemon_sandbox_args", lambda *a: args)
+    card = Agent(name="ellie", role="worker", harness="codex")
+    launch = ClaudeRuntime(None, lambda card: str(tmp_path / "config.toml"), root=tmp_path).compose(card)
+    argv = shlex.split(launch)
+    assert argv[argv.index("resume"):] == [
+        "resume", "session", "-c", "features.memories=true",
+        "-c", "features.memories=false", "-c", "memories.generate_memories=false",
+        "-c", "memories.use_memories=false", "--", "prompt with spaces"]

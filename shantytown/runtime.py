@@ -1945,7 +1945,12 @@ class ClaudeRuntime:
         base = settings_path(card, self._resolve(card), self._root)
         try:
             from .job_tools import selected_settings as job_settings
-            return job_settings(self._root, card, base)
+            selected = job_settings(self._root, card, base)
+            from .harness import name_for
+            if selected and name_for(card, self._root) == 'claude':
+                from .memory_lifecycle import launch_settings
+                return launch_settings(selected, prepare=False)
+            return selected
         except (OSError, ValueError):
             raise SettingsError('job settings UNKNOWN; preserve prior artifacts') from None
 

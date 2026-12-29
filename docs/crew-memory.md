@@ -163,6 +163,9 @@ directory. Managed launches no longer select native memory generations.
 Claude settings set `autoMemoryEnabled` to false and
 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the settings environment. The launch
 environment also sets the switch for existing settings and isolated jobs.
+When a Claude settings file lacks either safeguard, launch uses a private
+copy with both values pinned. Native isolated jobs use their own settings
+and discard stale duplicate settings flags before the prompt delimiter.
 Legacy `[memory.<agent>]` plans do not install lifecycle hooks or select a
 different settings file during launch. Existing generations, source files
 and journals remain available for recovery. Regenerate old role settings
@@ -172,7 +175,7 @@ Codex settings set `features.memories`, `memories.generate_memories` and
 `memories.use_memories` to false. Managed client and Remote Control start
 commands repeat these settings with `-c` so a stale config cannot supply
 the only value. Isolated jobs using the native Codex executable receive
-the same overrides. Custom wrappers require separate verification.
+the same overrides before any `--` prompt delimiter. Custom wrappers require separate verification.
 
 These controls leave session persistence, resume briefs, tracing and Quipu
 hooks in place. They apply on a new launch, including one that resumes a

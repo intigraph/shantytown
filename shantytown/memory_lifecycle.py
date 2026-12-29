@@ -266,6 +266,37 @@ def disable_auto_memory(settings):
     settings.setdefault('env', {})['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] = '1'
 
 
+def launch_settings(path, *, prepare):
+    """Keep old role files intact and give launch stamps the same effective path."""
+    import tempfile
+    source = Path(path)
+    try:
+        settings = json.loads(source.read_bytes())
+    except FileNotFoundError:
+        # A resolver may only supply a future path. Claude rejects a missing file.
+        return path
+    if not isinstance(settings, dict) or not isinstance(settings.get('env', {}), dict):
+        raise ValueError('invalid Claude launch settings')
+    if (settings.get('autoMemoryEnabled') is False
+            and settings.get('env', {}).get('CLAUDE_CODE_DISABLE_AUTO_MEMORY') == '1'):
+        return path
+    disable_auto_memory(settings)
+    body = json.dumps(settings, ensure_ascii=True).encode()
+    target = source.with_name('.claude-launch-' + hashlib.sha256(body).hexdigest() + '.json')
+    if prepare:
+        # Settings can contain credentials. Never write through a previous link
+        # or expose partial bytes to another launch sharing this role.
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+            temporary = Path(out.name)
+            try:
+                out.write(body)
+                out.close()
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return str(target.absolute())
+
+
 def _emitted(settings, generation, *, marker=None):
     emitted = copy.deepcopy(settings)
     emitted['autoMemoryDirectory'] = str(generation)

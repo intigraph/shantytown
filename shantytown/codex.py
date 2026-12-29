@@ -181,9 +181,13 @@ def memory_settings():
             "memories": {"generate_memories": False, "use_memories": False}}
 
 
-def memory_args():
-    return [arg for section, options in memory_settings().items() for key in options
-            for arg in ("-c", f"{section}.{key}=false")]
+def memory_args(args=()):
+    """Override stale options last, but never turn overrides into prompt text."""
+    result = list(args)
+    end = result.index("--") if "--" in result else len(result)
+    result[end:end] = [arg for section, options in memory_settings().items() for key in options
+                       for arg in ("-c", f"{section}.{key}=false")]
+    return result
 
 
 def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:

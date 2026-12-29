@@ -223,13 +223,23 @@ def test_runtime_ignores_legacy_native_selection(tmp_path, monkeypatch):
     monkeypatch.setattr(config, 'load', lambda root: replace(config.Config(), memory={'alpha': plan}))
     monkeypatch.setenv('CLAUDE_CODE_DISABLE_AUTO_MEMORY', '0')
     base = tmp_path / 'original.json'
-    base.write_text('{"autoMemoryEnabled":true}')
+    import shlex
+    stale = json.dumps({'autoMemoryEnabled': True, 'env': {
+        'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '0', 'KEEP': 'yes'}, 'hooks': {'SessionStart': []}})
+    base.write_text(stale)
     runtime = ClaudeRuntime(None, lambda card: str(base), root=tmp_path)
     card = Agent('alpha', 'worker', harness='claude')
     command = runtime.compose(card)
-    assert '--settings ' + str(base) in command
+    argv = shlex.split(command)
+    assert argv.count('--settings') == 1
+    selected = Path(argv[argv.index('--settings') + 1])
+    assert selected.stat().st_mode & 0o777 == 0o600
+    assert json.loads(selected.read_text()) == {
+        'autoMemoryEnabled': False, 'env': {'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1', 'KEEP': 'yes'},
+        'hooks': {'SessionStart': []}}
+    assert base.read_text() == stale
     assert 'CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude ' in command
-    assert runtime.settings_path(card) == str(base)
+    assert runtime.settings_path(card) == str(selected)
     assert not list(Path(plan.staging).iterdir())
 
 
