@@ -53,3 +53,23 @@ def test_unknown_forge_never_borrows_a_client(forge):
         publication_providers.provider_for(forge)
     with pytest.raises(ephemeral.Refused, match="unknown job forge"):
         forge_lifecycle.api({"forge": forge}, pytest.fail)
+
+
+def test_literal_membership_fails_but_iteration_and_registry_pass(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        'for forge in ("github", "forgejo"): pass\n'
+        'names = [name for name in ["gitlab"]]\n'
+        'if forge in providers.SUPPORTED: pass\n'
+        'if forge in (None, providers.DEFAULT): pass\n'
+        '# forge in ("github",)\n'
+        'text = \'forge not in {"forgejo"}\'\n'
+        'if rec.get("forge") in (None, "github"): pass\n'
+        'if forge not in {\n    "Forgejo",\n}: pass\n'
+        'if name in ["other", "gitlab"]: pass\n')
+    subprocess.run(["git", "add", "caller.py"], cwd=tmp_path, check=True)
+    result = subprocess.run([sys.executable, LINT], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert [row.split(":")[:2] for row in result.stdout.splitlines()] == [
+        ["caller.py", str(line)] for line in (7, 8, 11)]

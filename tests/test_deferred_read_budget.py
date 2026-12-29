@@ -140,11 +140,20 @@ def test_a_healthy_pass_after_a_blind_one_clears_tracker_store_without_early_rel
                             defer_until=_iso(timedelta(days=3))),
     }
     shed = {'on': True}
-    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 0.0)
-    monkeypatch.setattr(seeds_plate.time, 'sleep', lambda seconds: None)
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    monkeypatch.setenv('QUIPU_PRIORITY', 'background')
+    now = [1000.0]
+    monkeypatch.setattr(quipu_busy.time, 'time', lambda: now[0])
+    attempts, sleeps = [], []
+    monkeypatch.setattr(seeds_plate.time, 'sleep', sleeps.append)
+
     def query(proof, text, timeout):
+        quipu_busy.gate(proof.quipu_url)
+        attempts.append(text)
         if shed['on']:
-            raise HTTPError(PROOF.quipu_url, 429, 'shed', {'Retry-After': '1'}, None)
+            error = HTTPError(proof.quipu_url, 429, 'shed', {'Retry-After': '2'}, None)
+            quipu_busy.observe(proof.quipu_url, error)
+            raise error
         if 'AS ?predicate' in text:
             rows = [field for row in store.values()
                     for field in wire(row['id'], **{k: v for k, v in row.items() if k != 'id'})]
@@ -172,12 +181,16 @@ def test_a_healthy_pass_after_a_blind_one_clears_tracker_store_without_early_rel
 
     for _ in range(2):
         alerter.sweep()
+    assert len(attempts) == 1
+    assert sleeps == []
     assert releases == [] and sent == []
     counts = json.loads(retries.read_text())
     assert counts == {'test-other': 2, 'tracker-store': 2}
     blind = [line for line in logs if 'could not read the store' in line]
     assert len(blind) == 2 and all('failed in select' in line for line in blind)
 
+    assert 'quipu busy' in blind[1]
+    now[0] += 2
     shed['on'] = False
     alerter.sweep()
     assert releases == ['test-lapsed']

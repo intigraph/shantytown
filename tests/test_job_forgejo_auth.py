@@ -215,7 +215,7 @@ def test_real_shell_wrapper_always_launches(tmp_path, monkeypatch, state):
     assert 'SHANTY_FORGE_TOKEN' not in captured
     assert 'SHANTY_FORGE_TOKEN_FILE' not in captured
     assert not any(k.startswith('SHANTY_FORGEJO_') for k in captured)
-    if state not in ('github', 'no-reference'):
+    if state not in (GITHUB, 'no-reference'):
         assert captured['SHANTY_FORGE_AUTH_ERROR'] == '1'
     else:
         assert 'SHANTY_FORGE_AUTH_ERROR' not in captured

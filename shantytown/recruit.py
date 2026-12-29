@@ -271,6 +271,86 @@ def _observe(root, result, now, outcome, log, candidates=None):
     return result
 
 
+# Display threshold only. Event-driven recruitment has no heartbeat.
+STALE_SECONDS = 3600
+
+
+def _age(at, now):
+    if type(at) not in (int, float) or not 0 < at <= now:
+        raise ValueError("invalid recruitment time")
+    minutes = int((now - at) // 60)
+    return f"{minutes}m ago" + (" (stale)" if now - at >= STALE_SECONDS else "")
+
+
+def _admission_times(root, jobs, queued):
+    from . import pr_events
+
+    def ready_event(record):
+        recruit = record.get("recruit")
+        return isinstance(recruit, dict) and recruit.get("source") == READY_WORK_SOURCE
+
+    needs_receipt = [job for job in jobs if ready_event(job)]
+    for record in queued:
+        if not ready_event(record):
+            continue
+        # Capacity retries keep the event identity but reset both the enqueue
+        # time and the wait clock. A launched job loses the capacity marker.
+        if "capacity_ready_at" in record or "attempt" in record or record.get("retry_of"):
+            needs_receipt.append(record)
+        else:
+            yield record.get("enqueued_at")
+    requests = {r["request_id"] for r in needs_receipt if isinstance(r.get("request_id"), str)}
+    if requests:
+        receipts = pr_events.settled(root)
+        for request in requests:
+            receipt = receipts.get(request, {})
+            # Recovery can settle an existing haul again without admitting work.
+            if (receipt.get("outcome") == "admitted"
+                    and str(receipt.get("detail", "")).startswith("ready-work queued ")):
+                yield receipt.get("at")
+
+
+def status_lines(root, policy, pool, jobs, queued, now):
+    """Event admissions and ranked reads are independent evidence of recruitment."""
+    free = free_slots(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
+    source = "Chaski ready-work events" + (" + ranked drain" if policy.recruit else " (ranked drain off)")
+    lines = [f"recruiter: {source}; {max(0, free)} recruitable slot(s) after queue "
+             f"and explicit reserve {policy.recruit_reserve}"]
+    try:
+        times = list(_admission_times(root, jobs, queued))
+        latest = max(times) if times else None
+        event = _age(latest, now) if times else "UNKNOWN (no local admission)"
+        check_feed = latest is None or now - latest >= STALE_SECONDS
+    except (OSError, ValueError, TypeError, OverflowError):
+        event = "UNKNOWN (invalid admission time)"
+        check_feed = True
+    lines.append(f"last local ready-work admission: {event}"
+                 + ("; check the event feed" if check_feed and free > 0 else ""))
+    if policy.recruit:
+        lines.append("last ranked ready read: " + _ranked_evidence(root, now))
+    return lines
+
+
+def _ranked_evidence(root, now):
+    try:
+        state = _observations(root)
+        if not isinstance(state, dict):
+            raise ValueError("invalid observation")
+        if "at" not in state:
+            return "UNKNOWN (no local read)"
+        age = _age(state["at"], now)
+        count = state["candidates"]
+        if count is None:
+            return f"{age}, candidates UNKNOWN"
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid candidate count")
+        skips = [f"{reason} {n}" for reason, n in sorted(state.get("skipped", {}).items())
+                 if re.fullmatch("[a-z-]{1,40}", reason) and type(n) is int and n > 0]
+        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return "UNKNOWN (unreadable observation)"
+
+
 def metrics(root):
     """Sample current occupancy separately from the last event-driven ready read."""
     from .config import load

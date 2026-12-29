@@ -372,7 +372,8 @@ def _backend(a, default="files") -> str:
                          "tracker; refusing a guessed backend")
     declared = _deployment_default(a, "SHANTY_BACKEND")
     if declared:
-        if declared not in ("files", "beads", "br", "seeds", "forgejo"):
+        from .relay_doctor import BACKENDS
+        if not isinstance(declared, str) or declared not in BACKENDS:
             raise SystemExit(f"  refused: SHANTY_BACKEND={declared!r} is not a "
                              "supported backend. Fix [env] in "
                              "shantytown.toml (or the environment); a typo must "
@@ -5601,6 +5602,17 @@ def _spawn_gh_write(argv, payload, run):
     return (answer if isinstance(answer, dict) else None), ""
 
 
+def _spawn_same_account(repo, pr, gh):
+    """Only a positive match can excuse a missing binding review."""
+    try:
+        author = gh(f"repos/{repo}/pulls/{pr}")["user"]["login"]
+        login = gh("user")["login"]
+        return (isinstance(author, str) and isinstance(login, str)
+                and bool(author.strip()) and author.casefold() == login.casefold())
+    except Exception:  # noqa: BLE001 - unknown identity still requires the review attempt
+        return False
+
+
 def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     """A review job's REQUEST CHANGES, made binding on the forge. Returns
     (notes, problem); never raises, because reporting and teardown follow.
@@ -5610,14 +5622,24 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     another caller. So st posts a real REQUEST_CHANGES review at the reviewed
     head, then disarms auto-merge and dequeues the PR, each proved by
     read-back. GitHub refuses a REQUEST_CHANGES review on a PR the same
-    account opened, so the review can fail where the disarm still holds: a
-    failed review post never skips the disarm, and both outcomes are reported."""
+    account opened. Skip only that known self-review. A failed or skipped
+    review never skips the disarm, and both outcomes are reported."""
     import subprocess
-    if providers.for_record(rec).native_landing:
+    from . import publication_text
+    try:
+        provider = providers.for_record(rec)
+    except publication_text.Refused as error:
+        return [], f"REQUEST_CHANGES refused: {error}"
+    if provider.native_landing:
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run
     repo, pr = rec["repo"], int(rec["pr"])
+    if _spawn_same_account(repo, pr, gh):
+        receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run, root=root, head=head)
+        note = ("GitHub REQUEST_CHANGES skipped: no binding review is possible (same account). "
+                "The merge block depends on the hold and disarm or dequeue. See read-back below.")
+        return [note, *receipts], problem
     notes, problems = [], []
     try:
         body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
