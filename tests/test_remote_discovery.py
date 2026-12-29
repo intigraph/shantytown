@@ -1,5 +1,8 @@
 """Local labels and prerequisites must not claim advertised names or phone use."""
+import io
 import json
+import shlex
+from pathlib import Path
 import os
 import sys
 from types import SimpleNamespace
@@ -165,7 +168,10 @@ def test_launch_observation_failure_preserves_deployment_setting(value, expected
     output = capsys.readouterr()
     assert "private" not in output.out + output.err
     for row in json.loads(output.out):
-        assert row["remote_configured"] is expected
+        if row["harness"] == "agy":
+            assert row["remote_requested"] is expected
+        else:
+            assert row["remote_configured"] is expected
         assert row["launch_flag"] is None
         assert row["connection"] == "unknown"
 
@@ -203,30 +209,70 @@ def test_flag_requires_matching_process_and_option(monkeypatch, argv, expected):
     assert remote._launch_flag(None, Agent("a"), "claude") is expected
 
 
-def test_linux_observation_uses_selected_pane_and_original_arguments(tmp_path, monkeypatch):
-    from shantytown import cli
+@pytest.mark.parametrize("value", ["yes", "off", None])
+def test_agy_posture_matches_rendered_launch(value, tmp_path, monkeypatch, capsys):
+    from shantytown import runtime
 
-    args = SimpleNamespace(root=tmp_path)
+    if value:
+        (tmp_path / "shantytown.toml").write_text(f'[env]\nSHANTY_REMOTE_CONTROL = "{value}"\n')
+    card = Agent("alice", harness="agy", workspace=str(tmp_path), model="test")
+    line = remote.harness.get("agy").launch(card, tmp_path / "settings.json", tmp_path)
+    requested = value == "yes"
+    effective = True if "--remote-control" in shlex.split(line) else None if requested else False
+    monkeypatch.setattr(runtime, "_settings_env", forbidden)
+    monkeypatch.setattr(remote.harness, "_crew_launch_identity", forbidden)
+    monkeypatch.setattr(remote, "_launch_argv", lambda *_: None)
+    args = SimpleNamespace(remote_action="list", root=tmp_path, json=True, timeout=1)
+    assert remote.run(args, Registry([card]), control_factory=forbidden) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert row["remote_requested"] is requested
+    assert row["remote_configured"] is effective
+    assert row["launch_flag"] is None and row["connection"] == "unknown"
+    args.json = False
+    assert remote.run(args, Registry([card]), control_factory=forbidden) == 0
+    labels = {True: "on", False: "off", None: "unknown"}
+    assert f"requested: {labels[requested]}, configured: {labels[effective]}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("children,cmdline,expected", [
+    (b"123 ", b"agy\0--settings\0private\0prompt --remote-control\0", False),
+    (b"123 ", b"agy\0--remote-control\0private\0", True),
+    (b"123 ", b"agy\0--remote-control", None),
+    (b"123 124 ", b"", None),
+])
+def test_linux_observation_uses_only_pane_argv(tmp_path, monkeypatch, capsys, children, cmdline, expected):
+    from shantytown import cli, tmux
+
+    args = SimpleNamespace(remote_action="list", root=tmp_path, json=True, timeout=1)
     card = Agent("alice", harness="agy", pane="custom")
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(remote, "local_host", lambda _: "here")
+    monkeypatch.setattr(cli, "_panes", lambda _: tmux.Tmux())
+    monkeypatch.setattr(tmux.Tmux, "_launch_line", forbidden)
 
-    def process(pane):
-        assert pane == "custom"
-        return "123", "agy --settings private prompt --remote-control"
+    def panes(command, **kwargs):
+        assert command[:3] == ["tmux", "list-panes", "-a"]
+        return SimpleNamespace(returncode=0, stdout="42 other %1\n100 custom %2\n")
 
-    monkeypatch.setattr(cli, "_panes", lambda a: SimpleNamespace(_runtime_process=process))
-    cmdline = tmp_path / "123/cmdline"
-    cmdline.parent.mkdir()
+    files = {"/proc/100/cmdline": b"-bash\0", "/proc/100/task/100/children": children,
+             "/proc/123/cmdline": cmdline}
+    original = Path.open
 
-    def proc(root, pid, name):
-        assert (root, pid, name) == ("/proc", "123", "cmdline")
-        return cmdline
+    def guarded(path, *args, **kwargs):
+        if path.is_relative_to("/proc"):
+            assert str(path) in files, "unexpected process or environment access"
+            return io.BytesIO(files[str(path)])
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(remote, "Path", proc)
-    cmdline.write_bytes(b"agy\0--settings\0private\0prompt --remote-control\0")
-    assert remote._launch_argv(args, card) == ["agy", "--settings", "private", "prompt --remote-control"]
-    cmdline.write_bytes(b"agy\0--remote-control")
-    assert remote._launch_argv(args, card) is None
+    monkeypatch.setattr(tmux.subprocess, "run", panes)
+    monkeypatch.setattr(Path, "open", guarded)
+    for args.json in (True, False):
+        assert remote.run(args, Registry([card]), control_factory=forbidden) == 0
+        output = capsys.readouterr()
+        assert "private" not in output.out + output.err
+        if args.json:
+            row, = json.loads(output.out)
+            assert row["launch_flag"] is expected
 
 
 LOOPBACK = ["/bin/opencode", "--hostname", "127.0.0.1", "--port", "43561",

@@ -375,10 +375,15 @@ it later. A positively observed resolution re-arms a genuine later recurrence.
 ## Pair an existing Codex crew server
 
 `st agent remote list [--json]` lists standing agents and excludes jobs.
-For Claude and AGY, `remote_configured` reflects `SHANTY_REMOTE_CONTROL`
-(default on for Claude, off for AGY). On Linux, `launch_flag` reports whether
-the matching pane process has the remote-control flag. Either field can be
-null when evidence is missing. Even a present flag leaves `connection` unknown.
+Claude’s `remote_configured` reflects `SHANTY_REMOTE_CONTROL` (default on).
+AGY’s `remote_requested` reflects the same setting (default off).
+For AGY, `remote_configured` is false when off, true when the interactive
+launcher honors the request, and null when the setting is invalid or the
+build cannot apply the request.
+On Linux, `launch_flag` reports whether
+the matching pane process has the remote-control flag. Discovery checks
+the pane executable or a shell’s sole child without reading process
+environments. Missing or ambiguous evidence leaves the flag null. Even a present flag leaves `connection` unknown.
 The legacy `availability` value stays `unavailable` for these two harnesses.
 
 Local-only OpenCode builds report `availability: unsupported` and

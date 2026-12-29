@@ -161,10 +161,28 @@ def _launch_argv(args, card):
     # evidence of that flag, so require the original, delimited arguments.
     if not sys.platform.startswith("linux") or getattr(args, "root", None) is None:
         return None
-    process = _panes(args)._runtime_process(_session_for(card))
-    if not process or not process[0].isdecimal():
+    root = _panes(args)._runtime_pane_pid(_session_for(card))
+    if not root:
         return None
-    with Path("/proc", process[0], "cmdline").open("rb") as stream:
+    # The general runtime selector recovers settings from process environments.
+    # Restrict this observation to the pane executable or its direct children.
+    argv = _cmdline(root)
+    if not argv:
+        return None
+    if Path(argv[0]).name.lstrip("-") not in ("bash", "zsh", "sh", "fish", "dash"):
+        return argv
+    with Path("/proc", root, "task", root, "children").open("rb") as stream:
+        children = stream.read(4097)
+    if len(children) > 4096:
+        return None
+    pids = children.split()
+    if len(pids) != 1 or not pids[0].isdigit():
+        return None
+    return _cmdline(pids[0].decode())
+
+
+def _cmdline(pid):
+    with Path("/proc", pid, "cmdline").open("rb") as stream:
         data = stream.read(1_048_577)
     if len(data) > 1_048_576 or not data.endswith(b"\0"):
         return None
@@ -228,7 +246,14 @@ def launch_posture(args, card, program):
     except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer):
         observed = None
     result = {"remote_configured": configured, "launch_flag": observed, "connection": "unknown"}
-    if local_only:
+    if program == "agy":
+        result["remote_requested"] = configured
+        if configured is True:
+            try:
+                result["remote_configured"] = harness.get("agy").remote_launch_flag(getattr(args, "root", None))
+            except (OSError, ValueError, LookupError, harness.Unsupported):
+                result["remote_configured"] = None
+    elif local_only:
         result.update(availability="unsupported", detail="Remote Control unsupported")
     elif program == "opencode" and configured is True:
         # The opt-in reader records intent even when launch policy refuses it.
@@ -336,6 +361,8 @@ def run(args, registry, *, control_factory=Control):
                     labels = {True: "on", False: "off", None: "unknown"}
                     flags = {True: "present", False: "absent", None: "unknown"}
                     setting = "requested" if row["harness"] == "opencode" else "configured"
+                    if "remote_requested" in row:
+                        setting = f"requested: {labels[row['remote_requested']]}, configured"
                     print(f"  Remote Control {setting}: {labels[row['remote_configured']]}, "
                           f"launch flag: {flags[row['launch_flag']]}, connection: unknown")
                 if "manual_pairing_code" in row:

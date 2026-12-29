@@ -547,6 +547,25 @@ class Tmux:
             return None
         return hashlib.sha256(f'{pid}:{started}:{line}'.encode()).hexdigest()
 
+    def _runtime_pane_pid(self, pane):
+        try:
+            r = subprocess.run(
+                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
+                capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        pids = [ln.split()[0] for ln in r.stdout.splitlines()
+                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
+        if not pids:
+            return None
+        root = pids[0]
+        if not root.isdecimal():
+            return None
+        return root
+
     def _runtime_process(self, pane):
         """The launch command line of the AGENT PROCESS running in `pane`.
 
@@ -588,21 +607,8 @@ class Tmux:
         with its own environment and inheriting it here would let the checker's
         own CODEX_HOME answer a question about somebody else's agent.
         """
-        try:
-            r = subprocess.run(
-                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
-                capture_output=True, text=True, timeout=2,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if r.returncode != 0:
-            return None
-        pids = [ln.split()[0] for ln in r.stdout.splitlines()
-                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
-        if not pids:
-            return None
-        root = pids[0]
-        if not root.isdecimal():
+        root = self._runtime_pane_pid(pane)
+        if root is None:
             return None
         # Darwin has neither GNU etimes nor --ppid. Enumerate only this
         # pane's immediate children, then ask ps for those explicit PIDs; never
