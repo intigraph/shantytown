@@ -331,6 +331,14 @@ def test_spawn_read_budget(store, monkeypatch, capsys, case, preview):
                   "governor": "--despite-governor", "merged": "PR head branch is unproved"}
         assert reason[case] in out.err
         assert not graphs and not queries
+    log = eph.ledger_dir(root) / "spawn-attempts.jsonl"
+    if preview:
+        assert not log.exists()
+    else:
+        start, end = map(json.loads, log.read_text().splitlines())
+        assert start["attempt_id"] == end["attempt_id"]
+        assert end["item_reads"] == (0 if case in ("live", "queued") else 1)
+        assert end["disposition"] == ("launched" if case == "launch" else "refused")
     # The claim is one write against that same read, never a second read.
     assert [call[0] for call in tracker.calls] == (
         [] if case in ("live", "queued") else

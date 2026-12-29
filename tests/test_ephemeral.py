@@ -1856,6 +1856,13 @@ def test_uid_admission_failure_precedes_retry_lane_release_and_all_launch_effect
     monkeypatch.setattr(cli, '_spawn_end', lambda *a, **k: pytest.fail('old lane released before UID admission'))
     assert _st(root, '--retry', rec['name']) == cli.REFUSED
     after = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    # Only the observation may survive a refused retry. No job, lane or
+    # credential file may change, including the existing live reservation.
+    assert after.pop('ephemeral/.spawn-attempts.jsonl.lock') == b''
+    start, end = map(json.loads, after.pop('ephemeral/spawn-attempts.jsonl').splitlines())
+    assert start['attempt_id'] == end['attempt_id']
+    assert end['disposition'] == 'refused' and end['item_reads'] == 0
+    assert reason not in json.dumps([start, end])
     assert after == before
     assert not launched and eph.read(root, rec['name'])['state'] == eph.LIVE
 
