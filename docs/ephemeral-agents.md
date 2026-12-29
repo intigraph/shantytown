@@ -4855,6 +4855,11 @@ st repo pr example/widget --renew-hold 15 --dry-run \
   --hold-kind decision --hold-reason "needs a maintainer decision" --hold-until decision
 ```
 
+When a Forgejo page is invalid, the refusal identifies the timeline or
+comments endpoint, the page number and the response shape. An empty
+comments list is valid. A null response cannot prove the list is empty,
+and an empty timeline cannot establish when the hold began.
+
 If the comment cannot be verified, the label stays. The job result reports
 the missing comment even if withdrawing auto-merge or pushing failed.
 Before the first post and each retry, st checks for a single application

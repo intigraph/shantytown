@@ -14,6 +14,7 @@ from .deployment_values import forge_value
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 import random
@@ -174,6 +175,12 @@ def _retry_wait(error, attempt):
 DIFF_LIMIT = 4 * 1024 * 1024
 
 
+class _UnreadableResponse(Refused):
+    def __init__(self, error):
+        self.shape = "truncated" if isinstance(error, IncompleteRead) else "invalid-json"
+        super().__init__("forge response unverified: " + type(error).__name__)
+
+
 class ForgejoAPI:
     """Bind requests to the checkout's forge, retaining exact-head create checks."""
     def __init__(self, host, *, environ=None):
@@ -252,6 +259,8 @@ class ForgejoAPI:
                 return value, int(total) if re.fullmatch(r"[0-9]{1,9}", total) else None
         except urllib.error.HTTPError:
             raise
+        except (IncompleteRead, json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise _UnreadableResponse(error) from None
         except (ValueError, OSError) as error:
             raise Refused("forge response unverified: " + type(error).__name__) from None
 
@@ -277,20 +286,49 @@ def canonical_identity(api, repo, *, require_private=None):
     return identity["id"]
 
 
+def _page_shape(batch):
+    if batch is None:
+        return "null"
+    if isinstance(batch, list):
+        return "oversized-list"
+    if isinstance(batch, dict):
+        return "object"
+    return "scalar"
+
+
 def pages(api, path, *, maximum=3200):
     rows = []
     short_page_terminal = providers.for_client(api).short_page_terminal
     seen = set()
     comments = {} if not short_page_terminal and urlsplit(path).path.endswith("/comments") else None
+    endpoint = urlsplit(path).path.rsplit("/", 1)[-1]
+
+    def detail(page, shape):
+        # Paths, query strings and rejected payloads can contain private text.
+        if short_page_terminal or endpoint not in ("timeline", "comments"):
+            return ""
+        return f" endpoint={endpoint} page={page} shape={shape}"
+
     # Forgejo may cap limit below 100; only an empty page proves exhaustion.
     # Allow even one-row pages, but bound requests and refuse repeated pages.
     page_bound = maximum + 1 if not short_page_terminal else maximum // 100 + 1
     for page in range(1, page_bound + 1):
+        repeated = detail(page, "repeated-list")
         join = "&" if "?" in path else "?"
         for _ in range(3):
-            batch = api(f"{path}{join}per_page=100&page={page}")
+            try:
+                batch = api(f"{path}{join}per_page=100&page={page}")
+            except ForgejoError as error:
+                context = detail(page, f"http-{error.status}")
+                if not context:
+                    raise
+                raise ForgejoError("GET", context.strip(), error.returncode, error.status,
+                                   "forge request rejected") from None
+            except _UnreadableResponse as error:
+                raise Refused(str(error) + detail(page, error.shape)) from None
             if not isinstance(batch, list) or len(batch) > 100:
-                raise Refused("invalid or incomplete paginated inventory")
+                raise Refused("invalid or incomplete paginated inventory"
+                              + detail(page, _page_shape(batch)))
             if comments is None or not batch:
                 break
             # A stale page can hide a later verdict. Retry the same offset
@@ -299,10 +337,10 @@ def pages(api, path, *, maximum=3200):
             for row in batch:
                 key = row.get("id") if isinstance(row, dict) else None
                 if type(key) is not int or key <= 0:
-                    raise Refused("comment identity unproved")
+                    raise Refused("comment identity unproved" + detail(page, "list"))
                 if key in comments:
                     if comments[key].get("body") != row.get("body"):
-                        raise Refused("comment changed during pagination")
+                        raise Refused("comment changed during pagination" + detail(page, "list"))
                     continue
                 comments[key] = row
                 new.append(row)
@@ -310,15 +348,15 @@ def pages(api, path, *, maximum=3200):
                 batch = new
                 break
         else:
-            raise Refused("inventory repeated a page; cannot prove completeness")
+            raise Refused("inventory repeated a page; cannot prove completeness" + repeated)
         if not short_page_terminal and comments is None and batch:
             fingerprint = json.dumps(batch, sort_keys=True)
             if fingerprint in seen:
-                raise Refused("inventory repeated a page; cannot prove completeness")
+                raise Refused("inventory repeated a page; cannot prove completeness" + repeated)
             seen.add(fingerprint)
         rows.extend(batch)
         if len(rows) >= maximum:
-            raise Refused("inventory reached its coverage bound; cannot prove completeness")
+            raise Refused("inventory reached its coverage bound; cannot prove completeness" + detail(page, "list"))
         if not batch or short_page_terminal and len(batch) < 100:
             return rows
     raise Refused("inventory pagination did not terminate")
