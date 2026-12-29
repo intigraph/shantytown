@@ -15,13 +15,32 @@ NOT measured yet. Phase 0 below measures it before any code depends on it.
 
 ## Native recall and session retention
 
-The recorded 1.6.4 CLI help check confirmed session `--settings` and did
-not establish a supported memory switch. Static inspection of the installed
-binary also found `--disable-memory`, “Disable agent memory for this session”
-and a remote-agent incompatibility message. Embedded strings can describe
-hidden or unavailable options. Before relying on this candidate, capture the
-exact build's rendered help and supported scope for the intended mode in a
-separately authorized environment. No such flag is passed here.
+A reported 1.6.4 parser check reached a second invalid flag after
+`--disable-memory` even though help omitted the memory switch. The documented
+intent of `--no-server` is embedded service operation. Neither observation
+establishes effective behavior. The ordinary launch paths remain unchanged.
+
+### Offline local session candidate
+
+Use only a trusted synthetic executable. `agy_isolation.interactive(root, card,
+binary=path)` yields argv, workspace and a replacement environment for the
+duration of the context. Keep the context open through child exit. The
+credential-free review adapter accepts `agy_headless.run(..., isolated=True)`.
+Both construct closed argument lists with `--disable-memory --no-server`.
+Neither accepts a prepared resume command, extra switches or a shared endpoint.
+The interactive path requires the job's own settings and projected hooks.
+Claude memory keys in canonical hook metadata have no bearing on these flags.
+The attended advisory account path and production admission are unchanged.
+
+The synthetic parser contract requires version output `1.6.4`, then exit 1
+and only `unknown flag: <first invalid switch>` on stderr for two invalid
+switches, then the same diagnostic naming the trailing invalid switch after
+the complete candidate argv. Unknown results stop before task input. These
+diagnostics are fixture assumptions. Measure exact output, exit status and
+first-error ordering independently for each real build and mode before use.
+Never retry without the isolation flags.
+
+### Existing paths
 
 * Interactive `agy.launch` changes workspace and can inherit HOME and server
   selection. Its native settings file only disables credit fallback. Removing
@@ -61,6 +80,17 @@ policy change.
    before removing scratch state. Treat missing evidence as unqualified.
 
 ### Paired canary still required
+
+Repeat the following controls separately for interactive and stream print
+sessions. In an authorized lab, start a known shared service and verify that
+a default client connects to it using process, socket and request traces.
+Leave it available during the isolated pair. Require distinct embedded
+instances bound to the respective child lifetimes, no shared endpoint
+traffic, no remote agent or resume, and no surviving process or socket.
+With an unsupported binary or a conflicting override require zero task input,
+model calls and fallback launches. Preserve the native event stream, exercise
+an allowed tool and a denied tool, and check the corresponding st capture,
+hook and terminal records outside scratch after exit.
 
 In an authorized synthetic account, first prove the probe can detect recall
 with memory enabled and shared state. Use a unique random value in session A,
