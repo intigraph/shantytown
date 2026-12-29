@@ -125,28 +125,40 @@ def test_runtime_card_not_ambient_cwd_or_account_selects_memory(fixture, monkeyp
     assert "same-agent memory" in cm.for_agent("/fixture", card.name)
 
 
-def test_sessionstart_json_keeps_memory_when_tracker_is_unknown(fixture, monkeypatch, capsys):
+@pytest.mark.parametrize("source,name", [
+    ("startup", "alpha"), ("startup", "eph-task-abcdef"), ("resume", "alpha"),
+])
+@pytest.mark.parametrize("anchor", [(0, "Current work: synthetic plate"), (2, "")])
+def test_sessionstart_never_opens_private_index(fixture, monkeypatch, capsys, source, name, anchor):
     import io
-    from shantytown import accounts, config, files
+    from shantytown.files import FilesRegistry
     home, card = fixture
+    card = replace(card, name=name)
     p = memory(home / ".claude", card, "RECOVERED MEMORY SENTINEL\n")
     monkeypatch.setenv("SHANTY_ROOT", str(home / "root"))
     monkeypatch.setenv("SHANTY_AGENT", card.name)
-    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
-    monkeypatch.setattr(files.FilesRegistry, "get", lambda *args: card)
-    monkeypatch.setattr(config, "load", lambda *args: SimpleNamespace(
-        harness_by_role={}, harness_default="claude"))
-    monkeypatch.setattr(accounts, "selected", lambda *args: None)
-    monkeypatch.setattr(sa, "_run_anchor", lambda *args: (2, ""))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"source": source})))
+    FilesRegistry(home / "root" / "crew").set(card)
+    monkeypatch.setattr(sa, "_run_anchor", lambda *args: anchor)
+    original_open = cm.os.open
+
+    def guard(path, *args, **kwargs):
+        if path == p or path == str(p):
+            pytest.fail("startup opened the private index")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(cm.os, "open", guard)
     assert sa.main([]) == 0
     output = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
     assert output["hookEventName"] == "SessionStart"
-    assert "could not read your plate" in output["additionalContext"]
-    assert "RECOVERED MEMORY SENTINEL" in output["additionalContext"]
-    assert str(p) in output["additionalContext"]
+    text = output["additionalContext"]
+    expected = "could not read your plate" if anchor[0] else anchor[1]
+    assert expected in text and "Quipu" in text
+    assert "RECOVERED MEMORY SENTINEL" not in text
+    assert str(p) not in text and cm.BANNER not in text
 
 
-def test_actual_emitted_codex_hook_runs_and_delivers_memory_without_a_pane(fixture, tmp_path):
+def test_actual_emitted_codex_hook_omits_private_memory(fixture, tmp_path):
     import os
     import shlex
     import subprocess
@@ -169,5 +181,5 @@ def test_actual_emitted_codex_hook_runs_and_delivers_memory_without_a_pane(fixtu
     assert result.returncode == 0, result.stderr
     context = json.loads(result.stdout)["hookSpecificOutput"]
     assert context["hookEventName"] == "SessionStart"
-    assert "CODEX STARTUP MEMORY SENTINEL" in context["additionalContext"]
+    assert "CODEX STARTUP MEMORY SENTINEL" not in context["additionalContext"]
     assert sa.BANNER in context["additionalContext"]
