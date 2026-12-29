@@ -13,6 +13,70 @@ The headless behaviour is measured from the Gemini reviewer pilot: about 40
 one-shot reviews on 2026-11-01 and 2026-11-02. The interactive pane behaviour is
 NOT measured yet. Phase 0 below measures it before any code depends on it.
 
+## Native recall and session retention
+
+The recorded 1.6.4 CLI help check confirmed session `--settings` and did
+not establish a supported memory switch. Static inspection of the installed
+binary also found `--disable-memory`, “Disable agent memory for this session”
+and a remote-agent incompatibility message. Embedded strings can describe
+hidden or unavailable options. Before relying on this candidate, capture the
+exact build's rendered help and supported scope for the intended mode in a
+separately authorized environment. No such flag is passed here.
+
+* Interactive `agy.launch` changes workspace and can inherit HOME and server
+  selection. Its native settings file only disables credit fallback. Removing
+  Claude memory keys from the canonical hook configuration or adding capture
+  hooks cannot control AGY recall. A SessionStart receipt binds the conversation,
+  process and projections. It does not attest to memory settings.
+* `agy_job.run_review` gives quota probes and the review one temporary home
+  and workspace per invocation. Only the private token is copied from the
+  source profile. This keeps the same account and its possible remote state.
+  Events, stderr and result metadata live outside that home.
+* `agy_headless.run` uses a credential-free temporary home and the bound
+  workspace. The report stays in the st ledger. Both paths construct a minimal
+  environment with private temporary and runtime directories. Same-user
+  filesystem access, fixed sockets, plugins and provider services can still
+  cross those boundaries. Neither path qualifies interactive launch.
+
+### Admission contract for a job requiring isolation
+
+Keep such a launch unsupported until all of the following are demonstrated
+for its version and mode. These are qualification criteria, not a dispatcher
+policy change.
+
+1. Start with a fresh private home and clean job worktree. Reject reuse,
+   aliases, inherited state paths, resume identifiers and unverified plugins.
+   Use a minimal environment and only the authorized job credential. Never
+   import a profile. Retain reviewed `AGENTS.md` as durable input and account
+   for parent instructions. Do not put canaries there.
+2. Require a supported control over automatic reads and writes and evidence
+   of its effective value. Bind a fresh local server or verify independent
+   server and account namespaces. Refuse unknown or shared state before the
+   first task prompt. A missing credential or unsupported option must stop
+   launch without retrying against a default profile.
+3. Keep st hooks and storage independent of scratch cleanup. Before teardown,
+   verify the session ID, tool completion and stop records and retain any
+   required transcript in protected st storage. A receipt pointing into a
+   deleted home alone fails this check. Stop the private server and children
+   before removing scratch state. Treat missing evidence as unqualified.
+
+### Paired canary still required
+
+In an authorized synthetic account, first prove the probe can detect recall
+with memory enabled and shared state. Use a unique random value in session A,
+confirm a memory write and elicit the value in a new conversation B using
+only its lookup cue. Repeat with a different value and the proposed controls,
+same build, model and account, distinct job homes, worktrees and conversation
+IDs. Exclude the value from B's prompt, files, hook injection, tools and
+retrieval sources. Verify a separate durable instruction still loads.
+
+Check the effective configuration, server identity, read/write events and
+memory stores before and after each turn and after background work settles.
+Require no generated memory in A or B, no retrieval or reproduction in B,
+and both sessions' st records readable after cleanup. Unobservable remote
+state, a failed positive control or missing traces leave isolation unproved.
+Offline sentinel tests exercise local paths and retention only.
+
 ## Goals and acceptance
 
 1. One crew agent runs an ordinary dispatch end to end on `agy`. The item goes

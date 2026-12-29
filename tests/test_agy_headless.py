@@ -16,6 +16,12 @@ from pathlib import Path
 
 assert "--sandbox" in sys.argv and "--print=" in sys.argv
 assert "SHANTY_AGENT" not in os.environ
+assert not (Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token").exists()
+for key in ("TMPDIR", "XDG_RUNTIME_DIR"):
+    directory = Path(os.environ[key])
+    assert directory.parent == Path.home()
+    assert directory.stat().st_mode & 0o777 == 0o700
+assert Path("AGENTS.md").read_text() == "durable instructions"
 message = json.load(sys.stdin)
 assert message["event"] == "user"
 assert message["message"]["content"].endswith(brief)
@@ -71,6 +77,7 @@ def review(tmp_path, monkeypatch):
     workspace = tmp_path / "review"
     (workspace / ".agents").mkdir(parents=True)
     monkeypatch.chdir(workspace)
+    Path("AGENTS.md").write_text("durable instructions")
     profile = {"mcp_servers": ["facts"], "mcp_tools": {"facts": ["quipu_search"]},
                "verdicts": ["request-changes", "blocked"]}
     policy = config.Ephemeral(jobs=job_tools.validate_specs({"review": profile}, eph.JOBS))

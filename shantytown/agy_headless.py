@@ -16,6 +16,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 
+from .agy import review_environment
 from . import cli, config, ephemeral as eph, job_launch, job_tools, publication_providers
 
 
@@ -145,7 +146,7 @@ def run(root, name, *, binary):
             [binary, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
              "--model", model, "--sandbox", "--disable-slash-commands",
              "--settings", '{"useG1Credits":false}'],
-            cwd=Path.cwd(), env={"HOME": tmp, "PATH": "/usr/bin:/bin"},
+            cwd=Path.cwd(), env=review_environment(Path(tmp), "/usr/bin:/bin"),
             input=(json.dumps(message, ensure_ascii=False) + "\n").encode(),
             capture_output=True, timeout=min(840, deadline - time.time()))
         if child.returncode:

@@ -847,6 +847,12 @@ head. The adapter invokes the ordinary spawn report once and checks the stored
 receipt. Tests isolate signing, forge actions and delivery. Live authentication
 and native stream compatibility remain unqualified.
 
+Both headless review paths give the child private `TMPDIR` and
+`XDG_RUNTIME_DIR` directories inside its fresh home. Setup failure stops
+launch. This limits local state sharing for programs that honor these paths.
+[Native recall and session retention](design/agy-harness.md#native-recall-and-session-retention)
+remain separate qualification checks.
+
 ### Attended advisory review jobs
 
 The existing `st work jobs run <name>` surface supports a manual `agy_review`

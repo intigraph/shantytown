@@ -18,6 +18,19 @@ from .opencode import private_write
 HOOK_NAME = 'shantytown'
 
 
+def review_environment(home: Path, path: str) -> dict[str, str]:
+    """Build a minimal child environment inside a fresh temporary review home."""
+    # HOME alone leaves temporary files and runtime sockets on system defaults.
+    # Never adopt existing directories or fall back if either creation fails.
+    home = home.absolute()
+    temporary = home / 'tmp'
+    runtime = home / 'run'
+    temporary.mkdir(mode=0o700)
+    runtime.mkdir(mode=0o700)
+    return {'HOME': str(home), 'PATH': path, 'TMPDIR': str(temporary),
+            'XDG_RUNTIME_DIR': str(runtime)}
+
+
 def canonical(text):
     try:
         data = json.loads(text)
