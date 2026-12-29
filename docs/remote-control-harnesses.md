@@ -15,13 +15,18 @@ Use an explicit off setting when remote access is unwanted.
 SHANTY_REMOTE_CONTROL = "false"
 ```
 
-| Effective value | Claude Code | Codex | Antigravity and OpenCode |
-| --- | --- | --- | --- |
-| Unset | On | Off | No integration |
-| `"false"` | Off | Off | No integration |
-| `"true"` | On | On, subject to prerequisites | No integration |
+Check which changes your installed `st` contains. The AGY launcher
+([#1844](https://github.com/intigraph/shantytown/pull/1844)) and remote list
+([#1846](https://github.com/intigraph/shantytown/pull/1846)) are independent
+proposals. Treat each as pending until verified in your build.
 
-The switch controls what `st` requests at launch. Review **both** affected
+| Effective value | Claude Code | Codex | AGY before #1844 | AGY with #1844 | OpenCode |
+| --- | --- | --- | --- | --- | --- |
+| Unset | On | Off | Ignored | Off | Ignored |
+| `"false"` | Off | Off | Ignored | Off | Ignored |
+| `"true"` | On | On, subject to prerequisites | Ignored | On | Ignored |
+
+The switch controls what `st` requests at launch. Review all affected
 harnesses before opting in. A nonempty file value takes precedence over the
 ambient environment. Check both sources if the file cannot be read or parsed.
 An unrecognized nonempty boolean refuses the affected launch.
@@ -81,10 +86,11 @@ The separate `agy remote-control` daemon has its own lifecycle and Business
 pairing commands. Neither `--remote-agent` nor the local `--hub` UI is the
 interactive connection. See [Antigravity Remote Control](https://antigravity.google/docs/remote-control/).
 
-**Planned in st** are automatic AGY flag handling and broader harness status
-projection in `st agent remote list`. The reviewed adapter launches with
-`--sandbox --settings` and no remote flag. Do not assume either planned change
-is deployed or use Codex pairing for AGY.
+Before #1844, the adapter supplies `--sandbox --settings` without requesting
+Remote Control. With #1844, an enabled interactive standing session adds
+one `--remote-control` on a new or resumed launch. Bound jobs skip the
+setting even if malformed. Headless requests stay local. The switch does
+not start the separate daemon. Codex pairing does not apply to AGY.
 
 ### OpenCode 1.18.35
 
@@ -106,13 +112,39 @@ server access. Client syntax and authentication defaults can vary by release.
   server authentication and an approved private transport, stay local.
   Do not start another server to discover a running card.
 
+## Compare settings with the running session
+
+Before #1846, local Claude, AGY and OpenCode rows in
+`st agent remote list --json` report `availability: unavailable` without
+launch evidence. Missing fields say nothing about the running session.
+With #1846, the list skips jobs, leaves foreign cards unprobed and reports
+local OpenCode as `unsupported`. Only Codex has a live connection check.
+
+For local Claude and AGY with #1846, check these independently on an
+authorized inventory. Both retain `availability: unavailable` and
+`connection: unknown` even when the flag is present.
+
+1. **Effective setting.** Compare `remote_configured` with the table's
+   Claude or **with #1844** AGY column. The list uses AGY's opt-in policy
+   even if the installed launcher predates #1844. An invalid value gives
+   `null`. A true value alone cannot confirm a launch.
+2. **Observed launch.** On Linux, `launch_flag` checks the selected pane's
+   matching process arguments for `--remote-control` (also `--rc` for Claude).
+   Text inside a prompt or after `--` does not count. Expect `false` for
+   an inspected command without the option and `null` for unavailable
+   evidence, including an unreadable command line or a different executable.
+3. **Disagreement.** After enabling the setting, an older local session can
+   show `true` for configuration and `false` for the flag. After disabling,
+   a session launched with the flag can show the reverse. Neither result
+   establishes whether access is active. Check the device separately.
+
 ## Verify from the device
 
 Match the trusted account, host, workspace and current conversation against
 the local terminal. A display name may be duplicated. Local labels do not
 rename phone entries. Stop on ambiguity. Observe a fresh, harmless update
 in the same thread on both surfaces before claiming device access.
-A connected relay alone proves no device is present. Never approve a tool
+A connected relay alone leaves device access unverified. Never approve a tool
 request as a test. Keep credentials, pairing codes, QR images, links and raw
 pairing output out of configuration, logs and tickets.
 
@@ -139,3 +171,10 @@ Compare the output with `shantytown/deployment.py` (`deployment_default`),
 `shantytown/harness.py` (Claude and Codex launch and job binding),
 the launch methods in `shantytown/agy.py` and `shantytown/opencode.py`,
 and the status and pairing paths in `shantytown/agent_remote.py`.
+
+For offline regression checks, use the tests in the corresponding revision.
+In #1844, `tests/test_agy_remote_control.py` compares composed commands with
+the setting unset and enabled, checks file overrides and rejects malformed
+crew settings. In #1846, `tests/test_remote_discovery.py` uses fixtures to
+check both mismatches above, missing observations and argument boundaries.
+Neither suite verifies a device.
