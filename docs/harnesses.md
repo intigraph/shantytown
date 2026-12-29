@@ -784,6 +784,11 @@ ordinary hook input. The bridge does not inspect shell commands, so remove
 any legacy forwarding hooks when registering a provider. No provider is
 enabled by default.
 
+If a completion is delivered again after a lost receipt, local AGY stats
+count the same `session_id` and `tool_use_id` once, including failed calls.
+This count does not confirm provider storage. Each delivery still requires
+a valid receipt when a provider is configured.
+
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.
 Only the successful zero-turn `usage` envelope is supported. The separate
