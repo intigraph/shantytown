@@ -2051,17 +2051,44 @@ recruiter on; on by default it was a second recruiter beside Chaski. Set `recrui
 `[ephemeral.pool]` to limit new recruits to P0 while allowing explicit
 launches at any priority. The default allows all priorities.
 
+**Reading an idle pool.** `st agent spawn --pool status` separates unused
+general and P0-only slots after all pending claims. Each queued ticket is
+checked independently against live jobs and only the claims ahead of it in
+drain order. An urgent ticket can therefore fit even when a lower-priority
+claim takes the last slot in the totals. The check also accounts for delays,
+item waits and harness and job caps. Several tickets may fit the same slot.
+Launch checks still apply.
+Recruitable room also accounts for queued work and the explicit reserve.
+The last ready-work admission uses the original ticket’s enqueue time.
+For a capacity retry or a launched job, status looks up the original local
+admission receipt by event ID. Without that receipt the retry or job adds
+no evidence. A capacity reset or relaunch cannot refresh the age.
+When ranked recruitment is enabled, its last ready read is shown separately.
+A sample at least an hour old is marked stale for display only. Missing
+evidence is UNKNOWN. Neither age nor absence establishes current tracker
+demand or recruiter health. Check the ready-work event feed or ranked drain
+logs for recent activity. These diagnostics never poll or trigger a fill.
+
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
 ready-work event (an item became ready or was ranked), authorized for an
 administrator, lead or human shell under the normal identity policy. Set `reserve = 2` in
 `[ephemeral.pool]` to leave two slots for reviews and other explicit launches.
-The default is zero. Both ranked fills and ready-work events use
-`target = max(0, max_agents - reserve)`. Each fill counts
-`free = target - live - queued` and returns without
-reading anything when it is zero, when the pool is paused or draining, or when
-the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
+The default is zero. For both ranked fills and ready-work events, start with
+`total = max(0, max_agents - reserve)`. Recruitable room is the smaller of
+
+- `total - all occupied slots`
+- `max(0, total - P0-only slots) - occupied non-P0 slots`
+
+Count live slot holders and queued tickets. Exclude tickets with an item
+wait (`waits_on`) and held tickets still in the queued state whose
+`not_before` is in the future. A delay alone does not exempt a ticket.
+With two slots, one P0-only slot, no explicit reserve, one live P0 and
+an empty queue, both limits leave one general slot free.
+
+A fill stops when either limit is exhausted, when the pool is paused or
+draining, or when the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
 concurrent triggers cannot recruit past the target.
 
 **Candidates.** One read of the ready list, through the crew refill's own
