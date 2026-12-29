@@ -4,6 +4,7 @@ import io
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -83,7 +84,7 @@ def test_timeout(tmp_path):
     subprocess.TimeoutExpired('fixture', 1), None, {'decision': 'invalid'},
 ])
 def test_adapter_failure(monkeypatch, capsys, failure):
-    def dispatch(*args):
+    def dispatch(*args, **kwargs):
         if isinstance(failure, BaseException):
             raise failure
         return failure
@@ -93,3 +94,62 @@ def test_adapter_failure(monkeypatch, capsys, failure):
     monkeypatch.setattr('signal.signal', lambda *args: None)
     assert agy_hooks.main(['--event', 'PreToolUse', '--settings', 'fixture']) == 0
     assert_denied(json.loads(capsys.readouterr().out))
+
+
+def test_pre_tool_hooks_share_deadline(tmp_path, monkeypatch, capsys):
+    settings = tmp_path / 'settings.json'
+    groups = [{'matcher': '^Read$', 'hooks': [{'command': cmd, 'timeout': 45}]}
+              for cmd in ('first', 'second')]
+    settings.write_text(json.dumps({'hooks': {'PreToolUse': groups}}))
+    elapsed = 0
+    timeouts = []
+
+    class SlowHook:
+        pid = 123
+        returncode = None
+
+        def communicate(self, input=None, timeout=None):
+            nonlocal elapsed
+            timeouts.append(timeout)
+            elapsed += min(timeout, 35)
+            if timeout < 35:
+                raise subprocess.TimeoutExpired('hook', timeout)
+            self.returncode = 0
+            return '', ''
+
+        stdin = stdout = stderr = io.StringIO()
+
+        def wait(self, timeout):
+            nonlocal elapsed
+            elapsed += timeout
+            self.returncode = -9
+
+    monkeypatch.setattr(agy_hooks, 'time', SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: SlowHook())
+    monkeypatch.setattr(agy_hooks.os, 'killpg', lambda *args: None)
+    monkeypatch.setattr('signal.signal', lambda *args: None)
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(READ)))
+    assert agy_hooks.main(['--event', 'PreToolUse', '--settings', str(settings)]) == 0
+    assert timeouts == [45, 10]
+    assert elapsed == 55
+    assert_denied(json.loads(capsys.readouterr().out))
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_expired_budget_neither_allows_nor_starts_another_hook(tmp_path, monkeypatch, count):
+    settings = tmp_path / 'settings.json'
+    group = {'hooks': [{'command': 'check', 'timeout': 2}] * count}
+    settings.write_text(json.dumps({'hooks': {'PreToolUse': [group]}}))
+    elapsed = 0
+    calls = []
+
+    def runner(command, payload, timeout, env):
+        nonlocal elapsed
+        calls.append(timeout)
+        elapsed += 45
+        return 0, '', ''
+
+    monkeypatch.setattr(agy_hooks, 'time', SimpleNamespace(monotonic=lambda: elapsed))
+    with pytest.raises(ValueError, match='deadline exhausted'):
+        agy_hooks.dispatch('PreToolUse', READ, settings, runner=runner)
+    assert calls == [2]

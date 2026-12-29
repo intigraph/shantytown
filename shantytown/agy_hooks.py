@@ -15,6 +15,11 @@ import time
 
 from .agy import canonical, private_write, projected_hooks, receipt_path, native_process, native_settings_path
 
+# projected_hooks gives the whole adapter 60s. Reserve one group cleanup
+# and five seconds for startup and delivery of the exit-zero decision.
+_CLEANUP_SECONDS = 10
+_PRE_TOOL_SECONDS = 60 - _CLEANUP_SECONDS - 5
+
 TOOLS = {'run_command': 'Bash', 'write_file': 'Write', 'view_file': 'Read', 'read_file': 'Read', 'write_to_file': 'Write',
          'replace_file_content': 'Edit', 'multi_replace_file_content': 'MultiEdit'}
 
@@ -83,26 +88,28 @@ def translated(event, native):
 def execute(command, payload, timeout, env):
     """Bound each native hook child and its descendants; never inherit a model ID."""
     import signal
+    end = time.monotonic() + timeout
+    raw = json.dumps(payload)
     child = subprocess.Popen(['/bin/sh', '-c', command], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=env, start_new_session=True, text=True)
     try:
+        stdout, stderr = child.communicate(raw, timeout=end - time.monotonic())
+    except BaseException as exc:
+        # A descendant may still hold the pipes after the shell exits. Discard
+        # partial output and wait only once, even on cancellation.
         try:
-            stdout, stderr = child.communicate(json.dumps(payload), timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.communicate(timeout=10)
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=_CLEANUP_SECONDS)
+        if isinstance(exc, subprocess.TimeoutExpired):
             raise ValueError('st agy hook timed out') from None
+        raise
     finally:
-        if child.poll() is None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait(timeout=10)
+        child.stdin.close()
+        child.stdout.close()
+        child.stderr.close()
     if len(stdout) > 1024 * 1024:
         raise ValueError('st agy hook output exceeds limit')
     return child.returncode, stdout, stderr[:65536]
@@ -120,7 +127,10 @@ def _unique_object(pairs):
     return result
 
 
-def dispatch(event, native, settings_path, *, runner=execute):
+def dispatch(event, native, settings_path, *, runner=execute, started=None):
+    deadline = None
+    if event == 'PreToolUse':
+        deadline = (time.monotonic() if started is None else started) + _PRE_TOOL_SECONDS
     text = Path(settings_path).read_text()
     data = canonical(text)
     if data is None:
@@ -170,8 +180,13 @@ def dispatch(event, native, settings_path, *, runner=execute):
         if matcher and not re.search(matcher, payload['tool_name']):
             continue
         for hook in group.get('hooks', []):
-            code, stdout, stderr = runner(hook['command'], payload,
-                                         min(float(hook.get('timeout', 30)), 45), env)
+            timeout = min(float(hook.get('timeout', 30)), 45)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError('st agy hook deadline exhausted')
+                timeout = min(remaining, timeout)
+            code, stdout, stderr = runner(hook['command'], payload, timeout, env)
             try:
                 answer = json.loads(stdout, object_pairs_hook=_unique_object, parse_constant=_invalid_constant) if stdout.strip() else {}
             except ValueError:
@@ -199,6 +214,8 @@ def dispatch(event, native, settings_path, *, runner=execute):
             if isinstance(note, str) and note:
                 notes.append(note)
     if event == 'PreToolUse':
+        if time.monotonic() >= deadline:
+            raise ValueError('st agy hook deadline exhausted')
         return {'decision': 'allow'}
     if event == 'Stop':
         return ({'decision': 'continue', 'reason': '\n'.join(reasons + notes)}
@@ -223,6 +240,7 @@ def main(argv=None):
     # proves a different lifecycle event, assume this could authorize a tool.
     event = 'PreToolUse'
     try:
+        started = time.monotonic()
         signal.signal(signal.SIGTERM, _cancel)
         parser = _HookParser(add_help=False, allow_abbrev=False)
         parser.add_argument('--settings', required=True, action='append')
@@ -236,7 +254,7 @@ def main(argv=None):
         if len(raw) > limit:
             raise ValueError('oversized hook event')
         native = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
-        answer = dispatch(event, native, settings)
+        answer = dispatch(event, native, settings, started=started)
         if event == 'PreToolUse' and (
                 not isinstance(answer, dict) or answer.get('decision') not in ('allow', 'deny')):
             raise ValueError('invalid adapter decision')
