@@ -14190,6 +14190,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
         return True
 
     codex_observed = False
+    composer_observation = None
     screen = ""
     try:
         if harness_mod.name_for(card, root=a.root) == "codex":
@@ -14207,10 +14208,13 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 before = panes.capture(session, history=200, attrs=True,
                                        timeout=min(2, remaining))
                 state = input_state(before)
+                composer_observation = (before, state, look + 1)
+                composer_gate = "waiting"
                 from .codex_auth import signed_out
                 if signed_out(before):
                     # Without this the wait sees no composer for 60 s, and the
                     # next ticket meets the same menu. Name it, hold Codex.
+                    composer_gate = "signed-out"
                     _mark_codex_signed_out(a, job, session)
                     a._startup_failure = ("Codex is signed out on this host (sign-in "
                                           "screen, no composer); nothing typed")
@@ -14219,9 +14223,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                     from .triage import INPUT_QUEUED, _SGR
                     # This reaches the terminal job receipt. Describe only what
                     # the capture shows, never the input or a future enum value.
-                    if job is not None:
-                        from .launch_prompt import record_composer_refusal
-                        record_composer_refusal(a.root, job, before, state)
+                    composer_gate = "refused"
                     reason = "queued" if state == INPUT_QUEUED else "unknown"
                     if _SGR.search(before):
                         capture = "observed-attributes"
@@ -14234,6 +14236,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                         f" (state={reason} capture={capture} look={look + 1})")
                     return False
                 if state != INPUT_ABSENT and not _codex_submission_busy(before):
+                    composer_gate = "ready"
                     break
                 if look == 120:
                     a._startup_failure = "startup composer not ready after 60s; nothing typed"
@@ -14289,6 +14292,11 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
               f"({type(e).__name__}: {str(e)[:100]}); {len(unread)} pointer(s) "
               f"remain open.", file=sys.stderr)
         return
+    finally:
+        # Keep disk I/O out of the gap between checking the box and typing.
+        if job is not None and composer_observation is not None:
+            from .launch_prompt import record_composer
+            record_composer(a.root, job, *composer_observation, composer_gate)
     if not codex_observed and (marker not in screen or input_stranded(screen)
             or (anchor and job is None and session_anchor.BANNER not in screen)):
         a._startup_failure = ("startup marker never read back"

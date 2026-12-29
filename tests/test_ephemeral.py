@@ -2767,6 +2767,7 @@ _LIVE_PROMPT = "\x1b[1m›\x1b[0m "
     ("history\n" * 88 + _LIVE_PROMPT + "private-sentinel", "clipped-view"),
     (_LIVE_PROMPT + "private-sentinel", "queued"),
     ("Working (1s) · esc to interrupt\n" + _LIVE_PROMPT, None),
+    ("private-sentinel", None),
 ])
 def test_codex_startup_unknown_state_stays_private_in_receipt(
         store, monkeypatch, capsys, queued, screen, category):
@@ -2809,6 +2810,11 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(
     if category is None:
         assert line == "job not started: startup composer not ready after 60s; nothing typed"
         assert "startup_composer_refusal" not in record
+        observation = record["startup_composer"]
+        assert observation["gate"] == "waiting"
+        assert observation["look"] == 121
+        assert observation["absent"] is (screen == sentinel)
+        assert observation["busy"] is (screen != sentinel)
     else:
         state = "queued" if category == "queued" else "unknown"
         capture = "no-attributes" if category == "unknown" else "observed-attributes"
@@ -2818,6 +2824,70 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(
     assert sentinel not in json.dumps(result) + str(capsys.readouterr())
     assert not pane.sent and not pane.controls and not pane.picked
     assert not getattr(pane, "submits", []) and not getattr(pane, "selects", [])
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("styled", [False, True])
+@pytest.mark.parametrize("width,size,rows", [
+    (80, 6960, 88), (80, 6961, 89), (120, 6961, 60),
+])
+def test_codex_startup_composer_measurements(
+        store, monkeypatch, queued, styled, width, size, rows):
+    import hashlib
+    from dataclasses import replace
+    from shantytown.protocols import SubmissionObserved
+
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    spawn = ("--ephemeral", "--job", "task", "--repo", "o/n", "--item")
+    if queued:
+        assert _st(root, *spawn, "it-1") == cli.OK
+        first, = eph.records(root)
+        assert _st(root, *spawn, "it-2") == cli.OK
+        assert _st(root, "--stop", first["name"]) == cli.OK
+
+    history = "x" * size
+    prompt = _LIVE_PROMPT + "\x1b[2mprivate-sentinel\x1b[0m" if styled else "› private-sentinel"
+    screen = "\n".join(history[i:i + width] for i in range(0, size, width))
+    pane = NullPanes(screen=screen + "\n" + prompt + "\n  \n ")
+    captures = []
+
+    def capture(*args, **kwargs):
+        captures.append(kwargs)
+        return pane.screen
+
+    def send(session, text):
+        pane.sent.append((session, text))
+        return SubmissionObserved(session, hashlib.sha256(text.encode()).hexdigest())
+
+    monkeypatch.setattr(pane, "capture", capture)
+    monkeypatch.setattr(pane, "send", send)
+    ready = styled and rows <= 88
+
+    def deliver(a):
+        card = replace(launched[-1], harness="codex")
+        assert bool(cli._deliver_job_startup(a, card, pane, card.pane)) is ready
+
+    panes.behaviour.update(rc=cli.OK if ready else cli.CANNOT_TELL, delivered=ready, during=deliver)
+    if queued:
+        _st(root, "--drain")
+    else:
+        assert _st(root, *spawn, "it-2") == (cli.OK if ready else cli.CANNOT_TELL)
+    record = eph.read(root, launched[-1].name)
+    assert len(captures) == 1 and len(pane.sent) == int(ready)
+    assert "private-sentinel" not in json.dumps(record)
+    assert record["startup_composer"] == {
+        "gate": "ready" if ready else "refused", "look": 1,
+        "rows": rows + 2, "max_row_chars": width, "trimmed_rows": rows,
+        "window_start": max(0, rows - 88), "clipped": rows > 88,
+        "styled": styled, "busy": False, "absent": False,
+    }
+    if ready:
+        assert "startup_composer_refusal" not in record
+    else:
+        assert record["startup_composer_refusal"] == (
+            "clipped-view" if rows > 88 else "prompt-style-absent")
 
 
 def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, monkeypatch, capsys):

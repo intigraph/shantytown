@@ -49,6 +49,7 @@ INFLIGHT_MARKERS = ("esc to interrupt", "Running…", "Running...", "tokens · e
 # contains every one of these strings.
 _TAIL_LINES = 8
 _CODEX_COMPOSER_ROWS = 80
+CODEX_CONFLICT_ROWS = _CODEX_COMPOSER_ROWS + _TAIL_LINES
 
 # --- attributes: the one bit `capture-pane -p` throws away (aegis-x6xh) ------
 #
@@ -477,7 +478,7 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
 def _codex_prompt_conflict(lines: list[str]) -> ComposerRefusal | None:
     # Recovery can look 80 rows above a footer anywhere in the tail.
     # Scan that entire range even if the footer is displaced or invalid.
-    limit = _CODEX_COMPOSER_ROWS + _TAIL_LINES
+    limit = CODEX_CONFLICT_ROWS
     rows = lines[-limit:]
     # tmux captures only visible rows. Even a short capture can start in
     # the middle of a draft. A model footer requires a real live prompt,
