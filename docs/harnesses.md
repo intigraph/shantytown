@@ -756,6 +756,20 @@ Unmeasured tool identities are refused; readiness/paste auto-clear markers remai
 empty until a qualified TUI session establishes them. Fresh isolated TUI profiles
 can require interactive Terms/Data Use setup; st never accepts it automatically.
 
+To record completions in an initialized Desire Path store, opt in with one
+`PostToolUse` bundle hook for `agy` running `dp ingest --source agy` directly.
+The bridge also routes the legacy direct `dp ingest --source claude-code`
+registration to the native source. It checks `dp sources --json` before
+sending a call and verifies the invocation returned by `--json`. Missing
+support, missing session or call ID, and dropped or mismatched invocations
+produce a nonzero hook exit and a diagnostic. No other source is tried.
+
+The bridge passes the conversation ID, tool call ID, workspace, normalized
+tool name and input, and trimmed error. A nonblank error selects
+`PostToolUseFailure` for ingestion. Raw results, prompts and transcript paths
+stay out of the ingest payload. Desire Path applies its input and error
+redaction policy.
+
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.
 Only the successful zero-turn `usage` envelope is supported. The separate
