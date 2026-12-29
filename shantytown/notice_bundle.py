@@ -123,7 +123,9 @@ def connect(root, *, timeout=2):
             destination TEXT, batch TEXT, channel TEXT, attempted REAL, late INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
-        CREATE TABLE IF NOT EXISTS refill (recipient TEXT PRIMARY KEY, notice TEXT);
+        CREATE TABLE IF NOT EXISTS refill (
+            recipient TEXT PRIMARY KEY, notice TEXT, level INTEGER DEFAULT 1, prior INTEGER DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
         CREATE TABLE IF NOT EXISTS pane_recovery (
             batch TEXT PRIMARY KEY, claim TEXT, attempted REAL, confirmed INTEGER DEFAULT 0
@@ -330,10 +332,10 @@ def pool_refill(root, cfg):
                 os.ftruncate(fd, 0)
                 try:
                     now = time.time()
-                    line = stop_pool.refill_line(root, cfg, now)
-                    if line is not None:
+                    reading = stop_pool.refill_line(root, cfg, now)
+                    if reading is not None:
                         with closing(connect(root, timeout=0)) as db:
-                            _refill_transition(db, recipient, line, now)
+                            _refill_transition(db, recipient, reading, now)
                 except Exception as exc:
                     print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
                 finally:
@@ -342,24 +344,48 @@ def pool_refill(root, cfg):
         print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
-def _refill_transition(db, recipient, line, now):
-    # A delivered notice still suppresses repeats. Only evidence of recovery
-    # clears the latch, withdrawing a stale request if it is still pending.
+def _refill_transition(db, recipient, reading, now):
+    from .stop_pool import RefillLevel
+
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if not line:
+        if reading.level == RefillLevel.HEALTHY:
             db.execute("""DELETE FROM notices WHERE state='pending' AND id IN
                           (SELECT notice FROM refill WHERE recipient=?)""", (recipient,))
             db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
             return
-        key = "refill:" + uuid.uuid4().hex
-        if db.execute("INSERT OR IGNORE INTO refill VALUES (?,?)", (recipient, key)).rowcount:
-            db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
-                          VALUES(?,?,'refill','Needs a decision',?,?,0)""", (key, recipient, line, now))
 
-        else:
-            db.execute("""UPDATE notices SET line=? WHERE state='pending' AND id IN
-                          (SELECT notice FROM refill WHERE recipient=?)""", (line, recipient))
+        # Upgrade old latches under the writer lock. Only the minimum warning
+        # is known for a legacy delivery, so it must not mask idle capacity.
+        if "level" not in {r["name"] for r in db.execute("PRAGMA table_info(refill)")}:
+            db.execute("ALTER TABLE refill ADD COLUMN level INTEGER DEFAULT 1")
+            db.execute("ALTER TABLE refill ADD COLUMN prior INTEGER DEFAULT 0")
+
+        latch = db.execute("""SELECT notice, level, prior, state FROM refill
+                              LEFT JOIN notices ON notices.id=refill.notice
+                              WHERE refill.recipient=?""", (recipient,)).fetchone()
+        # A pending escalation can recede before its turn. Remember the level
+        # already attempted so we never send the earlier warning again.
+        prior = latch["level"] if latch else RefillLevel.HEALTHY
+        if latch and latch["state"] == "pending":
+            prior = latch["prior"]
+            if reading.level > prior:
+                db.execute("UPDATE notices SET line=? WHERE id=?", (reading.line, latch["notice"]))
+                db.execute("UPDATE refill SET level=? WHERE recipient=?", (reading.level, recipient))
+            else:
+                db.execute("DELETE FROM notices WHERE id=?", (latch["notice"],))
+                db.execute("UPDATE refill SET notice=NULL, level=prior WHERE recipient=?", (recipient,))
+            return
+        if reading.level <= prior:
+            return
+
+        # Sent and UNKNOWN batches retain their original line and receipt.
+        key = "refill:" + uuid.uuid4().hex
+        db.execute("""INSERT OR REPLACE INTO refill (recipient,notice,level,prior)
+                      VALUES(?,?,?,?)""", (recipient, key, reading.level, prior))
+        db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
+                      VALUES(?,?,'refill','Needs a decision',?,?,0)""",
+                   (key, recipient, reading.line, now))
 
 
 def result(root, policy, routes, recipient, rec, recorded):

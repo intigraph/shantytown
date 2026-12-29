@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from enum import IntEnum
 
 from . import ephemeral as eph
 
@@ -238,8 +239,21 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
                 recruits=bool(policy.recruit))
 
 
-def refill_line(root, cfg, now):
-    """None for a held pool, empty for replenished, otherwise one local advisory."""
+class RefillLevel(IntEnum):
+    HEALTHY = 0
+    LOW_BUFFER = 1
+    OPEN = 2
+    IDLE = 3
+
+
+@dataclass(frozen=True)
+class Refill:
+    level: RefillLevel
+    line: str = ""
+
+
+def refill_line(root, cfg, now) -> Refill | None:
+    """None for a held pool, otherwise the level and its local advisory."""
     state = eph.pool_state(root, strict=True)
     policy = eph.pooled(cfg.ephemeral, state)
     if policy.max_agents <= 0 or eph.pool_refusal(state) or launch_gate(root, cfg):
@@ -260,7 +274,13 @@ def refill_line(root, cfg, now):
     remaining = len(eligible) - len(plan)
     short = max(0, 3 - remaining)
     if not (general or reserve or short):
-        return ""
-    return (f"Refill job pool: {len(running)}/{policy.max_agents} slots used or planned, "
-            f"open after harness and task limits: {general} general, {reserve} P0-only. "
-            f"{remaining} locally eligible successors, short by {short} for a buffer of 3.")
+        return Refill(RefillLevel.HEALTHY)
+    level = RefillLevel.LOW_BUFFER
+    if general or reserve:
+        level = RefillLevel.OPEN if running else RefillLevel.IDLE
+    return Refill(
+        level,
+        f"Refill job pool: {len(running)}/{policy.max_agents} slots used or planned, "
+        f"open after harness and task limits: {general} general, {reserve} P0-only. "
+        f"{remaining} locally eligible successors, short by {short} for a buffer of 3.",
+    )
