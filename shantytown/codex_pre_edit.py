@@ -21,7 +21,10 @@ def targets(payload):
     if not isinstance(patch, str):
         return
     seen = set()
-    for line in patch.splitlines():
+    # splitlines() also treats form feeds and Unicode separators in patch
+    # content as boundaries, which can turn added text into a file header.
+    for line in patch.split("\n"):
+        line = line.removesuffix("\r")
         header, sep, name = line.partition(": ")
         if not sep or header not in ("*** Add File", "*** Update File", "*** Delete File",
                                      "*** Move to") or not name.strip():

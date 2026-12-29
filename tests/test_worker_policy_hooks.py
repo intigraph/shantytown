@@ -196,3 +196,54 @@ def test_slow_source_guard_leaves_time_for_move_destination(worker, tmp_path, mo
     answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
     assert answer["permissionDecision"] == "deny"
     assert answer["permissionDecisionReason"] == str(tmp_path / "protected")
+
+
+@pytest.mark.parametrize("worker", ["codex"], indirect=True)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_added_text_cannot_fabricate_a_delete(worker, tmp_path, newline):
+    invoke, receipt, _ = worker
+    patch = newline.join([
+        "*** Begin Patch",
+        "*** Add File: safe",
+        "+text\u2028*** Delete File: protected",
+        "+text\f*** Delete File: protected",
+        "*** End Patch",
+    ])
+    assert invoke("patch", patch) == {}
+    [event] = [json.loads(line)[2] for line in receipt.read_text().splitlines()]
+    assert event["tool_name"] == "Write"
+    assert event["tool_input"]["file_path"] == str(tmp_path / "safe")
+
+
+def test_patch_preserves_separators_inside_filename(tmp_path):
+    name = "one\u2028two\fthree"
+    patch = f"*** Begin Patch\r\n*** Delete File: {name}\r\n*** End Patch"
+    [edit] = codex_pre_edit.targets({"tool_name": "apply_patch", "cwd": str(tmp_path),
+                                    "tool_input": {"command": patch}})
+    assert edit["tool_input"]["file_path"] == str(tmp_path / name)
+
+
+def test_move_guard_uses_only_remaining_patch_budget(monkeypatch, tmp_path):
+    from subprocess import CompletedProcess, TimeoutExpired
+    from types import SimpleNamespace
+
+    patch = "*** Begin Patch\n*** Update File: slow\n*** Move to: protected\n@@\n-x\n+y\n*** End Patch"
+    event = {"tool_name": "apply_patch", "cwd": str(tmp_path), "tool_input": {"command": patch}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    monkeypatch.setattr(codex_pre_edit, "PRE_EDIT_TOTAL_BUDGET_SECS", 2)
+    now = 10.0
+    calls = []
+
+    def run(cmd, *, input, timeout, **kwargs):
+        nonlocal now
+        calls.append((json.loads(input)["tool_input"]["file_path"], timeout))
+        if len(calls) == 1:
+            # Include cleanup time so a fixed per-file timeout also fails.
+            now += timeout + 0.25
+            raise TimeoutExpired(cmd, timeout)
+        return CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr(codex_pre_edit, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(codex_pre_edit.subprocess, "run", run)
+    codex_pre_edit.main()
+    assert calls == [(str(tmp_path / "slow"), 1.0), (str(tmp_path / "protected"), 0.75)]
