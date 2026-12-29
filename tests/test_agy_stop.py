@@ -1,0 +1,122 @@
+import json
+import shlex
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
+
+from shantytown import agy_hooks
+
+
+@pytest.fixture
+def settings(tmp_path):
+    path = tmp_path / 'settings.json'
+    path.write_text(json.dumps({'hooks': {'Stop': [{'hooks': [{'command': 'fixture'}]}]}}))
+    return path
+
+
+def native(**changes):
+    return dict({'conversationId': 'session', 'fullyIdle': True,
+                 'terminationReason': 'NO_TOOL_CALL'}, **changes)
+
+
+def block(*args):
+    return 2, '', 'more'
+
+
+def stop(settings, runner=block, **changes):
+    return agy_hooks.dispatch('Stop', native(**changes), settings, runner=runner)
+
+
+def test_process_restart_replay_and_new_user_turn(settings, tmp_path):
+    log = tmp_path / 'flags'
+    script = f"""import json, sys
+with open({str(log)!r}, 'a') as f:
+    print(json.load(sys.stdin)['stop_hook_active'], file=f)
+print(json.dumps(dict(decision='block', reason='more')))
+"""
+    command = shlex.join([sys.executable, '-c', script])
+    settings.write_text(json.dumps({'hooks': {'Stop': [{'hooks': [{'command': command}]}]}}))
+
+    def invoke(event, payload):
+        result = subprocess.run([sys.executable, '-m', 'shantytown.agy_hooks',
+                                 '--settings', str(settings), '--event', event],
+                                input=json.dumps(payload), text=True, check=True, capture_output=True)
+        return json.loads(result.stdout)
+
+    prompt = dict(conversationId='session', invocationNum=0, lastUserInput='same text')
+    invoke('PreInvocation', prompt)
+    first = invoke('Stop', native())
+    assert first == {'decision': 'continue', 'reason': 'more'}
+    invoke('SessionStart', {'conversationId': 'session'})
+    invoke('PreInvocation', dict(prompt, invocationNum=1))
+    assert invoke('Stop', native()) == {}
+    assert invoke('Stop', native()) == {}
+    directory = tmp_path / '.agy-stop'
+    marker, = directory.iterdir()
+    assert marker.stat().st_mode & 0o777 == 0o600
+    assert marker.read_bytes() == b''
+    invoke('PreInvocation', prompt)
+    assert list(directory.iterdir()) == []
+    assert invoke('Stop', native()) == first
+    assert log.read_text().splitlines() == ['False', 'True', 'True', 'False']
+
+
+def test_racing_stops_and_independent_sessions(settings):
+    barrier = Barrier(4)
+
+    def race(*args):
+        barrier.wait(timeout=5)
+        return block()
+
+    def invoke(session):
+        return stop(settings, race, conversationId=session)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = list(pool.map(invoke, ['one', 'two', 'one', 'two']))
+    for pair in (answers[::2], answers[1::2]):
+        assert pair.count({}) == 1
+        assert pair.count({'decision': 'continue', 'reason': 'more'}) == 1
+    agy_hooks.dispatch('PreInvocation', dict(conversationId='one', invocationNum=0,
+                                            lastUserInput='next'), settings)
+    assert stop(settings, conversationId='one')['decision'] == 'continue'
+    assert stop(settings, conversationId='two') == {}
+
+
+@pytest.mark.parametrize('bad', [
+    None, [], {}, native(conversationId=None), native(conversationId='../bad'),
+    native(conversationId=1), native(conversationId=' '), native(fullyIdle=1),
+    native(terminationReason=[]), native(workspacePaths='bad'), native(toolCall='bad'),
+    native(lastUserInput=1),
+])
+def test_invalid_stop_never_runs_hooks_or_claims(settings, bad):
+    def unexpected(*args):
+        pytest.fail('invalid Stop reached hook')
+
+    assert agy_hooks.dispatch('Stop', bad, settings, runner=unexpected) == {}
+    assert stop(settings)['decision'] == 'continue'
+
+
+@pytest.mark.parametrize('changes', [
+    {'invocationNum': False}, {'invocationNum': 0.0}, {'invocationNum': 1},
+    {'lastUserInput': ''}, {'lastUserInput': ' '}, {'lastUserInput': ['bad']},
+])
+def test_unproven_turn_does_not_rearm(settings, changes):
+    assert stop(settings)['decision'] == 'continue'
+    prompt = dict(conversationId='session', invocationNum=0, lastUserInput='next')
+    agy_hooks.dispatch('PreInvocation', {**prompt, **changes}, settings)
+    assert stop(settings) == {}
+
+
+def test_only_emitted_continuation_arms_guard(settings):
+    assert stop(settings, fullyIdle=False) == {}
+    assert stop(settings, terminationReason='USER_CANCELED') == {}
+    assert stop(settings, lambda *a: (0, '', '')) == {}
+    assert stop(settings)['decision'] == 'continue'
+
+
+def test_unavailable_state_cannot_force_continuation(settings, tmp_path):
+    (tmp_path / '.agy-stop').symlink_to(tmp_path)
+    assert stop(settings) == {}

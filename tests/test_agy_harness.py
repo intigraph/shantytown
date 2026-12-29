@@ -79,7 +79,7 @@ def test_guard_failures_are_denied_and_native_identity_is_used(tmp_path,monkeypa
 @pytest.mark.parametrize('reason,idle,continues',[('NO_TOOL_CALL',True,True),('ERROR',True,False),
                                                  ('USER_CANCELED',True,False),('NO_TOOL_CALL',False,False)])
 def test_stop_continues_only_normal_idle(tmp_path,reason,idle,continues):
-    answer=agy_hooks.dispatch('Stop',{'terminationReason':reason,'fullyIdle':idle},config(tmp_path,'Stop'),
+    answer=agy_hooks.dispatch('Stop',{'conversationId':'session','terminationReason':reason,'fullyIdle':idle},config(tmp_path,'Stop'),
                               runner=lambda *a:(0,'{"decision":"block","reason":"next work"}',''))
     assert (answer.get('decision')=='continue') is continues
 
