@@ -3,7 +3,7 @@ import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 
@@ -59,9 +59,40 @@ print(json.dumps(dict(decision='block', reason='more')))
     assert marker.stat().st_mode & 0o777 == 0o600
     assert marker.read_bytes() == b''
     invoke('PreInvocation', prompt)
-    assert list(directory.iterdir()) == []
+    assert list(directory.iterdir()) == [marker]
+    assert len(marker.read_bytes()) == 32
     assert invoke('Stop', native()) == first
     assert log.read_text().splitlines() == ['False', 'True', 'True', 'False']
+
+
+def test_delayed_stop_cannot_claim_the_next_prompt(settings):
+    entered, release = Event(), Event()
+    flags = []
+
+    def observe(command, payload, timeout, env):
+        flags.append(payload['stop_hook_active'])
+        return block()
+
+    def delayed(*args):
+        result = observe(*args)
+        entered.set()
+        assert release.wait(timeout=5)
+        return result
+
+    prompt = dict(conversationId='session', invocationNum=0, lastUserInput='same text')
+    agy_hooks.dispatch('PreInvocation', prompt, settings)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(stop, settings, delayed)
+        try:
+            assert entered.wait(timeout=5)
+            assert stop(settings, observe)['decision'] == 'continue'
+            agy_hooks.dispatch('PreInvocation', prompt, settings)
+        finally:
+            release.set()
+        assert pending.result() == {}
+    assert stop(settings, observe)['decision'] == 'continue'
+    assert stop(settings, observe) == {}
+    assert flags == [False, False, False, True]
 
 
 def test_racing_stops_and_independent_sessions(settings):

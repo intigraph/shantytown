@@ -99,7 +99,7 @@ def dispatch(event, native, settings_path, *, runner=execute):
         if event == 'PreInvocation' and not agy_stop.new_prompt(settings_path, native):
             return {}
         if event == 'Stop':
-            stop_path, continuing = agy_stop.state(settings_path, native)
+            stop_snapshot, continuing = agy_stop.state(settings_path, native)
     except (OSError, ValueError):
         return {}
     payload = translated(equivalent, native)
@@ -169,7 +169,7 @@ def dispatch(event, native, settings_path, *, runner=execute):
     if event == 'PreToolUse':
         return {'decision': 'allow'}
     if event == 'Stop':
-        return agy_stop.response(stop_path, continuing, native, reasons, notes)
+        return agy_stop.response(stop_snapshot, continuing, native, reasons, notes)
     if event in ('SessionStart', 'PreInvocation'):
         return {'injectSteps': [{'systemMessage': {'systemMessage': x}} for x in notes + reasons]}
     return {}

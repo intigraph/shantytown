@@ -1,11 +1,16 @@
 """Carry a forced continuation across agy's separate hook processes."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
+
+from .agy import private_write
 
 
 def _session(native):
@@ -34,6 +39,36 @@ def _marker(settings_path, session):
     return directory / key
 
 
+@contextmanager
+def _locked(path):
+    # Lock the stable directory because private_write replaces the marker inode.
+    # Never hold this lock while running hooks.
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise OSError('unsafe agy stop marker')
+        yield
+    finally:
+        os.close(fd)
+
+
+def _generation(path):
+    # A Stop may arrive before any prompt. Empty markers from older versions
+    # still mean claimed, and malformed state must not grant another retry.
+    try:
+        with path.open('rb') as marker:
+            token = marker.read(33)
+    except FileNotFoundError:
+        return b'initial'
+    return token if re.fullmatch(b'[0-9a-f]{32}', token) else None
+
+
 def new_prompt(settings_path, native):
     # A resumed session can replay SessionStart. Only the first invocation
     # with actual user input establishes another opportunity to continue.
@@ -45,7 +80,9 @@ def new_prompt(settings_path, native):
     session = _session(native)
     if native.get('lastUserInput', '').strip():
         try:
-            _marker(settings_path, session).unlink(missing_ok=True)
+            path = _marker(settings_path, session)
+            with _locked(path):
+                private_write(path, secrets.token_hex(16))
         except OSError:
             # A stale claim can suppress a retry, but must not skip prompt hooks.
             pass
@@ -60,29 +97,27 @@ def state(settings_path, native):
         raise ValueError('invalid agy stop')
     try:
         path = _marker(settings_path, session)
+        with _locked(path):
+            generation = _generation(path)
+        return (path, generation), generation is None
     except OSError:
         # Keep running observers but disallow a continuation we cannot track.
         return None, True
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return path, False
-    except OSError:
-        return None, True
-    return path, True
 
 
-def response(path, continuing, native, reasons, notes):
+def response(snapshot, continuing, native, reasons, notes):
     if (continuing or not reasons or not native['fullyIdle']
             or native['terminationReason'] != 'NO_TOOL_CALL'):
         return {}
     reason = '\n'.join(reasons + notes)
-    # Two idle callbacks can both finish their hooks before either responds.
-    # Only the winner may ask the provider to run again.
+    path, generation = snapshot
+    # A competing Stop can claim this turn or a prompt can replace it while
+    # observers run. Compare and claim in the same critical section.
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with _locked(path):
+            if _generation(path) != generation:
+                return {}
+            private_write(path, '')
     except OSError:
-        # An existing claim or unavailable storage both rule out a safe retry.
         return {}
-    os.close(fd)
     return {'decision': 'continue', 'reason': reason}

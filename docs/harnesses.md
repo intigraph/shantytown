@@ -751,6 +751,13 @@ A native SessionStart receipt binds the session, running process/start time,
 workspace, canonical and native settings hashes, and projected hook hash. A settings pointer alone is
 not evidence that agy loaded the hooks. `st ops doctor` reports projected hooks
 and native receipt separately. Missing, changed or stale proof stays UNKNOWN.
+For an idle Stop with `terminationReason` equal to `NO_TOOL_CALL`, hooks can
+request one continuation per conversation turn. Later Stop observers still
+run with `stop_hook_active=true`. A private marker in `.agy-stop` beside the
+settings file survives process restarts and SessionStart. PreInvocation zero
+with nonblank user input replaces it with a fresh turn token, even for repeated
+text. A hook still running from the previous turn cannot claim that token.
+
 Agy remains worker-only until a normal installed blocking drain is qualified.
 Unmeasured tool identities are refused; readiness/paste auto-clear markers remain
 empty until a qualified TUI session establishes them. Fresh isolated TUI profiles
