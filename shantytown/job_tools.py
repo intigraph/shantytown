@@ -461,9 +461,12 @@ def prepare_settings(root, card, base):
         for name, tools in spec["mcp_tools"].items():
             data["mcp_servers"][name] = dict(data["mcp_servers"][name], enabled_tools=tools)
         check_tool_selection(data["mcp_servers"], spec)
-        body = codex.dumps(data)
+        from .harness import merge_one_level
+        body = codex.dumps(merge_one_level(data, codex.memory_settings()))
     else:
         data = json.loads(source)
+        from .memory_lifecycle import disable_auto_memory
+        disable_auto_memory(data)
         data["disableClaudeAiConnectors"] = not spec["claude_ai_connectors"]
         data["allowedMcpServers"] = [{"serverName": name} for name in spec["mcp_servers"]]
         # Exact allow rules are supplementary to the selected servers and their

@@ -1335,7 +1335,6 @@ def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> 
     from the three shared builders above.
     """
     capture = _capture_cmd(root)
-    from .memory_lifecycle import hooks as memory_hooks
     artifact_hooks = []
     # Deployment-owned publication policy must survive settings regeneration.
     # Scope it to administrators; workers and other harnesses do not publish
@@ -1346,14 +1345,14 @@ def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> 
             "matcher": "Artifact",
             "hooks": [{"type": "command", "command": artifact_guard, "timeout": 120}],
         })
-    return {
+    settings = {
         "hooks": {
             # QUERY-FIRST at session start (aegis-rcyd). See session_start_hooks.
-            "SessionStart": session_start_hooks(root) + memory_hooks(root, 'start'),
+            "SessionStart": session_start_hooks(root),
             "UserPromptSubmit": (incident_recall_hooks() + admin_budget_prompt_hooks(role, root)
                                  + operator_capture_hooks(role, root, agent)),
             "Stop": [{"hooks": role_stop_hooks(role, root=root)},
-                     {"hooks": [capture]}] + memory_hooks(root, 'stop'),
+                     {"hooks": [capture]}],
             # API errors bypass Stop. This handler is notification-only and
             # asynchronous: its network/plate reads cannot delay the harness.
             "StopFailure": stop_failure_hooks(root),
@@ -1383,6 +1382,9 @@ def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> 
         # which is the failure mode this repo keeps naming.
         "env": _settings_env(role, root),
     }
+    from .memory_lifecycle import disable_auto_memory
+    disable_auto_memory(settings)
+    return settings
 
 
 # Deployment-supplied environment for emitted settings. NOT a list of values —
@@ -1862,7 +1864,6 @@ class ClaudeRuntime:
         self._panes = panes
         self._resolve = resolve_settings
         self._root = root
-        self._memory_settings = {}
 
     def hooks(self, card: Agent) -> HookSpec:
         # FORWARDS to the card's harness — the single source of truth for this
@@ -1916,17 +1917,6 @@ class ClaudeRuntime:
                 f"(role {card.role!r}); refusing to launch a settings-less agent. "
                 f"Emit the role settings with `{shlex.join(repair)}`, then retry."
             )
-        from .memory_lifecycle import prepare_launch
-        base_settings_path = settings_path
-        try:
-            settings_path = prepare_launch(self._root, card, settings_path)
-        except (OSError, ValueError):
-            raise SettingsError('native memory preparation UNKNOWN; nothing launched; '
-                                'preserve source and outbox') from None
-        if settings_path != base_settings_path:
-            self._memory_settings[card.name] = (base_settings_path, settings_path)
-        else:
-            self._memory_settings.pop(card.name, None)
         from .job_tools import prepare_settings as prepare_job_settings
         try:
             settings_path = prepare_job_settings(self._root, card, settings_path)
@@ -1953,15 +1943,11 @@ class ClaudeRuntime:
             return prepared[0]['settings']
         from .account_auth import settings_path
         base = settings_path(card, self._resolve(card), self._root)
-        prepared = self._memory_settings.get(card.name)
-        from .memory_lifecycle import selected_settings
         try:
             from .job_tools import selected_settings as job_settings
-            memory = (prepared[1] if prepared is not None and prepared[0] == base
-                      else selected_settings(self._root, card, base))
-            return job_settings(self._root, card, memory)
+            return job_settings(self._root, card, base)
         except (OSError, ValueError):
-            raise SettingsError('native memory settings UNKNOWN; preserve prior artifacts') from None
+            raise SettingsError('job settings UNKNOWN; preserve prior artifacts') from None
 
     def prepare_account_settings(self, card: Agent) -> None:
         from . import job_launch

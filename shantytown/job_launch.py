@@ -567,6 +567,13 @@ def execute(spec):
     env.update(config_environment())
     env.update(credentials)
     env.update(materialize(generic_payloads, spec['home']))
+    # Isolated jobs execute a prepared argv without going through Harness.launch.
+    if spec.get('harness') == 'claude':
+        env['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] = '1'
+    elif spec.get('harness') == 'codex' and Path(argv[0]).name == 'codex':
+        from .codex import memory_args
+        end = argv.index('--') if '--' in argv else len(argv)
+        argv[end:end] = memory_args()
     os.chdir(spec['workspace'])
     os.closerange(3, maximum)
     os.execve(argv[0], argv, env)

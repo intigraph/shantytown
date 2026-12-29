@@ -69,10 +69,12 @@ def test_claude_profile_selects_private_settings_and_explicit_mcp_config(tmp_pat
     ws = tmp_path / "ws"; ws.mkdir()
     rec, card = record(tmp_path, ws)
     base = tmp_path / "shared.json"
-    base.write_text('{"hooks":{"Stop":[]},"permissions":{"deny":["Write"]}}')
+    base.write_text('{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"},"hooks":{"Stop":[]},"permissions":{"deny":["Write"]}}')
     before = base.read_bytes(), base.stat().st_mtime_ns
     target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
     data = json.loads(target.read_text())
+    assert data["autoMemoryEnabled"] is False
+    assert data["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert data["disableClaudeAiConnectors"] is True
     assert data["allowedMcpServers"] == [{"serverName": "bobbin"}]
     assert data["hooks"]["Stop"] == []
@@ -100,12 +102,14 @@ def test_codex_profile_and_provisioning_never_rewrite_shared_config(tmp_path, mo
     rec, card = record(tmp_path, ws, "codex", spec)
     base = tmp_path / "settings/codex/worker/config.toml"
     base.parent.mkdir(parents=True)
-    base.write_text('model="fixture"\n[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n'
+    base.write_text('model="fixture"\nfeatures.memories=true\nmemories.use_memories=true\n[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n'
                     '[mcp_servers.gmail]\nurl="http://gmail.invalid/mcp"\n')
     before = base.read_bytes(), base.stat().st_mtime_ns
     target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
     assert target != base
     data = tomllib.loads(target.read_text())
+    assert data["features"]["memories"] is False
+    assert data["memories"] == {"generate_memories": False, "use_memories": False}
     assert set(data["mcp_servers"]) == {"bobbin"}
     assert data["mcp_servers"]["bobbin"]["enabled_tools"] == ["search"]
     templates = tmp_path / "provision"; templates.mkdir()

@@ -238,6 +238,8 @@ def make_harness(base):
             from .hook_bundles import apply
             data = apply(claude_settings_for_role(role, root), role, 'agy', root)
             # Never allow the operator's credit preference to create paid fallback.
+            data.pop('autoMemoryEnabled')
+            data['env'].pop('CLAUDE_CODE_DISABLE_AUTO_MEMORY')
             data['useG1Credits'] = False
             data['hooks'].setdefault('PostToolUse', []).append(
                 {'matcher': '.*', 'hooks': [_capture_cmd(root)]})

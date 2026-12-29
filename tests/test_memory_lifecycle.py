@@ -45,6 +45,8 @@ def test_prepare_start_native_edit_stop_roundtrip_and_no_change(tmp_path):
     assert {p.name: p.read_bytes() for p in generated.iterdir()} == {k: v[0] for k, v in old.items()}
     assert journal(plan)['generation'] is None  # Prepared is NOT actually started.
     emitted = json.loads(Path(result['settings']).read_bytes())
+    assert emitted['autoMemoryEnabled'] is False
+    assert emitted['env']['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] == '1'
     assert emitted['autoMemoryDirectory'] == str(generated)
     assert emitted['env']['SHANTY_MEMORY_GENERATION'] == generated.name
     assert emitted['hooks'] == settings['hooks'] and emitted['permissions'] == settings['permissions']
@@ -138,8 +140,6 @@ def test_default_off_settings_have_no_memory_hook_or_selection(tmp_path):
     from shantytown.protocols import Agent
     from shantytown.runtime import claude_settings_for_role
     assert load(tmp_path).memory == {}
-    assert life.hooks(tmp_path, 'start') == []
-    assert life.prepare_launch(tmp_path, Agent('alpha', 'worker'), 'existing.json') == 'existing.json'
     assert 'memory_lifecycle' not in json.dumps(claude_settings_for_role('worker', tmp_path))
 
 
@@ -185,7 +185,9 @@ def test_enabled_plan_does_not_invent_codex_native_writeback(tmp_path, monkeypat
     plan, _, _ = fixture(tmp_path)
     monkeypatch.setattr(config, 'load', lambda root: replace(config.Config(), memory={'alpha': plan}))
     card = Agent('alpha', 'worker', harness='codex')
-    assert life.prepare_launch(tmp_path, card, 'original-codex.toml') == 'original-codex.toml'
+    from shantytown.runtime import ClaudeRuntime
+    runtime = ClaudeRuntime(None, lambda card: 'original-codex.toml', root=tmp_path)
+    assert runtime.settings_path(card) == 'original-codex.toml'
 
 
 def test_actual_config_hook_emission_and_private_source_setting_reader(tmp_path):
@@ -199,10 +201,10 @@ def test_actual_config_hook_emission_and_private_source_setting_reader(tmp_path)
     (tmp_path / 'shantytown.toml').write_text(text)
     assert load(tmp_path).memory['alpha'] == plan
     emitted = claude_settings_for_role('worker', tmp_path)
-    for event, spelling in [('SessionStart', 'start'), ('Stop', 'stop')]:
-        commands = [hook['command'] for group in emitted['hooks'][event] for hook in group['hooks']]
-        assert sum('shantytown.memory_lifecycle' in command for command in commands) == 1
-        assert any('--event ' + spelling in command for command in commands)
+    assert 'memory_lifecycle' not in json.dumps(emitted)
+    assert emitted['autoMemoryEnabled'] is False
+    assert 'resume_brief' in json.dumps(emitted['hooks']['SessionStart'])
+    assert 'stats capture' in json.dumps(emitted['hooks']['Stop'])
     path = tmp_path / 'settings.json'
     path.write_text(json.dumps(emitted))
     path.chmod(0o600)
@@ -212,20 +214,23 @@ def test_actual_config_hook_emission_and_private_source_setting_reader(tmp_path)
         life._settings(path)
 
 
-def test_runtime_compose_and_launch_stamp_use_same_prepared_artifact(tmp_path, monkeypatch):
+def test_runtime_ignores_legacy_native_selection(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from shantytown import config
     from shantytown.protocols import Agent
     from shantytown.runtime import ClaudeRuntime
-    chosen = tmp_path / 'private-prepared.json'
-    chosen.write_text('{}')
-    seen = []
-    monkeypatch.setattr(life, 'prepare_launch', lambda root, card, path:
-        seen.append(path) or str(chosen))
-    runtime = ClaudeRuntime(None, lambda card: str(tmp_path / 'original.json'), root=tmp_path)
+    plan, _, _ = fixture(tmp_path)
+    monkeypatch.setattr(config, 'load', lambda root: replace(config.Config(), memory={'alpha': plan}))
+    monkeypatch.setenv('CLAUDE_CODE_DISABLE_AUTO_MEMORY', '0')
+    base = tmp_path / 'original.json'
+    base.write_text('{"autoMemoryEnabled":true}')
+    runtime = ClaudeRuntime(None, lambda card: str(base), root=tmp_path)
     card = Agent('alpha', 'worker', harness='claude')
     command = runtime.compose(card)
-    assert '--settings ' + str(chosen) in command
-    assert runtime.settings_path(card) == str(chosen)
-    assert seen == [str(tmp_path / 'original.json')]
+    assert '--settings ' + str(base) in command
+    assert 'CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude ' in command
+    assert runtime.settings_path(card) == str(base)
+    assert not list(Path(plan.staging).iterdir())
 
 
 def test_runtime_does_not_cache_unmodified_role_artifact(tmp_path):

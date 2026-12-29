@@ -156,77 +156,29 @@ refuses before doing work.
 
 These budgets do not guarantee scheduling latency, termination of an
 uninterruptible OS operation, or a fixed orphan-reaping latency. The explicit commands do not install a startup/stop hook or select a native
-directory. The opt-in source wiring below still requires normal reviewed
-installation and native acceptance before activation.
+directory. Managed launches no longer select native memory generations.
 
-## Opt-in Claude lifecycle and native generations
+## Provider auto-memory
 
-Shantytown's source now supports a **disabled-by-default** per-crew plan in its
-existing `shantytown.toml`. This example is synthetic configuration, not a
-command to enable a running deployment:
+Claude settings set `autoMemoryEnabled` to false and
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the settings environment. The launch
+environment also sets the switch for existing settings and isolated jobs.
+Legacy `[memory.<agent>]` plans do not install lifecycle hooks or select a
+different settings file during launch. Existing generations, source files
+and journals remain available for recovery. Regenerate old role settings
+to replace previously installed hooks.
 
-```toml
-[memory.alpha]
-enabled = false
-server = "https://knowledge.example.test"
-deployment = "urn:example:deployment"
-project = "urn:example:project"
-account = "" # use the selected account; optionally pin its exact name/legacy
-source = "/private/alpha/original-memory"
-outbox = "/private/alpha/outbox"
-staging = "/private/alpha/generations"
-```
+Codex settings set `features.memories`, `memories.generate_memories` and
+`memories.use_memories` to false. Managed client and Remote Control start
+commands repeat these settings with `-c` so a stale config cannot supply
+the only value. Isolated jobs using the native Codex executable receive
+the same overrides. Custom wrappers require separate verification.
 
-The administrator must select the crew member's actual existing native memory
-root, not a directory inferred from a similarly named account. The source,
-outbox and staging directories must already exist, be distinct and nonoverlapping;
-outbox and staging must be private and user-owned. A named crew CLI credential
-selection is mandatory. Its normal selected token is resolved through the existing
-credential provider independently of the administrator's ambient token. The
-server applies its normal writer authorization; own projection uses the local
-configured owner and a validated ordinary graph manifest. An existing
-credential refusal latch is never refreshed or bypassed by this path.
-
-For an enabled Claude plan, normal managed launch preparation reconciles at
-most one pending intent under the two-second worker budget. A partial batch keeps the current native root usable and reports pending;
-ordinary bounded hooks resume its frozen intents before recapture. It does not
-export a partial remote snapshot or claim native projection. Conflicts, unknown
-identity, unavailable transport or unsafe settings refuse that launch promptly;
-they do not silently select an older remote head. A
-bounded refusal is not permission to retry, cycle a crew member or enable a
-canary. The input settings must be regular, single-link, user-owned and not
-group/world writable. Explicitly disabled auto memory, a different declared
-native directory, or `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` refuses before ingest;
-the plan does not override those native holds. Private outbox and staging
-directories cannot be inside a Git checkout. Existing settings, hooks, permissions and environment are
-copied into a new private artifact; the role's original artifact is untouched.
-
-Only after selected-own projection agrees with the accepted head **and**
-the current native source bytes does preparation create an exclusive generation.
-It preserves complete UTF-8 index/topic bytes and relative links. It emits
-Claude's documented `autoMemoryDirectory` and `autoMemoryEnabled` settings for
-that future launch. The launch stamp records this exact prepared artifact.
-Claude documents this memory-directory setting in its [memory reference](https://code.claude.com/docs/en/memory).
-A synthetic settings consumer test is not an installed Claude acceptance receipt.
-
-Preparation records a *pending* generation; it does not change the active source.
-The actual SessionStart carrying that generation acknowledges it. An interrupted
-preparation or failed launch therefore leaves the previous source authoritative
-for the next synchronization. Stale starts and mismatched Stop sources refuse.
-The same configured source and selected owner must match the journal.
-Subscription account names are provenance, not another crew identity; an
-optional account pin is enforced, and otherwise the actual selected account
-is recorded. A verified same-crew account switch retains its accepted head
-and generations without borrowing a sibling account profile. An
-unchanged cycle reuses the generation and does not create another remote revision.
-
-Claude SessionStart and Stop carry a bounded hook for configured crew only.
-Other crew plans stay disabled, and a hook failure reports UNKNOWN while returning
-success to the harness's own Stop decision. No daemon, timer or parallel hook
-registry is created. Existing capture/stop hooks remain present. Codex's generated
-memory writeback remains unsupported, so its existing read-only bridge and
-ordinary launch are retained; OpenCode native writable memory remains unproven.
-No alternate native path is fabricated for either harness.
+These controls leave session persistence, resume briefs, tracing and Quipu
+hooks in place. They apply on a new launch, including one that resumes a
+session. They do not change a running process or erase prior context.
+AGY has no verified CLI memory control here. Its native settings remain
+unchanged. Generated configuration tests do not establish provider behavior.
 
 The private liveness journal separates the last trigger/status, complete source
 scan and observed content change, accepted ingest head/advance, and acknowledged

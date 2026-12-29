@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import stat
 import sys
 import time
@@ -262,10 +261,15 @@ def _artifact(outbox, fd, settings, generation, head, *, marker, ingest, native_
                 head=head, ingest_status=ingest, native_files=native_files)
 
 
+def disable_auto_memory(settings):
+    settings['autoMemoryEnabled'] = False
+    settings.setdefault('env', {})['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] = '1'
+
+
 def _emitted(settings, generation, *, marker=None):
     emitted = copy.deepcopy(settings)
     emitted['autoMemoryDirectory'] = str(generation)
-    emitted['autoMemoryEnabled'] = True
+    disable_auto_memory(emitted)
     emitted.setdefault('env', {})['SHANTY_MEMORY_GENERATION'] = marker or generation.name
     return emitted
 
@@ -352,26 +356,6 @@ def execute(args):
     return prepare(plan, client, _settings(args.settings))
 
 
-def prepare_launch(root, card, settings_path):
-    from .config import load
-    if root is None:
-        return settings_path
-    cfg = load(root)
-    if not cfg.memory.get(card.name, Plan()).enabled:
-        return settings_path
-    program = card.harness or cfg.harness_by_role.get(card.role) or cfg.harness_default or 'claude'
-    if program != 'claude':
-        # Unsupported generated writeback must not prevent the existing Codex
-        # read-only startup bridge or invent a native directory for it.
-        return settings_path
-    from .memory_deadline import _run
-    args = argparse.Namespace(root=Path(root), agent=card.name, settings=Path(settings_path))
-    result = _run(args, 'prepare-native', seconds=2.0, result_limit=4096)
-    if result.get('status') != 'prepared' or not isinstance(result.get('settings'), str):
-        raise Unproven('native memory launch unproven')
-    return result['settings']
-
-
 def selected_settings(root, card, settings_path):
     """Read-only expected artifact for launch-stamp checks; no remote request."""
     if root is None:
@@ -393,20 +377,6 @@ def selected_settings(root, card, settings_path):
         if outbox._read(fd, name) != raw:
             raise Unproven('native settings artifact missing or base changed')
         return str(outbox.root / name)
-
-
-def hooks(root, event):
-    from .config import load_or_default
-    if root is None:
-        return []
-    cfg, error = load_or_default(root)
-    # Preserve the emitter's existing malformed-config contract: its ordinary
-    # warning remains visible, while no uncertain memory plan is activated.
-    if error or not any(plan.enabled for plan in cfg.memory.values()):
-        return []
-    command = shlex.join([sys.executable, '-m', 'shantytown.memory_lifecycle',
-                          '--root', str(Path(root).resolve()), '--event', event])
-    return [{'hooks': [{'type': 'command', 'command': command, 'timeout': 3}]}]
 
 
 def main(argv=None):

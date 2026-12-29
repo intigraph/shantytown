@@ -645,7 +645,7 @@ class ClaudeHarness:
         launch = (
             f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{claude_env(root, card.name)}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
-            f"claude {flags} --settings {settings_path}"
+            f"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude {flags} --settings {settings_path}"
         )
         if overridden:
             # A long-lived tmux server can have a different environment
@@ -1210,6 +1210,7 @@ class CodexHarness:
             credential_target in row['to'] for row in load_launch_config(root).credentials))
         capture_flags = (' -c features.shell_snapshot=false -c features.shell_snapshot_v2=false'
                          if has_delivered_credentials else '')
+        capture_flags += " " + shlex.join(codex_mod().memory_args())
         flags += capture_flags
         # A bound job has no human to answer approval (aegis-8et). Tighten
         # approval only; keep its sandbox and exact command rules unchanged.
