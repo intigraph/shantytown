@@ -756,10 +756,17 @@ request one continuation per conversation turn. Later Stop observers still
 run with `stop_hook_active=true`. A private marker in `.agy-stop` beside the
 settings file survives process restarts and SessionStart. PreInvocation zero
 with nonblank user input replaces it with a fresh turn token, even for repeated
-text. A hook still running from the previous turn cannot claim that token.
-If replacement fails, the adapter tries to remove the old token under the same
-lock. The next Stop can create a fresh token once storage recovers. Prompt
-and Stop observers still run when storage is unavailable.
+text. A delayed Stop cannot claim a successfully rotated token. If replacement
+fails, the adapter tries to remove the old token under the lock or mark it
+claimed. After removal, the next Stop can create a fresh token. After a lock
+or invalidation failure, the adapter retries once before running prompt hooks.
+
+If both attempts fail, stderr reports `Stop turn boundary unrecorded`. Prompt
+and Stop observers still run, but turn isolation is lost. Once access returns,
+a delayed Stop may continue the wrong turn or a prior claim may suppress its
+retry. Pause the conversation, let outstanding callbacks drain, restore access
+to the private marker directory, then submit a fresh nonblank prompt. Resume
+only after PreInvocation zero succeeds without that warning.
 
 The conversation owner must retire the marker when permanently discarding
 a conversation, after its callbacks have drained. Use the original canonical

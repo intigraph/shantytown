@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 
 from .agy import private_write
 
@@ -76,6 +77,22 @@ def _generation(path, *, initialize=False):
     return token if re.fullmatch(b'[0-9a-f]{32}', token) else None
 
 
+def _rotate(settings_path, session):
+    path = _marker(settings_path, session)
+    with _locked(path):
+        try:
+            private_write(path, secrets.token_hex(16))
+        except OSError:
+            # Reject old snapshots even if the replacement failed.
+            # The next Stop can initialize a fresh token on recovery.
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                # A read-only directory can still have a writable marker.
+                with path.open('r+b') as marker:
+                    marker.truncate(0)
+
+
 def new_prompt(settings_path, native):
     # A resumed session can replay SessionStart. Only the first invocation
     # with actual user input establishes another opportunity to continue.
@@ -86,23 +103,16 @@ def new_prompt(settings_path, native):
         return False
     session = _session(native)
     if native.get('lastUserInput', '').strip():
-        try:
-            path = _marker(settings_path, session)
-            with _locked(path):
-                try:
-                    private_write(path, secrets.token_hex(16))
-                except OSError:
-                    # Reject old snapshots even if the replacement failed.
-                    # The next Stop can initialize a fresh token on recovery.
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError:
-                        # A read-only directory can still have a writable marker.
-                        with path.open('r+b') as marker:
-                            marker.truncate(0)
-        except OSError:
-            # A stale claim can suppress a retry, but must not skip prompt hooks.
-            pass
+        # A transient directory open or lock failure leaves the old token
+        # valid. Retry before handing the prompt to observers.
+        for _ in range(2):
+            try:
+                _rotate(settings_path, session)
+                break
+            except OSError:
+                continue
+        else:
+            print('st agy hook: Stop turn boundary unrecorded', file=sys.stderr)
     return True
 
 

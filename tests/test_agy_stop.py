@@ -65,7 +65,7 @@ print(json.dumps(dict(decision='block', reason='more')))
     assert log.read_text().splitlines() == ['False', 'True', 'True', 'False']
 
 
-@pytest.mark.parametrize('rotation_error', [False, True])
+@pytest.mark.parametrize('rotation_error', [None, 'write', 'lock'])
 def test_delayed_stop_cannot_claim_the_next_prompt(settings, monkeypatch, rotation_error):
     entered, release = Event(), Event()
     flags = []
@@ -89,6 +89,15 @@ def test_delayed_stop_cannot_claim_the_next_prompt(settings, monkeypatch, rotati
             if rotation_error:
                 events = []
 
+                original_lock = agy_stop._locked
+                attempts = []
+
+                def fail_first_lock(path):
+                    attempts.append(path)
+                    if len(attempts) == 1:
+                        raise OSError('temporary lock failure')
+                    return original_lock(path)
+
                 def fail_write(*args):
                     raise OSError('temporary write failure')
 
@@ -99,7 +108,10 @@ def test_delayed_stop_cannot_claim_the_next_prompt(settings, monkeypatch, rotati
                 group = [{'hooks': [{'command': 'fixture'}]}]
                 settings.write_text(json.dumps({'hooks': {'Stop': group, 'UserPromptSubmit': group}}))
                 with monkeypatch.context() as patch:
-                    patch.setattr(agy_stop, 'private_write', fail_write)
+                    if rotation_error == 'lock':
+                        patch.setattr(agy_stop, '_locked', fail_first_lock)
+                    else:
+                        patch.setattr(agy_stop, 'private_write', fail_write)
                     agy_hooks.dispatch('PreInvocation', prompt, settings, runner=record)
                 assert events == ['UserPromptSubmit']
             else:
@@ -166,7 +178,7 @@ def test_only_emitted_continuation_arms_guard(settings):
     assert stop(settings)['decision'] == 'continue'
 
 
-def test_unavailable_state_cannot_force_continuation(settings, tmp_path):
+def test_unavailable_state_cannot_force_continuation(settings, tmp_path, capsys):
     (tmp_path / '.agy-stop').symlink_to(tmp_path)
     group = [{'hooks': [{'command': 'fixture'}]}]
     settings.write_text(json.dumps({'hooks': {'Stop': group, 'UserPromptSubmit': group}}))
@@ -180,6 +192,7 @@ def test_unavailable_state_cannot_force_continuation(settings, tmp_path):
     agy_hooks.dispatch('PreInvocation', prompt, settings, runner=observe)
     assert stop(settings, observe) == {}
     assert events == ['UserPromptSubmit', 'Stop']
+    assert 'Stop turn boundary unrecorded' in capsys.readouterr().err
 
 
 def test_retire_only_finished_conversations(settings):
