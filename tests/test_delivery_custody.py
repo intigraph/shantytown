@@ -1118,3 +1118,40 @@ def test_confirmed_admin_delivery_never_escalates(tmp_path, monkeypatch):
         c.finish('delivered')
     observe(tmp_path, f, READY, 10000)
     assert not FilesEvents(tmp_path / 'events').pending('lead')
+
+
+def test_admin_unknown_read_and_late_backup_keep_same_incident(tmp_path, monkeypatch):
+    f = pool_admin(tmp_path, monkeypatch, proxy=None)
+    box = f[-1]
+    msg = box.deliver('admin', 'private')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    [original] = events.drain('admin')
+    assert not events.pending('lead')
+    with monkeypatch.context() as m:
+        def unavailable(_):
+            raise TimeoutError('private failure')
+
+        m.setattr(box, 'unread', unavailable)
+        (tmp_path / 'shantytown.toml').write_text(
+            '[ephemeral]\nmax_agents = 2\n[escalation]\nhuman_proxy = "lead"\n')
+        observe(tmp_path, f, BUSY, 110)
+        [page] = events.drain('lead')
+        assert 'private' not in page.detail and page.id != original.id
+    observe(tmp_path, f, IDLE_QUEUE, 120)
+    assert not events.pending('lead') and not events.pending('admin')
+    assert box.unread('admin') == [msg]
+
+
+def test_stranded_admin_and_backlog_share_one_backup_event(tmp_path, monkeypatch):
+    from shantytown.stop_event import discard_busy
+    f = pool_admin(tmp_path, monkeypatch)
+    f[-1].deliver('admin', 'private')
+    observe(tmp_path, f, JOINED, 100)
+    observe(tmp_path, f, JOINED, 100 + delivery.STRANDED_SECONDS)
+    observe(tmp_path, f, BUSY, 100 + delivery.MAX_PENDING_SECONDS)
+    events = FilesEvents(tmp_path / 'events')
+    assert any('idle composer' in e.detail for e in events.pending('admin'))
+    assert not discard_busy(events, 'lead', {'admin'})
+    [page] = events.pending('lead')
+    assert 'private' not in page.detail and not keys(f[1])

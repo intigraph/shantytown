@@ -507,6 +507,21 @@ def _pool_backup(root, reg, card):
     return name
 
 
+def _page_backup(root, reg, card, custody, watch):
+    # Never feed a failed wake back into its own custody. A stop event
+    # survives a down backup and cannot itself grow the inbox backlog.
+    from .events import FilesEvents
+    backup = _pool_backup(root, reg, card)
+    if backup:
+        event = FilesEvents(Path(root) / 'events').persist(
+            backup, card.name, 'delivery-stalled', False,
+            key=f'delivery-stalled:{card.name}:{watch["since"]}:backup',
+            detail='Pool administrator delivery is unconfirmed. Check pool '
+                   'supervision and administrator availability. Original retained.')
+        watch['backup'] = event.to
+        custody.save(watch)
+
+
 def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
     """One bounded existing-tend observation; no agent is woken to poll mail."""
     from . import triage
@@ -662,7 +677,6 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
     from .events import FilesEvents
     from .tier import route_stop, deployment_catalog
 
-
     # Age means observed unresolved, not an invented creation timestamp for a
     # legacy inbox row. A continuous backlog retains its first observation even
     # when another message arrives. Only an empty backlog rearms the episode.
@@ -692,10 +706,15 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
         absolute = now - watch['since'] >= MAX_PENDING_SECONDS
         idle_expired = idle and now - watch['idle_since'] >= STALL_SECONDS
         admin = getattr(card, 'role', None) == 'administrator'
-        if reg is None or not (idle_queue or absolute or idle_expired or down
-                               or admin and (stranded or watch.get('alerted'))):
+        if reg is None:
             return
-        if watch.get('alerted') and (not admin or watch.get('backup')):
+        if watch.get('alerted'):
+            # A missing route can recover without a new backlog. Old watches
+            # also predate the independent alert and must be eligible once.
+            if admin and not watch.get('backup'):
+                _page_backup(root, reg, card, custody, watch)
+            return
+        if not (idle_queue or absolute or idle_expired or down or (admin and stranded)):
             return
         catalog = deployment_catalog(root)
         recipient = route_stop(reg, card.name, catalog=catalog).to
@@ -718,24 +737,14 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
                   f'{"".join(ages)}unread={len(messages) if readable else "UNKNOWN"}. '
                   f'Inspect `st agent input {card.name} --show` and `st inbox {card.name}`. '
                   'No foreign draft was cleared; queued input is not delivery.')
-        events = FilesEvents(Path(root) / 'events')
-        key = f'delivery-stalled:{card.name}:{watch["since"]}'
-        if not watch.get('alerted'):
-            events.persist(recipient, card.name, 'delivery-stalled', False,
-                           detail=detail, key=key)
-            watch['alerted'] = True
-            custody.save(watch)
+        FilesEvents(Path(root) / 'events').persist(
+            recipient, card.name, 'delivery-stalled', False, detail=detail,
+            key=f'delivery-stalled:{card.name}:{watch["since"]}')
+        watch['alerted'] = True
+        custody.save(watch)
         if recipient == card.name:
-            # Never feed a failed wake back into its own custody. A stop event
-            # survives a down backup and cannot itself grow the inbox backlog.
-            backup = _pool_backup(root, reg, card) if admin else None
-            if backup:
-                event = events.persist(
-                    backup, card.name, 'delivery-stalled', False, key=key + ':backup',
-                    detail='Pool administrator delivery is unconfirmed. Check pool '
-                           'supervision and administrator availability. Original retained.')
-                watch['backup'] = event.to
-                custody.save(watch)
+            if admin:
+                _page_backup(root, reg, card, custody, watch)
             return
     # One incident wake on the normal coordinator path, not a poll that wakes
     # the stalled agent to check its mail. A queued/failed wake retains the
