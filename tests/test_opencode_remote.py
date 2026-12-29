@@ -25,7 +25,7 @@ def workspace(tmp_path, monkeypatch):
     binary.write_text(f"#!{sys.executable}\n" + """
 import json, os, sys
 from pathlib import Path
-Path("invoked").touch()
+Path(__file__).with_name("invoked").touch()
 if sys.argv[1:] == ["--version"]:
     print("1.18.35")
 else:
@@ -37,6 +37,14 @@ else:
     monkeypatch.setenv("OPENCODE_SERVER_USERNAME", "stale")
     monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", "stale")
     return tmp_path
+
+
+def test_version_probe_marks_workspace_from_another_cwd(workspace):
+    caller = workspace / "caller"
+    caller.mkdir()
+    subprocess.run([workspace / "opencode", "--version"], cwd=caller, check=True, timeout=15)
+    assert (workspace / "invoked").is_file()
+    assert not (caller / "invoked").exists()
 
 
 @pytest.mark.parametrize("dangerous", [False, True])
