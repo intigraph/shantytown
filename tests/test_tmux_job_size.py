@@ -73,12 +73,17 @@ def test_private_job_viewport(tmp_path, monkeypatch):
         body = "start " + "a" * 151 + " continuation\n" + "more words\n" * 45
         footer = "\nGPT-6.1\n? for shortcuts\n"
         prompt = "\033[1m›\033[0m "
-        visible = display(prompt + body + footer, "shortcuts")
-        assert "continuation" in visible
+        # A full screen exceeds the conflict scanner's safety bound even
+        # when the last prompt fits. A fresh composer can prove ownership.
+        full = display(prompt + body + footer, "shortcuts")
+        assert not tmux._codex_owned_input(full, body)
+        fresh = "\033[2J\033[H" + prompt + body + footer.replace("6.1", "6.2")
+        visible = display(fresh, "GPT-6.2\n? for shortcuts")
+        assert "\ncontinuation" in visible
         assert tmux._codex_owned_input(visible, body)
 
         longer = "overflow\n" * 110 + "last row"
-        clipped = display(prompt + longer + footer, "last row")
+        clipped = display(prompt + longer + footer, "last row\nGPT-6.1\n? for shortcuts")
         assert "start " in panes.capture(job, history=250)
         assert "›" not in clipped
         assert not tmux._codex_owned_input(clipped, body)

@@ -4513,8 +4513,9 @@ Set `SHANTY_JOB_TMUX_SIZE` in the launcher to choose another size, such as
 `200x120`. Larger dimensions on a running server are preserved. Standing
 crew, existing sessions and global tmux options stay unchanged. Attaching a
 client can still change the viewport. Composer checks use the visible screen
-only. A clipped prompt or a body beyond the composer reader’s own bound
-cannot authorize a retry from scrollback.
+only. Codex can refuse a retry even when the prompt fits if the populated
+screen exceeds its 88-row conflict check. Scrollback never supplies missing
+prompt text for a retry.
 
 ### Codex launch observation
 
