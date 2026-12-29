@@ -268,10 +268,13 @@ even after its first event was drained. An empty backlog rearms detection.
 
 An administrator's own stalled delivery keeps its original event and skips the
 self-wake. For a declared pool with positive capacity, tend also records one
-body-free availability alert per continuous backlog for the configured
-`[escalation] human_proxy`. The proxy must be a distinct local stop recipient
-with a separate pane and must not be retired. Without an eligible proxy the
-original stays in place. Tend checks again on a later observation. A missing
+body-free availability alert per continuous backlog. It checks
+`[notice_bundle] agents` in order for a local, active lead authorized to receive
+stops on a distinct live pane. The gate setting `[escalation] human_proxy` has
+no effect on this choice. If the lead goes down before receipt, tend moves
+the same pending alert to the next eligible lead without revisiting previous
+recipients. With no eligible lead, tend retains the original and retries on
+a later observation. A missing
 administrator pane triggers this path immediately for pending mail or custody.
 Other runtimes outside Codex recovery use the absolute ceiling. The backup
 event neither acknowledges mail nor confirms submission.

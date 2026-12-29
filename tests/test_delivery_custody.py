@@ -1038,11 +1038,13 @@ def test_inbox_busy_deferral_with_saved_ceiling(tmp_path, monkeypatch, capsys, f
         assert 'stopped-owner' not in result.err
 
 
-def pool_admin(root, monkeypatch, proxy='lead', *, pool=True):
+def pool_admin(root, monkeypatch, recipient='lead', *, pool=True):
     panes, calls, _, reg, box = fixtures(root, monkeypatch, state=None)
     config = '[ephemeral]\nmax_agents = 2\n' if pool else ''
-    if proxy:
-        config += f'[escalation]\nhuman_proxy = "{proxy}"\n'
+    config += '[escalation]\nhuman_proxy = "admin"\n'
+    if recipient:
+        config += f'[notice_bundle]\nagents = ["{recipient}"]\n'
+    monkeypatch.setattr(panes, 'live_agent_panes', lambda: {'lead': '%1'})
     (root / 'shantytown.toml').write_text(config)
     return panes, calls, reg.get('admin'), reg, box
 
@@ -1076,11 +1078,11 @@ def test_dead_admin_preserves_private_mail_and_pages_backup_once_across_restart(
     assert again.id != page.id
 
 
-@pytest.mark.parametrize('proxy,pool', [(None, True), ('admin', True), ('worker', True),
+@pytest.mark.parametrize('recipient,pool', [(None, True), ('admin', True), ('worker', True),
                                         ('missing', True), ('lead', False)])
 def test_no_authorized_pool_backup_keeps_original_without_self_wake(tmp_path, monkeypatch,
-                                                                   proxy, pool):
-    f = pool_admin(tmp_path, monkeypatch, proxy, pool=pool)
+                                                                   recipient, pool):
+    f = pool_admin(tmp_path, monkeypatch, recipient, pool=pool)
     monkeypatch.setattr(f[0], 'exists', lambda _: True)
     msg = f[-1].deliver('admin', 'private')
     observe(tmp_path, f, IDLE_QUEUE, 100)
@@ -1121,7 +1123,7 @@ def test_confirmed_admin_delivery_never_escalates(tmp_path, monkeypatch):
 
 
 def test_admin_unknown_read_and_late_backup_keep_same_incident(tmp_path, monkeypatch):
-    f = pool_admin(tmp_path, monkeypatch, proxy=None)
+    f = pool_admin(tmp_path, monkeypatch, recipient=None)
     box = f[-1]
     msg = box.deliver('admin', 'private')
     events = FilesEvents(tmp_path / 'events')
@@ -1134,7 +1136,8 @@ def test_admin_unknown_read_and_late_backup_keep_same_incident(tmp_path, monkeyp
 
         m.setattr(box, 'unread', unavailable)
         (tmp_path / 'shantytown.toml').write_text(
-            '[ephemeral]\nmax_agents = 2\n[escalation]\nhuman_proxy = "lead"\n')
+            '[ephemeral]\nmax_agents = 2\n[escalation]\nhuman_proxy = "admin"\n'
+            '[notice_bundle]\nagents = ["lead"]\n')
         observe(tmp_path, f, BUSY, 110)
         [page] = events.drain('lead')
         assert 'private' not in page.detail and page.id != original.id
@@ -1155,3 +1158,98 @@ def test_stranded_admin_and_backlog_share_one_backup_event(tmp_path, monkeypatch
     assert not discard_busy(events, 'lead', {'admin'})
     [page] = events.pending('lead')
     assert 'private' not in page.detail and not keys(f[1])
+
+
+def test_pool_notification_order_when_administrator_is_gate_proxy(tmp_path, monkeypatch):
+    from shantytown import config
+    from shantytown.protocols import Agent
+    f = pool_admin(tmp_path, monkeypatch, recipient=None)
+    panes, calls, _, reg, box = f
+    for name in ('product', 'ops', 'reserve'):
+        reg.set(Agent(name, role='lead', pane=name, reports_to='admin'))
+    path = tmp_path / 'shantytown.toml'
+    path.write_text(path.read_text() + '[notice_bundle]\n'
+                    'agents = ["admin", "product", "ops", "reserve"]\n')
+    live = {'admin', 'lead', 'product', 'ops', 'reserve'}
+    monkeypatch.setattr(panes, 'live_agent_panes', lambda: {p: p for p in live})
+    msg = box.deliver('admin', 'private original')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    [page] = events.pending('product')
+    assert 'private' not in page.detail and msg.id not in page.detail
+    live.remove('product')
+    observe(tmp_path, f, IDLE_QUEUE, 101)
+    assert not events.pending('product')
+    assert events.deliver_once(page, lambda: pytest.fail('stale recipient')) is False
+    live.add('product')
+    observe(tmp_path, f, IDLE_QUEUE, 102)
+    [moved] = events.drain('ops')
+    assert moved.id == page.id and moved.ts == page.ts
+    live.remove('ops')
+    observe(tmp_path, f, IDLE_QUEUE, 103)
+    assert not any(events.pending(name) for name in live - {'admin'})
+    assert len(events.pending('admin')) == 1 and not keys(calls)
+    assert box.unread('admin') == [msg]
+    assert config.load_or_default(tmp_path)[0].escalation_human_proxy == 'admin'
+
+
+def test_pool_backup_pending_through_outage_and_no_return_loop(tmp_path, monkeypatch):
+    from shantytown.protocols import Agent
+    f = pool_admin(tmp_path, monkeypatch, recipient=None)
+    panes, calls, _, reg, box = f
+    reg.set(Agent('other', role='lead', pane='other'))
+    path = tmp_path / 'shantytown.toml'
+    path.write_text(path.read_text() + '[notice_bundle]\n'
+                    'agents = ["missing", "lead", "lead", "other"]\n')
+    live = set()
+    monkeypatch.setattr(panes, 'live_agent_panes', lambda: {p: p for p in live})
+    msg = box.deliver('admin', 'private')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    assert not events.pending('lead') and not events.pending('other')
+    live.add('lead')
+    observe(tmp_path, f, BUSY, 101)
+    [page] = events.pending('lead')
+    live.clear()
+    observe(tmp_path, f, BUSY, 102)
+    assert events.pending('lead') == [page]
+    live.add('other')
+    observe(tmp_path, f, BUSY, 103)
+    live.clear()
+    live.add('lead')
+    observe(tmp_path, f, BUSY, 104)
+    assert not events.pending('lead')
+    [pending] = events.pending('other')
+    assert pending.id == page.id
+    assert box.unread('admin') == [msg] and not keys(calls)
+
+
+@pytest.mark.parametrize('invalid', ['ambiguous', 'retired', 'remote', 'shared', 'alias'])
+def test_pool_backup_rejects_unsafe_route(tmp_path, monkeypatch, invalid):
+    from shantytown.protocols import Agent
+    f = pool_admin(tmp_path, monkeypatch)
+    panes, calls, _, reg, box = f
+    if invalid == 'ambiguous':
+        reg.set(Agent('second', role='administrator', pane='second'))
+    elif invalid == 'shared':
+        reg.set(Agent('second', pane='lead'))
+    else:
+        reg.set(Agent('lead', role='lead', pane='lead', retired=invalid == 'retired',
+                      host='elsewhere' if invalid == 'remote' else None))
+    if invalid == 'alias':
+        monkeypatch.setattr(panes, 'live_agent_panes', lambda: {'admin': '%1', 'lead': '%1'})
+    msg = box.deliver('admin', 'private')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    assert not FilesEvents(tmp_path / 'events').pending('lead')
+    assert box.unread('admin') == [msg] and not keys(calls)
+
+
+def test_live_agent_panes_excludes_dead_shell_and_ambiguous_sessions(monkeypatch):
+    result = SimpleNamespace(returncode=0, stdout=(
+        '%1\tone\t0\tcodex\n%2\ttwo\t1\tclaude\n%3\tthree\t0\tbash\n'
+        '%4\tmany\t0\tnode\n%5\tmany\t0\tclaude\n'))
+    monkeypatch.setattr(tmux.subprocess, 'run', lambda *a, **kw: result)
+    assert tmux.Tmux().live_agent_panes() == {
+        '%1': '%1', 'one': '%1', '%4': '%4', '%5': '%5'}
+    result.returncode = 1
+    assert tmux.Tmux().live_agent_panes() == {}

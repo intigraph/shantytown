@@ -486,40 +486,55 @@ def observe_administrator(root, reg, card, panes, box, *, down):
                    messages, readable, down=down)
 
 
-def _pool_backup(root, reg, card):
-    """Only the configured second hop, and only if it can absorb local stops."""
+def _pool_backups(root, reg, card, panes):
+    """Gate delegation grants no authority to receive pool notifications."""
     from . import config, deployment, tier, traits
     cfg, error = config.load_or_default(root)
-    name = cfg.escalation_human_proxy
     if (error or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0
-            or not name or name == card.name):
-        return None
+            or not cfg.notice_bundle.agents or card.retired):
+        return []
     try:
         if tier.local_administrator(reg, root) != card.name:
-            return None
-        backup = reg.get(name)
+            return []
     except LookupError:
-        return None
-    if (backup.retired or not backup.pane or backup.pane == card.pane
-            or backup.host not in (None, deployment.local_host(root))
-            or not traits.receives_stops(backup, cfg.catalog())):
-        return None
-    return name
+        return []
+    host = deployment.local_host(root)
+    local = [a for a in reg.all().exact() if not a.retired and a.host in (None, host)]
+    live = panes.live_agent_panes()
+    catalog = cfg.catalog()
+    backups = []
+    for name in dict.fromkeys(cfg.notice_bundle.agents):
+        matches = [a for a in local if a.name == name]
+        if name == card.name or len(matches) != 1:
+            continue
+        lead = matches[0]
+        pane = live.get(lead.pane)
+        if (lead.role != 'lead' or not traits.receives_stops(lead, catalog)
+                or not pane or pane == live.get(card.pane)
+                or any(a.name != name and live.get(a.pane) == pane for a in local)):
+            continue
+        backups.append(name)
+    return backups
 
 
-def _page_backup(root, reg, card, custody, watch):
+def _page_backup(root, reg, card, panes, custody, watch):
     # Never feed a failed wake back into its own custody. A stop event
     # survives a down backup and cannot itself grow the inbox backlog.
     from .events import FilesEvents
-    backup = _pool_backup(root, reg, card)
-    if backup:
-        event = FilesEvents(Path(root) / 'events').persist(
-            backup, card.name, 'delivery-stalled', False,
-            key=f'delivery-stalled:{card.name}:{watch["since"]}:backup',
-            detail='Pool administrator delivery is unconfirmed. Check pool '
-                   'supervision and administrator availability. Original retained.')
-        watch['backup'] = event.to
+    backups = _pool_backups(root, reg, card, panes)
+    if not backups:
+        return
+    events = FilesEvents(Path(root) / 'events')
+    event = events.persist(
+        backups[0], card.name, 'delivery-stalled', False,
+        key=f'delivery-stalled:{card.name}:{watch["since"]}:backup',
+        detail='Pool administrator delivery is unconfirmed. Check pool '
+               'supervision and administrator availability. Original retained.')
+    if event.delivered:
+        watch['backup_received'] = True
         custody.save(watch)
+    elif event.to not in backups:
+        events.redirect_pending(event, backups)
 
 
 def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
@@ -711,8 +726,8 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
         if watch.get('alerted'):
             # A missing route can recover without a new backlog. Old watches
             # also predate the independent alert and must be eligible once.
-            if admin and not watch.get('backup'):
-                _page_backup(root, reg, card, custody, watch)
+            if admin and not watch.get('backup_received'):
+                _page_backup(root, reg, card, panes, custody, watch)
             return
         if not (idle_queue or absolute or idle_expired or down or (admin and stranded)):
             return
@@ -744,7 +759,7 @@ def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
         custody.save(watch)
         if recipient == card.name:
             if admin:
-                _page_backup(root, reg, card, custody, watch)
+                _page_backup(root, reg, card, panes, custody, watch)
             return
     # One incident wake on the normal coordinator path, not a poll that wakes
     # the stalled agent to check its mail. A queued/failed wake retains the
