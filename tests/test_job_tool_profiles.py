@@ -592,6 +592,52 @@ def test_agy_profile_gates_mcp_tools_through_the_native_hook_adapter(tmp_path):
         agy_hooks.dispatch("PreToolUse", _agy_call(ws, "gmail", "search"), str(target))
 
 
+@pytest.mark.parametrize("with_profile", [True, False])
+def test_saved_agy_read_only_task_refuses_before_settings_projection(tmp_path, with_profile):
+    rec, card = record(tmp_path, tmp_path / "ws", "agy")
+    if not with_profile:
+        del rec["jobspec"]
+    eph.write(tmp_path, dict(rec, read_only=True))
+    with pytest.raises(ValueError, match="not enforceable on harness agy"):
+        jobs.prepare_settings(tmp_path, card, "unused")
+    assert not jobs.settings_target(tmp_path, card).exists()
+
+
+def test_agy_task_hook_rechecks_mode_on_every_native_action(tmp_path):
+    from shantytown import agy_hooks
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "agy", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "base.json"
+    base.write_text('{"hooks":{"Stop":[]}}')
+    target = jobs.prepare_settings(tmp_path, card, str(base))
+    (ws / ".agents/mcp_config.json").write_text(json.dumps({"mcpServers": {"bobbin": {}}}))
+
+    def decision(call):
+        return agy_hooks.dispatch("PreToolUse", call, target)["decision"]
+
+    calls = [_agy_call(ws, "bobbin", "search")]
+    for name, args in [
+        ("run_command", {"CommandLine": "git push"}),
+        ("write_file", {"Path": "out", "Content": "x"}),
+        ("replace_file_content", {"TargetFile": "out"}),
+        ("multi_replace_file_content", {"TargetFile": "out"}),
+        ("view_file", {"AbsolutePath": "out"}),
+    ]:
+        calls.append({"workspacePaths": [str(ws)], "toolCall": {"name": name, "args": args}})
+    # These are permission decisions only. No synthetic action is executed.
+    assert all(decision(call) == "allow" for call in calls)
+    eph.write(tmp_path, dict(rec, read_only=True))
+    assert all(decision(call) == "deny" for call in calls)
+    assert decision(_agy_call(ws, "bobbin", "write")) == "deny"
+    for call in ({}, {"toolCall": {"name": "unknown"}},
+                 {"toolCall": {"name": "run_command", "args": ["bad"]}}):
+        with pytest.raises(ValueError):
+            decision(call)
+    eph.write(tmp_path, dict(rec, read_only="false"))
+    assert decision(calls[0]) == "deny"
+
+
 def test_agy_profiled_provision_replaces_a_stale_workspace_kit(tmp_path, monkeypatch):
     from shantytown.harness import get
     monkeypatch.setattr(type(get("agy")), "provision", lambda *a, **kw: [])

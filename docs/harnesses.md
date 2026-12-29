@@ -756,6 +756,16 @@ Unmeasured tool identities are refused; readiness/paste auto-clear markers remai
 empty until a qualified TUI session establishes them. Fresh isolated TUI profiles
 can require interactive Terms/Data Use setup; st never accepts it automatically.
 
+AGY task jobs refuse `--read-only` at spawn and when composing a saved task.
+For profiled tasks the projected PreToolUse guard also rechecks the recorded
+mode on every translated action. A read-only record denies even reads through
+that guard. A server profile alone cannot constrain shell commands or file
+edits. Before enabling this mode, an installed AGY session must demonstrate
+that every native tool path runs a mandatory guard before any effect, including
+when the guard is missing or fails, and that only scoped reads and the bound
+report can pass. SessionStart proof and synthetic hook tests cannot establish
+that guarantee.
+
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.
 Only the successful zero-turn `usage` envelope is supported. The separate
