@@ -150,6 +150,8 @@ st agent                      one agent
                               / --decision keep|cycle --by WHO posts one. --json.
   input <agent>               what's in their input box: EMPTY | TYPED | GHOST, with the
                               capture evidence. --clear (typed only) --dismiss. NEVER submits.
+                              UNKNOWN distinguishes ambiguous Codex prompts from missing
+                              prompt styling. NO-BOX means no composer frame was detected.
                               Codex multiline clear verifies the empty placeholder;
                               BUSY refuses editing, and no repaint stays UNKNOWN.
   ask <agent>                 the QUESTION they're blocked on: prompt, the command being

@@ -23,14 +23,24 @@ def classifier_digest():
         return "unknown"
 
 
+def unknown_reason(screen: str) -> str:
+    """Explain INPUT_UNKNOWN using the same capture and prompt veto as triage."""
+    # A fully stripped frame can itself trip the veto. Even on a styled
+    # screen the selected prompt alone can lack attributes.
+    if "\x1b" not in screen:
+        return "stripped-attributes"
+    if triage._input_lines(screen) is None:
+        return "ambiguous-codex-prompts"
+    return "stripped-attributes"
+
+
 def classify(screen, *, started_at, observed_at, elapsed_seconds):
     """Explain the existing classifier, retaining no screen or composer text."""
     state = triage.input_state(screen)
-    reason = {
+    reason = unknown_reason(screen) if state == triage.INPUT_UNKNOWN else {
         triage.INPUT_EMPTY: "empty-composer",
         triage.INPUT_PLACEHOLDER: "ghost-composer",
         triage.INPUT_QUEUED: "typed-composer",
-        triage.INPUT_UNKNOWN: "ambiguous-attributes",
         triage.INPUT_ABSENT: "no-composer-frame",
     }[state]
     return dict(schema=1, state=state, reason=reason,
