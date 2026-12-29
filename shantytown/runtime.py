@@ -41,7 +41,7 @@ import shutil
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
@@ -1929,7 +1929,9 @@ class ClaudeRuntime:
             self._memory_settings.pop(card.name, None)
         from .job_tools import prepare_settings as prepare_job_settings
         try:
-            settings_path = prepare_job_settings(self._root, card, settings_path)
+            # A saved card can inherit its harness from the role or fleet.
+            job_card = replace(card, harness=program.name) if not card.harness else card
+            settings_path = prepare_job_settings(self._root, job_card, settings_path)
         except (OSError, ValueError) as exc:
             raise SettingsError(f"job tool profile not prepared: {exc}") from None
         launch = program.launch(card, settings_path, root=self._root)

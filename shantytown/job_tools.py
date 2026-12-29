@@ -546,6 +546,9 @@ def prepare_settings(root, card, base):
 def selected_settings(root, card, base):
     if selected(root, card.name) is None:
         return base
+    if not card.harness:
+        from .harness import name_for
+        card = replace(card, harness=name_for(card, root))
     target = settings_target(root, card)
     return str(target) if target.is_file() else base
 
@@ -692,6 +695,13 @@ def tool_decision(root, name, payload, *, agy_task=False):
             "permissionDecisionReason": "MCP tool is outside this job's verified tool profile."}}
 
 
+_MCP_LIMIT = 65536
+# The adapter reads up to 1 Mi characters. JSON escaping can expand a
+# character twelvefold, and edit translation retains both copies of the text.
+# Allow headroom for the extra keys in lists of replacement chunks too.
+_AGY_LIMIT = 32 * 1024 * 1024
+
+
 def main():
     import argparse
     import sys
@@ -701,8 +711,12 @@ def main():
     parser.add_argument("--agy-task", action="store_true")
     args = parser.parse_args()
     try:
-        raw = sys.stdin.read(65537)
-        payload = json.loads(raw) if len(raw) <= 65536 else None
+        limit = _AGY_LIMIT if args.agy_task else _MCP_LIMIT
+        raw = sys.stdin.read(limit + 1)
+        payload = json.loads(raw) if len(raw) <= limit else None
+        if (len(raw) > _MCP_LIMIT and isinstance(payload, dict)
+                and str(payload.get("tool_name", "")).startswith("mcp__")):
+            payload = None
     except (ValueError, OSError):
         payload = None
     print(json.dumps(tool_decision(args.root, args.job, payload, agy_task=args.agy_task)))
