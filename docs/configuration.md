@@ -1501,7 +1501,9 @@ other. A held or unreadable pool leaves the prior state alone.
 
 Terminal startup failures also go directly to the administrator, even without
 bundle configuration or a known priority. Each failed attempt leaves a durable
-event before the first pane wake. Further failures within a minute join the
+event before the first pane wake. The administrator receives one classified
+incident per attempt. Lost-start lines and Stop reminders omit the original
+diagnostic, which stays in the job or dropped ticket. Further failures within a minute join the
 next turn or reaper batch. An unconfirmed wake is never typed again. A launch
 handed back to the queue does not trigger an incident. Check
 `st agent spawn --list` for current lost starts and replacement work before

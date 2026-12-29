@@ -835,7 +835,9 @@ def _one_line(text: str) -> str:
 
 def line(row: dict, now: float) -> str:
     """One line per lost start, with the one command that starts it again."""
-    reason = " ".join(row["reason"].split()).removeprefix("launch refused: ")
+    # The diagnostic can contain arbitrary launcher output. Keep it in the
+    # evidence used for classification, out of the list and recurring Stop.
+    reason = f"item {row['item']} is closed" if row.get("closed") else "startup failed"
     what = row["class"]
     if what == UNREVIEWED:
         what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
@@ -843,7 +845,7 @@ def line(row: dict, now: float) -> str:
     return _one_line(
         f"{row['item']}  LOST START  {_p(row['priority'])}  "
         f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
-        f"{reason[:140]}{'...' if len(reason) > 140 else ''}"
+        f"{reason}"
         + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
         + f"  start again: {row['start']}")
 

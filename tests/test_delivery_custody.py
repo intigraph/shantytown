@@ -1302,3 +1302,66 @@ def test_startup_without_inbox_pages_live_lead_after_restart(tmp_path, monkeypat
     assert startup_alert.unresolved(tmp_path, 'admin') is interrupted
     events.drain('admin')
     assert not startup_alert.unresolved(tmp_path, 'admin')
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_launch_diagnostics_stay_out_of_administrator_status(tmp_path, monkeypatch, queued):
+    from contextlib import closing
+    from shantytown import ephemeral as eph, lost_starts, notice_bundle, startup_alert, stop_event
+    from test_ephemeral import _rec
+    from test_lost_starts import board, job
+
+    root = tmp_path
+    panes, _, card, reg, box = pool_admin(root, monkeypatch)
+    events = FilesEvents(root / "events")
+    now = delivery.time.time()
+    board(root, {"id": "it-1"}, {"id": "it-2"}, at=now)
+    sentinel = "fixture-only"
+    reason = f"malformed {sentinel}\nmore details"
+    wakes = []
+
+    def wake(to, text):
+        assert to == "admin"
+        wakes.append(text)
+        return None  # Unconfirmed delivery must produce a safe reminder.
+
+    if queued:
+        ticket = dict(id="q-000000000001", job="task", item="it-1", administrator="admin")
+        with eph.lock(root):
+            eph.enqueue(root, ticket)
+            eph.drop(root, ticket["id"], reason, now, refused=True)
+        startup_alert.flush(root, wake)
+        assert json.loads(eph.kept_path(root, ticket["id"]).read_text())["reason"] == reason
+    else:
+        rec = _rec(root, administrator="admin", spawned_by="admin", state=eph.LAUNCHING, now=now)
+        eph.finish(root, rec["name"], "failed", reason, "launch failed", now=now,
+                   persist_event=events.persist, comment=lambda *_: None,
+                   schedule_teardown=lambda _: None, wake=wake)
+        saved = eph.read(root, rec["name"])
+        assert reason in saved["result"]["summary"]
+        # Simulate teardown without starting a process or touching a checkout.
+        eph.write(root, dict(saved, state=eph.DONE))
+
+    pending = events.pending("admin")
+    stop = stop_event._compose_reason(pending, {}, now=now)
+    assert sentinel not in stop and "it-1" in stop
+    incident, = pending
+    assert incident.reason == "ephemeral-startup-failed"
+    assert len(wakes) == 1 and incident.detail in wakes[0] and sentinel not in wakes[0]
+    delivery.observe_administrator(root, reg, card, panes, box, down=True)
+    page, = events.pending("lead")
+    assert page.reason == "delivery-stalled" and sentinel not in page.detail
+    with closing(notice_bundle.connect(root)) as db:
+        _, reminders = notice_bundle.reminders(db, "admin", now + 180, turn=True)
+        reminder, = reminders.values()
+        assert incident.detail in reminder and sentinel not in reminder
+
+    row, = lost_starts.refresh(root, now=now)["lost"]
+    status, _ = lost_starts.at_stop(root, "admin", administrator=True, now=now)
+    assert "it-1  LOST START" in status and sentinel not in status
+    assert sentinel not in lost_starts.line(row, now)
+    job(root, item="it-2", name="eph-task-abc002", spawned=now + 1)
+    assert [r["item"] for r in lost_starts.evaluate(root, now=now + 2)["lost"]] == ["it-1"]
+    job(root, item="it-1", name="eph-task-abc001", spawned=now + 3)
+    assert not lost_starts.evaluate(root, now=now + 4)["lost"]
+    assert incident in events.pending("admin")

@@ -7375,8 +7375,11 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         route = TO_LEAD
     elif route is not None and queued_by_crew(rec, card_of, is_up):
         route = TO_LEAD     # result_recipient below names the spawner
+    def incident_for(to):
+        return rec.get("startup_incident") and to == rec["administrator"]
+
     def bundled(to, recorded):
-        if rec.get("startup_incident") and to == rec["administrator"]:
+        if incident_for(to):
             return True
         if bundle is None or to not in bundle[1].agents:
             return False
@@ -7438,7 +7441,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         # The routing note is optional. The evidence ID at the end is essential.
         detail = text
     commented = False
-    if bundle is not None and to in bundle[1].agents:
+    # Even without bundling the incident owns administrator delivery. Keep
+    # the item receipt, but never send a second event with launch diagnostics.
+    if incident_for(to) or (bundle is not None and to in bundle[1].agents):
         recorded = receipt.get("state") == "posted"
         if not alert and not receipt:
             commented = True
