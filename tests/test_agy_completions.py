@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from shantytown import agy_hooks, harness, hook_bundles
+from shantytown import agy_hooks, harness, hook_bundles, tool_outcomes
 
 
 @pytest.fixture
@@ -64,6 +64,41 @@ def test_canonical_pair(settings):
         for call, cmd, event, error in [
             ("first", "true", "PostToolUse", ""),
             ("second", "false", "PostToolUseFailure", "denied")]]
+
+
+@pytest.mark.parametrize("extra, normalized, state, event, outcome", [
+    ({}, "", "success", "PostToolUse", "success"),
+    ({"error": ""}, "", "success", "PostToolUse", "success"),
+    ({"error": " \t\n"}, "", "success", "PostToolUse", "success"),
+    ({"error": " denied "}, "denied", "failed", "PostToolUseFailure", "failure"),
+])
+def test_stats_and_provider_agree(settings, extra, normalized, state, event, outcome):
+    request = native()
+    del request["error"]
+    calls = []
+
+    def runner(command, payload, *args):
+        assert payload["tool_response"] == {"error": normalized}
+        if command == "fixture record":
+            calls.append("provider")
+            assert payload["hook_event_name"] == event
+            assert "private" not in json.dumps(payload)
+            return 0, receipt(outcome=outcome), ""
+        assert "shantytown.stats capture" in command
+        calls.append("stats")
+        assert payload["hook_event_name"] == "PostToolUse"
+        assert tool_outcomes.end_state(payload) == state
+        return 0, "", ""
+
+    assert agy_hooks.dispatch("PostToolUse", request | extra, settings, runner=runner) == {}
+    assert calls == ["stats", "provider"]
+
+
+@pytest.mark.parametrize("error", [None, False, 0, [], {"detail": "private"}])
+def test_invalid_error_never_reaches_any_hook(settings, error):
+    with pytest.raises(agy_hooks.CompletionError, match="^invalid agy completion error$"):
+        agy_hooks.dispatch("PostToolUse", native() | {"error": error}, settings,
+                           runner=lambda *args: pytest.fail("hook executed"))
 
 
 @pytest.mark.parametrize("bad", [{"conversationId": ""}, {"error": []},

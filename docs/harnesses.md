@@ -766,7 +766,10 @@ with the provider's executable.
 
 The provider receives JSON on stdin with `session_id`, `tool_use_id`, `cwd`,
 `tool_name`, `tool_input`, `tool_response.error` and `hook_event_name`.
-A nonblank trimmed error selects `PostToolUseFailure`, otherwise `PostToolUse`.
+AGY trims the error before running post-tool hooks. Stats and the provider
+treat missing, empty or whitespace-only errors as success. A nonblank error
+selects `PostToolUseFailure` for the provider. A non-string error stops
+dispatch before any post-tool hook runs.
 Raw results, prompts and transcript paths are excluded. The provider must
 verify native support before writing, redact sensitive input and errors,
 and exit nonzero if it cannot confirm storage. After recording, exit zero
