@@ -32,12 +32,12 @@ The interactive path requires the job's own settings and projected hooks.
 Claude memory keys in canonical hook metadata have no bearing on these flags.
 The attended advisory account path and production admission are unchanged.
 
-The synthetic parser contract requires version output `1.6.4`, then exit 1
-and only `unknown flag: <first invalid switch>` on stderr for two invalid
-switches, then the same diagnostic naming the trailing invalid switch after
-the complete candidate argv. Unknown results stop before task input. These
-diagnostics are fixture assumptions. Measure exact output, exit status and
-first-error ordering independently for each real build and mode before use.
+The 1.6.4 parser returns exit 2, empty stdout and a stderr line beginning
+`flags provided but not defined: `. Two invalid switches must both appear
+in order with single hyphens. After the complete pane or print argv, only
+the trailing invalid switch may appear. The full `Usage of agy:` suffix must
+match the control byte for byte. Both forms were checked with closed stdin
+in temporary homes. This checks parsing only, without running a session.
 Never retry without the isolation flags.
 
 ### Existing paths

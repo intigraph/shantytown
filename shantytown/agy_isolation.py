@@ -16,9 +16,8 @@ _INVALID = "--st-unknown-isolation-control"
 
 
 def candidate_argv(binary, model, *, settings=None):
-    """Construct a closed argument list and require a first-error parser.
+    """Construct a closed argument list and check the parser against an invalid pair.
 
-    These exact diagnostics are a synthetic contract pending live qualification.
     Even a successful control says nothing about effective memory or server state.
     """
     binary = Path(binary)
@@ -43,17 +42,29 @@ def candidate_argv(binary, model, *, settings=None):
 
         def probe(args):
             return subprocess.run(args, cwd=tmp, env=env, stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, timeout=5)
+                                  capture_output=True, timeout=5)
 
         version = probe([str(binary), "--version"])
-        if version.returncode or version.stdout.strip() != "1.6.4" or version.stderr:
+        if version.returncode or version.stdout.strip() != b"1.6.4" or version.stderr:
             raise ValueError("unsupported agy version")
-        first = _INVALID + "-first"
-        for args, expected in (([str(binary), first], first), (argv, _INVALID)):
+
+        def diagnostic(args):
             result = probe([*args, _INVALID])
-            if (result.returncode != 1 or result.stdout
-                    or result.stderr.strip() != f"unknown flag: {expected}"):
+            if result.returncode != 2 or result.stdout:
                 raise ValueError("agy isolation flags unsupported or unproved")
+            return result.stderr
+
+        # A last-error-only parser could hide an unsupported isolation switch.
+        # Require the complete ordered list and identical usage bytes in both modes.
+        first = _INVALID + "-first"
+        prefix = b"flags provided but not defined: "
+        last = _INVALID[1:].encode() + b"\n"
+        pair = prefix + first[1:].encode() + b" " + last
+        control = diagnostic([str(binary), first])
+        usage = control[len(pair):]
+        if (not control.startswith(pair) or not usage.startswith(b"Usage of agy:\n  --")
+                or not usage.endswith(b"\n") or diagnostic(argv) != prefix + last + usage):
+            raise ValueError("agy isolation flags unsupported or unproved")
     return argv
 
 

@@ -21,10 +21,21 @@ if sys.argv[-1] == "--st-unknown-isolation-control":
     assert "SHANTY_AGENT" not in os.environ
     if case == "ignored":
         sys.exit()
-    for arg in sys.argv[1:]:
-        if arg == case or (arg.startswith("--st-unknown") and case != "last"):
-            sys.exit("unknown flag: " + arg)
-    sys.exit("unknown flag: " + sys.argv[-1])
+    unknown = [arg[1:] for arg in sys.argv[1:] if arg == case or arg.startswith("--st-unknown")]
+    if case == "last":
+        unknown = unknown[-1:]
+    if case == "reverse":
+        unknown.reverse()
+    if case == "extra":
+        unknown.append("-future")
+    if case == "stdout":
+        print("warning")
+    print("flags provided but not defined:", *unknown, file=sys.stderr)
+    if case != "missing-help":
+        print("Usage of agy:\n  --sandbox  Enable sandbox", file=sys.stderr)
+    if case == "drift" and "--sandbox" in sys.argv:
+        print("extra diagnostic", file=sys.stderr)
+    sys.exit(1 if case == "wrong-exit" else 2)
 assert sys.argv.count("--disable-memory") == sys.argv.count("--no-server") == 1
 '''
 
@@ -221,7 +232,10 @@ def test_isolated_print_preserves_guard_stream_and_receipt(review):
     assert len(reports) == 1
 
 
-@pytest.mark.parametrize("case", ["--disable-memory", "--no-server", "old", "ignored", "last"])
+@pytest.mark.parametrize("case", [
+    "--disable-memory", "--no-server", "--sandbox", "--input-format", "old", "ignored",
+    "last", "reverse", "extra", "stdout", "missing-help", "drift", "wrong-exit",
+])
 def test_isolation_refuses_without_parser_proof(review, case):
     run, _, _, reports = review
     with pytest.raises(ValueError, match="unsupported"):
