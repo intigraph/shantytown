@@ -7,12 +7,17 @@ from shantytown import agy_headless, cli, ephemeral
 
 
 # This isolated proof runs on the combined tree with both fixture suites.
-trust = pytest.importorskip("test_agy_trust")
+if not Path(__file__).with_name("test_agy_trust.py").exists():
+    pytest.skip("requires the workspace trust suite", allow_module_level=True)
+
+import test_agy_trust as trust
+from test_agy_headless import review
+
+
 observe = trust.observe
-review = pytest.importorskip("test_agy_headless").review
 
 
-@pytest.mark.parametrize("case", ["outside", "no-post", "no-receipt", "success"])
+@pytest.mark.parametrize("case", ["outside", "post-denied", "no-post", "no-receipt", "success"])
 def test_workspace_and_review_evidence(observe, review, monkeypatch, case):
     run, root, rec, reports = review
     workspace = rec["workspace"]
@@ -21,7 +26,9 @@ def test_workspace_and_review_evidence(observe, review, monkeypatch, case):
 
     def record_launch(command, **kwargs):
         launches.append(kwargs["cwd"])
-        return real_run(command, **kwargs)
+        child = real_run(command, **kwargs)
+        assert child.returncode == 0
+        return child
 
     monkeypatch.setattr(agy_headless.subprocess, "run", record_launch)
     wrong = trust.Pane()
@@ -54,8 +61,12 @@ def test_workspace_and_review_evidence(observe, review, monkeypatch, case):
     else:
         if case == "no-receipt":
             monkeypatch.setattr(cli, "main", lambda argv: reports.append(argv) or cli.OK)
-        reason = {"outside": "forbidden tool", "no-post": "read",
-                  "no-receipt": "acceptance unproved"}[case]
+        reason = {
+            "outside": "forbidden tool",
+            "post-denied": "forbidden tool",
+            "no-post": "unverified native tool activity",
+            "no-receipt": "acceptance unproved",
+        }[case]
         with pytest.raises(ValueError, match=reason):
             run(case)
         assert len(reports) == int(case == "no-receipt")
