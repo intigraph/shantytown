@@ -34,6 +34,7 @@ export default async ({ client, directory }, options = {}) => {
       // would cross-credit concurrent sessions or inherit the launching harness.
       const env = {...process.env, QUIPU_HARNESS:"opencode", QUIPU_HOST:hostname()};
       for (const key of ["QUIPU_AGENT","QUIPU_SESSION","QUIPU_MODEL","OPENCODE_SESSION_ID",
+                         "OPENCODE_SERVER_PASSWORD","OPENCODE_SERVER_USERNAME",
                          "CLAUDECODE","CLAUDE_CODE_SESSION_ID","CODEX_HOME",
                          "CODEX_SESSION_ID","CODEX_THREAD_ID"]) delete env[key];
       if(process.env.SHANTY_AGENT)env.QUIPU_AGENT=process.env.SHANTY_AGENT;

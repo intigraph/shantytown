@@ -1,142 +1,95 @@
-"""Use an inert executable so even a broken launch cannot open a listener."""
+"""Synthetic OpenCode launches and native bridge dispatch, without a listener."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 
 import pytest
 
 from shantytown.harness import Unsupported, get
+from shantytown.opencode_bridge import SOURCE
 from shantytown.protocols import Agent
 
-PASSWORD = "synthetic-only-" * 3
-ROW = dict(port=12345, session="ses_alpha1", password=PASSWORD, authenticated_transport=True)
 
-
-def launch(root, name="alpha", dangerous=False):
-    card = Agent(name, harness="opencode", model="provider/model", dangerous=dangerous)
-    return get("opencode").launch(card, root / "config with spaces.json", root)
+def launch(root, name="alpha", dangerous=False, config="config with spaces.json"):
+    card = Agent(name, harness="opencode", model="provider/model", dangerous=dangerous,
+                 workspace=str(root))
+    return get("opencode").launch(card, root / config, root)
 
 
 @pytest.fixture
-def binding(tmp_path, monkeypatch):
+def workspace(tmp_path, monkeypatch):
     (tmp_path / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "true"\n')
-    path = tmp_path / "opencode-remote.json"
-    path.write_text(json.dumps({"alpha": ROW}))
-    path.chmod(0o600)
     binary = tmp_path / "opencode"
     binary.write_text(f"#!{sys.executable}\n" + """
 import json, os, sys
+from pathlib import Path
+Path("invoked").touch()
 if sys.argv[1:] == ["--version"]:
-    print(os.environ.get("STUB_VERSION", "1.18.35"))
+    print("1.18.35")
 else:
-    print(json.dumps([sys.argv[1:], os.getenv("OPENCODE_SERVER_PASSWORD"),
-                      os.getenv("OPENCODE_SERVER_USERNAME"), os.getenv("SHANTY_AGENT"),
-                      os.getenv("OPENCODE_CONFIG")]))
+    print(json.dumps([sys.argv[1:], "OPENCODE_SERVER_PASSWORD" in os.environ,
+                      "OPENCODE_SERVER_USERNAME" in os.environ]))
 """)
     binary.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.defpath)
     monkeypatch.setenv("OPENCODE_SERVER_USERNAME", "stale")
     monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", "stale")
-    return path
+    return tmp_path
 
 
-def execute(line):
-    return subprocess.run(["/bin/sh", "-c", line], capture_output=True, text=True, timeout=15)
+@pytest.mark.parametrize("dangerous", [False, True])
+def test_remote_refused_before_binding_or_workspace_probe(workspace, monkeypatch, dangerous):
+    from shantytown import crew_credentials
 
-
-def test_authenticated_same_session_in_foreground(binding, tmp_path):
-    line = launch(tmp_path)
-    assert PASSWORD not in line
-    assert get("opencode").carries_settings(line, tmp_path / "config with spaces.json")
-    result = execute(line)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == [
-        ["--hostname", "127.0.0.1", "--port", "12345", "--no-mdns",
-         "--session", "ses_alpha1", "--model=provider/model"],
-        PASSWORD, None, "alpha", str(tmp_path / "config with spaces.json")]
+    binding = workspace / "opencode-remote.json"
+    binding.write_text(json.dumps({"alpha": dict(
+        port=12345, session="ses_alpha1", password="synthetic-only-" * 3,
+        authenticated_transport=True)}))
+    binding.chmod(0o600)
+    monkeypatch.setattr(crew_credentials, "_private",
+                        lambda path: pytest.fail("read credentials before establishing trust"))
+    with pytest.raises(Unsupported, match="outside workspace control.*tool children"):
+        launch(workspace, dangerous=dangerous)
+    assert not (workspace / "invoked").exists()
 
 
 @pytest.mark.parametrize("name", ["alpha", "eph-task-abcdef", "rex-abcdef", "eph-unknown"])
-def test_disabled_or_job_never_reads_binding(binding, tmp_path, name, monkeypatch):
-    binding.unlink()
+def test_disabled_or_job_launch_is_local(workspace, name, monkeypatch):
     if name == "alpha":
-        (tmp_path / "shantytown.toml").unlink()
+        (workspace / "shantytown.toml").unlink()
         monkeypatch.setenv("SHANTY_REMOTE_CONTROL", "true")
-    result = execute(launch(tmp_path, name))
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)[:3] == [["--model", "provider/model"], None, None]
+    line = launch(workspace, name)
+    assert get("opencode").carries_settings(line, workspace / "config with spaces.json")
+    result = subprocess.run(["/bin/sh", "-c", line], capture_output=True, text=True,
+                            timeout=15, check=True)
+    assert json.loads(result.stdout) == [["--model", "provider/model"], False, False]
 
 
-@pytest.mark.parametrize("change", [
-    {"port": 0}, {"port": 65536}, {"port": True}, {"session": "--continue"},
-    {"password": ""}, {"password": " " * 40}, {"hostname": "0.0.0.0"},
-    {"mdns": True}, {"authenticated_transport": "true"}, {"authenticated_transport": False},
-])
-def test_bad_binding_refused_without_disclosure(binding, tmp_path, change):
-    binding.write_text(json.dumps({"alpha": {**ROW, **change}}))
-    with pytest.raises(Unsupported, match="authenticated transport") as error:
-        launch(tmp_path)
-    assert PASSWORD not in str(error.value)
+def test_job_settings_skip_remote_control(workspace):
+    assert " opencode --model" in launch(workspace, config="job-one/opencode.json")
 
 
-def test_card_isolation_and_no_permission_escalation(binding, tmp_path):
-    with pytest.raises(Unsupported):
-        launch(tmp_path, "beta")
-    with pytest.raises(Unsupported):
-        launch(tmp_path, dangerous=True)
-    binding.write_text(json.dumps({"alpha": ROW, "beta": ROW}))
-    with pytest.raises(Unsupported):
-        launch(tmp_path)
-
-
-def test_recheck_private_file_at_execution(binding, tmp_path):
-    line = launch(tmp_path)
-    binding.chmod(0o644)
-    result = execute(line)
-    assert result.returncode and not result.stdout
-    assert "private user-owned" in result.stderr and PASSWORD not in result.stderr
-    target = binding.rename(tmp_path / "target")
-    target.chmod(0o600)
-    binding.symlink_to(target)
-    with pytest.raises(Unsupported):
-        launch(tmp_path)
-
-
-def test_unknown_binary_refuses_before_launch(binding, tmp_path, monkeypatch):
-    monkeypatch.setenv("STUB_VERSION", "unknown")
-    result = execute(launch(tmp_path))
-    assert result.returncode and not result.stdout
-    assert "authenticated attach --session" in result.stderr
-
-
-def test_malformed_opt_in(binding, tmp_path):
-    (tmp_path / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "maybe"\n')
+def test_malformed_opt_in(workspace):
+    (workspace / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "maybe"\n')
     with pytest.raises(Unsupported, match="SHANTY_REMOTE_CONTROL"):
-        launch(tmp_path)
+        launch(workspace)
 
 
-def test_revoke_before_pane_start(binding, tmp_path):
-    line = launch(tmp_path)
-    (tmp_path / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "false"\n')
-    result = execute(line)
-    assert result.returncode and not result.stdout
-    assert "no longer enabled" in result.stderr
-    assert "_exec_remote" not in launch(tmp_path)
-
-
-def test_duplicate_card_cannot_replace_transport_decision(binding, tmp_path):
-    binding.write_text('{"alpha": {}, "alpha": ' + json.dumps(ROW) + '}')
-    with pytest.raises(Unsupported):
-        launch(tmp_path)
-
-
-@pytest.mark.parametrize("field", ["port", "session", "password"])
-def test_no_shared_binding_fields(binding, tmp_path, field):
-    beta = dict(ROW, port=23456, session="ses_beta1", password=PASSWORD[::-1])
-    binding.write_text(json.dumps({"alpha": ROW, "beta": beta}))
-    assert "_exec_remote" in launch(tmp_path, "beta")
-    beta[field] = ROW[field]
-    binding.write_text(json.dumps({"alpha": ROW, "beta": beta}))
-    with pytest.raises(Unsupported):
-        launch(tmp_path)
+@pytest.mark.skipif(shutil.which("node") is None, reason="native bridge requires Node")
+def test_hook_shell_has_session_but_no_server_credentials(tmp_path):
+    (tmp_path / "bridge.mjs").write_text(SOURCE)
+    (tmp_path / "runner.mjs").write_text("""
+import plugin from './bridge.mjs';
+const command = 'test -z "${OPENCODE_SERVER_PASSWORD+x}${OPENCODE_SERVER_USERNAME+x}" && ' +
+                'printf "%s %s %s" "$QUIPU_AGENT" "$QUIPU_SESSION" "$OPENCODE_SESSION_ID" > seen';
+const bridge = await plugin({directory:process.cwd()}, {
+  hooks:{PreToolUse:[{hooks:[{type:"command",command}]}]}
+});
+await bridge["tool.execute.before"]({sessionID:"ses_native",tool:"bash"},{args:{}});
+""")
+    env = dict(os.environ, OPENCODE_SERVER_PASSWORD="synthetic", OPENCODE_SERVER_USERNAME="user",
+               SHANTY_AGENT="alpha", QUIPU_SESSION="stale", OPENCODE_SESSION_ID="stale")
+    subprocess.run(["node", "runner.mjs"], cwd=tmp_path, env=env, check=True, timeout=15)
+    assert (tmp_path / "seen").read_text() == "alpha ses_native ses_native"
