@@ -37,7 +37,14 @@ def unknown_reason(screen: str) -> str:
     if len(lines) > triage._CODEX_COMPOSER_ROWS + triage._TAIL_LINES:
         return "ambiguous-codex-prompts"
     plain = [triage.strip_attrs(line).lstrip() for line in lines]
-    prompts = [i for i, row in enumerate(plain) if row.startswith(triage._PROMPT_GLYPHS)]
+    prompts = []
+    for i, row in enumerate(plain):
+        if not row.startswith(triage._PROMPT_GLYPHS):
+            continue
+        # Match conflicting_codex_prompts only before the first prompt.
+        if not prompts and re.match(r">_\s+OpenAI Codex\b", row):
+            continue
+        prompts.append(i)
     if len(prompts) == 1:
         index = prompts[0]
         tail = plain[max(index + 1, len(lines) - triage._TAIL_LINES):]
