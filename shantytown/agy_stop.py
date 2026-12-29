@@ -1,6 +1,7 @@
 """Carry a forced continuation across agy's separate hook processes."""
 from __future__ import annotations
 
+import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -58,14 +59,20 @@ def _locked(path):
         os.close(fd)
 
 
-def _generation(path):
+def _generation(path, *, initialize=False):
     # A Stop may arrive before any prompt. Empty markers from older versions
     # still mean claimed, and malformed state must not grant another retry.
     try:
         with path.open('rb') as marker:
             token = marker.read(33)
     except FileNotFoundError:
-        return b'initial'
+        # Absence can recur after retirement or a failed rotation. Never let
+        # two unrelated turns share a synthetic initial generation.
+        if not initialize:
+            return None
+        fresh = secrets.token_hex(16)
+        private_write(path, fresh)
+        return fresh.encode()
     return token if re.fullmatch(b'[0-9a-f]{32}', token) else None
 
 
@@ -82,7 +89,17 @@ def new_prompt(settings_path, native):
         try:
             path = _marker(settings_path, session)
             with _locked(path):
-                private_write(path, secrets.token_hex(16))
+                try:
+                    private_write(path, secrets.token_hex(16))
+                except OSError:
+                    # Reject old snapshots even if the replacement failed.
+                    # The next Stop can initialize a fresh token on recovery.
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        # A read-only directory can still have a writable marker.
+                        with path.open('r+b') as marker:
+                            marker.truncate(0)
         except OSError:
             # A stale claim can suppress a retry, but must not skip prompt hooks.
             pass
@@ -98,7 +115,7 @@ def state(settings_path, native):
     try:
         path = _marker(settings_path, session)
         with _locked(path):
-            generation = _generation(path)
+            generation = _generation(path, initialize=True)
         return (path, generation), generation is None
     except OSError:
         # Keep running observers but disallow a continuation we cannot track.
@@ -121,3 +138,22 @@ def response(snapshot, continuing, native, reasons, notes):
     except OSError:
         return {}
     return {'decision': 'continue', 'reason': reason}
+
+
+def retire(settings_path, conversation_id):
+    """Remove one marker after the owner permanently discards a conversation."""
+    session = _session({'conversationId': conversation_id})
+    path = _marker(settings_path, session)
+    with _locked(path):
+        path.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=retire.__doc__, allow_abbrev=False)
+    parser.add_argument('--settings', required=True)
+    parser.add_argument('--retire', required=True, metavar='CONVERSATION_ID')
+    args = parser.parse_args()
+    try:
+        retire(args.settings, args.retire)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))

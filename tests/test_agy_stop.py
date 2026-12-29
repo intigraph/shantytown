@@ -7,7 +7,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from shantytown import agy_hooks
+from shantytown import agy_hooks, agy_stop
 
 
 @pytest.fixture
@@ -65,7 +65,8 @@ print(json.dumps(dict(decision='block', reason='more')))
     assert log.read_text().splitlines() == ['False', 'True', 'True', 'False']
 
 
-def test_delayed_stop_cannot_claim_the_next_prompt(settings):
+@pytest.mark.parametrize('rotation_error', [False, True])
+def test_delayed_stop_cannot_claim_the_next_prompt(settings, monkeypatch, rotation_error):
     entered, release = Event(), Event()
     flags = []
 
@@ -85,14 +86,31 @@ def test_delayed_stop_cannot_claim_the_next_prompt(settings):
         pending = pool.submit(stop, settings, delayed)
         try:
             assert entered.wait(timeout=5)
-            assert stop(settings, observe)['decision'] == 'continue'
-            agy_hooks.dispatch('PreInvocation', prompt, settings)
+            if rotation_error:
+                events = []
+
+                def fail_write(*args):
+                    raise OSError('temporary write failure')
+
+                def record(command, payload, *args):
+                    events.append(payload['hook_event_name'])
+                    return 0, '', ''
+
+                group = [{'hooks': [{'command': 'fixture'}]}]
+                settings.write_text(json.dumps({'hooks': {'Stop': group, 'UserPromptSubmit': group}}))
+                with monkeypatch.context() as patch:
+                    patch.setattr(agy_stop, 'private_write', fail_write)
+                    agy_hooks.dispatch('PreInvocation', prompt, settings, runner=record)
+                assert events == ['UserPromptSubmit']
+            else:
+                assert stop(settings, observe)['decision'] == 'continue'
+                agy_hooks.dispatch('PreInvocation', prompt, settings)
         finally:
             release.set()
         assert pending.result() == {}
     assert stop(settings, observe)['decision'] == 'continue'
     assert stop(settings, observe) == {}
-    assert flags == [False, False, False, True]
+    assert flags == ([False, False, True] if rotation_error else [False, False, False, True])
 
 
 def test_racing_stops_and_independent_sessions(settings):
@@ -162,3 +180,30 @@ def test_unavailable_state_cannot_force_continuation(settings, tmp_path):
     agy_hooks.dispatch('PreInvocation', prompt, settings, runner=observe)
     assert stop(settings, observe) == {}
     assert events == ['UserPromptSubmit', 'Stop']
+
+
+def test_retire_only_finished_conversations(settings):
+    directory = settings.parent / '.agy-stop'
+    for session in ('unblocked', 'finished', 'restartable', 'active'):
+        prompt = dict(conversationId=session, invocationNum=0, lastUserInput='hello')
+        agy_hooks.dispatch('PreInvocation', prompt, settings)
+    assert stop(settings, lambda *args: (0, '', ''), conversationId='unblocked') == {}
+    for session in ('finished', 'restartable'):
+        assert stop(settings, conversationId=session)['decision'] == 'continue'
+    assert len(list(directory.iterdir())) == 4
+    for session in ('finished', 'unblocked', 'finished'):
+        subprocess.run([sys.executable, '-m', 'shantytown.agy_stop', '--settings', str(settings),
+                        '--retire', session], check=True)
+    assert len(list(directory.iterdir())) == 2
+    agy_hooks.dispatch('SessionStart', dict(conversationId='restartable'), settings)
+    assert stop(settings, conversationId='restartable') == {}
+    assert stop(settings, conversationId='active')['decision'] == 'continue'
+
+
+def test_retirement_invalidates_stop_before_first_prompt(settings):
+    snapshot, continuing = agy_stop.state(settings, native())
+    with pytest.raises(ValueError):
+        agy_stop.retire(settings, '../session')
+    agy_stop.retire(settings, 'session')
+    assert agy_stop.response(snapshot, continuing, native(), ['more'], []) == {}
+    assert list((settings.parent / '.agy-stop').iterdir()) == []

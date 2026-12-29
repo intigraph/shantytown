@@ -757,6 +757,21 @@ run with `stop_hook_active=true`. A private marker in `.agy-stop` beside the
 settings file survives process restarts and SessionStart. PreInvocation zero
 with nonblank user input replaces it with a fresh turn token, even for repeated
 text. A hook still running from the previous turn cannot claim that token.
+If replacement fails, the adapter tries to remove the old token under the same
+lock. The next Stop can create a fresh token once storage recovers. Prompt
+and Stop observers still run when storage is unavailable.
+
+The conversation owner must retire the marker when permanently discarding
+a conversation, after its callbacks have drained. Use the original canonical
+settings path and exact native conversation ID, even if no hook blocked.
+
+```sh
+python -m shantytown.agy_stop --settings "$settings" --retire "$conversation_id"
+```
+
+Repeating this command is safe for a discarded ID. Never retire a conversation
+that can resume. Neither idle Stop, process exit nor marker age proves completion.
+The adapter keeps all other markers and the shared lock directory intact.
 
 Agy remains worker-only until a normal installed blocking drain is qualified.
 Unmeasured tool identities are refused; readiness/paste auto-clear markers remain
