@@ -1734,3 +1734,117 @@ def test_script_lock_patch_must_match_post_image(script_repo):
 
     with pytest.raises(guard.Refused, match="patch mismatch"):
         guard.staged(mismatch, "lock", public=True)
+
+
+_TAMBO = "intigraph/tambo"
+_PINS = """[desire-path]
+repo = "intigraph/desire-path"
+tag = "v{version}"
+version = "0.19.2"
+revision = "9c0e11c4978bfb36b327362dfbe9af3415f25a6c"
+asset = "desire-path_{version}_{target}.tar.gz"
+sums_asset = "checksums.txt"
+program = "dp"
+
+[desire-path.sha256]
+""" + "".join(f'{target} = "{value}"\n' for target, value in guard._DESIRE_PATH_SUMS.items())
+
+
+def test_release_archive_pins_match_published_manifest():
+    windows_amd64_sha256 = "3d2567b9154cc935474740aee26aed79eea53dc6744fa69ad6d660a7d83a1518"
+    windows_arm64_sha256 = "b6b88d66a524447580fd6789fff2a8934f739bee82f66f6681dbeaa2d93d74a0"
+    manifest_sha256 = "7164c17f2053155d8e2aa08228edf1b352c111f17de7f9701c643bdc5a71428b"
+    assert set(guard._DESIRE_PATH_SUMS) == {
+        "darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"}
+    manifest = "".join(
+        f"{digest}  desire-path_0.19.2_{target}.tar.gz\n"
+        for target, digest in sorted(guard._DESIRE_PATH_SUMS.items()))
+    manifest += f"{windows_amd64_sha256}  desire-path_0.19.2_windows_amd64.zip\n"
+    manifest += f"{windows_arm64_sha256}  desire-path_0.19.2_windows_arm64.zip\n"
+    assert hashlib.sha256(manifest.encode()).hexdigest() == manifest_sha256
+
+
+@pytest.fixture
+def pins_repo(tmp_path, script_repo):
+    read, *_ = script_repo
+
+    def stage(text, path="builtins/pins.toml"):
+        pins = tmp_path / path
+        pins.parent.mkdir(exist_ok=True)
+        pins.write_text(text)
+        read("add", path)
+        return pins
+
+    return read, stage
+
+
+def test_release_pins_bound_to_index_and_each_commit(pins_repo):
+    read, stage = pins_repo
+    base = read("rev-parse", "HEAD")
+    pins = stage(_PINS)
+    bad = _PINS.replace("linux_arm64", "linux_other")
+    pins.write_text(bad)
+    guard.staged(read, "pin", public=True, repo=_TAMBO)
+    read("commit", "-qm", "pin")
+    guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
+    stage(bad)
+    pins.write_text(_PINS)
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.staged(read, "pin", public=True, repo=_TAMBO)
+    read("commit", "-qm", "wrong target")
+    stage(_PINS)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
+
+
+@pytest.mark.parametrize("repo,forge,path", [
+    (None, "github", "builtins/pins.toml"),
+    ("other/tambo", "github", "builtins/pins.toml"),
+    (_TAMBO, "forgejo", "builtins/pins.toml"),
+    (_TAMBO, "github", "other/builtins/pins.toml"),
+])
+def test_release_pin_scope(pins_repo, repo, forge, path):
+    read, stage = pins_repo
+    stage(_PINS, path)
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.staged(read, "pin", public=True, repo=repo, forge=forge)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("intigraph/desire-path", "other/desire-path"),
+    ("[desire-path]", "[other]"),
+    ("v{version}", "other-{version}"),
+    ("0.19.2", "0.19.3"),
+    ("9c0e11c4", "00000000"),
+    ("{target}", "linux_arm64"),
+    ("checksums.txt", "other.txt"),
+    ("linux_arm64", "linux_amd64"),
+    ("linux_arm64", "windows_arm64"),
+    (guard.LINUX_ARM64_SHA256, guard.DARWIN_ARM64_SHA256),
+    (guard.LINUX_ARM64_SHA256, "aa" * 32),
+    (guard.LINUX_ARM64_SHA256, "short"),
+    ('program = "dp"', 'program = "dp"\nprogram = "dp"'),
+    ("[desire-path.sha256]", "[desire-path.sha256"),
+    ("[desire-path.sha256]", "[other.sha256]"),
+])
+def test_release_pin_unproved(pins_repo, old, new):
+    read, stage = pins_repo
+    stage(_PINS.replace(old, new))
+    with pytest.raises(guard.Refused) as exc:
+        guard.staged(read, "pin", public=True, repo=_TAMBO)
+    assert guard.LINUX_AMD64_SHA256 not in str(exc.value)
+
+
+@pytest.mark.parametrize("extra,kind", [
+    ('[other]\nlinux_arm64 = "' + guard.LINUX_ARM64_SHA256 + '"', "digest"),
+    ('[other]\nother_sha256 = "' + "aa" * 32 + '"', "digest"),
+    ("# " + guard.DARWIN_ARM64_SHA256, "digest"),
+    ('[other]\ntoken = "' + "z" * 30 + '"', "token"),
+    ("# node.example.test", "configured-internal-host"),
+])
+def test_release_pin_other_hits_still_refuse(pins_repo, extra, kind):
+    read, stage = pins_repo
+    stage(_PINS + extra + "\n")
+    with pytest.raises(guard.Refused, match=kind):
+        guard.staged(read, "pin", public=True, repo=_TAMBO)
