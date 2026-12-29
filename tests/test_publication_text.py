@@ -1770,7 +1770,7 @@ def pins_repo(tmp_path, script_repo):
 
     def stage(text, path="builtins/pins.toml"):
         pins = tmp_path / path
-        pins.parent.mkdir(exist_ok=True)
+        pins.parent.mkdir(parents=True, exist_ok=True)
         pins.write_text(text)
         read("add", path)
         return pins
