@@ -114,3 +114,18 @@ def test_reap_after_transfer_before_first_wake(tmp_path, monkeypatch):
         alerts.flush(tmp_path, routes[2])
         notices.sweep(tmp_path, notices.Policy(), routes)
     assert wakes == ["boss"] and states(tmp_path) == ["sent"]
+
+
+def test_failed_nudge_reaches_stop_as_an_incident_even_after_name_reuse(tmp_path):
+    from shantytown import stop_event
+
+    for at in (1, 2):
+        rec = dict(item="it-1", job="task", name="eph-task-abcdef",
+                   administrator="boss", spawned_at=at)
+        assert alerts.stage(tmp_path, rec, "PRIVATE", at, grant=at == 2)
+        alerts.flush(tmp_path, lambda *_: False)
+    events = FilesEvents(tmp_path / "events").pending("boss")
+    text = stop_event._compose_reason(events, {}, now=100)
+    assert "Ephemeral startup incidents" in text
+    assert text.count("it-1 task eph-task-abcdef") == 2 and "grant only" in text
+    assert "PRIVATE" not in text and "agent(s) stopped" not in text

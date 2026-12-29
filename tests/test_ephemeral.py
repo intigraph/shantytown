@@ -9576,3 +9576,23 @@ def test_busy_worktree_config_keeps_one_ticket_until_retry(store, monkeypatch):
     assert _st(root, "--drain") == cli.OK
     assert eph.tickets(root) == [] and len(launched) == 2
     assert sorted(r["item"] for r in eph.live(root)) == ["it-1", "it-2"]
+
+
+def test_lost_start_alert_is_independent_of_requester_receipt(tmp_path):
+    rec = _rec(tmp_path, spawned_by="requester", state=eph.LAUNCHING)
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+    sent = []
+
+    def wake(to, text):
+        sent.append(to)
+        return to == "requester"
+
+    for _ in range(2):
+        eph.finish(tmp_path, rec["name"], "failed", "nothing typed", "launch failed",
+                   now=NOW, persist_event=events.persist, comment=lambda *a: None,
+                   schedule_teardown=lambda n: None, card_of=cards, is_up=up, wake=wake)
+    assert sent == ["boss", "requester"]
+    assert not events.pending("requester")
+    incident, = events.pending("boss")
+    assert incident.reason == "ephemeral-startup-failed" and "before-typing" in incident.detail
