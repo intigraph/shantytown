@@ -13,6 +13,12 @@ from shantytown.protocols import Agent
 from shantytown.runtime import ClaudeRuntime
 
 
+@pytest.fixture(autouse=True)
+def offline_interpreter(monkeypatch):
+    # Rendering normally probes the installed interpreter in a child process.
+    monkeypatch.setattr("shantytown.runtime._hook_interpreter", lambda: "fixture-python")
+
+
 def commands(groups, matcher=None):
     return [hook["command"] for group in groups
             if matcher is None or group.get("matcher") == matcher
