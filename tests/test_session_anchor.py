@@ -151,7 +151,7 @@ def test_launch_render_remains_plain_text(monkeypatch):
 def test_startup_keeps_packaged_stack_orientation_when_anchor_unreadable(monkeypatch, anchor):
     from shantytown import crew_memory, prime
     monkeypatch.setattr(sa, "_run_anchor", lambda *args: anchor)
-    monkeypatch.setattr(crew_memory, "for_agent", lambda *args: "existing crew memory")
+    monkeypatch.setattr(crew_memory, "for_agent", lambda *args: pytest.fail("private memory lookup"))
     monkeypatch.setattr(prime, "probe", lambda *args: pytest.fail("startup must stay static"))
     out = sa.render("/r", "ana")
     assert out.count("[st stack primer — stack-prime/1]") == 1
@@ -163,7 +163,6 @@ def test_startup_keeps_packaged_stack_orientation_when_anchor_unreadable(monkeyp
     assert "Check governing Directives in Quipu before acting" in out
     assert "verbatim as Directive entities through the governed write path" in out
     assert "refused writes retain their" in out
-    assert out.endswith("existing crew memory")
     if anchor[0]:
         assert "could not read your plate" in out
 
