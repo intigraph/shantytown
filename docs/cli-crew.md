@@ -385,7 +385,9 @@ the matching pane process has the remote-control flag. Discovery requires
 an exact session name with one pane or an explicit pane ID such as `%3`
 before reading any process arguments. It checks
 the pane executable or a shell’s sole child without reading process
-environments. Missing or ambiguous evidence leaves the flag null. Even a present flag leaves `connection` unknown.
+environments. A flag name used as a model or settings value does not count
+as a switch. Missing or ambiguous evidence leaves the flag null. Even a
+present flag leaves `connection` unknown.
 The legacy `availability` value stays `unavailable` for these two harnesses.
 
 Local-only OpenCode builds report `availability: unsupported` and

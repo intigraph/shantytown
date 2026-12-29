@@ -220,12 +220,32 @@ def _launch_flag(args, card, program):
         return None
     if program == "opencode":
         return _opencode_flag(argv[1:])
-    switches = {"--remote-control", "--rc"} if program == "claude" else {"--remote-control"}
-    for arg in argv[1:]:
+    switches = {"--remote-control"}
+    values = {"--settings", "--model", "--effort"}
+    flags = {"--dangerously-skip-permissions"}
+    if program == "claude":
+        switches.add("--rc")
+        values.update({"--autocompact", "--mcp-config"})
+        flags.update({"--chrome", "--no-chrome", "--strict-mcp-config", "--disable-slash-commands"})
+    else:
+        flags.add("--sandbox")
+
+    # A model or settings value can itself spell a switch. Once we leave
+    # the launcher's known syntax, a later match could also be a value.
+    options = iter(argv[1:])
+    for arg in options:
         if arg == "--":
             break
-        if arg.partition("=")[0] in switches:
+        name, attached, value = arg.partition("=")
+        if name in switches:
             return True
+        if name in values:
+            if not (value if attached else next(options, None)):
+                return None
+        elif arg not in flags:
+            if any(token.partition("=")[0] in switches for token in options):
+                return None
+            break
     return False
 
 

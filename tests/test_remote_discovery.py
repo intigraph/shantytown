@@ -209,6 +209,25 @@ def test_flag_requires_matching_process_and_option(monkeypatch, argv, expected):
     assert remote._launch_flag(None, Agent("a"), "claude") is expected
 
 
+@pytest.mark.parametrize("program,options,expected", [
+    ("agy", ["--sandbox", "--settings", "/x", "--model", "--remote-control"], False),
+    ("agy", ["--sandbox", "--settings", "/x", "--model", "local", "--remote-control"], True),
+    ("agy", ["--effort", "--remote-control"], False),
+    ("claude", ["--model", "--rc"], False),
+    ("claude", ["--settings", "--remote-control", "--rc"], True),
+    ("claude", ["--no-chrome", "--strict-mcp-config", "--mcp-config", "/x",
+                "--remote-control", "a", "--model", "local"], True),
+    ("claude", ["--model=--rc", "--settings=/x"], False),
+    ("claude", ["--unknown", "--rc"], None),
+    ("agy", ["--unknown", "--remote-control"], None),
+    ("agy", ["--model"], None),
+    ("opencode", ["--auto", "--model", "--remote-control"], False),
+])
+def test_launch_option_values_are_not_switches(monkeypatch, program, options, expected):
+    monkeypatch.setattr(remote, "_launch_argv", lambda *_: [program, *options])
+    assert remote._launch_flag(None, Agent("a"), program) is expected
+
+
 @pytest.mark.parametrize("value", ["yes", "off", None])
 def test_agy_posture_matches_rendered_launch(value, tmp_path, monkeypatch, capsys):
     from shantytown import runtime
