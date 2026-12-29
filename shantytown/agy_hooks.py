@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from . import agy_stop
 from .hook_bundles import AGY_COMPLETION
 from .agy import canonical, private_write, projected_hooks, receipt_path, native_process, native_settings_path
 
@@ -204,12 +205,16 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None):
     if data is None:
         raise ValueError('agy canonical hook settings are unreadable')
     equivalent = 'UserPromptSubmit' if event == 'PreInvocation' else event
-    # Prompt hooks fire once per user turn, not on every tool-loop invocation.
-    if event == 'PreInvocation' and native.get('invocationNum') != 0:
+    try:
+        if event == 'PreInvocation' and not agy_stop.new_prompt(settings_path, native):
+            return {}
+        if event == 'Stop':
+            stop_snapshot, continuing = agy_stop.state(settings_path, native)
+    except (OSError, ValueError):
         return {}
-    normal_stop = (native.get('fullyIdle') is True
-                   and native.get('terminationReason') == 'NO_TOOL_CALL')
     payload = translated(equivalent, native)
+    if event == 'Stop':
+        payload['stop_hook_active'] = continuing
     env = dict(os.environ)
     for key in ('QUIPU_AGENT', 'QUIPU_SESSION', 'QUIPU_MODEL', 'QUIPU_HARNESS',
                 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_HOME',
@@ -290,8 +295,7 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None):
             raise ValueError('st agy hook deadline exhausted')
         return {'decision': 'allow'}
     if event == 'Stop':
-        return ({'decision': 'continue', 'reason': '\n'.join(reasons + notes)}
-                if normal_stop and reasons else {})
+        return agy_stop.response(stop_snapshot, continuing, native, reasons, notes)
     if event in ('SessionStart', 'PreInvocation'):
         return {'injectSteps': [{'systemMessage': {'systemMessage': x}} for x in notes + reasons]}
     return {}

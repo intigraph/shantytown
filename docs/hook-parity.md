@@ -22,7 +22,7 @@ events in that projection can reach the bridge.
 | User prompt | `UserPromptSubmit` runs incident recall | Same event with Codex recall | `PreInvocation` maps to `UserPromptSubmit` only at `invocationNum == 0`. It takes `lastUserInput` and inherits the Claude recall command. |
 | Before a tool | `PreToolUse` matches Bash, edits and configured MCP guards | Bash guard. No equivalent default edit or MCP policy matcher. | Catch-all `PreToolUse` translates native names and arguments before applying canonical matchers. |
 | Result | Capture on `PostToolUse` and `PostToolUseFailure` | Both capture events added during provisioning | Only `PostToolUse`. Native `error` becomes `tool_response.error`. No distinct failure event reaches the bridge. |
-| Stop | Worker sends before haul. Blocking drain supported for receiving roles. | Same routing. A block needs a nonempty reason. | Worker only. A block can produce `continue` with a reason only for `fullyIdle: true` and `terminationReason: NO_TOOL_CALL`. |
+| Stop | Worker sends before haul. Blocking drain supported for receiving roles. | Same routing. A block needs a nonempty reason. | Worker only. A block can produce `continue` with a reason once per turn, only for `fullyIdle: true` and `terminationReason: NO_TOOL_CALL`. |
 | Recovery | Workspace `PreCompact` checkpoint and async `StopFailure` notification | Pre-cycle gate, no equivalent default events | Neither event is projected. No qualified automatic clear or blocking drain. |
 | Job report | Explicit report to the controller | Same controller | Same ledger semantics after admission. Headless review uses a separate wrapper. |
 
@@ -86,9 +86,11 @@ authorized observation of startup and the native receipt before claiming success
    whether errors actually reach the post hook.
 4. **Stop.** Compare `stop_hook_active` on the initial Stop and the Stop
    after a hook-requested continuation. Claude Code and Codex report `false`
-   then `true`. AGY’s bridge supplies `false` both times, so that flag cannot
-   distinguish a resumed turn. The offline test repeats the AGY dispatch
-   without starting a provider. Require the native termination reason, hook decision and observed
+   then `true`. The AGY bridge tracks the continuation per conversation and
+   supplies the same sequence. The offline test requests a block both times.
+   The first eligible Stop returns `continue` with the reason and the second
+   returns `{}`, preventing another continuation in that turn.
+   For native verification, require the termination reason, hook decision and observed
    next turn carrying the reason for a continuation claim. An error, cancellation
    or busy AGY stop cannot qualify a normal idle drain. Verify persisted send
    and recipient delivery separately.

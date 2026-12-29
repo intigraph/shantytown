@@ -759,6 +759,35 @@ A native SessionStart receipt binds the session, running process/start time,
 workspace, canonical and native settings hashes, and projected hook hash. A settings pointer alone is
 not evidence that agy loaded the hooks. `st ops doctor` reports projected hooks
 and native receipt separately. Missing, changed or stale proof stays UNKNOWN.
+For an idle Stop with `terminationReason` equal to `NO_TOOL_CALL`, hooks can
+request one continuation per conversation turn. Later Stop observers still
+run with `stop_hook_active=true`. A private marker in `.agy-stop` beside the
+settings file survives process restarts and SessionStart. PreInvocation zero
+with nonblank user input replaces it with a fresh turn token, even for repeated
+text. A delayed Stop cannot claim a successfully rotated token. If replacement
+fails, the adapter tries to remove the old token under the lock or mark it
+claimed. After removal, the next Stop can create a fresh token. After a lock
+or invalidation failure, the adapter retries once before running prompt hooks.
+
+If both attempts fail, stderr reports `Stop turn boundary unrecorded`. Prompt
+and Stop observers still run, but turn isolation is lost. Once access returns,
+a delayed Stop may continue the wrong turn or a prior claim may suppress its
+retry. Pause the conversation, let outstanding callbacks drain, restore access
+to the private marker directory, then submit a fresh nonblank prompt. Resume
+only after PreInvocation zero succeeds without that warning.
+
+The conversation owner must retire the marker when permanently discarding
+a conversation, after its callbacks have drained. Use the original canonical
+settings path and exact native conversation ID, even if no hook blocked.
+
+```sh
+python -m shantytown.agy_stop --settings "$settings" --retire "$conversation_id"
+```
+
+Repeating this command is safe for a discarded ID. Never retire a conversation
+that can resume. Neither idle Stop, process exit nor marker age proves completion.
+The adapter keeps all other markers and the shared lock directory intact.
+
 Agy remains worker-only until a normal installed blocking drain is qualified.
 Unmeasured tool identities are refused; readiness/paste auto-clear markers remain
 empty until a qualified TUI session establishes them. Fresh isolated TUI profiles
