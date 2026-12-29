@@ -131,17 +131,14 @@ def test_runtime_card_not_ambient_cwd_or_account_selects_memory(fixture, monkeyp
 @pytest.mark.parametrize("anchor", [(0, "Current work: synthetic plate"), (2, "")])
 def test_sessionstart_never_opens_private_index(fixture, monkeypatch, capsys, source, name, anchor):
     import io
-    from shantytown import accounts, config, files
+    from shantytown.files import FilesRegistry
     home, card = fixture
     card = replace(card, name=name)
     p = memory(home / ".claude", card, "RECOVERED MEMORY SENTINEL\n")
     monkeypatch.setenv("SHANTY_ROOT", str(home / "root"))
     monkeypatch.setenv("SHANTY_AGENT", card.name)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"source": source})))
-    monkeypatch.setattr(files.FilesRegistry, "get", lambda *args: card)
-    monkeypatch.setattr(config, "load", lambda *args: SimpleNamespace(
-        harness_by_role={}, harness_default="claude"))
-    monkeypatch.setattr(accounts, "selected", lambda *args: None)
+    FilesRegistry(home / "root" / "crew").set(card)
     monkeypatch.setattr(sa, "_run_anchor", lambda *args: anchor)
     original_open = cm.os.open
 
