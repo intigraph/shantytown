@@ -62,7 +62,10 @@ if case == "stream-drift":
     call["id"] = "other"
 if case != "no-read":
     for _ in range(2 if case == "unguarded" else 1):
-        print(json.dumps(dict(event="step_update", step_update=dict(step_type="tool", toolCall=call))))
+        step = dict(step_type="tool", toolCall=call)
+        if case == "step-denied":
+            step["status"] = "DENIED"
+        print(json.dumps(dict(event="step_update", step_update=step)))
 if case == "bad-step":
     print(json.dumps(dict(event="step_update", step_update={})))
 if case == "missing":
@@ -149,7 +152,7 @@ def test_one_accepted_report(review):
 
 
 @pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
-                                  "no-read", "no-post", "post-error", "mcp-error", "empty", "blank",
+                                  "step-denied", "no-read", "no-post", "post-error", "mcp-error", "empty", "blank",
                                   "no-result", "drift", "stream-drift", "duplicate-post",
                                   "bad-step", "signed-out-result", "denied", "invalid-response",
                                   "unguarded", "duplicate", "duplicate-key", "missing", "malformed", "signed-out", "verdict"])
@@ -210,5 +213,34 @@ def test_moved_binding_before_report(review, monkeypatch):
 
     monkeypatch.setattr(agy_headless, "_terminal", moved)
     with pytest.raises(ValueError, match="binding changed"):
+        run()
+    assert not reports
+
+
+@pytest.mark.parametrize("case", ["disabled", "different-read", "writer", "empty", "other-harness"])
+def test_unapproved_profile_never_starts(review, monkeypatch, case):
+    run, root, rec, reports = review
+    if case in ("disabled", "different-read"):
+        path = Path(".agents/mcp_config.json")
+        kit = json.loads(path.read_text())
+        server = kit["mcpServers"]["facts"]
+        if case == "disabled":
+            server["disabled_tools"] = ["quipu_search"]
+        else:
+            server["enabled_tools"] = ["quipu_query"]
+        path.write_text(json.dumps(kit))
+        rec["kit_files_sha256"][str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    elif case == "other-harness":
+        rec["harness"] = "codex"
+    else:
+        profile = {"mcp_servers": ["facts"]}
+        if case == "writer":
+            profile["mcp_tools"] = {"facts": ["quipu_search", "quipu_write"]}
+        policy = config.Ephemeral(jobs=job_tools.validate_specs({"review": profile}, eph.JOBS))
+        rec["jobspec"] = job_tools.bind(policy, "review", "agy")
+    eph.write(root, rec)
+    monkeypatch.setattr(agy_headless.subprocess, "run",
+                        lambda *a, **kw: pytest.fail("unapproved profile launched"))
+    with pytest.raises(ValueError):
         run()
     assert not reports

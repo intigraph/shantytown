@@ -99,19 +99,26 @@ def _terminal(raw, model, target, spec, reads):
               for line in raw.decode("utf-8").split("\n") if line.strip()]
     if (len(events) < 2 or any(not isinstance(e, dict) for e in events)
             or events[0].get("event") != "init" or events[-1].get("event") != "result"
-            or any(e.get("error") for e in events)
+            or any(e.get("error") or e.get("denied_actions") for e in events)
             or any(e.get("event") != "step_update" or not isinstance(e.get("step_update"), dict)
                    or not isinstance(e["step_update"].get("step_type"), str)
-                   or e["step_update"]["step_type"] == "error" or e["step_update"].get("error")
+                   or e["step_update"]["step_type"] in ("error", "denied")
+                   or e["step_update"].get("error") or e["step_update"].get("denied_actions")
                    for e in events[1:-1])):
         raise ValueError("expected one init and one final result")
     # A pre-hook allows an attempt. Only a matching successful post-hook
     # proves the read returned, even when the outer result says SUCCESS.
-    calls = [e["step_update"].get("toolCall") for e in events[1:-1]
-             if e["step_update"]["step_type"] == "tool"]
     expected = []
     seen = set()
-    for call in calls:
+    for event in events[1:-1]:
+        step = event["step_update"]
+        if step["step_type"] != "tool":
+            if "toolCall" in step:
+                raise ValueError("unexpected native tool activity")
+            continue
+        if set(step) != {"step_type", "toolCall"}:
+            raise ValueError("unqualified tool step")
+        call = step["toolCall"]
         try:
             digest = fingerprint(call, spec["mcp_tools"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -151,7 +158,7 @@ def run(root, name, *, binary):
         raise ValueError("expected a pinned executable path")
     choices = "|".join(v for v in ("approve", "request-changes", "blocked") if v in spec["verdicts"])
     contract = ("Return only JSON with these exact fields, replacing verdict and summary. "
-                "Complete at least one approved MCP read. Use only allowed MCP reads. The adapter handles reporting.\n"
+                "Complete at least one approved MCP read. The adapter handles reporting.\n"
                 + json.dumps(dict(target, verdict=choices,
                                   summary="nonempty review")) + "\n\n")
     message = {"event": "user", "message": {"content": contract + brief}}
