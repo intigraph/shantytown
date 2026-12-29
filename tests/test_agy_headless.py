@@ -15,6 +15,7 @@ import json, os, shlex, subprocess, sys
 from pathlib import Path
 
 assert "--sandbox" in sys.argv and "--print=" in sys.argv
+assert "--dangerously-skip-permissions" not in sys.argv
 assert "SHANTY_AGENT" not in os.environ
 message = json.load(sys.stdin)
 assert message["event"] == "user"
@@ -23,9 +24,12 @@ assert str(Path.cwd()) == workspace
 if case == "signed-out":
     sys.exit("Sign in required")
 hook = json.loads((Path.home()/".gemini/config/hooks.json").read_text())
-command = hook["review"]["PreToolUse"][0]["hooks"][0]["command"]
+def invoke(event, native):
+    command = hook["review"][event][0]["hooks"][0]["command"]
+    answer = subprocess.check_output(shlex.split(command), input=json.dumps(native).encode())
+    return json.loads(answer)["decision"]
 args = dict(ServerName="facts", ToolName="quipu_search", Arguments={"query": "λ"})
-call = dict(name="call_mcp_tool", args=args)
+call = dict(id="read-1", name="call_mcp_tool", args=args)
 if case == "write":
     args["ToolName"] = "quipu_write"
 if case == "outside":
@@ -33,11 +37,32 @@ if case == "outside":
 if case == "shell":
     call["name"] = "run_command"
 native = dict(workspacePaths=[workspace], toolCall=call)
-answer = subprocess.check_output(shlex.split(command), input=json.dumps(native).encode())
-assert json.loads(answer)["decision"] == ("deny" if case in ("write","outside","shell") else "allow")
+if case != "no-read":
+    denied = case in ("write", "outside", "shell")
+    assert invoke("PreToolUse", native) == ("deny" if denied else "allow")
+    if not denied and case != "no-post":
+        native["toolResult"] = dict(isError=False, content=[dict(type="text", text="facts")])
+        if case == "post-error":
+            native["error"] = "permission denied"
+        if case == "mcp-error":
+            native["toolResult"]["isError"] = True
+        if case == "empty":
+            native["toolResult"]["content"] = []
+        if case == "blank":
+            native["toolResult"]["content"][0]["text"] = " "
+        if case == "no-result":
+            del native["toolResult"]
+        if case == "drift":
+            args["Arguments"]["query"] = "other"
+        invoke("PostToolUse", native)
+        if case == "duplicate-post":
+            invoke("PostToolUse", native)
 print(json.dumps(dict(event="init",init=dict(model="other" if case=="model" else "test"))))
-for _ in range(2 if case == "unguarded" else 1):
-    print(json.dumps(dict(event="step_update", step_update=dict(step_type="tool"))))
+if case == "stream-drift":
+    call["id"] = "other"
+if case != "no-read":
+    for _ in range(2 if case == "unguarded" else 1):
+        print(json.dumps(dict(event="step_update", step_update=dict(step_type="tool", toolCall=call))))
 if case == "bad-step":
     print(json.dumps(dict(event="step_update", step_update={})))
 if case == "missing":
@@ -124,6 +149,8 @@ def test_one_accepted_report(review):
 
 
 @pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
+                                  "no-read", "no-post", "post-error", "mcp-error", "empty", "blank",
+                                  "no-result", "drift", "stream-drift", "duplicate-post",
                                   "bad-step", "signed-out-result", "denied", "invalid-response",
                                   "unguarded", "duplicate", "duplicate-key", "missing", "malformed", "signed-out", "verdict"])
 def test_no_report(review, case):
