@@ -4,7 +4,7 @@ The deferral sweep's 16 sequential candidate SELECTs shared one 30 s deadline;
 the ask and gate notes scans held ~27 of 28 s under load (probe 12-13 13:09Z).
 Asks and gates now share one scan per (graph, status). These tests evaluate the
 old 16 branches and the new ones with a real SPARQL engine over the same data
-and require identical (subject, graph) sets, and bound the 429 retry."""
+and require identical (subject, graph) sets. Busy reads stop immediately."""
 import json
 from itertools import product
 from urllib.error import HTTPError
@@ -153,120 +153,25 @@ def test_status_first_scans_still_require_the_action_type(monkeypatch):
     assert not any('untyped' in subject for subject, _ in new)
 
 
-# --- 429: retried inside the existing deadline, never past it ---------------
+@pytest.mark.parametrize('code', [429, 'local', 408, 500, 503])
+def test_candidate_refusal_ends_the_read(monkeypatch, code):
+    from shantytown.answer import PartialAnswer
 
-def shed(code=429, retry_after=None):
-    headers = {} if retry_after is None else {'Retry-After': str(retry_after)}
-    return HTTPError('https://example.test/query', code, 'shed', headers, None)
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    now = {'t': 1000.0}
-    monkeypatch.setattr(seeds_plate.time, 'monotonic', lambda: now['t'])
-    monkeypatch.setattr(seeds_plate.time, 'sleep', lambda s: now.__setitem__('t', now['t'] + s))
-    return now
-
-
-def test_a_429_is_retried_after_the_busy_window(monkeypatch, clock):
-    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 2.0)
-    answers = [shed(retry_after=1), {'rows': ['ok']}]  # the longer busy window wins
-    calls = []
-    def call(time_left):
-        calls.append(time_left)
-        a = answers.pop(0)
-        if isinstance(a, Exception):
-            raise a
-        return a
-    retries = {'left': 2}
-    assert seeds_plate._shed_retry(call, clock['t'] + 30, retries, 'q') == {'rows': ['ok']}
-    assert retries['left'] == 1
-    assert calls[1] == pytest.approx(30 - 2.05)  # the wait came out of the same deadline
-
-
-def test_a_long_retry_after_is_honoured_when_the_busy_file_is_unwritable(monkeypatch, clock):
-    """apato-5: remaining() is 0 when the busy file cannot be written, but the
-    429 says Retry-After: 60. With 30 s left the wait cannot fit: one call, no
-    sleep, the 429 stands (UNKNOWN)."""
+    sent, sleeps = [], []
     monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 0.0)
-    calls = []
-    def call(time_left):
-        calls.append(time_left)
-        raise shed(retry_after=60)
-    retries = {'left': 2}
-    with pytest.raises(HTTPError):
-        seeds_plate._shed_retry(call, clock['t'] + 30, retries, 'q')
-    assert len(calls) == 1 and clock['t'] == 1000.0 and retries['left'] == 2
+    monkeypatch.setattr(seeds_plate.time, 'sleep', sleeps.append)
 
+    def query(proof, text, timeout):
+        sent.append(text)
+        if code == 'local':
+            raise quipu_busy.QuipuBusy('quipu busy')
+        raise HTTPError(PROOF.quipu_url, code, 'shed', {'Retry-After': '2'}, None)
 
-def test_a_short_retry_after_waits_its_own_length(monkeypatch, clock):
-    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 0.0)
-    answers = [shed(retry_after=3), {'rows': []}]
-    def call(time_left):
-        a = answers.pop(0)
-        if isinstance(a, Exception):
-            raise a
-        return a
-    assert seeds_plate._shed_retry(call, clock['t'] + 30, {'left': 2}, 'q') == {'rows': []}
-    assert clock['t'] == pytest.approx(1003.05)
-
-
-def test_a_busy_gate_refusal_is_retried_too(monkeypatch, clock):
-    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 1.0)
-    answers = [quipu_busy.QuipuBusy('quipu busy'), {'rows': []}]
-    def call(time_left):
-        a = answers.pop(0)
-        if isinstance(a, Exception):
-            raise a
-        return a
-    assert seeds_plate._shed_retry(call, clock['t'] + 30, {'left': 2}, 'q') == {'rows': []}
-
-
-def test_a_429_that_does_not_fit_the_deadline_stands(monkeypatch, clock):
-    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 5.0)
-    calls = []
-    def call(time_left):
-        calls.append(time_left)
-        raise shed()
-    with pytest.raises(HTTPError):
-        seeds_plate._shed_retry(call, clock['t'] + 5.5, {'left': 2}, 'q')
-    assert len(calls) == 1 and clock['t'] == 1000.0  # no sleep past the deadline
-
-
-def test_retries_are_bounded_per_read(monkeypatch, clock):
-    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 0.5)
-    calls = []
-    def call(time_left):
-        calls.append(time_left)
-        raise shed()
-    with pytest.raises(HTTPError):
-        seeds_plate._shed_retry(call, clock['t'] + 30, {'left': 2}, 'q')
-    assert len(calls) == 3
-
-
-@pytest.mark.parametrize('code', [408, 500, 503])
-def test_other_errors_are_not_retried(monkeypatch, clock, code):
-    calls = []
-    def call(time_left):
-        calls.append(1)
-        raise shed(code)
-    with pytest.raises(HTTPError):
-        seeds_plate._shed_retry(call, clock['t'] + 30, {'left': 2}, 'q')
-    assert calls == [1]
-
-
-def test_a_read_that_stays_shed_remains_unknown(monkeypatch):
-    """End to end: a persistent 429 leaves the deferral read UNKNOWN, not empty."""
-    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 0.0)
-    monkeypatch.setattr(seeds_plate.time, 'sleep', lambda s: None)
-    sent = []
-    def query(proof, q, timeout):
-        sent.append(q)
-        raise shed()
     monkeypatch.setattr(seeds_plate, '_query', query)
     answer = seeds_plate.deferred_rows(PROOF, include_asks=True)
-    from shantytown.answer import PartialAnswer
     with pytest.raises(PartialAnswer):
         answer.exact()
-    assert 'HTTP Error 429' in (answer.caveat or '')
-    assert len(sent) == 3                      # first send + the two bounded retries
+    reason = 'quipu busy' if code == 'local' else f'HTTP Error {code}'
+    assert reason in answer.caveat
+    assert len(sent) == 1
+    assert sleeps == []
