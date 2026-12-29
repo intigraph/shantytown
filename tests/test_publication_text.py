@@ -1894,3 +1894,105 @@ def test_release_pin_requires_matching_post_image(pins_repo, missing):
 
     with pytest.raises(guard.Refused, match="unreadable release pins|digest"):
         guard.staged(inconsistent, "pin", public=True, repo=_TAMBO)
+
+
+_WHEEL_PATH = "src/crew.rs"
+WHEEL_SHA256 = "65afe6579c1c616307f3768503006d4f2a7cdb0f06d4b9dea3a2c7ad5f0226ee"
+_WHEEL_SOURCE = '''const SHANTYTOWN_VERSION: &str = "0.68.0";
+const SHANTYTOWN_WHEEL_SHA256: &str =
+    "HASH";
+
+fn install_shantytown() -> Result<()> {
+    let wheel = download
+        .path()
+        .join(format!("shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"));
+    download_https(
+        &format!(
+            "https://github.com/intigraph/shantytown/releases/download/v{SHANTYTOWN_VERSION}/shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"
+        ),
+        &wheel,
+    )?;
+    verify_fixed_checksum(&wheel, SHANTYTOWN_WHEEL_SHA256, "Shantytown wheel")?;
+}
+'''.replace("HASH", WHEEL_SHA256)
+
+
+def test_wheel_pin_index_and_history(pins_repo):
+    read, stage = pins_repo
+    stage(_WHEEL_SOURCE.replace(WHEEL_SHA256, "old"), _WHEEL_PATH)
+    read("commit", "-qm", "baseline")
+    base = read("rev-parse", "HEAD")
+    source = stage(_WHEEL_SOURCE, _WHEEL_PATH)
+    source.write_text("")
+    guard.staged(read, "upgrade", public=True, repo=_TAMBO)
+    read("commit", "-qm", "upgrade")
+    guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
+    stage(_WHEEL_SOURCE.replace(WHEEL_SHA256, "ab" * 32), _WHEEL_PATH)
+    source.write_text(_WHEEL_SOURCE)
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.staged(read, "wrong", public=True, repo=_TAMBO)
+    read("commit", "-qm", "wrong")
+    stage(_WHEEL_SOURCE, _WHEEL_PATH)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
+
+
+@pytest.mark.parametrize("repo,forge,path", [
+    (None, "github", _WHEEL_PATH),
+    ("other/tambo", "github", _WHEEL_PATH),
+    (_TAMBO, "forgejo", _WHEEL_PATH),
+    (_TAMBO, "github", "other/src/crew.rs"),
+])
+def test_wheel_pin_scope(pins_repo, repo, forge, path):
+    read, stage = pins_repo
+    stage(_WHEEL_SOURCE, path)
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.staged(read, "pin", public=True, repo=repo, forge=forge)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("0.68.0", "0.68.1"),
+    ("const SHANTYTOWN_VERSION", "// const SHANTYTOWN_VERSION"),
+    ("const SHANTYTOWN_WHEEL_SHA256", "const OTHER_SHA256"),
+    ("intigraph/shantytown", "other/shantytown"),
+    ("download/v", "download/"),
+    ("any.whl", "any.zip"),
+    ("verify_fixed_checksum", "skip_checksum"),
+    ("    let wheel", "    /*\n    let wheel"),
+    (".join(format!", ".join(other!"),
+    (WHEEL_SHA256, "ab" * 32),
+    (WHEEL_SHA256, WHEEL_SHA256 + '"; // '),
+    ("fn install", 'const SHANTYTOWN_VERSION: &str = "1";\nfn install'),
+    ("fn install", "// " + WHEEL_SHA256 + "\nfn install"),
+])
+def test_wheel_pin_unproved(pins_repo, old, new):
+    read, stage = pins_repo
+    stage(_WHEEL_SOURCE.replace(old, new), _WHEEL_PATH)
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.staged(read, "pin", public=True, repo=_TAMBO)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_wheel_pin_post_image(pins_repo, missing):
+    read, stage = pins_repo
+    stage(_WHEEL_SOURCE, _WHEEL_PATH)
+
+    def inconsistent(*args):
+        if args[0] == "show":
+            if missing:
+                raise OSError
+            return "\n" + read(*args)
+        return read(*args)
+
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.staged(inconsistent, "pin", public=True, repo=_TAMBO)
+
+
+def test_wheel_pin_configured_digest(pins_repo, publication_policy):
+    read, stage = pins_repo
+    stage(_WHEEL_SOURCE, _WHEEL_PATH)
+    with (publication_policy / "shantytown.toml").open("a") as config:
+        config.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match="configured-digest"):
+        guard.staged(read, "pin", public=True, repo=_TAMBO)

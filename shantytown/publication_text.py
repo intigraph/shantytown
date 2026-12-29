@@ -803,6 +803,51 @@ _DESIRE_PATH_SUMS = {
     "linux_arm64": LINUX_ARM64_SHA256,
 }
 _TAMBO_PINS = "builtins/pins.toml"
+_TAMBO_CREW = "src/crew.rs"
+
+# Reviewed against the wheel and SHA256SUMS from the public v0.68.0 release.
+SHANTYTOWN_WHEEL_SHA256 = "65afe6579c1c616307f3768503006d4f2a7cdb0f06d4b9dea3a2c7ad5f0226ee"
+_WHEEL_PIN = (
+    'const SHANTYTOWN_VERSION: &str = "0.68.0";',
+    'const SHANTYTOWN_WHEEL_SHA256: &str =',
+    f'    "{SHANTYTOWN_WHEEL_SHA256}";',
+)
+_WHEEL_DOWNLOAD = """    let wheel = download
+        .path()
+        .join(format!("shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"));
+    download_https(
+        &format!(
+            "https://github.com/intigraph/shantytown/releases/download/v{SHANTYTOWN_VERSION}/shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"
+        ),
+        &wheel,
+    )?;
+    verify_fixed_checksum(&wheel, SHANTYTOWN_WHEEL_SHA256, "Shantytown wheel")?;"""
+
+
+def _wheel_checksum_lines(read, commit):
+    """Prove the split Rust literal even when only its value is in the hunk."""
+    try:
+        text = read("show", f"{commit}:{_TAMBO_CREW}")
+    except Exception:
+        return {}
+    # Reject ambiguous declarations instead of picking a matching copy.
+    for name in ("SHANTYTOWN_VERSION", "SHANTYTOWN_WHEEL_SHA256"):
+        if len(re.findall(r"\bconst\s+" + name + r"\b", text)) != 1:
+            return {}
+    lines = text.split("\n")
+    if _WHEEL_PIN[0] not in lines:
+        return {}
+    start = lines.index(_WHEEL_PIN[0])
+    if tuple(lines[start:start + 3]) != _WHEEL_PIN:
+        return {}
+    # A second URL or a commented-out copy cannot establish the download.
+    if text.count("shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl") != 2:
+        return {}
+    before, found, _ = text.partition("\n" + _WHEEL_DOWNLOAD + "\n")
+    if not found or "/*" in before or 'r#"' in before:
+        return {}
+    literal = _WHEEL_PIN[2]
+    return {start + 3: (literal, literal.index(SHANTYTOWN_WHEEL_SHA256) + 1)}
 
 
 def _tambo_checksum_lines(read, commit):
@@ -855,10 +900,11 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
     pin_lines = {}
 
     def prove_literal(value, number):
+        proof = pin_lines.get(number)
+        if proof and proof[0] == value:
+            proven_literals.add((len(additions), proof[1]))
+            return
         if path == _TAMBO_PINS:
-            proof = pin_lines.get(number)
-            if proof and proof[0] == value:
-                proven_literals.add((len(additions), proof[1]))
             return
         literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
         if not literal:
@@ -910,9 +956,12 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
             pending_script = False
         elif not in_hunk and line.startswith("+++ b/"):
             path = line[6:].removesuffix("\t")
-            if (public and path == _TAMBO_PINS and repo == "intigraph/tambo"
-                    and forge == "github"):
-                pin_lines = _tambo_checksum_lines(read, commit)
+            pin_lines = {}
+            if public and repo == "intigraph/tambo" and forge == "github":
+                if path == _TAMBO_PINS:
+                    pin_lines = _tambo_checksum_lines(read, commit)
+                elif path == _TAMBO_CREW:
+                    pin_lines = _wheel_checksum_lines(read, commit)
             if public and path.endswith(".py.lock"):
                 script_lines = _scan_script_lock(read, commit, path, item_exists)
                 pending_script = False

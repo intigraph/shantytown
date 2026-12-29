@@ -1007,6 +1007,13 @@ bare tracker-item proof and the opaque digest check: an operational digest is
 private detail only when the world can read it. Generic private-key and token
 checks still apply on every target. Public repositories enforce every class.
 
+For GitHub publication to `intigraph/tambo`, the guard checks the staged or
+committed file for each release pin. In `builtins/pins.toml` it verifies the
+Desire Path 0.19.2 package and target checksums. In `src/crew.rs` it admits
+the split `SHANTYTOWN_WHEEL_SHA256` literal only at the reviewed 0.68.0
+declaration with the matching wheel download and verification code. A new
+release needs a new review. Configured denylist patterns still apply.
+
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
 field (or a release URL) occurs on the same or immediately adjacent line in
