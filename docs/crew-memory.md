@@ -155,7 +155,8 @@ outcomes on a later invocation. Direct worker invocation without this channel
 refuses before doing work.
 
 These budgets do not guarantee scheduling latency, termination of an
-uninterruptible OS operation, or a fixed orphan-reaping latency. The explicit commands do not install a startup/stop hook or select a native
+uninterruptible OS operation, or a fixed orphan-reaping latency.
+The explicit commands do not install a startup/stop hook or select a native
 directory. Managed launches no longer select native memory generations.
 
 ## Provider auto-memory
@@ -164,8 +165,12 @@ Claude settings set `autoMemoryEnabled` to false and
 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the settings environment. The launch
 environment also sets the switch for existing settings and isolated jobs.
 When a Claude settings file lacks either safeguard, launch uses a private
-copy with both values pinned. Native isolated jobs use their own settings
-and discard stale duplicate settings flags before the prompt delimiter.
+copy with both values pinned. A dry run creates no copy. Provisioning repairs
+the StopFailure hook on the copy used for launch. Native isolated jobs use
+their own settings and discard stale duplicate settings flags before the
+prompt delimiter. If the controller cannot read the effective settings when
+it records the launch, the settings verdict is unknown.
+
 Legacy `[memory.<agent>]` plans do not install lifecycle hooks or select a
 different settings file during launch. Existing generations, source files
 and journals remain available for recovery. Regenerate old role settings
@@ -175,13 +180,19 @@ Codex settings set `features.memories`, `memories.generate_memories` and
 `memories.use_memories` to false. Managed client and Remote Control start
 commands repeat these settings with `-c` so a stale config cannot supply
 the only value. Isolated jobs using the native Codex executable receive
-the same overrides before any `--` prompt delimiter. Custom wrappers require separate verification.
+the same overrides before any `--` prompt delimiter. Custom wrappers require
+separate verification.
 
 These controls leave session persistence, resume briefs, tracing and Quipu
 hooks in place. They apply on a new launch, including one that resumes a
 session. They do not change a running process or erase prior context.
 AGY has no verified CLI memory control here. Its native settings remain
 unchanged. Generated configuration tests do not establish provider behavior.
+
+The controls use the existing launch paths. No daemon, timer or parallel hook
+registry is created. Existing capture/stop hooks remain present. Codex's generated
+memory writeback remains unsupported. OpenCode native writable memory remains unproven.
+No alternate native path is fabricated for either harness.
 
 The private liveness journal separates the last trigger/status, complete source
 scan and observed content change, accepted ingest head/advance, and acknowledged
