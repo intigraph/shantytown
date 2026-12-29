@@ -218,6 +218,8 @@ def is_agy_command(cmdline):
 
 
 def make_harness(base):
+    flags_only = object()
+
     class AgyHarness(base):
         name = 'agy'
         settings_env_var = 'SHANTY_AGY_RECEIPT'
@@ -234,15 +236,20 @@ def make_harness(base):
             return f'agy/agent-{agent}/settings.json'
 
         def settings(self, role, root=None):
-            from .runtime import claude_settings_for_role, _capture_cmd
+            from .runtime import claude_settings_for_role
             from .hook_bundles import apply
             data = apply(claude_settings_for_role(role, root), role, 'agy', root)
             # Never allow the operator's credit preference to create paid fallback.
             data['useG1Credits'] = False
-            data['hooks'].setdefault('PostToolUse', []).append(
-                {'matcher': '.*', 'hooks': [_capture_cmd(root)]})
-            data['hooks'].setdefault('Stop', []).append({'hooks': [_capture_cmd(root)]})
             return data
+
+        def remote_launch_flag(self, root):
+            # Render only switches for a standing session. A fixed card keeps
+            # model values and user options from masquerading as switches.
+            from .protocols import Agent
+            card = Agent('local', harness='agy', workspace='.', model='local')
+            line = self.launch(card, flags_only, root)
+            return True if '--remote-control' in shlex.split(line) else None
 
         def launch(self, card, settings_path, root=None):
             from .harness import resolve_model, _crew_launch_identity, Unsupported
@@ -252,29 +259,32 @@ def make_harness(base):
             if not card.workspace:
                 raise Unsupported('agy requires an isolated workspace for hooks')
             model = resolve_model(card, root)
-            env = dict(_settings_env(card.role, root))
-            options, credentials = _crew_launch_identity(card, root)
-            if credentials:
-                env.pop('QUIPU_AUTH_TOKEN', None)
-            env.update(SHANTY_AGENT=card.name, BOBBIN_ROLE=card.role,
-                       BEADS_ACTOR=card.name, SEEDS_ACTOR=card.name,
-                       ST_ROLES=','.join(card.effective_roles()))
-            from .task_attribution import environment as attribution_environment
-            env.update(attribution_environment(card, root))
-            if root:
-                env['SHANTY_AGY_RECEIPT'] = str(receipt_path(root, card.name).resolve())
-                env['SHANTY_ROOT'] = str(Path(root).resolve())
-            if model:
-                env['SHANTY_MODEL'] = model
-            if card.reports_to:
-                env['ST_REPORTS_TO'] = card.reports_to
-            if card.domain:
-                env['ST_ROLE_DOMAIN'] = card.domain
-            line = ('env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS -u QUIPU_SESSION -u QUIPU_MODEL -u QUIPU_HARNESS '
-                    '-u CODEX_HOME -u CODEX_THREAD_ID -u CODEX_SESSION_ID '
-                    '-u CLAUDECODE -u CLAUDE_CODE_SESSION_ID ') + options + credentials + ' '.join(
-                f'{k}={shlex.quote(v)}' for k, v in env.items())
-            line += ' agy --sandbox --settings ' + shlex.quote(str(native_settings_path(settings_path).resolve()))
+            if settings_path is flags_only:
+                line = 'agy'
+            else:
+                env = dict(_settings_env(card.role, root))
+                options, credentials = _crew_launch_identity(card, root)
+                if credentials:
+                    env.pop('QUIPU_AUTH_TOKEN', None)
+                env.update(SHANTY_AGENT=card.name, BOBBIN_ROLE=card.role,
+                           BEADS_ACTOR=card.name, SEEDS_ACTOR=card.name,
+                           ST_ROLES=','.join(card.effective_roles()))
+                from .task_attribution import environment as attribution_environment
+                env.update(attribution_environment(card, root))
+                if root:
+                    env['SHANTY_AGY_RECEIPT'] = str(receipt_path(root, card.name).resolve())
+                    env['SHANTY_ROOT'] = str(Path(root).resolve())
+                if model:
+                    env['SHANTY_MODEL'] = model
+                if card.reports_to:
+                    env['ST_REPORTS_TO'] = card.reports_to
+                if card.domain:
+                    env['ST_ROLE_DOMAIN'] = card.domain
+                line = ('env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS -u QUIPU_SESSION -u QUIPU_MODEL -u QUIPU_HARNESS '
+                        '-u CODEX_HOME -u CODEX_THREAD_ID -u CODEX_SESSION_ID '
+                        '-u CLAUDECODE -u CLAUDE_CODE_SESSION_ID ') + options + credentials + ' '.join(
+                    f'{k}={shlex.quote(v)}' for k, v in env.items())
+                line += ' agy --sandbox --settings ' + shlex.quote(str(native_settings_path(settings_path).resolve()))
             if model:
                 line += ' --model ' + shlex.quote(model)
             effort = (getattr(card, 'harness_options', None) or {}).get('agy', {}).get('effort')

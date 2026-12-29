@@ -651,10 +651,17 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
                        else 'busy' if busy else 'idle' if idle else 'occupied')
         reason = ('idle Codex queue remains unsubmitted' if idle_queue else
                   'absolute pending ceiling' if absolute else 'idle grace expired')
+        # The continuous backlog can predate every body still in custody.
+        ages = []
+        for state_name in ('queued', 'deferred'):
+            created = [r['created'] for r in pending if r['state'] == state_name]
+            if created:
+                age = max(0, int(now - min(created)))
+                ages.append(f'{state_name}={len(created)} (oldest {age}s); ')
         detail = (f'{card.name}: undelivered inbox/custody: {reason}; '
                   f'observed unresolved for {int(now - watch["since"])}s; box={state}; '
                   f'busy={busy}; observation={observation}; retained={len(pending)}; '
-                  f'unread={len(messages) if readable else "UNKNOWN"}. '
+                  f'{"".join(ages)}unread={len(messages) if readable else "UNKNOWN"}. '
                   f'Inspect `st agent input {card.name} --show` and `st inbox {card.name}`. '
                   'No foreign draft was cleared; queued input is not delivery.')
         FilesEvents(Path(root) / 'events').persist(
@@ -679,7 +686,7 @@ def _stranded_watch(root, reg, card, panes, socket, screen, records, now, *, bac
 
     Each condition is its own episode. The composer episodes re-arm when the
     composer stops holding that text or the pane is seen busy; the send
-    episode re-arms after a delivery. No body text enters the alert, and
+    episode re-arms after delivery or queue acceptance. No body text enters the alert, and
     nothing here types into the pane.
 
     THE OCCUPIED EPISODE (aegis-fu2). On 11-01/02 franklin, wu and dearing sat
@@ -704,14 +711,15 @@ def _stranded_watch(root, reg, card, panes, socket, screen, records, now, *, bac
                       and _codex_owned_input(screen, r['text'])), None)
     occupied = (owned is None and not busy and backlog
                 and triage.input_state(screen) == triage.INPUT_QUEUED)
-    last_ok = max((i for i, r in enumerate(records)
-                   if r['state'] in ('delivered', 'acknowledged')), default=-1)
-    # Queued input has been accepted for a later turn. Its idle backlog is
-    # watched above; it is not evidence of consecutive failed submissions.
-    # End-of-custody records (aegis-u2s) were never a failed submission to THIS
-    # session's pane: a dead session's body, or a queue the pane drained.
-    failing = [r for r in records[last_ok + 1:]
-               if r['state'] not in ('delivered', 'acknowledged', 'queued') + END_OF_CUSTODY]
+    # Native queue acceptance interrupts a failure streak even though it
+    # leaves delivery pending. Deferral before typing is no attempt at all.
+    failing = []
+    for record in records:
+        state = record['state']
+        if state in ('delivered', 'acknowledged', 'queued', 'dequeued'):
+            failing.clear()
+        elif state not in ('deferred', 'orphaned'):
+            failing.append(record)
     with Custody(root, card.pane, socket) as custody:
         name = 'strand-' + hashlib.sha256(card.name.encode()).hexdigest()
         path = custody.root / (name + '.json')
