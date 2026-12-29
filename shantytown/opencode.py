@@ -7,7 +7,12 @@ until lifecycle enforcement is measured this adapter must not host routers.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
+import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -84,6 +89,92 @@ def bridge_options(text: str) -> dict | None:
         return None
 
 
+def _remote_control(root=None):
+    from .config import load
+    from .harness import Unsupported
+
+    # A shell export from another pane cannot authorize a listener.
+    if root is None:
+        return False
+    try:
+        raw = load(root).env.get("SHANTY_REMOTE_CONTROL", "false").strip().lower()
+    except (ValueError, OSError):
+        raise Unsupported("Cannot verify OpenCode deployment settings") from None
+    if raw in ("false", "0", "no", "off"):
+        return False
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    raise Unsupported("Set [env] SHANTY_REMOTE_CONTROL to true or false")
+
+
+def _binding(root, name):
+    """Private deployment file keyed by standing card name.
+
+    Each entry binds port, session, password and authenticated_transport=true.
+    The operator must provide the authenticated tunnel separately and use
+    opencode attach with the same session and password via the environment.
+    """
+    from .crew_credentials import _private
+    from .harness import Unsupported
+
+    try:
+        entries = json.loads(_private(Path(root) / "opencode-remote.json"))
+        if not isinstance(entries, dict) or name not in entries:
+            raise ValueError
+        ports, sessions, passwords = set(), set(), set()
+        for row in entries.values():
+            if not isinstance(row, dict) or set(row) != {
+                "port", "session", "password", "authenticated_transport"
+            }:
+                raise ValueError
+            port, session, password = row["port"], row["session"], row["password"]
+            if (row["authenticated_transport"] is not True
+                    or type(port) is not int or not 1024 <= port <= 65535
+                    or not re.fullmatch(r"ses_[a-zA-Z0-9]+", session)
+                    or not re.fullmatch(r"[!-~]{32,256}", password)
+                    or port in ports or session in sessions or password in passwords):
+                raise ValueError
+            ports.add(port)
+            sessions.add(session)
+            passwords.add(password)
+        return entries[name]
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise Unsupported(
+            "OpenCode requires private user-owned opencode-remote.json with a unique "
+            "port, existing session, 32-256 character password and separate "
+            "authenticated transport per card (authenticated_transport=true)"
+        ) from None
+
+
+def _exec_remote():
+    """Recheck after pane creation. Never serialize a password into shell text."""
+    from .harness import Unsupported
+
+    root, name = os.environ["SHANTY_ROOT"], os.environ["SHANTY_AGENT"]
+    try:
+        if not _remote_control(root):
+            raise Unsupported("OpenCode remote control is no longer enabled")
+        row = _binding(root, name)
+    except Unsupported as error:
+        raise SystemExit(str(error)) from None
+    binary = shutil.which("opencode")
+    try:
+        if not binary:
+            raise ValueError
+        version = subprocess.run([binary, "--version"], capture_output=True,
+                                 check=True, timeout=10)
+        if version.stdout.strip() != b"1.18.35":
+            raise ValueError
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("OpenCode 1.18.35 with authenticated attach --session "
+                         "and --no-mdns is required") from None
+    argv = [binary, "--hostname", "127.0.0.1", "--port", str(row["port"]),
+            "--no-mdns", "--session", row["session"]]
+    if os.environ.get("SHANTY_MODEL"):
+        argv.extend(["--model", os.environ["SHANTY_MODEL"]])
+    os.execve(binary, argv, {**os.environ, "OPENCODE_SERVER_PASSWORD": row["password"]})
+
+
 def make_harness(base):
     class OpenCodeHarness(base):
         name = "opencode"
@@ -99,6 +190,8 @@ def make_harness(base):
         stranded_markers = ()
         clear_command = None
         bypass_markers = ()
+
+        _remote_control = staticmethod(_remote_control)
 
         def settings_name(self, role):
             return f"opencode/{role}/opencode.json"
@@ -151,13 +244,26 @@ def make_harness(base):
                 env["ST_ROLE_DOMAIN"] = card.domain
             # Carry the exact launch selection to tools; absence must clear a
             # stale parent model rather than claim another card's provenance.
-            line = "env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS " + " ".join(
+            from .job_names import looks_like_job
+            remote = (not looks_like_job(card.name)
+                      and not config.parent.name.startswith("job-")
+                      and self._remote_control(root))
+            if remote:
+                if card.dangerous:
+                    raise Unsupported("OpenCode remote control refuses automatic approval")
+                _binding(root, card.name)
+            line = ("env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS "
+                    "-u OPENCODE_SERVER_PASSWORD -u OPENCODE_SERVER_USERNAME ") + " ".join(
                 f"{k}={shlex.quote(v)}" for k, v in env.items())
-            line += " opencode"
+            if remote:
+                line += " " + shlex.join([sys.executable, "-I", "-c",
+                    "from shantytown.opencode import _exec_remote; _exec_remote()"])
+            else:
+                line += " opencode"
             if card.dangerous:
                 # Observed 1.18.35 CLI flag. Explicit deny rules still apply.
                 line += " --auto"
-            if model:
+            if model and not remote:
                 line += " --model " + shlex.quote(model)
             # No global permission bypass: explicit per-tool permissions remain.
             if card.workspace:
