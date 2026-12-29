@@ -1,4 +1,5 @@
 """Synthetic first-run panes only. No provider process or real workspace."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -52,8 +53,9 @@ def observe(monkeypatch):
     card = Agent(name="eph-task-abcdef", role="worker", harness="agy",
                  workspace=WORKSPACE, chrome=True)
 
-    def run(pane, guard=lambda: ""):
-        return cli._observe_live(runtime, pane, "job", card, trust_guard=guard)
+    def run(pane, guard=lambda: "", workspace=WORKSPACE):
+        elected = replace(card, workspace=workspace)
+        return cli._observe_live(runtime, pane, "job", elected, trust_guard=guard)
     return run
 
 
@@ -125,4 +127,11 @@ def test_guard_cannot_verify_a_different_checkout(monkeypatch, tmp_path, observe
     card = Agent(name="eph-task-abcdef", role="worker", harness="agy", workspace=WORKSPACE)
     pane = Pane()
     assert not observe(pane, cli._job_trust_guard(SimpleNamespace(root=tmp_path), card))
+    assert not pane.keys
+
+
+@pytest.mark.parametrize("workspace", [None, "", "work/long-path/checkout", "/work/long-path"])
+def test_requires_elected_absolute_workspace(observe, workspace):
+    pane = Pane(NO.replace("/work", "work") if workspace and workspace[0] != "/" else NO)
+    assert not observe(pane, workspace=workspace)
     assert not pane.keys

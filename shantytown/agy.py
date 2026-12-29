@@ -218,6 +218,12 @@ def is_agy_command(cmdline):
     return i < len(tokens) and Path(tokens[i]).name == 'agy'
 
 
+def workspace_prompt(screen):
+    """Even a partial dialog must not count as ready."""
+    return ("Accessing workspace:" in screen or "Yes, I trust this folder" in screen
+            or "Do you trust the contents of this project?" in screen)
+
+
 def _trust_selection(screen, workspace):
     """Match the whole 1.6.4 pane. Extra consent rows change the question."""
     if not workspace or not Path(workspace).is_absolute():

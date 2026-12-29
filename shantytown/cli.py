@@ -4490,8 +4490,7 @@ def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
         if harness == "agy":
             # Never fall through to Claude's numbered, repository or Chrome answers.
             from . import agy
-            if ("Accessing workspace:" in screen or "Yes, I trust this folder" in screen
-                    or "Do you trust the contents of this project?" in screen):
+            if agy.workspace_prompt(screen):
                 if not answered:
                     answered = True
                     refusal = agy.accept_workspace(
@@ -4600,7 +4599,8 @@ def _job_trust_guard(a, card):
         servers, unavailable, error, source = _kit_for_guard(a.root)
         record = _eph.read(a.root, card.name)
         if (record and getattr(card, "workspace", None)
-                and str(card.workspace) != record.get("workspace")):
+                and str(card.workspace) != record.get("workspace")
+                and harness_mod.name_for(card, root=a.root) == "agy"):
             return "card workspace differs from the job record"
         return _eph.trust_surface_refusal(record,
                                           expected_servers=servers,
