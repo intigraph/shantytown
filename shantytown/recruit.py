@@ -310,9 +310,9 @@ def _admission_times(root, jobs, queued):
                 yield receipt.get("at")
 
 
-def status_lines(root, policy, pool, jobs, queued, now):
+def status_lines(root, policy, pool, jobs, queued, now, *, held=None):
     """Event admissions and ranked reads are independent evidence of recruitment."""
-    free = free_slots(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
+    free = free_slots(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now, held=held)
     source = "Chaski ready-work events" + (" + ranked drain" if policy.recruit else " (ranked drain off)")
     lines = [f"recruiter: {source}; {max(0, free)} recruitable slot(s) after queue "
              f"and explicit reserve {policy.recruit_reserve}"]

@@ -3606,11 +3606,17 @@ def _ticket_fit(ticket, running, caps, now):
     cap, wanted = caps["cap"], caps["priority_slots"]
     if room(running, cap, wanted, ticket) <= 0:
         return "blocked: P0 only" if len(running) < cap else "blocked: pool full"
+    held = caps["held_harnesses"]
+    if ticket.get("harness") in held:
+        return "blocked: startup hold"
     lanes = BALANCE_HARNESSES if automatic_task(ticket) else (ticket.get("harness"),)
-    if not any(room([r for r in running if r.get("harness") == lane],
-                    caps["harness_caps"].get(lane, cap), wanted, ticket) > 0
-               for lane in lanes):
+    available = {lane for lane in lanes
+                 if room([r for r in running if r.get("harness") == lane],
+                         caps["harness_caps"].get(lane, cap), wanted, ticket) > 0}
+    if not available:
         return "blocked: harness cap"
+    if available <= held:
+        return "blocked: startup hold"
     job = ticket.get("job")
     if job in caps["job_caps"] and room([r for r in running if r.get("job") == job],
                                         caps["job_caps"][job], wanted, ticket) <= 0:
@@ -3647,10 +3653,15 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
         lines.append(reason)
-    caps = routing(policy)
+    try:
+        caps = queue_routing(root, policy)
+    except (OSError, ValueError):
+        caps = routing(policy)
     ticket_lines = render_tickets(queued, now)
     if unreadable:
         lines.append("capacity UNKNOWN: incomplete local job or queue records")
+    elif "held_harnesses" not in caps:
+        lines.append("capacity UNKNOWN: unreadable startup holds")
     elif size > 0:
         claims = starting(root, jobs, now, queue=queued)
         occupied = running + claims
@@ -3664,7 +3675,8 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
                 ahead = running + claims_ahead(claims, ticket)
                 if fit := _ticket_fit(ticket, ahead, caps, now):
                     ticket_lines[i] += "  " + fit
-            lines += recruit.status_lines(root, policy, pool, jobs, queued, now)
+            lines += recruit.status_lines(root, policy, pool, jobs, queued, now,
+                                          held=caps["held_harnesses"])
     if caps["harness_caps"]:
         lines.append("per harness: " + ", ".join(
             f"{h} {sum(1 for r in running if r.get('harness') == h)}/{c}"

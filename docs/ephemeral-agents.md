@@ -2080,7 +2080,10 @@ general and P0-only slots after all pending claims. Each queued ticket is
 checked independently against live jobs and only the claims ahead of it in
 drain order. An urgent ticket can therefore fit even when a lower-priority
 claim takes the last slot in the totals. The check also accounts for delays,
-item waits and harness and job caps. Several tickets may fit the same slot.
+item waits, harness and job caps, and startup holds. A ticket on a held
+harness stays blocked even at P0. Automatic tickets on other harnesses
+cannot count a held destination as available. If startup holds cannot be
+read, status reports capacity as UNKNOWN. Several tickets may fit the same slot.
 Launch checks still apply.
 Recruitable room also accounts for queued work and the explicit reserve.
 The last ready-work admission uses the original ticket’s enqueue time.
