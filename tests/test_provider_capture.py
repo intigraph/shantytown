@@ -1,6 +1,7 @@
 """Exercise projected capture commands with synthetic calls and private stores."""
 from contextlib import closing
 import json
+import re
 import shutil
 import subprocess
 import tomllib
@@ -64,6 +65,8 @@ def trace(request, tmp_path, monkeypatch):
             if failed:
                 payload["error"] = error
             for group in hooks[event]:
+                if not re.search(group.get("matcher", ".*"), "Bash"):
+                    continue
                 for hook in group["hooks"]:
                     observe(hook["command"], payload, None, None)
     if provider == "agy":
@@ -77,15 +80,23 @@ def trace(request, tmp_path, monkeypatch):
 
 
 def test_capture_once_per_event(trace, tmp_path):
-    provider, source, session, calls, captures = trace
+    provider, _, session, calls, captures = trace
     assert len(calls) == 2
     assert captures[:-1] == calls
     assert captures[-1]["hook_event_name"] == "Stop"
     for payload in captures:
         stats.capture(tmp_path, payload)
     with closing(stats._db(tmp_path)) as db:
+        # Legacy events skip the separate failure hook. Its outcome is
+        # retained by call ID alongside the normal call.
+        expected = [("tool",)] * (1 if provider == "claude" else 2) + [("stop",)]
         assert db.execute("SELECT kind FROM events WHERE session=? ORDER BY rowid",
-                          (session,)).fetchall() == [("tool",), ("tool",), ("stop",)]
+                          (session,)).fetchall() == expected
+        if provider != "agy":
+            outcomes = db.execute("SELECT call_id, state FROM tool_outcomes WHERE session=?",
+                                  (session,)).fetchall()
+            assert dict(outcomes) == {calls[0]["tool_use_id"]: "success",
+                                      calls[1]["tool_use_id"]: "failed"}
 
 
 @pytest.mark.skipif(not shutil.which("dp"), reason="optional Desire Path CLI")
