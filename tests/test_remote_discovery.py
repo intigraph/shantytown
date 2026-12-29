@@ -199,3 +199,29 @@ def test_jobs_foreign_and_unknown_never_probed(tmp_path, monkeypatch, capsys):
 def test_flag_requires_matching_process_and_option(monkeypatch, argv, expected):
     monkeypatch.setattr(remote, "_launch_argv", lambda *_: argv)
     assert remote._launch_flag(None, Agent("a"), "claude") is expected
+
+
+def test_linux_observation_uses_selected_pane_and_original_arguments(tmp_path, monkeypatch):
+    from shantytown import cli
+
+    args = SimpleNamespace(root=tmp_path)
+    card = Agent("alice", harness="agy", pane="custom")
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def process(pane):
+        assert pane == "custom"
+        return "123", "agy --settings private prompt --remote-control"
+
+    monkeypatch.setattr(cli, "_panes", lambda a: SimpleNamespace(_runtime_process=process))
+    cmdline = tmp_path / "123/cmdline"
+    cmdline.parent.mkdir()
+
+    def proc(root, pid, name):
+        assert (root, pid, name) == ("/proc", "123", "cmdline")
+        return cmdline
+
+    monkeypatch.setattr(remote, "Path", proc)
+    cmdline.write_bytes(b"agy\0--settings\0private\0prompt --remote-control\0")
+    assert remote._launch_argv(args, card) == ["agy", "--settings", "private", "prompt --remote-control"]
+    cmdline.write_bytes(b"agy\0--remote-control")
+    assert remote._launch_argv(args, card) is None
