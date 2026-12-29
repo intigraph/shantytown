@@ -12,6 +12,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from shantytown.inbox import is_blocked
 from shantytown.notify import (BLOCKED_MIN_AGE_DAYS, BlockedStaleAlerter,
                                BlockedMisstatusAlerter, _bead_age_days,
@@ -318,3 +320,61 @@ def test_the_four_gated_items_produce_no_false_pages_and_a_free_one_still_pages(
     details = {bid: _gated("active") for bid in held}
     details["free"] = _gated("lapsed")
     assert _alerter(tmp_path, rows, push, details=details).sweep() == ["free"]
+
+
+def _busy_alert(tmp_path, monkeypatch, state):
+    from types import SimpleNamespace
+    from test_delivery_custody import local, BUSY, QUEUED, BODY
+
+    card = SimpleNamespace(name="admin", role="administrator", pane="test")
+    reg = SimpleNamespace(all=lambda: SimpleNamespace(exact=lambda: [card]),
+                          get=lambda name: card)
+    panes, _ = local(monkeypatch, tmp_path, [BUSY])
+    monkeypatch.setattr(panes, "exists", lambda pane: True)
+    attempts, logs = [], []
+    send = panes.send
+
+    def synthetic_send(pane, text):
+        attempts.append(text)
+        if state == "queued":
+            screen = QUEUED.replace(BODY, text)
+            monkeypatch.setattr(panes, "capture", lambda *a, **kw: screen)
+        return send(pane, text)
+
+    monkeypatch.setattr(panes, "send", synthetic_send)
+
+    def sweep():
+        return BlockedMisstatusAlerter(
+            tmp_path, reg, panes, now=NOW, log=logs.append,
+            bd_blocked=lambda: [_row("held", 1)],
+            bd_show=lambda bid: _detail(("dep", "closed"))).sweep()
+
+    assert sweep() == []
+    [path] = (tmp_path / "delivery").glob("send-*.json")
+    assert json.loads(path.read_text())["state"] == state
+    return sweep, attempts, logs, path
+
+
+@pytest.mark.parametrize("state", ["deferred", "queued"])
+def test_misstatus_waits_for_late_delivery(tmp_path, monkeypatch, state):
+    sweep, attempts, logs, path = _busy_alert(tmp_path, monkeypatch, state)
+    assert sweep() == []
+    assert len(attempts) == 1
+    assert logs == ["blocked-misstatus: held delivery pending"]
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), state="delivered")))
+    assert sweep() == ["held"]
+    assert sweep() == []
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("state", ["orphaned", "cleared", "unknown", "missing"])
+def test_misstatus_retries_lost_custody(tmp_path, monkeypatch, state):
+    sweep, attempts, logs, path = _busy_alert(tmp_path, monkeypatch, "deferred")
+    if state == "missing":
+        path.unlink()
+    else:
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), state=state)))
+    assert sweep() == []
+    assert len(attempts) == 2
+    if state in ("unknown", "missing"):
+        assert any("UNKNOWN" in line for line in logs)

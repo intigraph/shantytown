@@ -368,6 +368,8 @@ class PaneNotAgent(RuntimeError):
     message was not delivered.
     """
 
+    pending_custody: str | None = None
+
 
 class PaneTaskList(PaneNotAgent):
     """No existing task is selected, so message input would create a task."""
@@ -837,11 +839,16 @@ class Tmux:
                             and observed.matches(pane, text)
                             and runtime and self.runtime_identity(pane) == runtime):
                         custody.submitted(observed, runtime)
-                except Exception:
+                except Exception as exc:
                     # A failed observation must not discard the original failure
                     # or its durable ownership record.
                     try:
                         custody.failed(self, multiline=True)
+                        # Only expose a durable handoff, never infer one from
+                        # the exception (a busy refusal can have no custody).
+                        if (isinstance(exc, PaneNotAgent) and custody.record
+                                and custody.record['state'] in ('queued', 'deferred')):
+                            exc.pending_custody = custody.record['id']
                     except Exception:
                         pass
                     raise
