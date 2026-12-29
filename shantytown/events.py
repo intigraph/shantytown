@@ -399,6 +399,25 @@ class FilesEvents:
         """
         return self._deliver(event, send)
 
+    def redirect_pending(self, event: StopEvent, recipients: list[str]) -> None:
+        """Move a pending event under the same lock used by receipt writers."""
+        path = self.root / f"{event.id}.json"
+        with path.open() as stream:
+            if not self._lock(stream, False, None):
+                return
+            data = self._load(path)
+            if data.get("delivered") or data["to"] != event.to:
+                return
+            # Never return to an earlier recipient. A stale drain waiting on
+            # the old inode must fail its destination check after replacement.
+            previous = data.setdefault("previous_recipients", [])
+            for name in recipients:
+                if name not in previous and name not in (event.to, data["frm"]):
+                    previous.append(event.to)
+                    data["to"] = name
+                    self._write_json(path, data)
+                    return
+
     def _deliver(self, event, send, *, wait=True, deadline=None):
         path = self.root / f"{event.id}.json"
         try:
