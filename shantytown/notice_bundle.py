@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import os
 import re
 import sys
 import time
@@ -111,9 +112,9 @@ def database(root):
     return Path(root) / "notice-bundles.sqlite3"
 
 
-def connect(root):
+def connect(root, *, timeout=2):
     import sqlite3
-    db = sqlite3.connect(database(root), timeout=2)
+    db = sqlite3.connect(database(root), timeout=timeout)
     db.row_factory = sqlite3.Row
     db.executescript("""
         CREATE TABLE IF NOT EXISTS notices (
@@ -122,6 +123,7 @@ def connect(root):
             destination TEXT, batch TEXT, channel TEXT, attempted REAL, late INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
+        CREATE TABLE IF NOT EXISTS refill (recipient TEXT PRIMARY KEY, notice TEXT);
         CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
         CREATE TABLE IF NOT EXISTS pane_recovery (
             batch TEXT PRIMARY KEY, claim TEXT, attempted REAL, confirmed INTEGER DEFAULT 0
@@ -238,6 +240,12 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
         if result and rows:
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
+        if not result:
+            # Recovery cannot withdraw an in-flight UNKNOWN. On definite
+            # failure discard it if another low period now owns the latch.
+            db.execute("""DELETE FROM notices WHERE batch=? AND kind='refill'
+                          AND NOT EXISTS (SELECT 1 FROM refill
+                              WHERE recipient=notices.recipient AND notice=notices.id)""", (batch,))
         db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
     return result
 
@@ -278,6 +286,65 @@ def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
             # The queue owns this key now. Falling back to a second transport
             # could repeat a submission whose final receipt failed.
             print(f"notice_bundle: {key} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def pool_refill(root, cfg):
+    """Observe only real drains. Never wait for another drain or dispatch a wake."""
+    import fcntl
+    from . import ephemeral as eph, stop_pool
+    from .cli import _spawn_administrator
+    from .files import FilesRegistry
+
+    try:
+        if not cfg.notice_bundle.agents or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0:
+            return
+        recipient, _ = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
+        if recipient not in cfg.notice_bundle.agents:
+            return
+        # Set a shared dirty bit before competing for the lock. Clear it
+        # before sampling and check it AFTER unlock so even a drain racing
+        # the handoff either becomes the reader or signals a fresh pass.
+        with eph._lock_file(root, ".refill.lock") as lock:
+            fd = lock.fileno()
+            os.pwrite(fd, b"1", 0)
+            while os.fstat(fd).st_size:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                os.ftruncate(fd, 0)
+                try:
+                    now = time.time()
+                    line = stop_pool.refill_line(root, cfg, now)
+                    if line is not None:
+                        with closing(connect(root, timeout=0)) as db:
+                            _refill_transition(db, recipient, line, now)
+                except Exception as exc:
+                    print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+    except Exception as exc:
+        print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def _refill_transition(db, recipient, line, now):
+    # A delivered notice still suppresses repeats. Only evidence of recovery
+    # clears the latch, withdrawing a stale request if it is still pending.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if not line:
+            db.execute("""DELETE FROM notices WHERE state='pending' AND id IN
+                          (SELECT notice FROM refill WHERE recipient=?)""", (recipient,))
+            db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
+            return
+        key = "refill:" + uuid.uuid4().hex
+        if db.execute("INSERT OR IGNORE INTO refill VALUES (?,?)", (recipient, key)).rowcount:
+            db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
+                          VALUES(?,?,'refill','Needs a decision',?,?,0)""", (key, recipient, line, now))
+
+        else:
+            db.execute("""UPDATE notices SET line=? WHERE state='pending' AND id IN
+                          (SELECT notice FROM refill WHERE recipient=?)""", (line, recipient))
 
 
 def result(root, policy, routes, recipient, rec, recorded):

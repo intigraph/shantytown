@@ -1914,7 +1914,7 @@ def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_p
     from shantytown import recruit
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     monkeypatch.setattr(recruit, "free_slots",
-                        lambda root, policy, live=None, queued=None: 1 - len(queued or eph.tickets(root)))
+                        lambda root, policy, live=None, queued=None, *, held=None: 1 - len(queued or eph.tickets(root)))
     _ready_ctx(monkeypatch, root, [_row(), _row(item="aegis-x.2")])
     path = _write(tmp_path / "ready.jsonl", _ready(), _ready(item="aegis-x.2"))
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
@@ -2661,7 +2661,7 @@ def test_unconfigured_capacity_expiry(store, tmp_path, monkeypatch):
     start = cli.time.time()
     for offset in (0, 86399, 86400, 86401):
         monkeypatch.setattr(cli.time, "time", lambda: start + offset)
-        monkeypatch.setattr(recruit, "free_slots", lambda *args: int(offset > 86400))
+        monkeypatch.setattr(recruit, "free_slots", lambda *args, held=None: int(offset > 86400))
         _st(root, "--drain-events", str(path))
         assert pe.settled(root).get(ev["event_id"], {}).get("outcome") == (
             "expired" if offset >= 86400 else None)

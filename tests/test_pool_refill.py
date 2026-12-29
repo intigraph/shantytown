@@ -1,0 +1,179 @@
+"""Advance requests belong to the normal notice queue, even for P0 room."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from types import SimpleNamespace
+import time
+
+import pytest
+
+from shantytown import cli, config, ephemeral as eph, notice_bundle as notices
+from test_stop_policy_pool import POOL, _deployment, _live, _ticket, _wait
+
+BUNDLE = '[notice_bundle]\nagents = ["boss"]\ncount = 1\n'
+
+
+def observe(root):
+    notices.pool_refill(root, config.load(root))
+
+
+def rows(root):
+    with closing(notices.connect(root)) as db:
+        return db.execute("SELECT * FROM notices ORDER BY rowid").fetchall()
+
+
+def test_full_pool_crossing_delivery_and_rearm(tmp_path, monkeypatch):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _live(tmp_path, n)
+    for n in (1, 2, 3):
+        _ticket(tmp_path, n)
+    monkeypatch.setattr(notices, "read_item", lambda *a: pytest.fail("tracker read"))
+    monkeypatch.setattr(notices, "dispatch", lambda *a: pytest.fail("immediate wake"))
+    observe(tmp_path)
+    assert not rows(tmp_path)
+    eph.drop(tmp_path, eph.tickets(tmp_path)[0]["id"], "removed", time.time())
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        list(workers.map(observe, [tmp_path] * 4))
+    row, = rows(tmp_path)
+    assert row["urgent"] == 0 and row["state"] == "pending"
+    assert "2/2 slots" in row["line"] and "2 locally eligible successors" in row["line"]
+    _ticket(tmp_path, 2, not_before=time.time() + 600)
+    observe(tmp_path)
+    updated, = rows(tmp_path)
+    assert updated["created"] == row["created"] and "1 locally eligible" in updated["line"]
+    _ticket(tmp_path, 2)
+    seen = []
+    notices.on_turn(tmp_path, "boss", lambda to, body: seen.append(body) or True)
+    assert len(seen) == 1 and "Refill job pool" in seen[0]
+    observe(tmp_path)
+    assert len(rows(tmp_path)) == 1
+    _ticket(tmp_path, 4)
+    observe(tmp_path)
+    _ticket(tmp_path, 4, not_before=time.time() + 600)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["sent", "pending"]
+    _ticket(tmp_path, 4)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["sent"]
+
+
+def test_deficits_discount_starts_and_respect_lanes(tmp_path):
+    _deployment(tmp_path, POOL.format(size=6) + "priority_slots = 1\n"
+                "[ephemeral.max_agents_by_harness]\nclaude = 3\ncodex = 0\n" + BUNDLE)
+    _ticket(tmp_path, 1)
+    _ticket(tmp_path, 2, harness="codex")
+    _ticket(tmp_path, 3, enqueued_at=time.time() - 169 * 3600)
+    _ticket(tmp_path, 4, waits_on={"until": time.time() + 600})
+    _ticket(tmp_path, 5, state=eph.CLAIMED, unknown=True)
+    before = eph.tickets(tmp_path)
+    observe(tmp_path)
+    row, = rows(tmp_path)
+    assert "1/6 slots" in row["line"]
+    assert "1 general, 1 P0-only" in row["line"]
+    assert "0 locally eligible successors, short by 3" in row["line"]
+    assert eph.tickets(tmp_path) == before
+
+
+def test_p0_uses_reserve_first(tmp_path):
+    _deployment(tmp_path, POOL.format(size=3) + "priority_slots = 1\n" + BUNDLE)
+    _ticket(tmp_path, 1, priority=0)
+    _ticket(tmp_path, 2, account_wait=_wait("codex"), harness="codex")
+    observe(tmp_path)
+    row, = rows(tmp_path)
+    assert "2 general, 0 P0-only" in row["line"]
+
+
+@pytest.mark.parametrize("settings", [BUNDLE, POOL.format(size=2), POOL.format(size=0) + BUNDLE])
+def test_disabled(tmp_path, settings):
+    _deployment(tmp_path, settings)
+    observe(tmp_path)
+    assert not notices.database(tmp_path).exists()
+
+
+def test_holds_unknown_and_busy_database(tmp_path, capsys):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    path = eph.pool_path(tmp_path)
+    path.parent.mkdir(exist_ok=True)
+    for value in ('{"paused":true}', '{"draining":true}', '{'):
+        path.write_text(value)
+        observe(tmp_path)
+        assert not notices.database(tmp_path).exists()
+    assert "UNKNOWN" in capsys.readouterr().err
+    path.unlink()
+    with closing(notices.connect(tmp_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        observe(tmp_path)
+        assert "UNKNOWN" in capsys.readouterr().err
+    assert not rows(tmp_path)
+    observe(tmp_path)
+    assert len(rows(tmp_path)) == 1
+
+
+def test_only_real_successful_drain_queues_notice(tmp_path, monkeypatch):
+    from shantytown import job_caller, queue_wake
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    cfg, error = config.load_or_default(tmp_path)
+    assert not error
+    args = SimpleNamespace(root=tmp_path, dry_run=True, slot_released=True)
+    monkeypatch.setattr(job_caller, "drain_refusal", lambda root: "")
+    monkeypatch.setattr(queue_wake, "start_if_held", lambda root: None)
+    assert cli._spawn_drain(args, cfg.ephemeral) == cli.OK
+    assert not notices.database(tmp_path).exists()
+    args.dry_run = False
+    with monkeypatch.context() as held:
+        held.setattr(cli, "_host_verdict", lambda cfg: SimpleNamespace(refusal="held"))
+        assert cli._spawn_drain(args, cfg.ephemeral) == cli.OK
+        assert not notices.database(tmp_path).exists()
+    assert cli._spawn_drain(args, cfg.ephemeral) == cli.OK
+    assert len(rows(tmp_path)) == 1
+
+
+def test_overlapping_drains_recheck_changed_snapshot(tmp_path, monkeypatch):
+    from shantytown import stop_pool
+
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _live(tmp_path, n)
+    for n in (1, 2, 3):
+        _ticket(tmp_path, n)
+
+    snapshot = stop_pool.refill_line
+    readings = []
+
+    def overlap(root, cfg, now):
+        line = snapshot(root, cfg, now)
+        readings.append(line)
+        if len(readings) == 1:
+            eph.drop(root, eph.tickets(root)[0]["id"], "removed", now)
+            # Both drains must return before the older observation can commit.
+            observe(root)
+            observe(root)
+        return line
+
+    monkeypatch.setattr(stop_pool, "refill_line", overlap)
+    observe(tmp_path)
+    row, = rows(tmp_path)
+    assert readings == ["", row["line"]]
+    assert "2 locally eligible successors" in row["line"]
+
+
+def test_failed_refill_only_retries_while_latched(tmp_path):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _live(tmp_path, n)
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+    assert notices.on_turn(tmp_path, "boss", lambda *_: False) is False
+    original, = rows(tmp_path)
+    assert original["state"] == "pending"
+
+    def recover_then_fail(*_):
+        _ticket(tmp_path, 3)
+        observe(tmp_path)
+        return False
+
+    assert notices.on_turn(tmp_path, "boss", recover_then_fail) is False
+    _ticket(tmp_path, 3, not_before=time.time() + 600)
+    observe(tmp_path)
+    fresh, = rows(tmp_path)
+    assert fresh["state"] == "pending" and fresh["id"] != original["id"]

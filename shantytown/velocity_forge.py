@@ -462,16 +462,40 @@ class Forgejo(Provider):
     # listing answers the same question in a fraction of a second.
     pulls_filter = "&type=pulls"
 
+    def _open_pulls(self, repo):
+        # Merge-state computation is expensive. Allow one extra request and
+        # use the count to prove completion without an empty trailing page.
+        total = None
+        seen_ids = set()
+        for page in (1, 2):
+            rows, count = self._get(
+                f"repos/{repo}/pulls?state=open&page={page}&limit={self.page_size}",
+                counted=True, timeout=self.work_timeout())
+            self.work_timeout()  # A late response must leave the census reserve intact.
+            if (type(count) is not int or not 0 <= count <= 2 * self.page_size
+                    or (total is not None and count != total)):
+                raise Unknown("inconsistent pull count")
+            total = count
+            remaining = total - (page - 1) * self.page_size
+            if not isinstance(rows, list) or len(rows) != min(remaining, self.page_size):
+                raise Unknown("incomplete pull inventory")
+            for row in rows:
+                # _work also checks repository-local numbers across all pages.
+                if "id" in row:
+                    key = row["id"]
+                    if type(key) is not int or key <= 0 or key in seen_ids:
+                        raise Unknown("invalid pull identity")
+                    seen_ids.add(key)
+                yield row
+            if remaining <= self.page_size:
+                return
+
     def work(self, repo, stamp, previous, *, hold_labels=()):
         info = self._identity[repo]
         frozen = _flags(info["archived"]) or not _flags(info["allow_pull_requests"])
         pulls = []
         if not frozen:
-            rows, total = self._get(f"repos/{repo}/pulls?state=open&page=1&limit=50",
-                                    counted=True, timeout=self.work_timeout())
-            if not isinstance(rows, list) or type(total) is not int or len(rows) != total:
-                raise Unknown("incomplete pull inventory")
-            for row in rows:
+            for row in self._open_pulls(repo):
                 self.check_pull(repo, row, row["number"])
                 if row["state"] != "open" or not 0 < _stamp(row["updated_at"]) <= stamp:
                     raise Unknown("inconsistent pull inventory")

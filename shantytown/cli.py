@@ -9067,13 +9067,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec['workspace'] = uid_launch[0]['workspace']
             rec['worktree_of'] = str(shared) if shared else None
         elif shared is not None:
-            from .workspace import ensure_worktree
+            from .workspace import WorktreeConfigBusy, ensure_worktree
             # Persist ownership before Git or settings provisioning can fail.
             rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
             rec["worktree_of"] = str(shared)
             rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
             save_launch()
-            rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+            try:
+                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+            except WorktreeConfigBusy as error:
+                raise eph.Passing("Git config busy during worktree setup") from error
         else:
             scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
             scratch.mkdir(parents=True, exist_ok=True)
@@ -12417,9 +12420,9 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
-    host_cfg, _err = config.load_or_default(Path(a.root))
+    host_cfg, host_error = config.load_or_default(Path(a.root))
     if (not a.dry_run and alert_readers is None and getattr(a, "slot_released", False)
-            and not _err and host_cfg.ephemeral.ready_capacity):
+            and not host_error and host_cfg.ephemeral.ready_capacity):
         _release_ready_capacity(a, host_cfg.ephemeral.ready_capacity)
     if alert_readers is None and not a.dry_run:
         with eph.lock(a.root):
@@ -12451,6 +12454,15 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
     seen = set()
     full = set()        # harnesses that had no room for a ticket in this pass
     recruited = alert_readers is not None
+
+    def drained():
+        # Reuse this pass's admission readings. Sampling IO again would
+        # take the pressure lock on behalf of a best-effort notice.
+        if rc == OK and not (host_error or disk_hold or host_hold):
+            from . import notice_bundle
+            notice_bundle.pool_refill(Path(a.root), host_cfg)
+        return rc
+
     from . import disk as disk_mod
     while True:
         # Release the previous claim's lane on every continue, including
@@ -12521,7 +12533,7 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
             # process, then drain what it queued. Once, so a recruit the launch
             # refuses cannot loop back into the same pass.
             if recruited or not policy.recruit:
-                return rc
+                return drained()
             recruited = True
             try:
                 cfg, _err = config.load_or_default(Path(a.root))
@@ -12571,7 +12583,7 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
             return CANNOT_TELL
         if getattr(ns, "_ticket_requeued", False):
             if (harness := getattr(ns, "_ticket_wait_harness", None)) is None:
-                return rc                 # no slot after all; the next end drains
+                return drained()          # no slot after all; the next end drains
             # That harness has no room, or nobody is signed in to it. Another
             # harness may have both: one waiting ticket must not stop the line.
             full.add(harness)
@@ -14257,7 +14269,19 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                                           "screen, no composer); nothing typed")
                     return False
                 if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
-                    a._startup_failure = "startup composer is not confirmed empty; nothing typed"
+                    from .triage import INPUT_QUEUED, _SGR
+                    # This reaches the terminal job receipt. Describe only what
+                    # the capture shows, never the input or a future enum value.
+                    reason = "queued" if state == INPUT_QUEUED else "unknown"
+                    if _SGR.search(before):
+                        capture = "observed-attributes"
+                    elif "\x1b" in before:
+                        capture = "indeterminate"
+                    else:
+                        capture = "no-attributes"
+                    a._startup_failure = (
+                        "startup composer is not confirmed empty; nothing typed"
+                        f" (state={reason} capture={capture} look={look + 1})")
                     return False
                 if state != INPUT_ABSENT and not _codex_submission_busy(before):
                     break
