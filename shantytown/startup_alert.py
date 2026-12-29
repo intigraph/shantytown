@@ -10,6 +10,7 @@ import time
 
 from . import ephemeral as eph, launch_failures, lost_starts, notice_bundle
 from .events import FilesEvents
+from .tier import Reason
 
 
 def directory(root):
@@ -59,9 +60,9 @@ def _publish(root, db, path, cfg):
     if not admin:
         raise LookupError("administrator unknown")
     key = "startup:" + path.stem
-    reason = "ephemeral-launch-lost" if row.get("grant") else "ephemeral-startup-failed"
+    reason = Reason.LAUNCH_LOST if row.get("grant") else Reason.STARTUP_FAILED
     event = FilesEvents(Path(root) / "events").persist(
-        to=admin, frm=row["source"], reason=reason, rose=True,
+        to=admin, frm=row["source"], reason=reason.value, rose=True,
         item=row["item"], item_status=None, detail=row["line"], key=key)
     # Both stores accept a stable key, even after consumption. A crash between
     # writes can complete the transfer without reopening a delivered incident.

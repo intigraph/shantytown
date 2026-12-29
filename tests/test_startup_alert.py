@@ -94,3 +94,18 @@ def test_concurrent_batch_and_later_attempt(tmp_path, monkeypatch):
     assert states(tmp_path) == ["sent"] * 7
     for n in range(7):
         assert sum(f"it-{n} " in text for text in wakes) == 1
+
+
+def test_failed_nudge_reaches_stop_as_an_incident_even_after_name_reuse(tmp_path):
+    from shantytown import stop_event
+
+    for at in (1, 2):
+        rec = dict(item="it-1", job="task", name="eph-task-abcdef",
+                   administrator="boss", spawned_at=at)
+        assert alerts.stage(tmp_path, rec, "PRIVATE", at, grant=at == 2)
+        alerts.flush(tmp_path, lambda *_: False)
+    events = FilesEvents(tmp_path / "events").pending("boss")
+    text = stop_event._compose_reason(events, {}, now=100)
+    assert "Ephemeral startup incidents" in text
+    assert text.count("it-1 task eph-task-abcdef") == 2 and "grant only" in text
+    assert "PRIVATE" not in text and "agent(s) stopped" not in text
