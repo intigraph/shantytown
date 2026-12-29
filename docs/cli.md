@@ -1158,7 +1158,8 @@ The contract, because a program depends on it:
   `quipu_read_budget.open_read`, which carries reads only; writes and interactive commands
   (`st anchor`, `st work item show`, `st go`) never carry it. A shed read is UNKNOWN with its retry
   time, never an empty or green value, and further background reads skip the network until
-  Retry-After expires (`quipu_busy`). The header has no effect until the server enables
+  Retry-After expires (`quipu_busy`). A deferral sweep stops immediately on a 429 or local busy
+  refusal. It releases nothing until a later sweep completes its read. The header has no effect until the server enables
   `read_admission_wait_ms`.
 
 The same background context sets `SEEDS_PRIORITY=background` for `sd` read

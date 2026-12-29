@@ -801,6 +801,24 @@ read; they do not establish refilled quota. Token counts are available from
 headless results; native pane transcript usage and API-equivalent dollar costs
 remain UNKNOWN until qualified/configured.
 
+### Offline headless review adapter
+
+For offline qualification, call `shantytown.agy_headless.run(root, name, binary=path)`
+from the live review workspace with an absolute path to a trusted fake agy.
+The adapter requires an existing agy ledger entry with an explicit model and
+PR head, a verified JobSpec and both provisioned workspace files. Protected
+UID jobs remain unsupported. No dispatcher selects this adapter automatically.
+
+The child receives a fresh HOME without credentials and a stream-json user
+message containing the response contract followed by the full startup brief.
+Only explicit anonymous Quipu reads are supported. The fixture must exercise
+the native PreToolUse guard once per tool step. A denied attempt, missing or
+duplicate terminal event, or changed binding stops the review before reporting.
+A successful response must echo the job name, forge, repository, PR number and
+head. The adapter invokes the ordinary spawn report once and checks the stored
+receipt. Tests isolate signing, forge actions and delivery. Live authentication
+and native stream compatibility remain unqualified.
+
 ### Attended advisory review jobs
 
 The existing `st work jobs run <name>` surface supports a manual `agy_review`
@@ -845,6 +863,15 @@ Codex crew launches wait up to 60 seconds for an idle, empty composer.
 The dim welcome suggestion and warning count can remain visible. Launch
 success requires an observed submission. Durable local inbox sends keep
 the pointer unread unless the observed submission matches the pane and body.
+
+A wrapped, nonempty Codex prompt just outside the eight-row tail can still
+report queued input when the styled model and path form the final row.
+This observation blocks typing. Automated submission, retries and recovery
+still require independent evidence of the composer. Both readers check the
+full 80-row composer range above the eight-row footer search area. Competing
+prompts without a clear frame boundary or a Codex prompt in a clipped search
+window give an unknown result. Automation must withhold typing, submission
+and clearing until the composer can be identified.
 
 Codex live delivery uses Tab to queue during a turn, including when a tall
 composer hides `Working` but the current model footer still advertises

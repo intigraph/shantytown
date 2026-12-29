@@ -1,8 +1,11 @@
 """--hold: a pull request that must wait shows the label before a merge can be armed.
 
 Every forge here is an in-memory fake; no test reaches a real one."""
+import io
 import json
+import urllib.error
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -830,6 +833,77 @@ def hold_event(forge, at, number=1, removed=False):
     if forge == GITHUB:
         return dict(row, event="unlabeled" if removed else "labeled", actor={"login": "writer"})
     return dict(row, type="label", body="" if removed else "1", user={"login": "writer"})
+
+
+@pytest.fixture
+def renewal(monkeypatch):
+    api = pr_preflight.ForgejoAPI("forge.example", environ={})
+    monkeypatch.setattr("shantytown.forgejo_auth.token", lambda _: None)
+    event = hold_event(FORGEJO, datetime.now(timezone.utc))
+    replies = {"timeline": [[event], []], "comments": [[]]}
+
+    def respond(request, timeout):
+        assert request.method == "GET"
+        url = urlsplit(request.full_url)
+        endpoint = url.path.split("/")[-1]
+        if endpoint == "7":
+            value = {"draft": True, "labels": [{"name": "hold"}]}
+        elif endpoint == "user":
+            value = {"login": "writer"}
+        else:
+            query = parse_qs(url.query)
+            assert query["limit"] == ["100"]
+            value = replies[endpoint][int(query["page"][0]) - 1]
+        if value is IncompleteRead:
+            raise IncompleteRead(b"private")
+        if value == 403:
+            raise urllib.error.HTTPError(request.full_url, 403, "private", {}, None)
+        if isinstance(value, bytes):
+            return io.BytesIO(value)
+        return io.BytesIO(json.dumps(value).encode())
+
+    monkeypatch.setattr(pr_preflight.urllib.request, "build_opener",
+                        lambda *_: SimpleNamespace(open=respond))
+
+    def preview():
+        values = dict(kind="decision", reason="needs a decision", until="decision")
+        return hold_comment.renew(api, "private/project", 7, values, forge=FORGEJO, dry_run=True)
+
+    return replies, preview
+
+
+def test_forgejo_renew_empty_pages(renewal):
+    replies, preview = renewal
+    assert preview().endswith("would post")
+    replies["timeline"] = [[]]
+    with pytest.raises(eph.Refused, match="hold event unreadable"):
+        preview()
+
+
+@pytest.mark.parametrize("endpoint", ["timeline", "comments"])
+@pytest.mark.parametrize("value,shape", [
+    (IncompleteRead, "truncated"), ("private", "scalar"),
+    (None, "null"), ({"private": 1}, "object"), (["private"] * 101, "oversized-list"),
+    (b'[{"private":', "invalid-json"), (403, "http-403"),
+])
+def test_forgejo_renew_page_refusal(renewal, endpoint, value, shape):
+    replies, preview = renewal
+    replies[endpoint][-1] = value
+    with pytest.raises(pr_preflight.Refused) as failure:
+        preview()
+    message = str(failure.value)
+    assert f"endpoint={endpoint} page={len(replies[endpoint])} shape={shape}" in message
+    assert "private" not in message + str(pr_preflight._github_detail(failure.value))
+    assert len(message) < 200
+
+
+@pytest.mark.parametrize("endpoint", ["timeline", "comments"])
+def test_forgejo_renew_repeated_page(renewal, endpoint):
+    replies, preview = renewal
+    row = {"id": 1, "body": "private"}
+    replies[endpoint] = [[row], [row]]
+    with pytest.raises(pr_preflight.Refused, match=f"endpoint={endpoint} page=2 shape=repeated-list"):
+        preview()
 
 
 @pytest.fixture(params=["github", "forgejo"])

@@ -1420,7 +1420,7 @@ def test_thread_refusal_stays_pending(store, tmp_path, monkeypatch):
     assert "recruit" not in eph.records(root)[0]       # a thread job carries no Chaski source
 
 
-@pytest.mark.parametrize("ev", [_thread(), _thread(job="task"), _ev(reason="changes-requested")])
+@pytest.mark.parametrize("ev", [_thread(), _thread(job="task"), _ev(job="review")])
 def test_thread_and_other_pr_events_have_no_recruit_source(ev):
     assert pe.recruit_source(pe.parse(json.dumps(ev))) is None
 
@@ -1925,49 +1925,143 @@ def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_p
 
 # --- fh6 attribution: requester chaski, source chaski:<condition>, request_id --
 
-CHASKI_CI_RED = {"requester": "chaski", "source": "chaski:pr-ci-red"}
+TASK_SOURCES = {"ci-red": "chaski:pr-ci-red", "changes-requested": "chaski:pr-changes-requested"}
 
 
-def test_a_ci_red_job_records_chaski_attribution_and_its_event(store, tmp_path):
-    root, _panes, launched = store
-    ev = _ev(reason="ci-red")
-    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev))) == cli.OK
+@pytest.fixture
+def peer_checks(monkeypatch, store):
+    from types import SimpleNamespace
+    from shantytown import peer_items
+
+    # The store fakes the entire launch. Exercise its second admission check
+    # against the persisted record, with a fresh peer snapshot on each call.
+    checks = []
+    snapshots = {}
+    launch = cli._launch
+
+    def check(a, item, *, members=(), recruit=False):
+        rows = snapshots.get((item, len(checks)))
+        fleet = SimpleNamespace(local="here", estimates={}, snapshots=[
+            {"hosts": ["peer"]}, {"host": "peer", peer_items.KEY: rows}])
+        refusal, warning = peer_items.admission(fleet, item, members=members, recruit=recruit)
+        checks.append((item, recruit, refusal, warning))
+        return refusal
+
+    def checked_launch(a, card, *args, **kwargs):
+        if cli._peer_job_refusal(a, card):
+            return cli.REFUSED
+        return launch(a, card, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_peer_item_refusal", check)
+    monkeypatch.setattr(cli, "_launch", checked_launch)
+    return checks, snapshots
+
+
+@pytest.mark.parametrize("case", ["unknown", "clear", "held", "late", "member", "ci-red"])
+def test_task_event_peer_admission(store, tmp_path, peer_checks, case):
+    root, _, launched = store
+    checks, snapshots = peer_checks
+    ev = _ev(reason="ci-red" if case == "ci-red" else "changes-requested")
+    if case in ("clear", "held", "late", "member"):
+        snapshots["it-1", 0] = []
+        snapshots["it-1", 1] = []
+        if case != "clear":
+            row = dict(name="peer-task", state="live", item="it-1")
+            if case == "member":
+                row.update(item="group", members=["it-1"])
+            snapshots["it-1", int(case == "late")] = [row]
+    _st(root, "--drain-events", str(_write(tmp_path / "events", ev)))
+    assert len(checks) == (2 if case in ("unknown", "clear", "late") else 1)
+    assert all(pick == (case == "ci-red") for _, pick, _, _ in checks)
+    if case in ("unknown", "clear"):
+        assert len(launched) == 1
+        assert all(not refusal and ("UNKNOWN" in warning) == (case == "unknown")
+                   for _, _, refusal, warning in checks)
+    else:
+        assert not launched
+        assert ("UNKNOWN" if case == "ci-red" else "peer-task") in checks[-1][2]
+
+
+def test_changes_requested_peer_selection_requires_matching_attribution():
+    row = dict(_ev(reason="changes-requested", forge=FORGEJO))
+    row["request_id"] = row.pop("event_id")
+    row["recruit"] = dict(requester="chaski", source=TASK_SOURCES["changes-requested"])
+    assert not pe.peer_recruit_pick(row)
+    assert pe.peer_recruit_pick(dict(row, request_id=None))
+    assert pe.peer_recruit_pick(dict(row, head=NEWER))
+    assert pe.peer_recruit_pick(dict(row, recruit=dict(row["recruit"], requester="pool")))
+    assert not pe.peer_recruit_pick({"job": "task"})
+
+
+@pytest.mark.parametrize("reason", TASK_SOURCES)
+def test_task_source_is_forge_independent(reason):
+    assert pe.recruit_source(_ev(reason=reason, forge=FORGEJO)) == TASK_SOURCES[reason]
+
+
+@pytest.mark.parametrize("reason", TASK_SOURCES)
+def test_task_event_records_attribution_once(store, tmp_path, reason):
+    root, _, launched = store
+    ev = _ev(reason=reason)
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev, ev))) == cli.OK
     (rec,) = eph.records(root)
-    assert rec["recruit"] == CHASKI_CI_RED and rec["request_id"] == ev["event_id"]
-    assert len(launched) == 1
+    assert rec["recruit"] == {"requester": "chaski", "source": TASK_SOURCES[reason]}
+    assert rec["request_id"] == ev["event_id"]
+    assert rec["spawned_by"] == "boss"
+    assert len(launched) == 1 and not eph.tickets(root)
 
 
-@pytest.mark.parametrize("job,reason", [("task", "changes-requested")])
-def test_other_pr_jobs_and_hand_spawns_carry_no_source(store, tmp_path, job, reason):
-    root, _panes, _launched = store
-    events = _write(tmp_path / "ev.jsonl", _ev(job=job, reason=reason))
-    assert _st(root, "--drain-events", str(events)) == cli.OK
+@pytest.mark.parametrize("bad_id", [None, "f" * 64])
+def test_changes_requested_requires_verified_id(store, tmp_path, bad_id):
+    root, _, launched = store
+    ev = _ev(reason="changes-requested")
+    if bad_id is None:
+        del ev["event_id"]
+    else:
+        ev["event_id"] = bad_id
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev))) == cli.CANNOT_TELL
+    assert not launched and not eph.records(root) and not eph.tickets(root)
+
+
+def test_manual_pr_task_has_no_attribution(store):
+    root, _, _ = store
+    assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1",
+               "--repo", "o/n", "--pr", "7", "--head", HEAD) == cli.OK
     (rec,) = eph.records(root)
     assert "recruit" not in rec and rec["request_id"] is None
-    assert pe.recruit_source(_ev(reason="ci-red")) == "chaski:pr-ci-red"
-    assert pe.recruit_source(_ev(reason="ci-red", forge="forgejo")) == "chaski:pr-ci-red"
 
 
-def test_a_queued_ci_red_ticket_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", TASK_SOURCES)
+def test_queued_task_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch, reason,
+                                                              peer_checks):
+    checks, snapshots = peer_checks
+    for index in range(8):
+        snapshots["it-1", index] = []
+        if reason == "ci-red":
+            snapshots["it-2", index] = []
+    expected = {"requester": "chaski", "source": TASK_SOURCES[reason]}
     root, _panes, launched = store                       # max_agents = 1
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, item: "open")  # file tracker has none
-    first, second = _ev(item="it-1", pr=7, reason="ci-red"), _ev(item="it-2", pr=8, reason="ci-red")
+    first, second = _ev(item="it-1", pr=7, reason="ci-red"), _ev(item="it-2", pr=8, reason=reason)
     assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", first, second))) == cli.OK
     (ticket,) = eph.tickets(root)
-    assert ticket["recruit"] == CHASKI_CI_RED and ticket["request_id"] == second["event_id"]
-    assert ticket["requester"] != "chaski"               # the launch requester is unchanged
+    assert ticket["recruit"] == expected and ticket["request_id"] == second["event_id"]
+    assert len(launched) == 1
     (rec,) = eph.records(root)
     rec["state"] = eph.DONE
     eph.write(root, rec)
     assert _st(root, "--drain") == cli.OK
     (active,) = eph.live(root)
-    assert active["recruit"] == CHASKI_CI_RED and active["request_id"] == second["event_id"]
+    assert active["recruit"] == expected and active["request_id"] == second["event_id"]
+    assert len(launched) == 2
+    assert active["spawned_by"] == ticket["requester"] == "boss"
     active["state"] = eph.DONE
     eph.write(root, active)
     assert _st(root, "--retry", active["name"]) == cli.OK
     (again,) = eph.live(root)
-    assert again["recruit"] == CHASKI_CI_RED and again["request_id"] == second["event_id"]
+    assert again["recruit"] == expected and again["request_id"] == second["event_id"]
+    decisions = [(pick, "UNKNOWN" in warning) for item, pick, _, warning in checks if item == "it-2"]
+    assert decisions == [(reason == "ci-red", reason == "changes-requested")] * 5
 
 
 TRIAGE_SOURCES = {"pr-old": "chaski:pr-old", "pr-dirty": "chaski:pr-dirty",

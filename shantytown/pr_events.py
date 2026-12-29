@@ -101,9 +101,10 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
-# Without a source, automated triage looks like a manual launch in the ledger.
+# Without a source, automated work looks like a manual launch in the ledger.
 RECRUIT_SOURCES = {
     ("task", "ci-red"): "chaski:pr-ci-red",
+    ("task", "changes-requested"): "chaski:pr-changes-requested",
     # The source also selects the fixed finisher instruction at prompt time.
     ("task", "stale-draft"): "chaski:pr-stale-draft",
     **{
@@ -113,6 +114,24 @@ RECRUIT_SOURCES = {
 }
 MAIN_RED_SOURCE = "chaski:main-red"
 RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
+
+
+def peer_recruit_pick(record: dict) -> bool:
+    """A changes-requested event names an explicit PR, even on retry.
+
+    Only its verified task attribution was added to formerly explicit jobs.
+    Keep the existing admission rule for every other source or incomplete row.
+    """
+    recruit = record.get("recruit")
+    if not recruit:
+        return False
+    if (record.get("job") != "task" or not record.get("pr") or not record.get("repo")
+            or not record.get("head") or recruit != {
+                "requester": "chaski", "source": RECRUIT_SOURCES["task", "changes-requested"]}):
+        return True
+    provider = providers.lookup(record.get("forge", "github"))
+    return provider is None or record.get("request_id") != event_id(
+        provider.event_repo(record["repo"]), record["pr"], record["head"], "task")
 
 
 def recruit_source(ev: dict) -> str | None:

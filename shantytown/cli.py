@@ -372,7 +372,8 @@ def _backend(a, default="files") -> str:
                          "tracker; refusing a guessed backend")
     declared = _deployment_default(a, "SHANTY_BACKEND")
     if declared:
-        if declared not in ("files", "beads", "br", "seeds", "forgejo"):
+        from .relay_doctor import BACKENDS
+        if not isinstance(declared, str) or declared not in BACKENDS:
             raise SystemExit(f"  refused: SHANTY_BACKEND={declared!r} is not a "
                              "supported backend. Fix [env] in "
                              "shantytown.toml (or the environment); a typo must "
@@ -1129,8 +1130,9 @@ def _peer_job_refusal(a, card) -> str:
     rec = eph.read(a.root, card.name)
     if not rec or not eph.source_job(rec) or rec.get('despite_live') or not rec.get('item'):
         return ''
+    from . import pr_events
     return _peer_item_refusal(a, rec['item'], members=rec.get('bound_members') or (),
-                              recruit=bool(rec.get('recruit') or rec.get('recruiter')))
+                              recruit=bool(rec.get('recruiter') or pr_events.peer_recruit_pick(rec)))
 
 
 def _governor_windows(g) -> dict:
@@ -5600,6 +5602,17 @@ def _spawn_gh_write(argv, payload, run):
     return (answer if isinstance(answer, dict) else None), ""
 
 
+def _spawn_same_account(repo, pr, gh):
+    """Only a positive match can excuse a missing binding review."""
+    try:
+        author = gh(f"repos/{repo}/pulls/{pr}")["user"]["login"]
+        login = gh("user")["login"]
+        return (isinstance(author, str) and isinstance(login, str)
+                and bool(author.strip()) and author.casefold() == login.casefold())
+    except Exception:  # noqa: BLE001 - unknown identity still requires the review attempt
+        return False
+
+
 def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     """A review job's REQUEST CHANGES, made binding on the forge. Returns
     (notes, problem); never raises, because reporting and teardown follow.
@@ -5609,14 +5622,24 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     another caller. So st posts a real REQUEST_CHANGES review at the reviewed
     head, then disarms auto-merge and dequeues the PR, each proved by
     read-back. GitHub refuses a REQUEST_CHANGES review on a PR the same
-    account opened, so the review can fail where the disarm still holds: a
-    failed review post never skips the disarm, and both outcomes are reported."""
+    account opened. Skip only that known self-review. A failed or skipped
+    review never skips the disarm, and both outcomes are reported."""
     import subprocess
-    if providers.for_record(rec).native_landing:
+    from . import publication_text
+    try:
+        provider = providers.for_record(rec)
+    except publication_text.Refused as error:
+        return [], f"REQUEST_CHANGES refused: {error}"
+    if provider.native_landing:
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run
     repo, pr = rec["repo"], int(rec["pr"])
+    if _spawn_same_account(repo, pr, gh):
+        receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run, root=root, head=head)
+        note = ("GitHub REQUEST_CHANGES skipped: no binding review is possible (same account). "
+                "The merge block depends on the hold and disarm or dequeue. See read-back below.")
+        return [note, *receipts], problem
     notes, problems = [], []
     try:
         body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
@@ -8361,8 +8384,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     check_holders()
                 # Before a worktree or ticket exists; the launch checks again
                 # under the admission lock. Outside the ledger lock: SSH.
+                from . import pr_events
                 recruit_pick = bool(recruitment is not None or recruiter_scope is not None
-                                    or getattr(req, "recruit", None)
+                                    or pr_events.peer_recruit_pick(vars(req))
                                     or (ticket or {}).get("requester") == pool_requester)
                 if refusal := _peer_item_refusal(a, req.item, members=req.bound_members,
                                                  recruit=recruit_pick):
@@ -9047,13 +9071,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec['workspace'] = uid_launch[0]['workspace']
             rec['worktree_of'] = str(shared) if shared else None
         elif shared is not None:
-            from .workspace import ensure_worktree
+            from .workspace import WorktreeConfigBusy, ensure_worktree
             # Persist ownership before Git or settings provisioning can fail.
             rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
             rec["worktree_of"] = str(shared)
             rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
             save_launch()
-            rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+            try:
+                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+            except WorktreeConfigBusy as error:
+                raise eph.Passing("Git config busy during worktree setup") from error
         else:
             scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
             scratch.mkdir(parents=True, exist_ok=True)
@@ -12366,9 +12393,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
-    host_cfg, _err = config.load_or_default(Path(a.root))
+    host_cfg, host_error = config.load_or_default(Path(a.root))
     if (not a.dry_run and alert_readers is None and getattr(a, "slot_released", False)
-            and not _err and host_cfg.ephemeral.ready_capacity):
+            and not host_error and host_cfg.ephemeral.ready_capacity):
         _release_ready_capacity(a, host_cfg.ephemeral.ready_capacity)
     if alert_readers is None and not a.dry_run:
         with eph.lock(a.root):
@@ -12399,6 +12426,15 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     seen = set()
     full = set()        # harnesses that had no room for a ticket in this pass
     recruited = alert_readers is not None
+
+    def drained():
+        # Reuse this pass's admission readings. Sampling IO again would
+        # take the pressure lock on behalf of a best-effort notice.
+        if rc == OK and not (host_error or disk_hold or host_hold):
+            from . import notice_bundle
+            notice_bundle.pool_refill(Path(a.root), host_cfg)
+        return rc
+
     from . import disk as disk_mod
     while True:
         if alert_readers is None and _code_stamp() != code:
@@ -12452,7 +12488,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             # process, then drain what it queued. Once, so a recruit the launch
             # refuses cannot loop back into the same pass.
             if recruited or not policy.recruit:
-                return rc
+                return drained()
             recruited = True
             try:
                 cfg, _err = config.load_or_default(Path(a.root))
@@ -12500,7 +12536,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             return CANNOT_TELL
         if getattr(ns, "_ticket_requeued", False):
             if (harness := getattr(ns, "_ticket_wait_harness", None)) is None:
-                return rc                 # no slot after all; the next end drains
+                return drained()          # no slot after all; the next end drains
             # That harness has no room, or nobody is signed in to it. Another
             # harness may have both: one waiting ticket must not stop the line.
             full.add(harness)
@@ -14186,7 +14222,19 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                                           "screen, no composer); nothing typed")
                     return False
                 if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
-                    a._startup_failure = "startup composer is not confirmed empty; nothing typed"
+                    from .triage import INPUT_QUEUED, _SGR
+                    # This reaches the terminal job receipt. Describe only what
+                    # the capture shows, never the input or a future enum value.
+                    reason = "queued" if state == INPUT_QUEUED else "unknown"
+                    if _SGR.search(before):
+                        capture = "observed-attributes"
+                    elif "\x1b" in before:
+                        capture = "indeterminate"
+                    else:
+                        capture = "no-attributes"
+                    a._startup_failure = (
+                        "startup composer is not confirmed empty; nothing typed"
+                        f" (state={reason} capture={capture} look={look + 1})")
                     return False
                 if state != INPUT_ABSENT and not _codex_submission_busy(before):
                     break

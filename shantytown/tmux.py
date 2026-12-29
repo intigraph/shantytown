@@ -164,7 +164,7 @@ def _codex_owned_input(screen: str, text: str) -> bool:
     retry. Never accept the dim suggestion as typed input.
     """
     from . import triage
-    if not text or triage.input_state(screen) != triage.INPUT_QUEUED:
+    if not text or triage.input_state(screen, for_submission=True) != triage.INPUT_QUEUED:
         return False
     framed = triage.codex_composer(screen)
     if framed is not None:
@@ -547,6 +547,40 @@ class Tmux:
             return None
         return hashlib.sha256(f'{pid}:{started}:{line}'.encode()).hexdigest()
 
+    def _runtime_pane_pid(self, pane, *, require_unique=False):
+        try:
+            r = subprocess.run(
+                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
+                capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        if require_unique:
+            # Discovery cannot attribute a flag to a session's first pane.
+            # Only the outer fields have fixed syntax. Keep session spaces intact.
+            explicit = re.fullmatch(r"%[0-9]+", pane)
+            match = None
+            for line in r.stdout.splitlines():
+                row = re.fullmatch(r"([0-9]+) (.+) (%[0-9]+)", line)
+                if not row:
+                    return None
+                pid, session, pane_id = row.groups()
+                if pane == (pane_id if explicit else session):
+                    if match is not None:
+                        return None
+                    match = pid
+            return match
+        pids = [ln.split()[0] for ln in r.stdout.splitlines()
+                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
+        if not pids:
+            return None
+        root = pids[0]
+        if not root.isdecimal():
+            return None
+        return root
+
     def _runtime_process(self, pane):
         """The launch command line of the AGENT PROCESS running in `pane`.
 
@@ -588,21 +622,8 @@ class Tmux:
         with its own environment and inheriting it here would let the checker's
         own CODEX_HOME answer a question about somebody else's agent.
         """
-        try:
-            r = subprocess.run(
-                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
-                capture_output=True, text=True, timeout=2,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if r.returncode != 0:
-            return None
-        pids = [ln.split()[0] for ln in r.stdout.splitlines()
-                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
-        if not pids:
-            return None
-        root = pids[0]
-        if not root.isdecimal():
+        root = self._runtime_pane_pid(pane)
+        if root is None:
             return None
         # Darwin has neither GNU etimes nor --ppid. Enumerate only this
         # pane's immediate children, then ask ps for those explicit PIDs; never
@@ -1057,7 +1078,6 @@ class Tmux:
             # composer (into its queued follow-ups) ends the wait instead, and
             # the checks after the key report what actually happened.
             strict = _codex_launch_body(pane, text)
-            seen_typed = False
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
@@ -1081,7 +1101,8 @@ class Tmux:
                     raise PaneCodexSignedOut(
                         f"Codex signed out in {pane} while its input was typed "
                         f"(sign-in screen replaced the composer); Enter not sent")
-                if triage.input_state(current) == triage.INPUT_QUEUED:
+                state = triage.input_state(current, for_submission=True)
+                if state == triage.INPUT_QUEUED:
                     if not launch:
                         break
                     # Large pastes can keep repainting after the composer
@@ -1089,14 +1110,15 @@ class Tmux:
                     # Compare only the composer, so unrelated chrome cannot
                     # keep a settled paste waiting forever. This authorizes
                     # the first key only, never a retry of clipped input.
-                    seen_typed = True
                     composer = triage.codex_composer(current) or current
                     stable_polls = stable_polls + 1 if composer == previous_composer else 0
                     previous_composer = composer
                     if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
                         break
                 else:
-                    if seen_typed and not strict:
+                    # Losing sight of the composer cannot prove it emptied.
+                    if (previous_composer is not None and not strict
+                            and state in (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER)):
                         break
                     previous_composer = None
                     stable_polls = 0

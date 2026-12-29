@@ -1482,6 +1482,20 @@ Lead stops always wait without a tracker lookup, and repeated stops by the
 same lead on the same item count once toward the threshold and appear on one
 line with the count and latest stop time.
 
+When the host administrator opts in, a successful queue drain can also
+queue a routine refill request. It reports general and P0-only openings
+after accounting for planned starts, harness limits and task limits. Even
+a full pool requests work when two or fewer locally eligible tickets remain
+for later starts. Delayed and expired tickets do not count. The estimate
+does not check the tracker or authorize launches.
+
+The drain never wakes a pane for this request. A turn or the usual bundle
+dispatch delivers it. Further drains stay quiet until all openings are
+covered and at least three successors remain. Recovery also withdraws a
+still-pending request and prevents a failed delivery from requeuing it.
+Overlapping drains trigger a fresh local check without waiting for each
+other. A held or unreadable pool leaves the prior state alone.
+
 For results and dropped starts, P0, deadlines in the next two hours,
 unreadable priority or deadline, missing
 records, unproven authorship, review caps and first alerts bypass the wait.
@@ -1495,9 +1509,11 @@ Inspect `notice-bundles.sqlite3` under the state root with
 `SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
 wake counts once per represented kind. Count distinct sent pane batches in
 `notices` for a combined total. Compare result IDs against the job ledger.
-A delivery interrupted after claim stays `UNKNOWN`. After two minutes, subsequent
-bundles for that recipient list the count, attempt time and items until one
-is confirmed, without resending the entries. Check its destination and
+A delivery interrupted after claim stays `UNKNOWN`. After two minutes, an existing
+turn for that recipient can show the full grouped entries from an unconfirmed
+pane wake, even with no new notices. A confirmed turn retires that reminder.
+No pane wake repeats those entries. For an interrupted turn, later bundles
+list only the count, attempt time and items until confirmed. Check its destination and
 attempt time against the pane transcript before intervening. A confirmed
 non-send remains pending. The reaper warns once after twice the age threshold.
 Remove the table to disable batching and reap to flush remaining notices.

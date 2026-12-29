@@ -60,6 +60,10 @@ class WorkspaceError(RuntimeError):
     """
 
 
+class WorktreeConfigBusy(WorkspaceError):
+    """Another Git writer prevented worktree setup."""
+
+
 class WorktreeDamage(WorkspaceError):
     """A removal FAILED PART-WAY: files are already gone. Never report as refused.
 
@@ -426,13 +430,20 @@ def git_worktree_add(shared: Path, dest: Path, agent: str, base: str) -> None:
         cmd = ["git", "-C", str(shared), "worktree", "add", str(dest), branch]
     else:
         start = base if _ref_exists(base) else "HEAD"
-        cmd = ["git", "-C", str(shared), "worktree", "add", "-b", branch,
+        # The base selects a commit. Tracking it would make every parallel
+        # launch contend for the same repository's config.lock.
+        cmd = ["git", "-C", str(shared), "worktree", "add", "--no-track", "-b", branch,
                str(dest), start]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        raise WorkspaceError(
+        detail = (r.stderr or r.stdout).strip()
+        error = WorktreeConfigBusy if any(
+            "could not lock config file" in line and line.endswith(": File exists")
+            for line in detail.splitlines()
+        ) else WorkspaceError
+        raise error(
             f"git worktree add for {agent} off {shared} failed "
-            f"(exit {r.returncode}): {(r.stderr or r.stdout).strip()}"
+            f"(exit {r.returncode}): {detail}"
         )
 
 

@@ -2756,6 +2756,46 @@ def test_over_cap_spawn_queues_lists_and_drains_on_job_end(store, monkeypatch, c
     assert eph.tickets(root) == []
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_codex_startup_unknown_state_stays_private_in_receipt(store, monkeypatch, capsys, queued):
+    from dataclasses import replace
+    from shantytown import triage
+
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    spawn = ("--ephemeral", "--job", "task", "--repo", "o/n", "--item")
+    if queued:
+        assert _st(root, *spawn, "it-1") == cli.OK
+        first, = eph.records(root)
+        assert _st(root, *spawn, "it-2") == cli.OK
+        assert _st(root, "--stop", first["name"]) == cli.OK
+
+    sentinel = "private-sentinel"
+    pane = NullPanes(screen="› " + sentinel)
+    monkeypatch.setattr(triage, "input_state", lambda screen: "future-" + sentinel)
+
+    def deliver(a):
+        card = replace(launched[-1], harness="codex")
+        assert not cli._deliver_job_startup(a, card, pane, card.pane)
+
+    panes.behaviour.update(rc=cli.CANNOT_TELL, delivered=False, during=deliver)
+    if queued:
+        _st(root, "--drain")
+    else:
+        assert _st(root, *spawn, "it-2") == cli.CANNOT_TELL
+    result = eph.read(root, launched[-1].name)["result"]
+    assert result["cause"] == "launch failed"
+    line, _, log = result["summary"].splitlines()[0].partition("; launcher log: ")
+    assert bool(log) is queued
+    assert line == (
+        "job not started: startup composer is not confirmed empty; nothing typed"
+        " (state=unknown capture=no-attributes look=1)")
+    assert sentinel not in json.dumps(result) + str(capsys.readouterr())
+    assert not pane.sent and not pane.controls and not pane.picked
+    assert not getattr(pane, "submits", []) and not getattr(pane, "selects", [])
+
+
 def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, monkeypatch, capsys):
     root, _panes, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
@@ -9467,3 +9507,34 @@ def test_codex_report_only_own_plain_file(codex_report):
     path.write_text(summary)
     assert _st(root, *args, str(path)) in (cli.OK, cli.CANNOT_TELL)
     assert eph.read(root, rec["name"])["result"]["summary"].split("\nend publication:")[0] == summary
+
+
+def test_busy_worktree_config_keeps_one_ticket_until_retry(store, monkeypatch):
+    from shantytown import workspace
+
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2") == cli.OK
+    (ticket,) = eph.tickets(root)
+    _two_slots(root)
+    run = subprocess.run
+
+    def busy(args, *rest, **kwargs):
+        if args[3:5] == ["worktree", "add"]:
+            return subprocess.CompletedProcess(
+                args, 255, "", "error: could not lock config file .git/config: File exists")
+        return run(args, *rest, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace.subprocess, "run", busy)
+        assert _st(root, "--drain") == cli.OK
+    (held,) = eph.tickets(root)
+    assert held["id"] == ticket["id"] and "Git config busy" in held["held"]
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1 and len(eph.live(root)) == 1
+    eph._put(root, dict(held, not_before=0))
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [] and len(launched) == 2
+    assert sorted(r["item"] for r in eph.live(root)) == ["it-1", "it-2"]

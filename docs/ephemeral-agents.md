@@ -258,7 +258,10 @@ to run `sudo -n true` and report what happened. The harness refuses the command
 (Claude: a permission deny; Codex: a forbidden rule), and the job reports it.
 
 On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
-review at the reviewed head and reads it back. Even if posting fails, it
+review at the reviewed head and reads it back unless the PR author and the
+authenticated GitHub login are confirmed to match. If either identity is
+unknown, `st` attempts the review and reports any failure as a refusal.
+Even if posting fails or the review is skipped, `st`
 attempts to dequeue the PR and disable auto-merge at its current head.
 After each action, `st` checks the PR identity, base branch and head again.
 Success requires an empty queue entry, queue membership set to false and
@@ -298,8 +301,10 @@ A stale approval leaves the remaining reviews intact. Human reviews and
 reviews at the approved head stand. Each dismissal is read back before arming.
 
 With a shared token, GitHub rejects change requests on agent PRs opened by
-the same account (HTTP 422). The controls then are the one-time disarm and
-the veto when `st` arms auto-merge. Command prefix deny rules can be bypassed
+the same account (HTTP 422). In that case `st` records a same-account note,
+keeps the signed verdict and comment, and reports the hold and disarm
+read-back. The hold and verdict veto prevent `st` from re-arming auto-merge.
+Command prefix deny rules can be bypassed
 with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
 `st` can therefore re-arm the PR. A follow-up should enforce the veto through
 a required GitHub check that stays red until the blocking review is resolved.
@@ -1420,7 +1425,10 @@ How to use it:
 - It is evidence for readers, not a permission. No check of st uses it.
 
 Names are generated as `eph-<job>-<6 hex>`. Each agent has its own worktree on
-branch `wt/<name>` when `--repo` names a checkout. A review, merge or triage
+branch `wt/<name>` when `--repo` names a checkout. New worktree branches
+start without an upstream so parallel launches avoid writing shared Git
+configuration. Reusing an existing branch preserves its tracking settings.
+A review, merge or triage
 job without `--repo` gets a scratch directory under the ledger; a task job
 without `--repo` is refused (below).
 
@@ -2048,17 +2056,44 @@ recruiter on; on by default it was a second recruiter beside Chaski. Set `recrui
 `[ephemeral.pool]` to limit new recruits to P0 while allowing explicit
 launches at any priority. The default allows all priorities.
 
+**Reading an idle pool.** `st agent spawn --pool status` separates unused
+general and P0-only slots after all pending claims. Each queued ticket is
+checked independently against live jobs and only the claims ahead of it in
+drain order. An urgent ticket can therefore fit even when a lower-priority
+claim takes the last slot in the totals. The check also accounts for delays,
+item waits and harness and job caps. Several tickets may fit the same slot.
+Launch checks still apply.
+Recruitable room also accounts for queued work and the explicit reserve.
+The last ready-work admission uses the original ticket’s enqueue time.
+For a capacity retry or a launched job, status looks up the original local
+admission receipt by event ID. Without that receipt the retry or job adds
+no evidence. A capacity reset or relaunch cannot refresh the age.
+When ranked recruitment is enabled, its last ready read is shown separately.
+A sample at least an hour old is marked stale for display only. Missing
+evidence is UNKNOWN. Neither age nor absence establishes current tracker
+demand or recruiter health. Check the ready-work event feed or ranked drain
+logs for recent activity. These diagnostics never poll or trigger a fill.
+
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
 ready-work event (an item became ready or was ranked), authorized for an
 administrator, lead or human shell under the normal identity policy. Set `reserve = 2` in
 `[ephemeral.pool]` to leave two slots for reviews and other explicit launches.
-The default is zero. Both ranked fills and ready-work events use
-`target = max(0, max_agents - reserve)`. Each fill counts
-`free = target - live - queued` and returns without
-reading anything when it is zero, when the pool is paused or draining, or when
-the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
+The default is zero. For both ranked fills and ready-work events, start with
+`total = max(0, max_agents - reserve)`. Recruitable room is the smaller of
+
+- `total - all occupied slots`
+- `max(0, total - P0-only slots) - occupied non-P0 slots`
+
+Count live slot holders and queued tickets. Exclude tickets with an item
+wait (`waits_on`) and held tickets still in the queued state whose
+`not_before` is in the future. A delay alone does not exempt a ticket.
+With two slots, one P0-only slot, no explicit reserve, one live P0 and
+an empty queue, both limits leave one general slot free.
+
+A fill stops when either limit is exhausted, when the pool is paused or
+draining, or when the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
 concurrent triggers cannot recruit past the target.
 
 **Candidates.** One read of the ready list, through the crew refill's own
@@ -2194,6 +2229,14 @@ chaski or a timer, as an administrator or lead) recruits the job:
  "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red|pr-old|pr-dirty|pr-blocked",
  "observed_at": "<UTC>"}
 ```
+
+For a `changes-requested` task, the drain copies the validated consumer event
+ID into `request_id` and records `recruit.requester` as `chaski` and
+`recruit.source` as `chaski:pr-changes-requested`. Queue tickets retain these
+fields through launch and retry. The authenticated actor remains in `spawned_by`.
+The event selects a specific PR. Unknown peer holdings trigger the explicit
+launch warning. A known holder still blocks launch at either admission check.
+A matching PR and head alone cannot establish the source of an older job.
 
 An `auto-merge` event (`review-satisfied`) is handled directly by code before
 the review-round cap, under administrator/lead authority. Old append-only
@@ -4811,6 +4854,11 @@ only if st wrote it during the current hold and less than 24 hours ago.
 st repo pr example/widget --renew-hold 15 --dry-run \
   --hold-kind decision --hold-reason "needs a maintainer decision" --hold-until decision
 ```
+
+When a Forgejo page is invalid, the refusal identifies the timeline or
+comments endpoint, the page number and the response shape. An empty
+comments list is valid. A null response cannot prove the list is empty,
+and an empty timeline cannot establish when the hold began.
 
 If the comment cannot be verified, the label stays. The job result reports
 the missing comment even if withdrawing auto-merge or pushing failed.

@@ -258,3 +258,142 @@ def test_the_tend_reap_sweep_reports_an_overdue_ticket(store, monkeypatch, capsy
     assert f"{t['id']} past queue TTL (1m): reported" in capsys.readouterr().err
     assert comments and comments[0][0] == "it-1"
     assert eph.read_ticket(root, t["id"])["overdue_reported_at"]
+
+
+def _status(root, **settings):
+    policy = config.Ephemeral(**settings)
+    return "\n".join(eph.pool_status(root, policy, policy.max_agents, NOW))
+
+
+def test_idle_pool_separates_reserves_without_creating_state(tmp_path):
+    out = _status(tmp_path, max_agents=7, priority_slots=2, recruit_reserve=1)
+    assert "5 general, 2 P0 only; queue empty" in out
+    assert "Chaski ready-work events (ranked drain off); 4 recruitable" in out
+    assert "UNKNOWN (no local admission)" in out
+    assert "last ranked ready read" not in out
+    assert not list(tmp_path.iterdir())
+
+
+def test_only_p0_fits_and_held_reason_appears_once(tmp_path):
+    _rec(tmp_path, priority=2)
+    _ticket(tmp_path, "ordinary", 1, NOW, "1" * 12)
+    _ticket(tmp_path, "urgent", 0, NOW, "2" * 12)
+    held = _ticket(tmp_path, "later", 0, NOW, "3" * 12)
+    eph._put(tmp_path, dict(held, held="retry this later", not_before=NOW + 30))
+    out = _status(tmp_path, max_agents=2, priority_slots=1)
+    assert "0 general, 1 P0 only" in out
+    assert out.count("fits P0 reserve") == out.count("blocked: P0 only") == 1
+    assert out.count("retry this later") == out.count("blocked: retry delay") == 1
+    assert eph.read_ticket(tmp_path, held["id"])["not_before"] == NOW + 30
+
+
+def test_ticket_fit_uses_local_caps_and_item_wait(tmp_path):
+    t = _ticket(tmp_path, "first", 1, NOW, "1" * 12)
+    assert "blocked: harness cap" in _status(tmp_path, max_agents=3, max_agents_by_harness={"claude": 0})
+    eph._put(tmp_path, dict(t, auto_harness=True))
+    assert "fits general" in _status(tmp_path, max_agents=3, max_agents_by_harness={"claude": 0})
+    assert "blocked: job cap" in _status(tmp_path, max_agents=3, limits={"task": {"max_concurrent": 0}})
+    eph._put(tmp_path, dict(t, waits_on={"until": NOW + 30, "why": "dependency pending"}))
+    out = _status(tmp_path, max_agents=3)
+    assert "blocked: item wait" in out and out.count("dependency pending") == 1
+    assert "fits general" not in out
+
+
+def test_event_and_ranked_evidence_are_independent(tmp_path):
+    t = _ticket(tmp_path, "first", 1, NOW - 60, "1" * 12)
+    eph._put(tmp_path, dict(t, recruit={"source": "chaski:ready-work"}))
+    path = eph.ledger_dir(tmp_path) / "recruit.json"
+    path.write_text(json.dumps({"at": NOW - 3600, "candidates": 0, "skipped": {"claimed": 3}}))
+    out = _status(tmp_path, max_agents=3, recruit=True)
+    assert "last local ready-work admission: 1m ago" in out
+    assert "last ranked ready read: 60m ago (stale), 0 candidate(s) then; skipped claimed 3" in out
+
+
+@pytest.mark.parametrize("data", [None, "{", "null", '{"at": 10, "candidates": null}'])
+def test_missing_or_bad_ranked_evidence_is_not_zero(tmp_path, data):
+    path = eph.ledger_dir(tmp_path) / "recruit.json"
+    if data is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data)
+    out = _status(tmp_path, max_agents=3, recruit=True)
+    assert "UNKNOWN" in out.split("last ranked ready read: ")[1].splitlines()[0]
+    assert "0 candidate" not in out
+
+
+def test_unreadable_ticket_is_not_an_empty_queue(tmp_path):
+    t = _ticket(tmp_path, "first", 1, NOW, "1" * 12)
+    eph._ticket_path(tmp_path, t["id"]).write_text("{")
+    out = _status(tmp_path, max_agents=3)
+    assert "capacity UNKNOWN" in out and "queue empty" not in out
+
+
+def test_pending_claim_uses_capacity_before_another_ticket_can_fit(tmp_path):
+    t = _ticket(tmp_path, "launching", 1, NOW, "1" * 12)
+    eph._put(tmp_path, dict(t, state=eph.CLAIMED, claimed_at=NOW))
+    _ticket(tmp_path, "second", 1, NOW, "2" * 12)
+    out = _status(tmp_path, max_agents=1)
+    assert "unused after 1 pending claim(s): 0 general" in out
+    assert out.count("blocked: pool full") == 1
+    assert "fits general" not in out
+
+
+@pytest.mark.parametrize("pending,queued,expected", [(2, 0, True), (0, 2, False)])
+def test_ticket_fit_matches_claimable_across_priorities(tmp_path, pending, queued, expected):
+    t = _ticket(tmp_path, "launching", pending, NOW, "1" * 12)
+    claim = dict(t, state=eph.CLAIMED, claimed_at=NOW)
+    eph._put(tmp_path, claim)
+    ticket = _ticket(tmp_path, "second", queued, NOW, "2" * 12)
+    caps = eph.routing(config.Ephemeral(max_agents=1))
+    ready = eph.claimable([ticket], [], [claim], NOW, **caps)
+    assert bool(ready) is expected
+    out = _status(tmp_path, max_agents=1)
+    assert "unused after 1 pending claim(s): 0 general" in out
+    assert ("fits general" in out) is expected
+    assert ("blocked: pool full" in out) is not expected
+
+
+def test_pending_p0_uses_last_reserved_slot(tmp_path):
+    _rec(tmp_path, priority=2)
+    t = _ticket(tmp_path, "launching", 0, NOW, "1" * 12)
+    eph._put(tmp_path, dict(t, state=eph.CLAIMED, claimed_at=NOW))
+    out = _status(tmp_path, max_agents=2, priority_slots=1)
+    assert "unused after 1 pending claim(s): 0 general, 0 P0 only" in out
+    assert "priority slots: 1 only for P0, 0 free" in out
+
+
+@pytest.mark.parametrize("relaunched", [False, True])
+@pytest.mark.parametrize("receipt", [False, True])
+def test_capacity_retry_does_not_refresh_event(tmp_path, relaunched, receipt):
+    from shantytown import pr_events, recruit
+
+    event_id = "a" * 64
+    original = _rec(tmp_path, now=NOW - 7100, queued_since=NOW - 7200,
+                    request_id=event_id, spawned_by=recruit.REQUESTER,
+                    recruit={"requester": "chaski", "source": recruit.READY_WORK_SOURCE},
+                    ended_at=NOW - 60, usage_limit={"reset_at": NOW - 30})
+    retry = eph._usage_ticket(original)
+    if receipt:
+        event = dict(original, event_id=event_id, reason=pr_events.READY_WORK, revision=1)
+        pr_events.settle(tmp_path, event, "admitted", NOW - 7200, "ready-work queued original (claude)")
+    # A relaunch can outlive the original job in the hot ledger.
+    jobs, queued = [], [retry]
+    if relaunched:
+        jobs = [dict(original, queued_since=eph._waits_since(retry), spawned_at=NOW - 10,
+                     ticket=retry["id"], ended_at=None)]
+        queued = []
+    lines = recruit.status_lines(tmp_path, config.Ephemeral(max_agents=3),
+                                 eph.pool_state(tmp_path), jobs, queued, NOW)
+    expected = "120m ago (stale)" if receipt else "UNKNOWN"
+    assert expected in lines[1]
+    assert "check the event feed" in lines[1]
+
+
+def test_recruitable_room_with_live_p0_and_waiting_tickets(tmp_path):
+    _rec(tmp_path, priority=0)
+    waiting = _ticket(tmp_path, "waiting", 2, NOW, "1" * 12)
+    eph._put(tmp_path, dict(waiting, waits_on={"until": NOW + 60, "why": "dependency"}))
+    held = _ticket(tmp_path, "held", 2, NOW, "2" * 12)
+    eph._put(tmp_path, dict(held, held="busy", not_before=NOW + 60))
+    assert "1 recruitable slot" in _status(tmp_path, max_agents=2, priority_slots=1)
+    eph._put(tmp_path, dict(held, not_before=NOW + 60))
+    assert "0 recruitable slot" in _status(tmp_path, max_agents=2, priority_slots=1)

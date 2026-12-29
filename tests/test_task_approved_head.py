@@ -237,3 +237,42 @@ def test_requeue_without_a_worktree_holds_no_name(tmp_path):
                  session_exists=lambda _: False, requeue=ticket)
     assert not (eph.ledger_dir(tmp_path) / 'held-names').exists()
     assert eph.new_name('task', root=tmp_path, names=('rex',)) == name
+
+
+@pytest.mark.parametrize("same_repo", [True, False])
+def test_parallel_task_branches_leave_shared_config_alone(store, tmp_path, monkeypatch, same_repo):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first = cli._resolve_repo('o/n')
+    base, _ = heads(first)
+    second = first
+    if not same_repo:
+        second = tmp_path / 'other'
+        git(first, 'clone', '--shared', str(first), str(second))
+        git(second, 'update-ref', 'refs/remotes/origin/main', base)
+    for repo in {first, second}:
+        git(repo, 'config', 'branch.autoSetupMerge', 'always')
+        # Model another writer holding the lock for the entire launch.
+        (repo / '.git/config.lock').write_text('busy')
+
+    ready = Barrier(2)
+    run = subprocess.run
+
+    def rendezvous(args, *rest, **kwargs):
+        if args[3:5] == ['worktree', 'add']:
+            ready.wait(timeout=10)
+        return run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', rendezvous)
+
+    def prepare(repo, name):
+        rec = dict(name=name, job='task', repo='o/n')
+        return eph.prepare_source_worktree(repo, rec, ensure=workspace.ensure_worktree)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        trees = list(pool.map(prepare, [first, second], ['eph-task-one', 'eph-task-two']))
+    for tree, repo in zip(trees, [first, second]):
+        assert git(tree, 'rev-parse', 'HEAD') == base
+        assert git(tree, 'for-each-ref', '--format=%(upstream)', 'refs/heads/wt/') == ''
+        assert (repo / '.git/config.lock').read_text() == 'busy'

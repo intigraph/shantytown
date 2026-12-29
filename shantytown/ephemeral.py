@@ -3510,12 +3510,16 @@ def raised_text(job: dict) -> str:
 PRIORITY_WINDOW_S = 24 * 3600
 
 
-def priority_use(root, policy, now: float) -> dict:
+def priority_use(root, policy, now: float, *, snapshot=None) -> dict:
     """The reserved slots, and what P0 work met in the last day: the longest wait
     for a slot, of started jobs and of tickets that still wait, and the raises
     to P0. Hot records only: a job stays hot for a day after it ends."""
-    jobs, queued = records(root), tickets(root)
-    holders, cap = slot_holders(live_jobs(jobs)), policy.max_agents
+    if snapshot is None:
+        jobs, queued = records(root), tickets(root)
+        occupied = slot_holders(live_jobs(jobs)) + starting(root, jobs, now, queue=queued)
+    else:
+        jobs, queued, occupied = snapshot
+    cap = policy.max_agents
     since = now - PRIORITY_WINDOW_S
     waits = [(r["spawned_at"] - r["queued_since"], r["item"], False) for r in jobs
              if urgent(r) and r.get("queued_since") and (r.get("spawned_at") or 0) >= since]
@@ -3532,15 +3536,15 @@ def priority_use(root, policy, now: float) -> dict:
     for _at, who, _item in raises:
         by[who] = by.get(who, 0) + 1
     return {"slots": reserved_slots(cap, policy.priority_slots),
-            "free": reserved_free(holders, cap, policy.priority_slots),
+            "free": reserved_free(occupied, cap, policy.priority_slots),
             "longest": max(waits, default=None), "raised": by}
 
 
-def priority_lines(root, policy, now: float) -> list[str]:
+def priority_lines(root, policy, now: float, *, snapshot=None) -> list[str]:
     """One line for --list and --pool status; none while no slot is reserved."""
     if policy.priority_slots <= 0 or policy.max_agents <= 0:
         return []
-    use = priority_use(root, policy, now)
+    use = priority_use(root, policy, now, snapshot=snapshot)
     line = f"priority slots: {use['slots']} only for P0, {use['free']} free"
     if use["longest"] is None:
         line += "; no P0 waited in 24h"
@@ -3569,11 +3573,45 @@ def pool_refusal(pool: dict) -> str:
     return ""
 
 
+def _ticket_fit(ticket, running, caps, now):
+    """Explain one ticket against the same snapshot, without promising a launch."""
+    if ticket.get("state") != QUEUED:
+        return ""
+    if (ticket.get("not_before") or 0) > now:
+        return "blocked: retry delay"
+    if ((ticket.get("waits_on") or {}).get("until") or 0) > now:
+        return "blocked: item wait"
+    cap, wanted = caps["cap"], caps["priority_slots"]
+    if room(running, cap, wanted, ticket) <= 0:
+        return "blocked: P0 only" if len(running) < cap else "blocked: pool full"
+    lanes = BALANCE_HARNESSES if automatic_task(ticket) else (ticket.get("harness"),)
+    if not any(room([r for r in running if r.get("harness") == lane],
+                    caps["harness_caps"].get(lane, cap), wanted, ticket) > 0
+               for lane in lanes):
+        return "blocked: harness cap"
+    job = ticket.get("job")
+    if job in caps["job_caps"] and room([r for r in running if r.get("job") == job],
+                                        caps["job_caps"][job], wanted, ticket) <= 0:
+        return "blocked: job cap"
+    if urgent(ticket) and reserved_free(running, cap, wanted):
+        return "fits P0 reserve"
+    return "fits general"
+
+
 def pool_status(root, policy, config_max: int, now: float) -> list[str]:
     """What the administrator reads: size, use, state, and the queue."""
+    from . import recruit
     pool = pool_state(root)
-    running, queued = live(root), tickets(root)
-    size = pooled(policy, pool).max_agents
+    unreadable = []
+    jobs = records(root, unreadable=unreadable)
+    running = live_jobs(jobs)
+    try:
+        queued = tickets(root, strict=True)
+    except (OSError, ValueError):
+        unreadable.append("queue")
+        queued = tickets(root)
+    policy = pooled(policy, pool)
+    size = policy.max_agents
     src = (f"set by {pool.get('size_by', 'operator')}, config {config_max}"
            if pool["size"] is not None and config_max > 0 else "config")
     state = ("draining" if pool["draining"] else "paused" if pool["paused"]
@@ -3583,12 +3621,28 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
              f"{len(queued)} queued"
              + (f", {held} of them kept for a passing reason"
                 if (held := sum(bool(t.get("held")) for t in queued)) else "")]
-    if pool["draining"] and not running:
+    if pool["draining"] and not running and not unreadable:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
         lines.append(reason)
-    lines += priority_lines(root, pooled(policy, pool), now)
     caps = routing(policy)
+    ticket_lines = render_tickets(queued, now)
+    if unreadable:
+        lines.append("capacity UNKNOWN: incomplete local job or queue records")
+    elif size > 0:
+        claims = starting(root, jobs, now, queue=queued)
+        occupied = running + claims
+        lines += priority_lines(root, policy, now, snapshot=(jobs, queued, occupied))
+        general = max(0, room(occupied, size, policy.priority_slots))
+        reserved = reserved_free(occupied, size, policy.priority_slots)
+        lines.append(f"unused after {len(claims)} pending claim(s): {general} general, "
+                     f"{reserved} P0 only" + ("; queue empty" if not queued else ""))
+        if not reason:
+            for i, ticket in enumerate(queued):
+                ahead = running + claims_ahead(claims, ticket)
+                if fit := _ticket_fit(ticket, ahead, caps, now):
+                    ticket_lines[i] += "  " + fit
+            lines += recruit.status_lines(root, policy, pool, jobs, queued, now)
     if caps["harness_caps"]:
         lines.append("per harness: " + ", ".join(
             f"{h} {sum(1 for r in running if r.get('harness') == h)}/{c}"
@@ -3602,7 +3656,7 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
         late = [t for t in queued if now - (t.get("enqueued_at") or now) > ttl * 60]
         lines.append(f"queue TTL {ttl}m: {len(late)} ticket(s) past it")
     lines += host_root_lines(root, now)
-    return lines + render(retained, now, recent=0) + render_tickets(queued, now)
+    return lines + render(retained, now, recent=0) + ticket_lines
 
 
 def overdue(root, ttl_minutes: int, now: float) -> list[dict]:
