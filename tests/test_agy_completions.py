@@ -155,3 +155,31 @@ def test_completion_contract_is_scoped(bad):
         "owner": "fixture", "roles": ["*"], "hooks": [hook | bad],
     })
     assert any("payload" in error for error in errors)
+
+
+def test_native_read_denial_and_invalid_receipt_have_distinct_exit_status(settings):
+    import subprocess
+    import sys
+
+    data = json.loads(settings.read_text())
+    data["hooks"]["PreToolUse"] = [
+        {"matcher": "^Read$", "hooks": [{"command": """echo '{"continue":false}'"""}]}]
+    data["hooks"]["PostToolUse"] = [
+        {"hooks": [{"payload": "agy-completion-v1", "command": "echo private"}]}]
+    settings.write_text(json.dumps(data))
+    event = native() | {"toolCall": {"name": "read_file", "id": "first",
+                                    "args": {"Path": "/work/file"}}}
+
+    def invoke(stage):
+        return subprocess.run(
+            [sys.executable, "-m", "shantytown.agy_hooks", "--settings", str(settings),
+             "--event", stage], input=json.dumps(event), text=True, capture_output=True,
+            timeout=10)
+
+    before = invoke("PreToolUse")
+    assert before.returncode == 0
+    assert json.loads(before.stdout)["decision"] == "deny"
+    after = invoke("PostToolUse")
+    assert after.returncode == 1
+    assert json.loads(after.stdout) == {}
+    assert after.stderr.strip() == "st agy hook: invalid agy completion receipt"
