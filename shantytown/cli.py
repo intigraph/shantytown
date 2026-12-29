@@ -12149,28 +12149,28 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
 def _spawn_report_lost(a) -> list[str]:
     """Tell the item and the administrator, once, about each launch that left
     only a grant. Nothing else would: no ticket and no record name it."""
-    from . import ephemeral as eph
-    from .events import FilesEvents
+    from . import ephemeral as eph, lost_starts, startup_alert
     lines, panes = [], _panes(a)
     for lost in eph.lost_launches(a.root, time.time()):
         name, text = lost["name"], eph.lost_text(lost)
-        if (getattr(panes, "job_alive", panes.exists)(f"st-{name}")
-                or not eph.claim_lost_report(a.root, name)):
+        if getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
             continue
-        cfg, _err = config.load_or_default(Path(a.root))
-        admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
-        legs = []
-        if admin:
-            legs.append(lambda: FilesEvents(Path(a.root) / "events").persist(
-                to=admin, frm=name, reason="ephemeral-launch-lost", rose=True, item=lost["item"],
-                item_status=None, detail=text, key=f"ephemeral:{name}:lost"))
+        # A crash after claiming the item comment must not swallow the alert.
+        with eph.lock(a.root):
+            if (eph.ledger_dir(a.root) / name / "lost-reported").exists():
+                continue
+            rec = dict(lost, spawned_at=lost["at"], job=lost_starts._from_grant(lost)["job"])
+            if not startup_alert.stage(a.root, rec, "", time.time(), grant=True):
+                lines.append(f"{name}: startup incident NOT saved")
+                continue
+            if not eph.claim_lost_report(a.root, name):
+                continue
+        startup_alert.flush(a.root, _spawn_result_route(a, panes)[2])
         if lost["item"]:
-            legs.append(lambda: _spawn_item_comment(a)(lost["item"], text))
-        for leg in legs:
             try:
-                leg()
-            except Exception as error:  # noqa: BLE001 — --list shows it for a day
-                text += f" [one report leg failed: {type(error).__name__}]"
+                _spawn_item_comment(a)(lost["item"], text)
+            except Exception as error:
+                text += f" [item comment failed: {type(error).__name__}]"
         lines.append(text)
     return lines
 

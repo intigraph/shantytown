@@ -201,6 +201,9 @@ def test_a_grant_with_no_ticket_and_no_record_is_reported_once(quiet, monkeypatc
         eph.settle(root, ticket["id"])
     for _ in range(2):
         assert _st(root, "--reap") == cli.OK
+    from shantytown.events import FilesEvents
+    incident, = FilesEvents(root / "events").pending("boss")
+    assert incident.reason == "ephemeral-launch-lost" and "grant only" in incident.detail
     ((item, body),) = comments
     assert item == "it-1" and "UNKNOWN" in body and not launched and eph.tickets(root) == []
     capsys.readouterr()

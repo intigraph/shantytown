@@ -73,7 +73,8 @@ _BOARD_KEYS = ("status", "priority", "labels", "defer_until", "issue_type", "tit
 def ended_with_outcome(rec: dict) -> bool:
     """An ended job that worked: neither a start that never ran nor one handed on."""
     result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
-    return result.get("cause") not in (*NEVER_RAN, *_CRASHED, *_HANDED_ON)
+    return not rec.get("startup_incident") and result.get("cause") not in (
+        *NEVER_RAN, *_CRASHED, *_HANDED_ON)
 
 
 def directory(root) -> Path:
@@ -182,7 +183,7 @@ def _from_job(rec: dict, at: float) -> dict:
     reason = str(result.get("summary") or result.get("cause") or "").split("\n", 1)[0]
     again = int(rec.get("attempt") or 1) < eph.MAX_ATTEMPTS
     return {"item": str(rec["item"]), "at": at, "job": rec.get("job"),
-            "class": classify(reason, crashed=result.get("cause") in _CRASHED),
+            "class": classify(reason, crashed=result.get("cause") in (*_CRASHED, "launcher died", "timeout")),
             "reason": reason, "requester": rec.get("spawned_by"), "priority": None,
             "source": rec["name"], "start": (f"st agent spawn --retry {rec['name']}" if again
                                              else _start_command(rec) + _override(reason)),
@@ -556,7 +557,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
             held.update(_items(rec))
             if rec.get("job") == "review":
                 reviewing.update(_about(rec))
-        elif cause in (*NEVER_RAN, *_CRASHED):
+        elif rec.get("startup_incident") or cause in (*NEVER_RAN, *_CRASHED):
             at = _number(rec.get("ended_at")) or _number(rec.get("spawned_at"))
             if at is None or not rec.get("item"):
                 unknown.append(str(rec.get("name")))

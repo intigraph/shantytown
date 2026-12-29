@@ -20,7 +20,7 @@ def _identity(value):
     return value if isinstance(value, str) and eph._ITEM.fullmatch(value) else "unknown"
 
 
-def stage(root, rec, reason, now, *, crashed=False):
+def stage(root, rec, reason, now, *, crashed=False, grant=False):
     """Under the ledger lock, save only controller classifications and identities."""
     if re.search("already has a (task job|review)", reason):
         return False
@@ -33,10 +33,12 @@ def stage(root, rec, reason, now, *, crashed=False):
         # Names return to the pool. A ticket, in contrast, drops only once.
         attempt = f"{source}.{rec.get('spawned_at') or now}" if rec.get("name") else source
         path = directory(root) / (_identity(attempt) + ".json")
+        if grant:
+            category = "grant only, outcome UNKNOWN"
         line = (f"{item} {job} {source} startup failed ({category}). "
                 "Check st agent spawn --list for recovery before requeueing.")
         eph._write_record(root, path, dict(source=source, item=item, line=line,
-                                          administrator=rec.get("administrator"), created=now))
+                                          administrator=rec.get("administrator"), created=now, grant=grant))
         return True
     except Exception as exc:
         print(f"startup incident NOT saved ({type(exc).__name__})", file=sys.stderr)
@@ -57,8 +59,9 @@ def _publish(root, db, path, cfg):
     if not admin:
         raise LookupError("administrator unknown")
     key = "startup:" + path.stem
+    reason = "ephemeral-launch-lost" if row.get("grant") else "ephemeral-startup-failed"
     event = FilesEvents(Path(root) / "events").persist(
-        to=admin, frm=row["source"], reason="ephemeral-startup-failed", rose=True,
+        to=admin, frm=row["source"], reason=reason, rose=True,
         item=row["item"], item_status=None, detail=row["line"], key=key)
     # Both stores accept a stable key, even after consumption. A crash between
     # writes can complete the transfer without reopening a delivered incident.
