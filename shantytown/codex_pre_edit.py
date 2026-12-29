@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-from .runtime import PRE_EDIT_TOTAL_BUDGET_SECS, pre_edit_guard_command
+from .runtime import PRE_EDIT_PER_CALL_SECS, PRE_EDIT_TOTAL_BUDGET_SECS
 
 
 def targets(payload):
-    if payload.get("tool_name") != "apply_patch":
+    if not isinstance(payload, dict) or payload.get("tool_name") != "apply_patch":
         return
     args = payload.get("tool_input")
     if not isinstance(args, dict):
@@ -37,13 +38,16 @@ def main():
     # manufacture a refusal from partial stdout nor override a later denial.
     deadline = time.monotonic() + PRE_EDIT_TOTAL_BUDGET_SECS
     payload = json.load(sys.stdin)
+    # Own the child directly so a timeout cannot orphan a shell's subprocess.
+    env = dict(os.environ, YUPANA_PROJECTION_HTTP_TIMEOUT_SECS=str(PRE_EDIT_PER_CALL_SECS),
+               YUPANA_PROJECTION_TOTAL_BUDGET_SECS=str(PRE_EDIT_TOTAL_BUDGET_SECS))
     for edit in targets(payload):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         try:
             result = subprocess.run(
-                ["/bin/sh", "-c", pre_edit_guard_command()], input=json.dumps(edit),
+                ["yupana", "hook", "pre-edit"], env=env, input=json.dumps(edit),
                 stdout=subprocess.PIPE, text=True, timeout=remaining, check=False)
             if result.returncode or not result.stdout.strip():
                 continue
