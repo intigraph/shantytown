@@ -374,8 +374,16 @@ it later. A positively observed resolution re-arms a genuine later recurrence.
 
 ## Pair an existing Codex crew server
 
-`st agent remote list [--json]` discovers per-card Codex control sockets and
-reports identity, host and observed availability. `st agent remote pair NAME
+`st agent remote list [--json]` lists standing agents and excludes jobs.
+For Claude and AGY, `remote_configured` reflects `SHANTY_REMOTE_CONTROL`
+(default on for Claude, off for AGY). On Linux, `launch_flag` reports whether
+the matching pane process has the remote-control flag. Either field can be
+null when evidence is missing. Even a present flag leaves `connection` unknown.
+The legacy `availability` value stays `unavailable` for these two harnesses.
+OpenCode reports `unsupported`.
+
+For Codex, discovery checks the per-card control socket and reports identity,
+host and observed availability. `st agent remote pair NAME
 [--json]` requests a short-lived manual code from that explicitly selected
 existing server. `--timeout` bounds each card request (default three seconds).
 Neither command launches, stops, restarts or enables a daemon. A stopped card

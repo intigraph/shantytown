@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import codex_daemon, harness
+from . import codex_daemon, harness, job_names
 from .answer import CouldNotLook, PartialAnswer
 from .deployment import local_host
 
@@ -153,6 +153,55 @@ def prerequisites(card, cards, root):
     return result
 
 
+def _launch_argv(args, card):
+    from .cli import _panes, _session_for
+
+    # ps flattens argument boundaries. A prompt mentioning a flag is not
+    # evidence of that flag, so require the original, delimited arguments.
+    if not sys.platform.startswith("linux") or getattr(args, "root", None) is None:
+        return None
+    process = _panes(args)._runtime_process(_session_for(card))
+    if not process or not process[0].isdecimal():
+        return None
+    with Path("/proc", process[0], "cmdline").open("rb") as stream:
+        data = stream.read(1_048_577)
+    if len(data) > 1_048_576 or not data.endswith(b"\0"):
+        return None
+    return data[:-1].decode().split("\0")
+
+
+def _launch_flag(args, card, program):
+    argv = _launch_argv(args, card)
+    if not argv:
+        return None
+    if Path(argv[0]).name == "node":
+        argv = argv[1:]
+    if not argv or Path(argv[0]).name != program:
+        return None
+    switches = {"--remote-control", "--rc"} if program == "claude" else {"--remote-control"}
+    for arg in argv[1:]:
+        if arg == "--":
+            break
+        if arg.partition("=")[0] in switches:
+            return True
+    return False
+
+
+def launch_posture(args, card, program):
+    # AGY inherits Claude's class, including its incompatible default-on
+    # reader. AGY and Codex share the explicit opt-in deployment policy.
+    reader = harness.ClaudeHarness if program == "claude" else harness.CodexHarness
+    try:
+        configured = reader._remote_control(getattr(args, "root", None))
+    except (OSError, ValueError, LookupError, harness.Unsupported):
+        configured = None
+    try:
+        observed = _launch_flag(args, card, program)
+    except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer):
+        observed = None
+    return {"remote_configured": configured, "launch_flag": observed, "connection": "unknown"}
+
+
 def describe_names(rows):
     """Local card labels cannot rename the provider's advertised server."""
     counts = {}
@@ -176,14 +225,19 @@ def run(args, registry, *, control_factory=Control):
         rows = []
         host = local_host(getattr(args, "root", None))
         for card in cards:
+            if job_names.looks_like_job(card.name):
+                if args.remote_action == "pair":
+                    raise RemoteError("jobs cannot be paired")
+                continue
             row = {"agent": card.name, "harness": None,
                    "host": card.host or host, "availability": "unavailable"}
             try:
                 row["harness"] = harness.name_for(card, root=getattr(args, "root", None))
+                harness.get(row["harness"])
             except (harness.UnknownHarness, LookupError, OSError, ValueError):
                 if args.remote_action == "pair":
                     raise RemoteError("cannot resolve selected card harness; no connection attempted") from None
-                row.update(availability="unknown", detail="cannot resolve card harness; no connection attempted")
+                row.update(harness=None, availability="unknown", detail="cannot resolve card harness; no connection attempted")
                 rows.append(row)
                 continue
             if card.host and card.host != host:
@@ -193,6 +247,12 @@ def run(args, registry, *, control_factory=Control):
             elif row["harness"] != "codex":
                 if args.remote_action == "pair":
                     raise RemoteError("selected card is not a Codex agent")
+                if row["harness"] in ("claude", "agy"):
+                    row.update(launch_posture(args, card, row["harness"]))
+                elif row["harness"] == "opencode":
+                    row.update(availability="unsupported", detail="Remote Control unsupported")
+                else:
+                    row.update(availability="unknown")
             else:
                 row.update(prerequisites(card, cards, getattr(args, "root", None)))
                 try:
@@ -236,6 +296,11 @@ def run(args, registry, *, control_factory=Control):
                         print("  Remote Control is configured off; no enable/start attempted.")
                     if row.get("managed_payload") == "missing":
                         print("  Selected managed standalone payload is missing; arrange its reviewed installation before a natural launch.")
+                if "launch_flag" in row:
+                    labels = {True: "on", False: "off", None: "unknown"}
+                    flags = {True: "present", False: "absent", None: "unknown"}
+                    print(f"  Remote Control configured: {labels[row['remote_configured']]}, "
+                          f"launch flag: {flags[row['launch_flag']]}, connection: unknown")
                 if "manual_pairing_code" in row:
                     print(f"Manual code: {row['manual_pairing_code']}\nExpires: {row['expires_at']} (UTC)")
                     print("Use the selected agent's manual pairing flow. Android/QR compatibility and reconnect are unverified.")

@@ -107,3 +107,95 @@ def test_non_linux_identity_is_unsupported_not_inactive(tmp_path, monkeypatch):
         with remote.Control("alice", 1):
             pytest.fail("connected without native process/peer proof")
     assert not isinstance(error.value, remote.Inactive)
+
+
+def forbidden(*_):
+    pytest.fail("unexpected probe")
+
+
+def test_all_harnesses_distinguish_defaults_from_launch_and_connection(tmp_path, monkeypatch, capsys):
+    cards = [Agent(h.name, harness=h.name) for h in remote.harness.all_harnesses()]
+    monkeypatch.setattr(remote, "local_host", lambda _: "here")
+    monkeypatch.setattr(remote, "_launch_argv", lambda _, card: {
+        "claude": ["claude", "--settings", "private", "prompt --remote-control"],
+        "agy": ["/bin/agy", "--remote-control", "--settings", "private"],
+    }[card.name])
+    args = SimpleNamespace(remote_action="list", root=tmp_path, json=True, timeout=1)
+
+    def control(name, timeout):
+        assert name == "codex"
+        return Connected()
+
+    assert remote.run(args, Registry(cards), control_factory=control) == 0
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+    rows = {r["harness"]: r for r in json.loads(output.out)}
+    assert set(rows) == {"codex", "agy", "claude", "opencode"}
+    assert rows["codex"]["availability"] == "connected"
+    assert rows["codex"]["server_name"] == "same-host"
+    assert rows["opencode"]["availability"] == "unsupported"
+    for name, default in (("claude", True), ("agy", False)):
+        assert rows[name]["remote_configured"] is default
+        assert rows[name]["launch_flag"] is not default
+        assert rows[name]["connection"] == "unknown"
+        assert rows[name]["availability"] == "unavailable"
+
+    args.json = False
+    assert remote.run(args, Registry(cards), control_factory=control) == 0
+    output = capsys.readouterr()
+    assert "configured: off, launch flag: present, connection: unknown" in output.out
+    assert "configured: on, launch flag: absent, connection: unknown" in output.out
+    assert "private" not in output.out + output.err
+
+
+@pytest.mark.parametrize("value,expected", [("yes", True), ("off", False), ("private", None)])
+def test_launch_observation_failure_preserves_deployment_setting(value, expected, tmp_path, monkeypatch, capsys):
+    root, _ = setup_root(tmp_path, value)
+    monkeypatch.setenv("SHANTY_REMOTE_CONTROL", "off" if expected else "on")
+
+    def unreadable(*_):
+        raise OSError("private provider output")
+
+    monkeypatch.setattr(remote, "_launch_argv", unreadable)
+    args = SimpleNamespace(remote_action="list", root=root, json=True, timeout=1)
+    cards = [Agent("a", harness="agy"), Agent("b", harness="claude")]
+    assert remote.run(args, Registry(cards), control_factory=forbidden) == 0
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+    for row in json.loads(output.out):
+        assert row["remote_configured"] is expected
+        assert row["launch_flag"] is None
+        assert row["connection"] == "unknown"
+
+
+def test_jobs_foreign_and_unknown_never_probed(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(remote, "local_host", lambda _: "here")
+    monkeypatch.setattr(remote, "launch_posture", forbidden)
+    cards = [Agent("eph-task-test", harness="agy"), Agent("rex-012abc", harness="codex"),
+             Agent("a", harness="claude", host="away"), Agent("b", harness="private")]
+    args = SimpleNamespace(remote_action="list", root=tmp_path, json=True, timeout=1)
+    assert remote.run(args, Registry(cards), control_factory=forbidden) == 0
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+    foreign, unknown = json.loads(output.out)
+    assert foreign["host"] == "away" and "remote_configured" not in foreign
+    assert unknown["availability"] == "unknown" and unknown["harness"] is None
+
+    args.remote_action = "pair"
+    for card in cards[:2]:
+        args.agent = card.name
+        assert remote.run(args, SimpleNamespace(get=lambda _: card), control_factory=forbidden) == 2
+        assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("argv,expected", [
+    (["bash", "-c", "agy --remote-control"], None),
+    (["agy", "--remote-control"], None),
+    (["claude", "--", "--remote-control"], False),
+    (["claude", "--remote-control-other"], False),
+    (["node", "/bin/claude", "--rc"], True),
+    (["claude", "--remote-control", "a"], True),
+])
+def test_flag_requires_matching_process_and_option(monkeypatch, argv, expected):
+    monkeypatch.setattr(remote, "_launch_argv", lambda *_: argv)
+    assert remote._launch_flag(None, Agent("a"), "claude") is expected
