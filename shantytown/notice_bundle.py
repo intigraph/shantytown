@@ -191,19 +191,28 @@ def reminders(db, recipient, now, *, turn):
     return summaries, panes
 
 
-def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None):
+def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None, startup=False):
     # Commit the ambiguous state BEFORE crossing the pane boundary. A kill
     # after typing and before receipt must never turn into an automatic replay.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        rows = db.execute("""SELECT * FROM notices WHERE recipient=? AND state='pending'
-                             AND (? OR (urgent=1 AND id=?) OR (urgent=0 AND ? IS NULL))
-                             ORDER BY urgent DESC, created, rowid""",
-                          (recipient, turn, urgent_id, urgent_id)).fetchall()
+        if startup:
+            # Wake immediately on the leading edge. Concurrent endings join
+            # the next turn or sweep, including after a confirmed non-send.
+            if db.execute("""SELECT 1 FROM notices WHERE recipient=? AND kind='startup'
+                             AND attempted>? LIMIT 1""", (recipient, now - 60)).fetchone():
+                return
+            rows = db.execute("""SELECT * FROM notices WHERE recipient=? AND kind='startup'
+                                 AND state='pending' ORDER BY created, rowid""", (recipient,)).fetchall()
+        else:
+            rows = db.execute("""SELECT * FROM notices WHERE recipient=? AND state='pending'
+                                 AND (? OR (urgent=1 AND id=?) OR (urgent=0 AND ? IS NULL))
+                                 ORDER BY urgent DESC, created, rowid""",
+                              (recipient, turn, urgent_id, urgent_id)).fetchall()
         if not rows and not turn:
             return
         bundle = list(bundle_entries(rows))
-        if (not turn and urgent_id is None and recipient in policy.agents
+        if (not startup and not turn and urgent_id is None and recipient in policy.agents
                 and len(bundle) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
             return
         late = bool(rows) and not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
@@ -250,6 +259,12 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
     return result
 
 
+def startup(root, db, policy, recipient, wake, now):
+    from . import halt
+    if wake is not None and halt.active(root) is None:
+        deliver(db, policy, recipient, recipient, wake, now, startup=True)
+
+
 def dispatch(root, db, policy, recipient, routes, now):
     from . import halt
     from .stopped import FilesStops
@@ -264,7 +279,7 @@ def dispatch(root, db, policy, recipient, routes, now):
     # Snapshot IDs so a confirmed non-send cannot starve another urgent row
     # or an aged routine bundle. Each claim still rechecks pending under lock.
     urgent = db.execute("""SELECT id FROM notices WHERE recipient=? AND state='pending'
-                           AND urgent=1 ORDER BY created, rowid""", (recipient,)).fetchall()
+                           AND urgent=1 AND kind!='startup' ORDER BY created, rowid""", (recipient,)).fetchall()
     for row in urgent:
         deliver(db, policy, recipient, destination, wake, now, urgent_id=row["id"])
     deliver(db, policy, recipient, destination, wake, now)
@@ -378,6 +393,7 @@ def sweep(root, policy, routes):
         with closing(connect(root)) as db:
             for row in db.execute("SELECT DISTINCT recipient FROM notices WHERE state='pending'").fetchall():
                 try:
+                    startup(root, db, policy, row[0], routes[2], time.time())
                     dispatch(root, db, policy, row[0], routes, time.time())
                 except Exception as exc:
                     print(f"notice_bundle: {row[0]} UNKNOWN ({type(exc).__name__})", file=sys.stderr)

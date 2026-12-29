@@ -2783,6 +2783,9 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(
         assert _st(root, *spawn, "it-2") == cli.OK
         assert _st(root, "--stop", first["name"]) == cli.OK
 
+    wakes = []
+    monkeypatch.setattr(cli, "_spawn_result_route",
+                        lambda *_: (None, None, lambda to, text: wakes.append((to, text)) or True))
     sentinel = "private-sentinel"
     pane = NullPanes(screen=screen)
     if category == "unknown":
@@ -2800,6 +2803,12 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(
     else:
         assert _st(root, *spawn, "it-2") == cli.CANNOT_TELL
     record = eph.read(root, launched[-1].name)
+    incidents = [e for e in FilesEvents(root / "events").pending("boss")
+                 if e.reason == "ephemeral-startup-failed"]
+    incident, = incidents
+    assert incident.item == "it-2" and incident.frm == record["name"]
+    assert "before-typing" in incident.detail and sentinel not in incident.detail
+    assert [(to, incident.detail in text) for to, text in wakes] == [("boss", True)]
     assert record.get("startup_composer_refusal") == category
     assert sentinel not in json.dumps(record)
     result = record["result"]
@@ -3117,6 +3126,10 @@ def test_a_twice_crashing_ticket_fails_and_the_next_drain_launches_the_other(sto
     assert _st(root, "--drain") != cli.OK          # the crash is reported, not raised
     err = capsys.readouterr().err
     assert "launch crashed: FileNotFoundError" in err
+    incident, = [e for e in FilesEvents(root / "events").pending("boss")
+                 if e.reason == "ephemeral-startup-failed"]
+    assert incident.frm == bad["id"] and "crash" in incident.detail
+    assert "checkout" not in incident.detail
     assert eph.live(root) == []                    # a process that crashed takes no other ticket
     assert _st(root, "--drain") == cli.OK
     assert [r["item"] for r in eph.live(root)] == ["it-good"]
@@ -4340,6 +4353,7 @@ def test_unverified_launch_requeues_once_in_a_fresh_pane(store, monkeypatch):
     first = launched[0].name
     retry, = eph.tickets(root)
     assert retry['submission_retry'] and eph.read(root, first) is None
+    assert not FilesEvents(root / "events").pending("boss")
     assert not panes.exists('st-' + first)
     assert _st(root, '--drain') == cli.CANNOT_TELL
     assert len(launched) == 2 and launched[1].name != first

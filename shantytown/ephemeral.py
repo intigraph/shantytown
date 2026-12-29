@@ -2682,7 +2682,8 @@ def released_ticket(ticket, *, recovered=False, not_before=None, held=None, acco
                 **(account_waiting(*account_wait) if account_wait else {}))
 
 
-def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
+def drop(root, tid: str, reason: str, now: float, *, lost: bool = False,
+         refused: bool = False) -> str:
     """Remove a ticket that must never launch, keeping it and its reason under
     queue/dropped/ as the log. Returns the line to print. `lost`: the launch died
     rather than being refused, so the item gets a comment too."""
@@ -2692,7 +2693,12 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
     d = queue_dir(root) / "dropped"
     d.mkdir(parents=True, exist_ok=True)
     out = d / f"{tid}.json"
+    incident = False
+    if lost or refused:
+        from . import startup_alert
+        incident = startup_alert.stage(root, t, reason, now)
     out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason,
+                                   **({"startup_incident": True} if incident else {}),
                                    **({"lost": True} if lost else {})),
                               indent=2, sort_keys=True))
     _ticket_path(root, tid).unlink()
@@ -7084,6 +7090,11 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                     rec["review_capped"] = True
             if residuals:
                 rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
+            from .job_evidence import NEVER_RAN
+            failed_start = (cause in NEVER_RAN or cause == "launch stalled"
+                            or (rec["state"] == LAUNCHING and cause in ("launcher died", "died", "timeout")
+                                and not rec.get("turns") and not (rec.get("bound_haul") or {}).get("started")
+                                and (rec.get("delivery") or {}).get("state") != "verified"))
             rec["state"] = ENDING
             rec["ended_at"] = now
             if cause == "usage limit":
@@ -7100,6 +7111,11 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
+            if failed_start:
+                from . import startup_alert
+                if startup_alert.stage(root, rec, summary.split("\n", 1)[0], now,
+                                       crashed=cause != "launch refused"):
+                    rec["startup_incident"] = True
             write(root, rec)
     return rec
 
@@ -7360,6 +7376,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     elif route is not None and queued_by_crew(rec, card_of, is_up):
         route = TO_LEAD     # result_recipient below names the spawner
     def bundled(to, recorded):
+        if rec.get("startup_incident") and to == rec["administrator"]:
+            return True
         if bundle is None or to not in bundle[1].agents:
             return False
         from . import notice_bundle
@@ -8303,6 +8321,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     if residuals and not group_problems:
         verdict = "done"
     rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
+    if rec.get("startup_incident"):
+        from . import startup_alert
+        startup_alert.flush(root, wake)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
     if launch_requeued(rec["result"]):

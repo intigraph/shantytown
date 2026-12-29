@@ -1496,6 +1496,14 @@ still-pending request and prevents a failed delivery from requeuing it.
 Overlapping drains trigger a fresh local check without waiting for each
 other. A held or unreadable pool leaves the prior state alone.
 
+Terminal startup failures also go directly to the administrator, even without
+bundle configuration or a known priority. Each failed attempt leaves a durable
+event before the first pane wake. Further failures within a minute join the
+next turn or reaper batch. An unconfirmed wake is never typed again. A launch
+handed back to the queue does not trigger an incident. Check
+`st agent spawn --list` for current lost starts and replacement work before
+requeueing. The incident records the failure even after recovery.
+
 For results and dropped starts, P0, deadlines in the next two hours,
 unreadable priority or deadline, missing
 records, unproven authorship, review caps and first alerts bypass the wait.

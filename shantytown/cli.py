@@ -12031,6 +12031,10 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         to = eph.failure_recipient(to, cards, None) if to in paused else None
         if not to:
             to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    if ticket.get("startup_incident") and to:
+        admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if to == admin:
+            return  # The incident already owns the administrator wake.
     if to and to != "operator" and to not in paused:
         if not started and to in cfg.notice_bundle.agents:
             from . import notice_bundle
@@ -12050,7 +12054,9 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
 
 def _spawn_notify_dropped(a):
     """Tell each requester, once, why its ticket is gone and how to queue it again."""
-    from . import ephemeral as eph
+    from . import ephemeral as eph, startup_alert
+    if startup_alert.directory(a.root).exists():
+        startup_alert.flush(a.root, _spawn_result_route(a, _panes(a))[2])
     for ticket in eph.dropped(a.root, time.time()):
         hint = eph.requeue_hint(a.root, ticket)
         _spawn_queue_notice(a, ticket, f"dropped {ticket['id']}: {ticket['reason']}"
@@ -12497,7 +12503,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             # would admit the ticket's requester, whoever wrote the ticket.
             with eph.lock(a.root):
                 if eph.owns_claim(a.root, ticket):
-                    print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time())}",
+                    print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time(), refused=True)}",
                           file=sys.stderr)
             _spawn_notify_dropped(a)
             continue
@@ -12561,7 +12567,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 why = "launch refused: " + (getattr(ns, "_ticket_refused", None)
                                             or f"spawn returned {out}")
                 why += drain_log.failure(ticket["id"], "ticket dropped")
-                print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time())}",
+                print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time(), refused=True)}",
                       file=sys.stderr)
         _spawn_notify_dropped(a)
         if out != OK:
@@ -12600,7 +12606,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
 
     if not dry_run:
         _policy, reap_cfg = _spawn_verdict_policy(a)
-        from . import notice_bundle
+        from . import notice_bundle, startup_alert
+        if startup_alert.directory(a.root).exists():
+            startup_alert.flush(a.root, _spawn_result_route(a, panes)[2])
         if notice_bundle.database(a.root).exists():
             notice_bundle.sweep(a.root, reap_cfg.notice_bundle, _spawn_result_route(a, panes))
         jobs = eph.live(a.root)
