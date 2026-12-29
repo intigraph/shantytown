@@ -502,7 +502,7 @@ class ClaudeHarness:
             "SHANTY_REMOTE_CONTROL must be true or false; refusing to guess "
             f"the external-relay posture from {raw!r}")
 
-    def launch(self, card: Agent, settings_path: str, root=None) -> str:
+    def launch(self, card: Agent, settings_path: str, root=None, *, prepare=True) -> str:
         # --no-chrome: crew agents do not use the Chrome integration, and WITHOUT
         # this a first-run claude stops at a "Claude in Chrome extension detected"
         # consent prompt that BLOCKS the ready UI — so st agent new's verify never sees
@@ -525,7 +525,6 @@ class ClaudeHarness:
         from . import harness_options
         harness_options.warn_unsupported(card, self.name)
         from .memory_lifecycle import launch_settings
-        settings_path = launch_settings(settings_path, prepare=True)
         chrome = "--chrome" if harness_options.chrome(card) else "--no-chrome"
         flags = chrome
         from . import ephemeral
@@ -559,6 +558,7 @@ class ClaudeHarness:
         # card; nobody else inherits it (the pilot, aegis-qdal.5).
         if card.dangerous:
             flags += " --dangerously-skip-permissions"
+        settings_path = launch_settings(settings_path, prepare=prepare)
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17, the other half of #9).
         # The field was persisted so a restart would not silently revert to the
         # default — and then the launcher never read it, so it reverted anyway.

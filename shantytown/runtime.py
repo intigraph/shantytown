@@ -1874,7 +1874,7 @@ class ClaudeRuntime:
         from . import harness as harness_mod
         return harness_mod.for_card(card, root=self._root).hooks(card)
 
-    def compose(self, card: Agent) -> str:
+    def compose(self, card: Agent, *, preview=False) -> str:
         """Build the launch string, or RAISE. Never returns a settings-less launch.
 
         Order matters. Resolve the harness the CARD names FIRST — an unknown one
@@ -1919,10 +1919,14 @@ class ClaudeRuntime:
             )
         from .job_tools import prepare_settings as prepare_job_settings
         try:
-            settings_path = prepare_job_settings(self._root, card, settings_path)
+            if not preview:
+                settings_path = prepare_job_settings(self._root, card, settings_path)
         except (OSError, ValueError) as exc:
             raise SettingsError(f"job tool profile not prepared: {exc}") from None
-        launch = program.launch(card, settings_path, root=self._root)
+        if preview and program.name == "claude":
+            launch = program.launch(card, settings_path, root=self._root, prepare=False)
+        else:
+            launch = program.launch(card, settings_path, root=self._root)
         # The invariant, asserted where it is made. If this ever fails, the bug is
         # here, not downstream — a settings-less string must be UNREACHABLE.
         # ASKED OF THE HARNESS, not grepped for `--settings`: that flag is Claude
@@ -1940,7 +1944,16 @@ class ClaudeRuntime:
         from . import job_launch
         prepared = job_launch.for_card(self._root, card)
         if prepared:
-            return prepared[0]['settings']
+            spec, _ = prepared
+            if spec['harness'] == 'claude' and Path(spec['argv'][0]).name == 'claude':
+                # The private copy is created after dropping identity. Never
+                # substitute the stale source when the controller cannot read it.
+                from .memory_lifecycle import launch_settings
+                try:
+                    return launch_settings(spec['settings'], prepare=False)
+                except (OSError, ValueError):
+                    return None
+            return spec['settings']
         from .account_auth import settings_path
         base = settings_path(card, self._resolve(card), self._root)
         try:
@@ -1961,7 +1974,7 @@ class ClaudeRuntime:
         from .account_auth import settings_path
         settings_path(card, self._resolve(card), self._root, prepare=True)
 
-    def start(self, card: Agent, pane: str) -> None:
+    def start(self, card: Agent, pane: str, *, launch=None) -> None:
         """The seam: compose (may refuse) THEN deliver via Panes. Panes stays
         runtime-blind — it only ever sees a finished string.
 
@@ -1978,8 +1991,10 @@ class ClaudeRuntime:
         # purpose — that is what starting an agent IS. The send guard
         # (tmux.PaneNotAgent) refuses shells for message traffic, and this
         # is the one caller for which a shell is the correct target.
-        self.prepare_account_settings(card)
-        self._panes.send(pane, self.compose(card), allow_shell=True)
+        if launch is None:
+            self.prepare_account_settings(card)
+            launch = self.compose(card)
+        self._panes.send(pane, launch, allow_shell=True)
 
     def is_live(self, screen: str) -> bool:
         """Is the runtime OBSERVED live in this captured pane? Runtime-specific:

@@ -383,6 +383,14 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
             assert json.loads(Path(argv[2]).read_text()) == {
                 'autoMemoryEnabled': False, 'env': {'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1'}}
             assert settings.read_text() == stale
+            from shantytown.launched import FilesLaunches
+            from shantytown.runtime import ClaudeRuntime
+            monkeypatch.setattr(jobs, 'for_card', lambda root, card: (spec, 'fixture'))
+            runtime = ClaudeRuntime(None, lambda card: None, root=tmp_path)
+            launches = FilesLaunches(tmp_path / 'launched')
+            stamp = launches.record(spec['principal'], runtime.settings_path(None))
+            assert stamp.settings == argv[2]
+            assert launches.snapshot(spec['principal']) == Path(argv[2]).read_bytes()
         else:
             assert argv[-8:] == ['-c', 'features.memories=false', '-c', 'memories.generate_memories=false',
                                  '-c', 'memories.use_memories=false', '--', 'prompt']

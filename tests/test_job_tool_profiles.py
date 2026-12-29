@@ -580,6 +580,9 @@ def test_agy_profile_gates_mcp_tools_through_the_native_hook_adapter(tmp_path):
     assert jobs.selected_settings(tmp_path, card, str(base)) == str(target)
     assert (base.read_bytes(), base.stat().st_mtime_ns) == before
     assert target.stat().st_mode & 0o777 == 0o600
+    canonical = json.loads(target.read_text())
+    assert "autoMemoryEnabled" not in canonical
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in canonical.get("env", {})
     # The launch passes the job's own native file, and the workspace hooks
     # name the job's canonical file (agy SessionStart refuses a mismatch).
     assert json.loads(agy.native_settings_path(target).read_text()) == {"useG1Credits": False}

@@ -13736,7 +13736,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         harness_mod.require_role_harness(card, root=a.root)
         if not dry_run and hasattr(runtime, "prepare_account_settings"):
             runtime.prepare_account_settings(card)
-        launch = runtime.compose(card)
+        if dry_run and isinstance(runtime, ClaudeRuntime):
+            launch = runtime.compose(card, preview=True)
+        else:
+            launch = runtime.compose(card)
     except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
             harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
         return _launch_refused(a, e)
@@ -13930,7 +13933,13 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     _check_admission(a)
     from .roster_events import mutation
     with mutation(a.root, launched=card.name):
-        runtime.start(card, session)
+        # Rebuilding Claude's private copy here would undo the StopFailure
+        # repair. Other providers can depend on the newly provisioned kit.
+        if (not uid_launch and isinstance(runtime, ClaudeRuntime)
+                and harness_mod.name_for(card, root=a.root) == "claude"):
+            runtime.start(card, session, launch=launch)
+        else:
+            runtime.start(card, session)
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this

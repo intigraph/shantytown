@@ -403,11 +403,47 @@ def test_new_dry_run_does_not_ensure_the_workspace(tmp_path, monkeypatch, capsys
     assert called == [], "dry-run cloned"
 
 
+def test_new_launches_and_stamps_the_repaired_private_settings(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = _world(tmp_path, workspace=str(ws), harness="claude")
+    role = root / "settings/worker.settings.json"
+    stale = json.dumps({"autoMemoryEnabled": True,
+                        "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"},
+                        "hooks": {"StopFailure": [{"hooks": [
+                            {"command": "python -m shantytown.stop_failure --root old"},
+                            {"command": "operator-failure"}]}]}})
+    role.write_text(stale)
+    panes = NullPanes(screen=READY, live=set())
+    monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: panes)
+    args = _Args(root=root)
+    assert cli._cmd_new(args) == cli.OK
+    argv = shlex.split(next(text for _, text in panes.sent if "--settings" in text))
+    effective = Path(argv[argv.index("--settings") + 1])
+    assert role.read_text() == stale
+    assert cli._launches(args).get("ellie").settings == str(effective)
+    assert cli._launches(args).snapshot("ellie") == effective.read_bytes()
+    settings = json.loads(effective.read_text())
+    assert settings["autoMemoryEnabled"] is False
+    assert settings["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    commands = [h["command"] for group in settings["hooks"]["StopFailure"]
+                for h in group["hooks"]]
+    assert "operator-failure" in commands
+    from shantytown.runtime import stop_failure_hooks
+    assert [c for c in commands if "shantytown.stop_failure" in c] == [
+        stop_failure_hooks(root)[0]["hooks"][0]["command"]]
+
+
 def test_new_dry_run_prints_and_creates_nothing(tmp_path, monkeypatch, capsys):
     root = _world(tmp_path)
+    role = root / "settings/worker.settings.json"
+    stale = '{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}'
+    role.write_text(stale)
     panes = NullPanes(live=set())
     monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: panes)
     rc = cli._cmd_new(_Args(root=root, dry_run=True))
+    assert list(role.parent.iterdir()) == [role]
+    assert role.read_text() == stale
     assert rc == cli.OK
     out = capsys.readouterr().out
     assert "would launch" in out and "--settings" in out
