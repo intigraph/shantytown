@@ -343,11 +343,11 @@ def _busy_alert(tmp_path, monkeypatch, state):
 
     monkeypatch.setattr(panes, "send", synthetic_send)
 
-    def sweep(dep="dep", status="closed"):
+    def sweep(dep="dep", status="closed", *, show=None):
         return BlockedMisstatusAlerter(
             tmp_path, reg, panes, now=NOW, log=logs.append,
             bd_blocked=lambda: [_row("held", 1)],
-            bd_show=lambda bid: _detail((dep, status))).sweep()
+            bd_show=show or (lambda bid: _detail((dep, status)))).sweep()
 
     assert sweep() == []
     [path] = (tmp_path / "delivery").glob("send-*.json")
@@ -416,3 +416,23 @@ def test_misstatus_late_delivery_cannot_credit_replacement(tmp_path, monkeypatch
     assert sweep("replacement") == ["held"]
     assert sweep("replacement") == []
     assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("state", ["queued", "deferred"])
+@pytest.mark.parametrize("inspection", ["show error", "unknown gate"])
+def test_misstatus_delivery_during_unreadable_inspection(
+        tmp_path, monkeypatch, state, inspection):
+    sweep, attempts, logs, path = _busy_alert(tmp_path, monkeypatch, state)
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), state="delivered")))
+
+    def unreadable(bid):
+        if inspection == "show error":
+            raise OSError("unavailable")
+        return _gated("pending", deps=[("dep", "closed")])
+
+    assert sweep(show=unreadable) == []
+    assert ("could not inspect" if inspection == "show error" else "UNKNOWN") in logs[-1]
+    assert sweep() == []
+    assert len(attempts) == 1
+    assert sweep("replacement") == []
+    assert len(attempts) == 2 and "(replacement)" in attempts[-1]

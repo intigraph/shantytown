@@ -3077,7 +3077,12 @@ class BlockedMisstatusAlerter:
                     if bid not in live or now - value >= 86400:
                         del entries[key]
                 elif key != current.get(bid):
-                    if self._receipt_state(value) not in ("queued", "deferred"):
+                    state = self._receipt_state(value)
+                    if state == "delivered" and bid in live:
+                        # An unreadable inspection cannot verify a current alert,
+                        # but delivery still starts the original facts' cooldown.
+                        entries[key] = now
+                    elif state not in ("queued", "deferred"):
                         del entries[key]
             if not entries:
                 del ledger[bid]
