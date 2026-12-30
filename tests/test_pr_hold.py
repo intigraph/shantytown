@@ -155,7 +155,7 @@ def ending(source, monkeypatch):  # noqa: F811
         git(ws, "commit", "-qm", TITLE)
         before()
         head, branch = git(ws, "rev-parse", "HEAD"), f"wt/{rec['name']}"
-        rec.update(item="project-new", forge=forge)
+        rec.update(item="project-new", forge=forge, hold_source=pr_hold.launch_source(hold, details))
         if hold:
             rec["hold"] = True
             if details:
@@ -239,6 +239,37 @@ def test_a_guard_change_opens_as_a_held_draft_without_being_asked(ending, forge)
     assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
     assert "changes shantytown/provision.py and 1 more, listed in .github/hold-paths.txt" in note
     assert rec["publication"]["hold"]["set"] is True
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("fault", ["ready", "labels", "unreadable", "outcome"])
+def test_protected_hold_must_survive_controller_readback(ending, monkeypatch, forge, fault):
+    run = pr_preflight.run
+
+    def changed_after_settlement(*args, **kwargs):
+        result = run(*args, **kwargs)
+        assert result["hold"]["set"] and result["hold"]["draft"]
+        fake = kwargs["api"]
+        if fault == "ready":
+            fake.pull.update(draft=False, title=TITLE)
+        elif fault == "labels":
+            fake.pull.pop("labels")
+        elif fault == "unreadable":
+            def unavailable(*args):
+                raise OSError("read failed")
+            fake._get = unavailable
+        else:
+            result.pop("hold")
+        return result
+
+    monkeypatch.setattr(pr_preflight, "run", changed_after_settlement)
+    fake, note, rec = ending(forge=forge, hold=False, listed=HOLD_LIST, files=GUARD_CHANGE)
+    assert rec["hold_source"] == "review-policy"
+    assert len(fake.comments) == len(fake.events) == 1
+    assert rec["end_publication"]["hold"]["set"] is False
+    assert "label set and read back" not in note
+    if fault == "ready":
+        assert "HOLD INCOMPLETE" in note and "OPEN AND NOT HELD" not in note
 
 
 def test_an_unlisted_change_opens_ready_as_before(ending):

@@ -892,21 +892,35 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': 'unknown'}
         raise
     number = result['number']
+    policy = result.get('hold_policy') or {}
+    needs_hold = pr_hold.wanted(rec) or bool(policy.get('sources')) or bool(result.get('hold'))
     try:
         info = api(f"repos/{rec['repo']}/pulls/{number}")
         binding = task_publication.pr_binding(rec['repo'], number, info,
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
-        policy = result.get('hold_policy')
         if policy and (policy['base'] != info['base'].get('sha')
                        or policy['base_ref'] != info['base'].get('ref')
                        or policy['node_id'] != (info.get('node_id') or info.get('id'))):
             raise eph.Refused('publication hold target changed during read-back')
-        if result.get('hold') and providers.for_record(rec).title_drafts:
-            result['hold']['draft'] = pr_hold.forgejo_draft(info)
+        if needs_hold:
+            # Settlement precedes the binding read. Never replay the label or
+            # comment if that last read contradicts the earlier receipt.
+            held = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
+            draft_state = (pr_hold.forgejo_draft(info) if providers.for_record(rec).title_drafts
+                           else info.get('draft'))
+            held['draft'] = draft_state if type(draft_state) is bool else None
+            if held.get('set') is True:
+                if not pr_hold.labelled(info):
+                    held.update(set=False, reason='hold label missing on controller read-back')
+                elif held['draft'] is not True:
+                    held.update(set=False, label_verified=True,
+                                reason='draft state unverified on controller read-back')
+            else:
+                held['set'] = False
     except Exception as error:
-        if (result.get('hold') or {}).get('set') is False:
+        if needs_hold:
             error.needs_hold = True
         # The create answered #N, so a PR exists as far as the forge said; only
         # its read-back or binding failed. Keep the number as UNVERIFIED for
@@ -917,8 +931,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     receipt = {**binding, 'verified': True, 'url': result['created']}
     if result.get('hold_policy'):
         receipt['hold_policy'] = result['hold_policy']
-    if pr_hold.wanted(rec) or result.get('hold'):
-        receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
+    if needs_hold:
+        receipt['hold'] = held
     if redacted:
         receipt['redacted'] = redacted
     if note := record_author(root, rec, result):

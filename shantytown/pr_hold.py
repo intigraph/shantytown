@@ -253,6 +253,8 @@ def line(held):
         if held.get("draft"):
             text += "; the PR is a draft until a person lifts the hold and marks it ready"
         return text + because
+    if held.get("label_verified"):
+        return f"HOLD INCOMPLETE{why}; keep the label and verify the PR is a draft" + because
     left = {True: "the PR stays a draft", False: "the PR is OPEN AND NOT HELD"}.get(
         held.get("draft"), "treat the PR as NOT HELD")
     return f"{LABEL.upper()} LABEL NOT PROVEN{why}; {left}; set the label by hand" + because

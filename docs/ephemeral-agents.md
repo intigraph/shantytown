@@ -4881,6 +4881,10 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
 - **New pull request.** No forge creates a pull request with a label in one
   step, so st opens it as a draft, sets the label, and reads the label and the
   draft state back. This applies to the job's DONE ending and to `st repo pr`.
+  At job handoff the controller checks both again against the same PR and head.
+  If that read contradicts the hold receipt, st reports an incomplete hold
+  without repeating the label or comment. A missing or unconfirmed draft
+  blocks DONE even when the label is present.
   CI that must run on the ready state needs the `ready_for_review` event.
 - **The label is not proven.** If the label call or the read-back fails, the
   pull request stays a draft. A verified final Forgejo publication with a
