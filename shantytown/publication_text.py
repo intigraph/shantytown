@@ -813,11 +813,17 @@ def _release_lines(read, commit, path, proof):
     """Only an independently reviewed whole file can bind a checksum to its use."""
     expected, checksums = proof
     try:
-        spec = f"{commit}:{path}"
-        text = read("show", spec)
+        # Freeze the index once so mode, size and contents describe one blob.
+        tree = commit or read("write-tree").strip()
+        entry = read("ls-tree", "-lz", tree, "--", ":(literal)" + path)
+        meta, name = entry.removesuffix("\0").split("\t")
+        mode, kind, oid, size = meta.split()
+        if name != path or mode not in {"100644", "100755"} or kind != "blob":
+            raise ValueError
+        text = read("show", oid)
         data = text.encode("utf-8")
         # Text-mode Git readers can normalize CRLF or strip a final newline.
-        if (len(data) != int(read("cat-file", "-s", spec))
+        if (len(data) != int(size)
                 or hashlib.sha256(data).hexdigest() != expected):
             raise ValueError
     except Exception:

@@ -1877,8 +1877,8 @@ def test_proof_fails_closed(pins_repo, path, text, failure):
                 raise OSError
             if failure == "shift":
                 return "\n" + read(*args)
-        if args[0] == "cat-file" and failure == "size":
-            return "0"
+        if args[0] == "ls-tree" and failure == "size":
+            return read(*args).replace(f"{len(text)}\t", "0\t")
         return read(*args)
 
     _check_both(inconsistent, "configured-digest" if failure == "configured" else "digest")
@@ -1929,3 +1929,29 @@ def test_release_pin_commit_hook_uses_job_binding(pins_repo, tmp_path, repo, all
         assert result.returncode == 0, result.stderr
     else:
         assert result.returncode and "digest" in result.stderr
+
+
+def test_release_proof_requires_regular_file(pins_repo, tmp_path):
+    read, stage, _ = pins_repo
+    source = stage(_SOURCE, _CODE)
+    source.unlink()
+    source.symlink_to(_CODE)
+    read("add", _SOURCE)
+    _check_both(read, "digest provenance")
+
+
+@pytest.mark.parametrize("change", ["path", "digest", "duplicate", "forge", "empty", "extra"])
+def test_release_proof_configuration_refuses_invalid_entries(pins_repo, change):
+    _, _, config = pins_repo
+    original = _proof(_SOURCE, _CODE, [_OTHER])
+    invalid = {
+        "path": original.replace(_SOURCE, "../file"),
+        "digest": original.replace(_OTHER, "short"),
+        "duplicate": original + original,
+        "forge": original.replace("github", "unknown"),
+        "empty": _proof(_SOURCE, _CODE, []),
+        "extra": original + "unverified = true\n",
+    }
+    config.write_text(config.read_text().replace(original, invalid[change]))
+    with pytest.raises(guard.Refused, match="configuration unreadable"):
+        guard.policy()
