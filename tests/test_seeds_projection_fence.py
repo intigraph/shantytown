@@ -363,7 +363,7 @@ def test_missing_sibling_restarts_with_fresh_global_proof(wire, race):
                 state["mode"] = "epoch-change"
             if race == "rollback":
                 state["tx"] -= 1
-            raise HTTPError(url, 400, "Bad Request", {}, BytesIO(MISSING))
+            raise HTTPError(url, 400, "Bad Request", {"Content-Length": str(len(MISSING))}, BytesIO(MISSING))
         if race == "first-create" and len(state["feeds"]) == 3:
             # First temporary item commits between fresh selection and proof.
             state["tx"] += 1
@@ -396,7 +396,7 @@ def test_only_exact_missing_sibling_can_restart(wire, graph, code, body):
         if current == graph:
             if code is None:
                 raise OSError("offline")
-            raise HTTPError(url, code, "refused", {}, BytesIO(body))
+            raise HTTPError(url, code, "refused", {"Content-Length": str(len(body))}, BytesIO(body))
 
     state["on_feed"] = on_feed
     assert not plate.owner_rows(proof, "worker").complete
@@ -406,13 +406,21 @@ def test_only_exact_missing_sibling_can_restart(wire, graph, code, body):
 @pytest.mark.parametrize("headers,payload,complete", [
     (f"Content-Length: {len(MISSING)}", MISSING, True),
     (f"Content-Length: {len(MISSING) + 10}", MISSING, False),
+    ("Content-Length: 4096", MISSING.ljust(4096), True),
+    ("Content-Length: 4097", MISSING.ljust(4097), False),
+    ("X-Test: ok", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\nContent-Encoding: identity", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\ncontent-length: {len(MISSING)}", MISSING, False),
+    (f"Content-Length: {len(MISSING)}, {len(MISSING)}", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\nBad header", MISSING, False),
     ("Content-Length: invalid", MISSING, False),
     ("Bad header\r\nContent-Length: 999", MISSING, False),
     ("X-Test: ok\r\nBad header\r\nContent-Length: 999", MISSING, False),
     ("Transfer-Encoding: unknown", MISSING, False),
     ("Transfer-Encoding: chunked\r\nContent-Length: 1", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), False),
     (f"Content-Length: {len(MISSING)}\r\nContent-Length: 999", MISSING, False),
-    ("Transfer-Encoding: chunked", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), True),
+    ("Transfer-Encoding: chunked", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), False),
+    ("Transfer-Encoding: chunked", b"%x\r\n%sXX0\r\n\r\n" % (len(MISSING), MISSING), False),
     ("Transfer-Encoding: chunked", b"%x\r\n%s\r\n" % (len(MISSING), MISSING), False),
 ])
 def test_missing_sibling_requires_complete_response(wire, headers, payload, complete):
@@ -421,7 +429,7 @@ def test_missing_sibling_requires_complete_response(wire, headers, payload, comp
     def on_feed(graph, url):
         if graph == SIBLING:
             state.update(step=0)
-            raw = f"HTTP/1.1 400 Bad Request\r\n{headers}\r\n\r\n".encode() + payload
+            raw = f"HTTP/1.1 400 Bad Request\r\n{headers}\r\nContent-Type: application/json\r\n\r\n".encode() + payload
             response = HTTPResponse(SimpleNamespace(makefile=lambda mode: BytesIO(raw)))
             response.begin()
             raise HTTPError(url, response.status, response.reason, response.headers, response)

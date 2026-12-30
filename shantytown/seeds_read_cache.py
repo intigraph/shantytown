@@ -330,20 +330,28 @@ def _missing_sibling(error, graph):
         # Parsing can stop before Content-Length, leaving even an empty mapping.
         if getattr(error.headers, "defects", None):
             return False
-        headers = error.headers or {}
-        lengths = [v.strip() for k, v in headers.items() if k.lower() == "content-length"]
-        encodings = [v.lower() for k, v in headers.items() if k.lower() == "transfer-encoding"]
-        if encodings and (lengths or encodings != ["chunked"]):
+        # HTTPResponse can silently consume malformed chunk delimiters.
+        # Only a single fixed length lets us check for a short read here.
+        lengths = []
+        for name, value in (error.headers or {}).items():
+            if name.lower() in ("transfer-encoding", "content-encoding"):
+                return False
+            if name.lower() == "content-length":
+                lengths.append(value.strip(" \t").lstrip("0"))
+        if len(lengths) != 1:
+            return False
+        length = lengths[0]
+        if len(length) > 4 or not length.isascii() or not length.isdecimal():
+            return False
+        expected = int(length)
+        if expected > 4096:
             return False
         try:
             body = error.read(4097)
         except HTTPException:
             return False
-        # A bounded HTTPResponse.read can return a valid JSON prefix on early EOF.
-        if lengths and (len(lengths) != 1 or lengths[0].lstrip("0") != str(len(body))):
+        if len(body) != expected:
             return False
-    if len(body) > 4096:
-        return False
     # Preserve duplicate keys so an ambiguous error cannot authorize recovery.
     try:
         pairs = json.loads(body.decode("utf-8"), object_pairs_hook=tuple)
