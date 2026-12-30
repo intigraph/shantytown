@@ -845,17 +845,22 @@ class Tmux:
             f"nothing typed. Its mode was left alone; retry once it exits, or use "
             f"st inbox -d so the message waits.")
 
-    def send(self, pane: str, text: str, *, allow_shell: bool = False) -> SubmissionObserved | None:
+    def send_fleet_notice(self, pane: str, text: str) -> None:
+        self.send(pane, text, fleet_notice=True)
+
+    def send(self, pane: str, text: str, *, allow_shell: bool = False,
+             fleet_notice: bool = False) -> SubmissionObserved | None:
         if allow_shell or not self.delivery_root:
-            return self._send(pane, text, allow_shell=allow_shell)
+            return self._send(pane, text, allow_shell=allow_shell, fleet_notice=fleet_notice)
         from .delivery import Custody
         try:
             with Custody(self.delivery_root, pane, self.socket) as custody:
                 try:
                     runtime = self.runtime_identity(pane)
-                    observed = self._send(pane, text, custody=custody)
+                    observed = self._send(pane, text, custody=custody, fleet_notice=fleet_notice)
                     if (isinstance(observed, SubmissionObserved)
-                            and observed.matches(pane, text)
+                            and custody.record is not None
+                            and observed.matches(pane, custody.record["text"])
                             and runtime and self.runtime_identity(pane) == runtime):
                         custody.submitted(observed, runtime)
                 except Exception:
@@ -903,7 +908,7 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "Enter"), check=True)
 
     def _send(self, pane: str, text: str, *, allow_shell: bool = False,
-              custody=None, submit: bool = True) -> SubmissionObserved | None:
+              custody=None, submit: bool = True, fleet_notice: bool = False) -> SubmissionObserved | None:
         # REFUSE A PANE IN COPY-MODE (aegis-6jx) before anything else reads or
         # types. See PaneInMode for what each key does to a person scrolling back.
         self._refuse_in_mode(pane)
@@ -949,6 +954,10 @@ class Tmux:
                     raise PaneCodexSignedOut(
                         f"Codex is signed out in {pane} (sign-in screen, no composer); "
                         f"nothing typed")
+                if fleet_notice and len(text.encode()) > 76:
+                    if custody is None:
+                        raise PaneSubmissionUnverified("No custody for long fleet notice")
+                    text = custody.notice_pointer(text)
                 if (submit and custody is not None
                         and _codex_submission_busy(before)
                         and input_state(before) in (INPUT_EMPTY, INPUT_PLACEHOLDER)):

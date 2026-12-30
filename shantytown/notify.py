@@ -85,6 +85,19 @@ def blocked_workers(agents, panes, runtime):
     return out
 
 
+def _send_notice(panes, pane, message):
+    from .quiet_notice import is_notice
+
+    text = attribute(message, ST_TEND)
+    # Quiet-time supersession and native receipts depend on the original body.
+    # Only the producer can opt in. A sender prefix in ordinary mail cannot.
+    send = getattr(panes, 'send_fleet_notice', None)
+    if send and text.startswith(attribute('', ST_TEND)) and not is_notice(text):
+        send(pane, text)
+    else:
+        panes.send(pane, text)
+
+
 def wake_recipient(reg, panes, worker: str, message: str, *, catalog=None) -> str | None:
     """Deliver `message` into the pane of whoever `worker`'s stops route to.
 
@@ -112,7 +125,7 @@ def wake_recipient(reg, panes, worker: str, message: str, *, catalog=None) -> st
     # imperative — "⚠ <worker> is BLOCKED and needs you" — at the same prompt
     # the operator types at. Unsigned, it reads as the operator telling them to go look.
     try:
-        panes.send(recipient.pane, attribute(message, ST_TEND))
+        _send_notice(panes, recipient.pane, message)
     except PaneNotAgent:
         # Its runtime has exited: the pane is a shell and typing here would
         # EXECUTE this notification (aegis-ikj4t). Not notified — which is
@@ -305,7 +318,7 @@ def push_to_own_pane(reg, panes, agent: str, message: str, *,
     # kind of instruction an agent would obey without question BECAUSE it looked
     # like it came from the operator.
     try:
-        panes.send(card.pane, attribute(message, ST_TEND))
+        _send_notice(panes, card.pane, message)
     except PaneNotAgent as exc:
         note(deferral_reason(exc))
         return None
@@ -855,7 +868,7 @@ def push_to_role(reg, panes, message: str, *, role: str, log=None) -> str | None
     if not card.pane or not panes.exists(card.pane):
         return failed("recipient pane unavailable")
     try:
-        panes.send(card.pane, attribute(message, ST_TEND))   # aegis-5vxmz
+        _send_notice(panes, card.pane, message)
     except PaneNotAgent as exc:
         return failed(type(exc).__name__)
     return recipient
@@ -1893,7 +1906,7 @@ class StalledAlerter:
         try:
             if not ag.pane or not self._panes.exists(ag.pane):
                 return False
-            self._panes.send(ag.pane, attribute(message, ST_TEND))  # aegis-5vxmz
+            _send_notice(self._panes, ag.pane, message)
             return True
         except Exception:
             return False
@@ -2383,7 +2396,7 @@ class DeferralAlerter:
                 card = self._reg.get(recipient)
                 if not card.pane or not self._panes.exists(card.pane):
                     return None
-                self._panes.send(card.pane, attribute(text, ST_TEND))
+                _send_notice(self._panes, card.pane, text)
                 return recipient
             except (LookupError, PaneNotAgent) as error:
                 delivery_errors[recipient] = type(error).__name__[:64]

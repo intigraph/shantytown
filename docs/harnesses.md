@@ -971,6 +971,13 @@ composer hides `Working` but the current model footer still advertises
 text does not authorize Tab. Queue observation preserves pending custody;
 it is not a delivered-message receipt.
 
+For Codex, fleet tend notifications over 76 UTF-8 bytes including attribution
+use a short reference. Read the named JSON file under the deployment root
+in `delivery/`. Its `text` field contains the complete attributed notice.
+Identical notices reuse the same file. Quiet-time transitions retain their
+original text for supersession and receipt checks. A row break inside a
+token in an older draft cannot prove ownership for retry or clearing.
+
 Claude and Codex launch commands replace the launch shell with the agent after
 workspace, account and daemon preparation. This keeps the agent visible as the
 pane foreground process through credential and identity-isolation wrappers;

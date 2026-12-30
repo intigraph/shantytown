@@ -1036,3 +1036,77 @@ def test_inbox_busy_deferral_with_saved_ceiling(tmp_path, monkeypatch, capsys, f
         assert 'graph: UNKNOWN (ValueError)' in result.err
     else:
         assert 'stopped-owner' not in result.err
+
+
+NOTICE = ('⚠ BLOCKED and going stale. ' * 12 +
+          'A person must clear/correct the status or supply the external decision/action.')
+
+
+def test_long_fleet_notice_types_only_retrievable_pointer(tmp_path, monkeypatch):
+    from shantytown import notify
+    from shantytown.attribution import ST_TEND, attribute
+
+    panes, calls, card, reg, box = fixtures(tmp_path, monkeypatch, state=None)
+    monkeypatch.setattr(panes, 'exists', lambda _: True)
+
+    def capture(*args, **kwargs):
+        if any(c[-1] == 'Enter' for c in keys(calls)):
+            return BUSY
+        typed = [c[-1] for c in keys(calls) if '-l' in c]
+        return OWNED.replace(BODY, typed[-1]) if typed else READY
+
+    monkeypatch.setattr(panes, 'capture', capture)
+    assert notify.push_to_admin(reg, panes, NOTICE) == 'admin'
+    pointer, submit = [c[-1] for c in keys(calls)]
+    assert submit == 'Enter'
+    assert pointer.startswith('[from st fleet tend] Read delivery/')
+    assert len(pointer.encode()) <= 76
+    path = tmp_path / pointer.split()[5]
+    assert json.loads(path.read_text())['text'] == attribute(NOTICE, ST_TEND)
+    assert path.stat().st_mode & 0o777 == 0o600
+    [record] = records(tmp_path)
+    assert record['text'] == pointer and record['state'] == 'delivered'
+
+
+def test_busy_fleet_notice_reuses_reference_and_refuses_conflict(tmp_path, monkeypatch):
+    from shantytown import notify
+
+    panes, calls = local(monkeypatch, tmp_path, [BUSY])
+    for _ in range(2):
+        with pytest.raises(tmux.PaneBusyDeferred):
+            notify._send_notice(panes, 'worker', NOTICE)
+    [record] = records(tmp_path)
+    assert record['state'] == 'deferred'
+    [path] = (tmp_path / 'delivery').glob('n-*.json')
+    assert path.name in record['text']
+    path.write_text('{}')
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        notify._send_notice(panes, 'worker', NOTICE)
+    assert path.read_text() == '{}'
+    assert keys(calls) == []
+
+
+@pytest.mark.parametrize('state', ['prepared', 'unknown'])
+def test_split_token_never_authorizes_recovery(tmp_path, monkeypatch, state):
+    from shantytown import notify, triage
+    from shantytown.attribution import ST_TEND, attribute
+
+    text = attribute(NOTICE, ST_TEND)
+    screen = OWNED.replace(BODY, text.replace('clear/correct', 'clear/\n  correct'))
+    assert triage.input_state(screen, for_submission=True) == triage.INPUT_QUEUED
+    assert not tmux._codex_owned_input(screen, text)
+    f = fixtures(tmp_path, monkeypatch, state=None)
+    panes, calls, card, reg, box = f
+    monkeypatch.setattr(panes, 'capture', lambda *a, **kw: screen)
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        custody.begin(text, 17.0, runtime='fixture-runtime')
+        custody.finish(state)
+    assert not delivery.clear_stalled_owned(tmp_path, card, panes)
+    observe(tmp_path, f, screen, 1000)
+    observe(tmp_path, f, screen, 1001)
+    assert len(box.unread('worker')) == 1
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        notify._send_notice(panes, 'worker', NOTICE)
+    [record] = records(tmp_path)
+    assert record['state'] == state and not record['recovery_attempted']
+    assert keys(calls) == []

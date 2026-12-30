@@ -112,6 +112,28 @@ class Custody:
             if os.path.exists(name):
                 os.unlink(name)
 
+    def notice_pointer(self, text):
+        """Keep the full notice outside the set of retryable composer bodies."""
+        from .attribution import ST_TEND, attribute
+
+        # Codex can break a token across rows without any visible proof that
+        # the gutter was added by the renderer. Keep the typed line short.
+        key = 'n-' + hashlib.sha256(text.encode()).hexdigest()[:24]
+        path = self.root / (key + '.json')
+        record = dict(id=key, text=text)
+        if path.is_symlink():
+            raise OSError('unsafe notice path')
+        try:
+            existing = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            self.save(record)
+        except ValueError as exc:
+            raise OSError('unreadable retained notice') from exc
+        else:
+            if existing != record:
+                raise OSError('conflicting retained notice')
+        return attribute(f'Read delivery/{path.name} (st root)', ST_TEND)
+
     def records(self):
         for path in sorted(self.root.glob('send-*.json')):
             if path.is_symlink():
