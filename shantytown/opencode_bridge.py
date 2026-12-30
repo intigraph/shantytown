@@ -7,6 +7,9 @@ import { hostname } from "node:os";
 export default async ({ client, directory }, options = {}) => {
   const hooks = options.hooks || {};
   const started = new Set();
+  const completed = new Set();
+  const hasID = value => typeof value === "string" && value.trim().length > 0;
+  const identity = input => hasID(input.callID) ? {tool_use_id:input.callID} : {};
   const stopActive = new Set();
   const context = new Map();
   const prompted = new Set();
@@ -107,11 +110,17 @@ export default async ({ client, directory }, options = {}) => {
                      {...output.args, file_path:output.args.filePath,
                       old_string:output.args.oldString, new_string:output.args.newString,
                       edits:output.args.edits?.map(edit => ({...edit,
-                        old_string:edit.oldString, new_string:edit.newString}))});
+                        old_string:edit.oldString, new_string:edit.newString}))}, identity(input));
     },
     "tool.execute.after": async (input, output) => {
+      if (hasID(input.sessionID) && hasID(input.callID)) {
+        // Claim before awaiting any observer. A lost reply may follow a committed effect.
+        const key = JSON.stringify([input.sessionID, input.callID]);
+        if (completed.has(key)) return;
+        completed.add(key);
+      }
       const reasons = await dispatch("PostToolUse", input.sessionID, input.tool, input.args,
-                                     {tool_response:output});
+                                     {...identity(input), tool_response:output});
       if (reasons.length) context.set(input.sessionID, [...(context.get(input.sessionID) || []), ...reasons]);
     },
     event: async ({event}) => {
