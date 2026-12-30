@@ -11,6 +11,7 @@ from shantytown import agy_headless, agy_job, agy_usage, ephemeral as eph, agy_i
 
 from test_agy_headless import pane, review, source_home  # noqa: F401, E402
 from test_ephemeral import store  # noqa: F401, E402
+from test_launch_survival import quiet  # noqa: F401, E402
 
 MODEL = "gemini-3.8-flash-low"
 
@@ -207,3 +208,39 @@ if "/usage" in sys.argv:
     assert deliveries == ([home] if case == "funded" else [])
     assert executable == str(binary) and staged and private_cwd and not inherited
     assert not Path(home).exists()
+
+
+@pytest.mark.parametrize("job", ["task", "review"])
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_queued_quota_timeout(quiet, monkeypatch, job, fail_at):
+    from shantytown import cli
+    from test_ephemeral import _agy_quota, _st
+
+    root, panes, launched, _ = quiet
+    read_all = agy_usage.AgyUsageReader.read_all
+    readings = _agy_quota(root, monkeypatch)
+    calls = []
+
+    def probe(reader):
+        calls.append(reader.limit_id)
+        if len(calls) == fail_at:
+            raise subprocess.TimeoutExpired("agy", 30)
+        return readings.pop(0)
+
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "read_all", read_all)
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "_read", probe)
+    req = eph.Request(job, "it-1", repo="o/n", harness="agy", pr=3 if job == "review" else None)
+    ticket = eph.ticket_for(req, harness="agy", priority=1, requester="boss", now=time.time())
+    ticket["preflight_overrides"] = {"governor": "synthetic test"}
+    with eph.lock(root):
+        eph.enqueue(root, ticket)
+    assert _st(root, "--drain") == cli.OK
+    assert calls == ["Gemini Models"] * fail_at
+    kept, = eph.tickets(root)
+    assert kept["id"] == ticket["id"] and kept["enqueued_at"] == ticket["enqueued_at"]
+    assert kept["job"] == job and kept["item"] == req.item and kept["state"] == eph.QUEUED
+    assert "quota" in kept["held"]
+    assert 0 < kept["not_before"] - time.time() <= eph.HOLD_RETRY_S
+    assert _st(root, "--drain") == cli.OK
+    assert len(calls) == fail_at and len(eph.tickets(root)) == 1
+    assert not launched and not panes._live and not eph.live(root)

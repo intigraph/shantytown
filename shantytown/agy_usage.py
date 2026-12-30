@@ -74,6 +74,7 @@ def ephemeral_refusal(root, model, *, run=None):
     """A tierless telemetry policy still needs positive proof before spending."""
     from . import config, governor
     from .agy_job import model_group
+    from .ephemeral import PassingText
 
     try:
         cfg = config.load(root)
@@ -92,7 +93,10 @@ def ephemeral_refusal(root, model, *, run=None):
             if (current.ephemeral.model_by_harness.get('agy') != model
                     or current.governor.by_harness.get('agy') != policy):
                 return 'agy quota policy changed during probe'
-        return weekly_refusal(readings, group, policy.max_age_seconds)
+        # Only a quota snapshot can recover on retry. Model and policy
+        # mismatches above remain permanent, even with a governor override.
+        why = weekly_refusal(readings, group, policy.max_age_seconds)
+        return PassingText(why) if why else ""
     except Exception:
         # Neither a provider diagnostic nor a config exception is safe to relay.
         return 'agy model or quota could not be verified'

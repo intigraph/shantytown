@@ -9255,9 +9255,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             why = ("agy launch model changed" if card.model != rec.get("model")
                    else ephemeral_refusal(a.root, card.model))
             if why:
-                rc = _launch_refused(a, why)
-                _spawn_end(a, rec["name"], "failed", why, "launch refused", detached=False)
-                return rc
+                raise eph.refused(why)
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
         # Only a direct spawn reports its busy requeue as the one "queued"

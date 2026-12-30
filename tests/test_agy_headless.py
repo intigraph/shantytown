@@ -76,6 +76,8 @@ if case == "quota":
     sys.exit("AGY_ERROR RESOURCE_EXHAUSTED 429")
 if case == "http":
     sys.exit("private detail\nHTTP 429 Too Many Requests: Bearer sentinel")
+if case == "http-success":
+    print("HTTP 429 Too Many Requests", file=sys.stderr)
 if case == "unrelated":
     sys.exit("AGY_ERROR RESOURCE_EXHAUSTED 4290")
 if case == "signed-out":
@@ -189,7 +191,7 @@ def test_one_accepted_report(review, monkeypatch):
     assert Path("inputs").read_text().splitlines() == ["user"]
 
 
-@pytest.mark.parametrize("case", ["quota", "http"])
+@pytest.mark.parametrize("case", ["quota", "http", "http-success"])
 @pytest.mark.parametrize("isolated", [False, True])
 def test_throttled_after_input_never_replays_or_reports(review, case, isolated, source_home, monkeypatch):
     monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
@@ -198,8 +200,9 @@ def test_throttled_after_input_never_replays_or_reports(review, case, isolated, 
         run(case, isolated=isolated, source_home=source_home if isolated else None)
     if isolated:
         assert not Path(Path("print-home").read_text()).exists()
+    code = 0 if case == "http-success" else 1
     assert str(error.value) == (
-        "agy stream throttled after input (HTTP 429, exit 1): submission unknown, do not retry")
+        f"agy stream throttled after input (HTTP 429, exit {code}): submission unknown, do not retry")
     assert Path("inputs").read_text().splitlines() == ["user"]
     assert reports == [] and eph.read(root, rec["name"])["result"] is None
 

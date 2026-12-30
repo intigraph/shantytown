@@ -37,9 +37,12 @@ the bound review principal and anonymous read-only tools. No dispatcher
 selects these candidates.
 Claude memory keys in canonical hook metadata have no bearing on these flags.
 Ephemeral task and review admission and the final launch check require fresh
-weekly quota for the configured model group. The attended review checks its
-own account snapshot. A terminal stream throttle after input leaves submission
-unknown. Stop without replaying input or posting a verdict.
+weekly quota for the configured model group. If either check loses quota
+before input, the queue keeps one ticket for a delayed retry. A governor
+override cannot bypass this check. The attended review checks its own account
+snapshot. A terminal HTTP 429 after input leaves submission unknown even
+when the process exits zero and prints success. Stop without replaying input
+or posting a verdict.
 
 The 1.6.4 parser returns exit 2, empty stdout and a stderr line beginning
 `flags provided but not defined: `. Two invalid switches must both appear
