@@ -2101,7 +2101,7 @@ def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
-         pressure="", ahead=(), priority=None, reclaim="") -> dict:
+         pressure="", ahead=(), priority=None, item_priority=None, reclaim="") -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing.
 
     `priority` decides which slots this launch may use. It passes only the caps:
@@ -2136,6 +2136,13 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         # Paused holds launches but keeps taking work, so it is over-cap (a
         # fresh spawn queues); draining takes no new work at all.
         raise (Refused if pool["draining"] else OverCap)(refusal)
+    from . import dream_drain
+    maximum = dream_drain.pool_limit(root, harness)
+    if maximum is not None:
+        # A slot reservation or a queue raise cannot promote the item itself.
+        level = priority if item_priority is None else item_priority
+        if type(level) is not int or not 0 <= level <= maximum:
+            raise OverCap(f"{harness} dream drain: only items through P{maximum} may start")
     # Disk below its floor QUEUES (aegis-xa6w): the work is fine, the host just
     # has nowhere to put its worktree yet. OverCap is the queueing refusal.
     from . import disk

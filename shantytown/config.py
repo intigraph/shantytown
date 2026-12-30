@@ -1297,9 +1297,11 @@ def _dream_sprint(path: Path, tbl) -> "SprintPolicy":
         thresholds[key] = float(value)
     drain = tbl.get("drain_pct", {})
     if (not isinstance(drain, dict) or drain.keys() - {"codex", "claude"}
-            or any(type(v) not in (int, float) or not 0 < v <= 100 for v in drain.values())
-            or (drain and not weekly)):
-        raise ConfigError(f"{path}: dream.sprint.drain_pct needs weekly and harness percentages in (0, 100]")
+            or any(type(v) not in (int, float) or not 0 < v <= 100 for v in drain.values())):
+        raise ConfigError(f"{path}: dream.sprint.drain_pct needs codex or claude percentages in (0, 100]")
+    for key in ("retro", "retro_wait_minutes"):
+        if key in tbl and not weekly:
+            raise ConfigError(f"{path}: dream.sprint.{key} requires weekly = true")
     for key in ("keep", "retro"):
         names = tbl.get(key, [])
         if (not isinstance(names, list) or any(not isinstance(n, str) or not n.strip()

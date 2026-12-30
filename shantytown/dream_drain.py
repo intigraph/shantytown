@@ -12,10 +12,19 @@ def active(root):
         return None, {}
     from .config import load
     policy = load(Path(root)).dream.sprint
-    if not policy.enabled or not policy.weekly or not policy.drain_pct:
+    if not policy.enabled or not policy.drain_pct:
         return policy, {}
     drains = sprint._read(Path(root) / sprint.STATE_FILE).get("drains", {})
     return policy, {h: d for h, d in drains.items() if h in policy.drain_pct}
+
+
+def pool_limit(root, harness):
+    if root is None or not (Path(root) / sprint.STATE_FILE).exists():
+        return None
+    policy, drains = active(root)
+    if not policy.weekly and harness in drains:
+        return policy.priority_max
+    return None
 
 
 def limit(root, card, *, snapshot=None):
@@ -132,7 +141,8 @@ def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, n
             commands = ", ".join(f"st agent new {shlex.quote(n)}" for n in names)
             body = f"{h} dream drain ended. Stopped: {', '.join(names) or 'none'}. {commands}"
             key = f"dream-reset:{h}:{drain['since']}"
-            state.setdefault("reset_notices", {})[key] = [admin, body]
+            if admin or policy.weekly:
+                state.setdefault("reset_notices", {})[key] = [admin, body]
             del drains[h]
             drain = None
             save()
@@ -266,7 +276,7 @@ def authorized(root, name, record):
 
 def status(root):
     policy, drains = active(root)
-    for h in policy.drain_pct if policy.enabled and policy.weekly else ():
+    for h in policy.drain_pct if policy.enabled else ():
         drain = drains.get(h, {})
         yield h, drain.get("since"), ",".join(drain.get("finishing", []))
 

@@ -8790,6 +8790,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                recruiter_scope=recruiter_scope, ticket=ticket,
                                pressure="" if host_exempt else pressure.refusal,
                                ahead=ahead, priority=a._launch_place["priority"],
+                               item_priority=a._launch_place.get("item_priority"),
                                reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
@@ -25970,6 +25971,16 @@ def _tend_once(a, quiet: bool = False) -> int:
                 a.root, cfg, reg, governors, _tracker(a), _inbox(a), panes, _log,
                 remote=lambda name: _retro_remote_recipient(a, name)),
                 must_run=True)
+        elif (getattr(sprint, "drain_pct", None) and sprint.enabled and not sprint.weekly):
+            from . import weekly_retro
+
+            def local_drain():
+                # A peer's usage cannot authorize a stop on this host.
+                local_cfg, local = _local_governors(a) if cfg.host_peers else (cfg, governors)
+                return weekly_retro.sweep(a.root, local_cfg, reg, local, _tracker(a),
+                                          _inbox(a), panes, _log)
+
+            _sweep("dream-drain", local_drain, must_run=True)
 
         def _withdraw_refused_cycles():
             records = cycle_mod.Requests(a.root).withdraw_refused()

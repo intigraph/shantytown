@@ -811,3 +811,87 @@ def test_drain_failure_key_tracks_phase_and_batch(tmp_path, drain_stop, capsys):
         agent_hold.notify_failure(tmp_path, "team", hold, stopped=stopped, items=items)
     assert len(drain_stop.box.unread("ops")) == 3
     assert "administrator notice failed" not in capsys.readouterr().err
+
+
+LOCAL_DRAIN = """[dream.sprint]
+enabled = true
+drain_pct = { claude = 80 }
+keep = ["ops"]
+priority_max = 1
+drain_notice_hours = 2
+"""
+
+
+@pytest.mark.parametrize("setting", ["retro = []", "retro_wait_minutes = 60"])
+def test_retro_settings_require_weekly(tmp_path, setting):
+    (tmp_path / "shantytown.toml").write_text(LOCAL_DRAIN + setting)
+    with pytest.raises(config.ConfigError, match=setting.split()[0] + " requires weekly = true"):
+        config.load(tmp_path)
+
+
+def test_local_drain_skips_sprint_retro_and_podcast(tmp_path, monkeypatch):
+    from shantytown import dream_drain
+    (tmp_path / "shantytown.toml").write_text(LOCAL_DRAIN + "weekly = false\n")
+    f = make_fleet(tmp_path)
+    editor, audio, ops, team = f.reg.all().exact()
+    for card in (editor, audio, ops, team):
+        card.harness = "claude"
+    audio.host = "other"
+    monkeypatch.setattr(weekly_retro, "_follow_up", lambda *args: pytest.fail("podcast"))
+    assert not f.tick(base=90)
+    assert not f.tick(WEEK, base=91)
+    assert sprint_boundary.run(tmp_path, f.reg) == {}
+    assert not {"items", "reports", "due", "crossing", "spent", "parts_since"} & f.state().keys()
+    assert dream_drain.limit(tmp_path, team) == 1
+    assert dream_drain.limit(tmp_path, ops) is None
+    assert not f.box.unread("audio")
+    assert len(f.box.unread("team")) == 1
+    assert list(dream_drain.status(tmp_path)) == [("claude", NOW, "editor,team")]
+
+
+@pytest.mark.parametrize("weekly", [False, True])
+def test_pool_drain_without_standing_agents(tmp_path, weekly):
+    from shantytown import ephemeral
+    path = tmp_path / "shantytown.toml"
+    path.write_text(LOCAL_DRAIN + ('weekly = true\npodcast_to = "audio"\n' if weekly else ""))
+    f = make_fleet(tmp_path)
+    f.reg.all().exact().clear()
+    req = ephemeral.Request(job="task", item="example", repo="org/project", harness="claude")
+    args = dict(root=tmp_path, policy=config.Ephemeral(max_agents=5), actor="operator",
+                administrator="operator", host=None, now=NOW, role_of=lambda _: "administrator")
+    assert not f.tick(base=79)
+    assert ephemeral.plan(req, priority=2, **args)
+    assert not f.tick(1, base=Reading(pct=80, at=NOW+1, reset_at=NOW+100))
+    assert f.state()["drains"]["claude"]["targets"] == []
+    assert ephemeral.plan(req, priority=1, **args)
+    if weekly:
+        assert ephemeral.plan(req, priority=2, **args)
+    else:
+        for fields in (dict(priority=2), dict(priority=0, item_priority=2), dict(priority=None)):
+            with pytest.raises(ephemeral.OverCap, match="dream drain"):
+                ephemeral.plan(req, **fields, **args)
+        assert ephemeral.plan(replace(req, harness="codex"), priority=2, **args)
+        assert not f.tick(101, base=1)
+        assert ephemeral.plan(req, priority=2, **args)
+
+
+def test_non_owner_tend_drains_local_pool(tmp_path, monkeypatch):
+    from shantytown import cli, dream_drain, governor
+    from test_tend import _Args, _Panes, _Runtime, _roster
+
+    _roster(tmp_path, {})
+    (tmp_path / "shantytown.toml").write_text(LOCAL_DRAIN + """
+[governor]
+source = "stub"
+stub_pct = 10
+[[governor.tier]]
+at = 95
+min_priority = 1
+""")
+    monkeypatch.setattr(cli, "_runtime", lambda *args: _Runtime())
+    monkeypatch.setattr(cli, "Tmux", lambda *args, **kwargs: _Panes(live=set()))
+    monkeypatch.setattr(cli, "runs_fleet_sweeps", lambda *args, **kwargs: False)
+    monkeypatch.setattr(governor, "reader_for", lambda policy: governor.StubReader(
+        pct={"five_hour": 10, "seven_day": 85}))
+    cli._tend_once(_Args(tmp_path, backend="files"))
+    assert dream_drain.pool_limit(tmp_path, "claude") == 1

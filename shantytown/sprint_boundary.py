@@ -272,10 +272,10 @@ def run(root, reg) -> dict:
     from types import SimpleNamespace
     from . import cli, config
     cfg = config.load(root)
-    if not cfg.dream.sprint.enabled or cfg.dream.sprint.weekly:
+    policy = cfg.dream.sprint
+    if not policy.enabled or policy.weekly or policy.drain_pct:
         return {}
     _cfg, governors = cli._local_governors(SimpleNamespace(root=Path(root)))
-    policy = cfg.dream.sprint
     governor = governors.get(policy.provider) or (
         governors.get("base") if policy.provider == "claude" else None)
     if governor is None:
