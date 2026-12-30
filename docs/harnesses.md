@@ -857,7 +857,9 @@ A base tier, a governor override or a reset time alone cannot admit the job.
 The isolated pane and isolated headless candidates each repeat the check
 with the pinned executable and disposable launch HOME. After the probe
 they recheck job identity, policy and deadline before handing off to the
-model. A changed staged credential blocks launch or a headless report.
+model. Spawn and both isolated launchers check the same readings again for
+age and reset at handoff, without another provider call.
+A changed staged credential blocks launch or a headless report.
 Paid credit fallback stays disabled.
 
 ```toml
@@ -963,7 +965,8 @@ conversation state are removed on every exit. Native hooks deny all tools;
 PR descriptions and diffs are untrusted data. Jobs serialize under one local
 subscription lock and check quota once before dispatch with the temporary
 credential. The selected model group must have fresh, unexpired weekly
-quota and capacity in every returned window. Jobs disable credit
+quota and capacity in every returned window. Jobs recheck the reading after
+verifying the staged credential and before starting the child. Jobs disable credit
 fallback and never retry. A model mismatch, tool attempt, timeout, nonzero exit,
 workspace mutation, empty response or invalid verdict schema yields no verdict.
 Raw events, stderr and metadata remain private in the result directory.

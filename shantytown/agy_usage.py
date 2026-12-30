@@ -71,6 +71,11 @@ class AgyUsageReader:
 
 
 def ephemeral_refusal(root, model, *, run=None):
+    why, _ = probe_quota(root, model, run=run)
+    return why
+
+
+def probe_quota(root, model, *, run=None):
     """A tierless telemetry policy still needs positive proof before spending."""
     from . import config, governor
     from .agy_job import model_group
@@ -79,12 +84,12 @@ def ephemeral_refusal(root, model, *, run=None):
     try:
         cfg = config.load(root)
         if not model or model != cfg.ephemeral.model_by_harness.get('agy'):
-            return 'agy quota requires an explicit matching ephemeral model'
+            return 'agy quota requires an explicit matching ephemeral model', None
         group = model_group(model)
         # A base policy or a fleet verdict can describe another subscription.
         policy = cfg.governor.by_harness.get('agy')
         if not policy or policy.source != 'agy_usage' or policy.limit_id != group:
-            return 'agy quota requires explicit agy_usage for ' + group
+            return 'agy quota requires explicit agy_usage for ' + group, None
         reader = (governor.reader_for(policy, now=time.time) if run is None else
                   AgyUsageReader(policy.window, group, run=run, now=time.time))
         readings = reader.read_all()
@@ -92,14 +97,17 @@ def ephemeral_refusal(root, model, *, run=None):
         current = config.load(root)
         if (current.ephemeral.model_by_harness.get('agy') != model
                 or current.governor.by_harness.get('agy') != policy):
-            return 'agy quota policy changed during probe'
+            return 'agy quota policy changed during probe', None
         # Only a quota snapshot can recover on retry. Model and policy
         # mismatches above remain permanent, even with a governor override.
-        why = weekly_refusal(readings, group, policy.max_age_seconds)
-        return PassingText(why) if why else ""
+        def recheck():
+            why = weekly_refusal(readings, group, policy.max_age_seconds)
+            return PassingText(why) if why else ""
+
+        return recheck(), recheck
     except Exception:
         # Neither a provider diagnostic nor a config exception is safe to relay.
-        return 'agy model or quota could not be verified'
+        return 'agy model or quota could not be verified', None
 
 
 def weekly_refusal(readings, group, max_age):
