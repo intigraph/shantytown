@@ -8513,6 +8513,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if ticket and ticket.get("bound_members") != list(req.bound_members):
                     raise eph.Refused("queued bound haul membership changed")
             elif (ticket or {}).get("bound_members") or "ready_haul" in (ticket or {}):
+                if req.job == "task" and snapshot is None and ticket.get("bound_members"):
+                    # Keep the reservation until a later drain can check the haul afresh.
+                    raise eph.Passing("queued bound haul snapshot UNKNOWN")
                 raise eph.Refused("queued bound haul identity unproved")
             elif (req.job == "task" and policy.ready_hauls and ticket
                   and ticket.get("requester") == pool_requester):
