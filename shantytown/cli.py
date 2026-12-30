@@ -12474,7 +12474,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     through the full spawn path as its requester; see ephemeral.py for the
     crash semantics."""
     code = _code_stamp()       # first: an update after this is one this process missed
-    from . import drain_log, ephemeral as eph, queue_priority
+    from . import drain_log, ephemeral as eph, queue_priority, recruit
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
@@ -12583,9 +12583,11 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                       file=sys.stderr)
             continue
         seen.add(ticket["id"])
-        if refusal := eph.root_grant_refusal(a.root, ticket):
-            # Refused here, before the replayed --allow-root reaches plan(): it
-            # would admit the ticket's requester, whoever wrote the ticket.
+        # Refused here, before the replayed --allow-root reaches plan(): it
+        # would admit the ticket's requester, whoever wrote the ticket.
+        if refusal := (eph.root_grant_refusal(a.root, ticket)
+                       or recruit.label_refusal(ticket, policy.require_ready_label,
+                                                (a._drain_reads.get(ticket["item"]) or (None,))[0])):
             with eph.lock(a.root):
                 if eph.owns_claim(a.root, ticket):
                     print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time())}",

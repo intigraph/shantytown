@@ -13,6 +13,8 @@ from shantytown import ephemeral as eph
 
 from test_ephemeral import store  # noqa: F401 — the shared offline spawn fixture
 
+ITEM_STATE = cli._spawn_item_state      # the real claim read, which the fixture stubs
+
 LAST = "eph-task-aaaaaa"
 # More room than ready work: a full pool must not be what keeps the P1 item out
 # or what stops a second launch of the P0 item.
@@ -136,3 +138,53 @@ def test_last_release_only_launches_fresh_sprint_work_once(pool, monkeypatch, fr
     assert [card.name for card in launched] == [job["name"] for job in live]
     assert eph.tickets(root) == []
     assert sorted(job["item"] for job in eph.records(root)) == sorted(["it-last", *expected])
+
+
+@pytest.mark.parametrize("loses", [True, False], ids=["label-removed", "label-kept"])
+def test_a_ranked_pick_that_loses_its_label_leaves_the_slot_to_the_next_row(pool, monkeypatch, loses):
+    root, _panes, launched, reads, rows = pool
+    toml = root / "shantytown.toml"
+    # One slot: the first fill can queue only the leading row.
+    toml.write_text(toml.read_text().replace(f"max_agents = {SLOTS}", "max_agents = 1").replace(
+        "recruit_max_priority = 0",
+        'recruit_max_priority = 2\nrequire_ready_label = "sprint-ready"'))
+    monkeypatch.setattr(cli, "_spawn_item_state", ITEM_STATE)
+    tracker = cli._tracker(cli._parse_args(["--root", str(root), "agent", "spawn", "--drain"]))
+    sprint = {"issue_type": "task", "labels": ["repo:o/n", "sprint-ready"]}
+    for row in (ready_row("it-lead", 0, **sprint), ready_row("it-next", 1, **sprint)):
+        tracker.update(row["id"], **{k: v for k, v in row.items() if k != "id"})
+
+    def reread():
+        rows[:] = [dict(vars(tracker.get(i)), labels=list(tracker.get(i).labels))
+                   for i in ("it-lead", "it-next")]
+
+    queued = []
+
+    def recruited(item, body):
+        # Runs after the ready snapshot was ranked and queued, before the launch.
+        queued.append(item)
+        if loses and item == "it-lead":
+            tracker.update("it-lead", remove_labels=("sprint-ready",))
+        return 1
+
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: recruited)
+
+    reread()
+    first, = release(root, monkeypatch)
+    assert cli.main(first) == cli.OK
+    assert queued[0] == "it-lead" and len(reads) == 1
+    assert [job["item"] for job in eph.live(root)] == ([] if loses else ["it-lead"])
+    assert len(launched) == (0 if loses else 1)
+    assert eph.tickets(root) == []
+
+    reread()
+    fresh, = release(root, monkeypatch)
+    assert cli.main(fresh) == cli.OK
+    job, = eph.live(root)
+    assert job["item"] == ("it-next" if loses else "it-lead")
+    assert [card.name for card in launched] == [job["name"]]
+    assert eph.tickets(root) == []
+    assert {r["item"] for r in eph.records(root)} == {"it-last", job["item"]}
+    dropped = [(t["item"], t["reason"]) for t in eph.dropped(root, eph.time.time())]
+    assert dropped == ([("it-lead", "item it-lead no longer has the required label sprint-ready")]
+                       if loses else [])
