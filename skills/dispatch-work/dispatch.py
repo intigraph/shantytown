@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -240,6 +241,9 @@ def create_gh(title: str) -> str:
     # Works against GitHub OR any GitHub-compatible forge via GH_HOST. Point it
     # at your own forge; do not assume public GitHub.
     repo = os.environ.get("DISPATCH_GH_REPO")
+    if shutil.which("yupana") and os.environ.get("GH_HOST", "github.com").lower() == "github.com":
+        from shantytown.github_publication import create_issue
+        return create_issue(repo, title, "")
     cmd = ["gh", "issue", "create", "--title", title, "--body", ""]
     if repo:
         cmd += ["--repo", repo]

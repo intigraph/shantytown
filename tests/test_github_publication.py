@@ -184,3 +184,62 @@ def test_issue_target_must_match_operation(publication_tool, operation, number, 
         publication.approved(Mock(return_value=dict(id=1, full_name="example/project")),
                              "example/project", operation, target, "line", number=number)
     assert not publication_tool
+
+
+@pytest.mark.parametrize("skill,variable,args", [
+    ("dispatch-work/dispatch", "DISPATCH_GH_REPO", ("Title",)),
+    ("session-retro/file_improvement", "RETRO_GH_REPO", ("Title", "Markdown  ")),
+])
+@pytest.mark.parametrize("default", [False, True])
+def test_skill_issue_creation(monkeypatch, publication_tool, skill, variable, args, default):
+    import runpy
+    from pathlib import Path
+    from shantytown import github_publication as publication, pr_binding
+
+    script = Path(__file__).parents[1] / "skills" / (skill + ".py")
+    create = runpy.run_path(str(script))["create_gh"]
+    monkeypatch.setattr(create.__globals__["shutil"], "which", lambda _: "/tools/yupana")
+    monkeypatch.setitem(create.__globals__, "_run", Mock(side_effect=AssertionError("raw gh")))
+    repo = "example/project"
+    if default:
+        monkeypatch.delenv(variable, raising=False)
+        policy = publication.subprocess.run
+        def run(argv, **kwargs):
+            if argv == ["gh", "repo", "view", "--json", "url"]:
+                return Mock(stdout=b'{"url":"https://github.com/example/project"}')
+            return policy(argv, **kwargs)
+        monkeypatch.setattr(publication.subprocess, "run", run)
+    else:
+        monkeypatch.setenv(variable, repo)
+    resolved = dict(id=7, full_name=repo)
+    api = Mock(side_effect=[resolved, {"number": 12}, dict(id=7, full_name="other/project")])
+    monkeypatch.setattr(pr_binding.GitHubAdapter, "api", api)
+    assert create(*args) == "#12"
+    request, = publication_tool
+    assert request["operation"] == "issue.create" and request["target"] == "issues"
+    assert request["body"] == args[-1]
+    api.assert_called_with("repos/example/project/issues",
+                           {"title": "Title", "body": args[-1] + "\n\n" + FOOTER})
+    with pytest.raises(RuntimeError, match="operator"):
+        create(*args)
+    assert api.call_count == 3 and len(publication_tool) == 1
+
+
+@pytest.mark.parametrize("name", ["-flag", "_agent", "a" * 129])
+def test_unsafe_identity_refused_even_when_matching(name):
+    with pytest.raises(Refused):
+        check(lambda _: True, author=name, bound_name=name)
+
+
+def test_queued_author_independent_of_controller(tmp_path, monkeypatch, publication_tool):
+    from shantytown import github_publication as publication, ephemeral as eph
+    monkeypatch.setenv("SHANTY_AGENT", "controller")
+    rec = dict(name="eph-task-abc123", job="task", forge="github", repo="example/project", pr=7)
+    eph.write(tmp_path, rec)
+    api = Mock(return_value=dict(id=7, full_name=rec["repo"]))
+    with pytest.raises(Refused):
+        publication.comment(api, rec["repo"], 7, "line", job=(tmp_path, rec), claimed="controller")
+    eph._write_record(tmp_path, eph._path(tmp_path, rec["name"]), dict(rec, name="eph-task-xyz123"))
+    with pytest.raises(Refused):
+        publication.comment(api, rec["repo"], 7, "line", job=(tmp_path, rec))
+    assert not publication_tool

@@ -24,6 +24,11 @@ class Publication:
     body: str = field(repr=False)
 
 
+def _valid_repo(repo):
+    return (type(repo) is str and re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
+            and repo.split("/")[1] not in (".", ".."))
+
+
 def checked_publication(
     *,
     repo: str,
@@ -43,11 +48,9 @@ def checked_publication(
     exclusively for an explicit allow of this request.
     """
     if (type(resolved) is not dict or type(resolved.get("id")) is not int
-            or resolved["id"] <= 0 or type(repo) is not str
+            or resolved["id"] <= 0 or not _valid_repo(repo)
             or type(resolved.get("full_name")) is not str
-            or not resolved["full_name"].isascii() or resolved["full_name"].lower() != repo.lower()
-            or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
-            or repo.split("/")[1] in (".", "..")):
+            or not resolved["full_name"].isascii() or resolved["full_name"].lower() != repo.lower()):
         raise Refused("unverified GitHub repository")
     if (type(author) is not str or type(bound_name) is not str
             or author != bound_name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", author)):
@@ -115,9 +118,14 @@ def _response(pairs):
 def approved(api, repo, operation, target, body, *, forge="github", job=None,
              number=None, head=None, repository_id=None, claimed=None):
     """Run once for this send, after existing guards and all generated trailers."""
-    if not providers.provider_for(forge).github_publication or not (tool := installed()):
+    if not providers.provider_for(forge).github_publication:
+        return body
+    tool = installed()
+    if not tool and operation != "issue.create":
         return body
     try:
+        if not tool or not _valid_repo(repo):
+            raise Refused("unverified publication")
         if not os.path.isabs(tool) or os.environ.get("GH_HOST", "github.com").lower() != "github.com":
             raise Refused("unverified executable or GitHub host")
         author, bound = _identity(job, repo, number, head, claimed)
@@ -160,3 +168,30 @@ def approved(api, repo, operation, target, body, *, forge="github", job=None,
 def comment(api, repo, number, body, *, forge="github", job=None, head=None, claimed=None):
     return approved(api, repo, "comment.create", f"issues/{number}", body,
                     forge=forge, job=job, number=number, head=head, claimed=claimed)
+
+
+def create_issue(repo, title, body):
+    """Create a skill's issue once, pinning the resolved destination for the POST."""
+    from .pr_binding import GitHubAdapter
+
+    try:
+        if not repo:
+            # Freeze gh's implicit repository before validation. A second implicit
+            # lookup at write time could select a different remote.
+            view = subprocess.run(["gh", "repo", "view", "--json", "url"],
+                                  capture_output=True, timeout=30, check=True)
+            url = json.loads(view.stdout)["url"]
+            if not url.startswith("https://github.com/"):
+                raise Refused("unverified GitHub host")
+            repo = url.removeprefix("https://github.com/")
+        api = GitHubAdapter().api
+        # Dispatch supplies only a title. Give the signature a paragraph to follow.
+        text = approved(api, repo, "issue.create", "issues", body or title)
+        result = api(f"repos/{repo}/issues", {"title": title, "body": text})
+        number = result["number"]
+        if type(number) is int and number > 0:
+            return f"#{number}"
+    except Exception:
+        # Neither a denial nor an unknown write permits a raw gh fallback.
+        pass
+    raise RuntimeError("GitHub issue creation unconfirmed; refer to operator")
