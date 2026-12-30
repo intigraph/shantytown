@@ -167,6 +167,16 @@ def test_review_prompt_is_independent_and_never_merges(tmp_path):
     assert "Do NOT comment on the PR" in attended and "gh pr comment" not in attended
 
 
+def test_combined_github_review_requires_controller(tmp_path, publication_tool):
+    rec = _rec(tmp_path, job="review", repo="o/n", pr=7)
+    assert "Do NOT comment on the PR" in eph.prompt(rec)
+    rec["uid_binding"] = {"uid": 60000, "sha256": "a" * 64}
+    with pytest.raises(eph.Refused, match="controller-posted"):
+        eph.prompt(rec)
+    rec["forge"] = "forgejo"
+    assert "controller posts the verdict" in eph.prompt(rec)
+
+
 def test_review_prompt_gives_the_exact_boundary_query(tmp_path, monkeypatch):
     monkeypatch.setenv("SHANTY_ONTO_NS", "http://example.test/ontology/")
     text = eph.prompt(_rec(tmp_path, job="review", repo="o/desire-path", pr=7))

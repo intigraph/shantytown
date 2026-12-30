@@ -206,7 +206,11 @@ def test_supersession_proves_replacement_and_records_reason(fault, store):
     if fault == 'hold': pr['labels'] = [dict(name='hold')]
     if fault == 'unmerged': replacement['merged'] = False
     calls, reads = [], [0]
-    def gh(path, *args):
+    posted = []
+    def gh(path, *args, payload=None):
+        if payload is not None:
+            assert '--input' in args
+            posted.append(payload)
         assert args[-2:] == ('--hostname', 'github.com')
         args = args[:-2]
         calls.append((path, args))
@@ -229,7 +233,7 @@ def test_supersession_proves_replacement_and_records_reason(fault, store):
     else:
         assert pt.close_superseded(rec, HEAD, 8, 'covered by replacement', gh=gh,
                                 checkout=cli._spawn_checkout, forge_by_repo={})['verified']
-        assert any('body=Superseded by #8: covered by replacement' in args for _, args in calls)
+        assert posted == [{'body': 'Superseded by #8: covered by replacement'}]
 
 
 def test_protected_triage_cannot_close_any_pr():
@@ -971,12 +975,20 @@ def test_second_page_verdict_controls_triage(store, tmp_path, monkeypatch, withd
 
 
 @pytest.mark.parametrize('kind', ['forgejo', 'github'])
-@pytest.mark.parametrize('fault', [None, 'unmerged', 'missing-sha', 'uncontained', 'hold',
+@pytest.mark.parametrize('fault', [None, 'signed', 'unmerged', 'missing-sha', 'uncontained', 'hold',
                                    'moved', 'config', 'identity', 'base', 'unknown',
                                    'retarget', 'job', 'no-origin', 'missing-labels'])
-def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
+def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault, request):
     import subprocess
-    from shantytown import pr_preflight
+    from shantytown import actor_identity, pr_preflight
+
+    signed = None
+    if fault == "signed":
+        # Keep the CLI's attested triage actor when installing the fake renderer.
+        actor = actor_identity.authenticated_actor
+        signed = request.getfixturevalue("publication_tool")
+        monkeypatch.setattr(actor_identity, "authenticated_actor", actor)
+        fault = None
 
     root, panes, _ = store
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -992,7 +1004,9 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
         config.write(f'[ephemeral.forge_by_repo]\n"o/n" = "{configured}"\n')
     panes.verified_actor = 'eph-triage-abc123'
     monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **kw: panes.verified_actor)
-    rec = dict(job='triage', state=eph.LIVE, repo='o/n', pr=7, head=HEAD, forge=kind)
+    rec = dict(name=panes.verified_actor, job='triage', state=eph.LIVE, repo='o/n', pr=7, head=HEAD, forge=kind)
+    if fault is None:
+        eph.write(root, rec)
     if fault == 'job':
         rec['forge'] = 'github' if kind == FORGEJO else 'forgejo'
     monkeypatch.setattr(eph, 'read', lambda *a: rec)
@@ -1036,12 +1050,12 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
         assert path == f'repos/o/n/git/commits/{middle}'
         return dict(sha=middle, parents=[] if fault == 'uncontained' else [dict(sha=HEAD)])
 
-    def github(path, *args):
+    def github(path, *args, payload=None):
         assert kind == GITHUB, 'wrong forge'
         assert args[-2:] == ('--hostname', 'github.com')
         args = args[:-2]
         return request(path, args[1] if args else 'GET',
-                       dict([args[3].split('=', 1)]) if args else None)
+                       payload or (dict([args[3].split('=', 1)]) if args else None))
 
     def forgejo(api, path, body=None, *, method=None):
         assert kind == FORGEJO and api.base == 'https://forge.example'
@@ -1055,6 +1069,13 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
         assert writes == []
     else:
         assert result == cli.OK
-        assert writes == [('repos/o/n/issues/7/comments', 'POST', {'body': 'Superseded by #8: covered'}),
+        body = 'Superseded by #8: covered'
+        if signed is not None and kind == GITHUB:
+            publication, = signed
+            assert publication['agent'] == rec['name'] and publication['body'] == body
+            body += '\n\n-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `eph-triage-abc123`'
+        elif signed is not None:
+            assert signed == []
+        assert writes == [('repos/o/n/issues/7/comments', 'POST', {'body': body}),
                           ('repos/o/n/pulls/7', 'PATCH', {'state': 'closed'})]
         assert reads.count('repos/o/n/pulls/7') == 3
