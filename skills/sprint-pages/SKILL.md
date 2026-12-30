@@ -1,6 +1,6 @@
 ---
 name: sprint-pages
-description: Draft or review offline HTML sprint plans, evidence-based retrospectives and design notices. Prepare a verified report for podcast handoff. Use for sprint communication, not scheduling or recording audio.
+description: Plan the next sprint every seven days from the roadmap. Draft or review offline HTML sprint plans, evidence-based retrospectives and design notices. Prepare a verified report for podcast handoff. Use for sprint communication, not scheduling or recording audio.
 ---
 
 # Sprint pages
@@ -40,6 +40,33 @@ Lead with the outcome or decision and what the reader should do next.
   constraints, alternatives, trade-offs, migration and rollback. Name the
   decision owner, evidence, open questions and review deadline with timezone.
   State how to respond. Cite the approved record before calling a design final.
+
+## Plan the next sprint during the current sprint
+
+Every seven days, prepare the next plan before the current sprint ends.
+Record both windows, the planning date and the next review date. Reject
+a current jobs list as a plan, even if every job has an owner. Use the
+[worked example](planning.md) to check the draft.
+
+- [ ] Start with the authoritative roadmap. Cite its version, ordered
+  outcomes and milestones. Match each to the inventory of all open epics,
+  including idle, blocked and unassigned work. Flag unmapped epics too.
+- [ ] Compare completed work evidence with each exit test. Check the
+  backlog for missing work, duplicates and stale carryover. Propose tasks
+  for gaps without creating them. Missing inputs stay UNKNOWN. Name who
+  can resolve them and keep affected commitments provisional.
+- [ ] Collect lane feedback on estimates, risks and sequencing. Show
+  capacity by lane in consistent units after support, leave and reserves.
+  Compare it with committed and stretch totals. Defer excess explicitly.
+- [ ] Give every epic a rank, priority, lane, owner, timeline, dependencies,
+  done/total child counts and measurable exit. Separate delivery from proof
+  still owed. Record holds, release conditions and decision owners.
+  Reconcile the inventory to commitments, stretch and explicit omissions
+  with reasons. Check dependencies against dates and available capacity.
+- [ ] Require sprint owner review before finalizing. Record date, decision,
+  changes and unresolved issues. Prepare a dated Pages handoff with the
+  reviewed snapshot, index entry, recipient and requested action. Follow
+  the offline checks and separate publication rules below.
 
 ## Build and check offline
 

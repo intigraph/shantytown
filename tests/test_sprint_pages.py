@@ -69,3 +69,35 @@ def test_staged_sprint_pages_links_and_mobile_layout(tmp_path):
     assets = staged / "assets"
     assert 'href="index.html"' in (assets / "page.html").read_text()
     assert 'href="page.html"' in (assets / "index.html").read_text()
+
+
+def test_weekly_plan_accounts_for_idle_epics_and_lane_limits():
+    skill = " ".join((SKILL / "SKILL.md").read_text().split())
+    assert "Every seven days, prepare the next plan before the current sprint ends" in skill
+    assert "Reject a current jobs list as a plan" in skill
+    assert "authoritative roadmap" in skill and "all open epics" in skill
+    assert "[worked example](planning.md)" in skill
+    example = (SKILL / "planning.md").read_text()
+    rejected, draft = example.split("## Review draft")
+    assert "Current jobs:" in rejected and "Keyboard" not in rejected
+    rows = [line.strip("|").split("|") for line in draft.splitlines()
+            if line.startswith("| ")][2:]
+    totals = {"Data": 0, "Web": 0}
+    decisions = {}
+    for row in rows:
+        rank, epic, priority, lane, owner, dates, needs, counts, decision, days = (
+            cell.strip() for cell in row
+        )
+        assert all((rank, priority, owner, dates, needs))
+        done, total = map(int, counts.split("/"))
+        assert 0 <= done <= total
+        totals[lane] += int(days)
+        decisions[epic] = decision
+        assert f"{epic} exits" in draft
+    assert len(rows) == 3
+    assert decisions == {
+        "Export": "Commit proof",
+        "Keyboard": "Stretch delivery and proof",
+        "Search": "Omit on hold",
+    }
+    assert totals == {"Data": 2, "Web": 3}
