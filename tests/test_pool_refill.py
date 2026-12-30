@@ -284,7 +284,8 @@ def test_interrupted_refill_retains_receipt_and_allows_escalation(tmp_path):
     assert [dict(row) for row in rows(tmp_path)] == [dict(original)]
 
 
-def test_failed_low_during_escalation_still_needs_delivery(tmp_path):
+@pytest.mark.parametrize("recede_before_receipt", [False, True])
+def test_failed_low_during_escalation_still_needs_delivery(tmp_path, recede_before_receipt):
     _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
     for n in (1, 2):
         _ticket(tmp_path, n)
@@ -293,6 +294,9 @@ def test_failed_low_during_escalation_still_needs_delivery(tmp_path):
     def worsen_during_send(*_):
         _ticket(tmp_path, 1, not_before=time.time() + 600)
         observe(tmp_path)
+        if recede_before_receipt:
+            _ticket(tmp_path, 1)
+            observe(tmp_path)
         return False
 
     assert notices.on_turn(tmp_path, "boss", worsen_during_send) is False

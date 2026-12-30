@@ -2697,11 +2697,15 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False,
     if lost or refused:
         from . import startup_alert
         incident = startup_alert.stage(root, t, reason, now)
-    out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason,
-                                   **({"startup_incident": True} if incident is not False else {}),
-                                   **({"startup_retry": True} if incident is None else {}),
-                                   **({"lost": True} if lost else {})),
-                              indent=2, sort_keys=True))
+    # A retry must pass the trusted ledger read even under a group-writable umask.
+    saved = dict(t, state="dropped", dropped_at=now, reason=reason)
+    if incident is not False:
+        saved["startup_incident"] = True
+    if incident is None:
+        saved["startup_retry"] = True
+    if lost:
+        saved["lost"] = True
+    _write_record(root, out, saved)
     _ticket_path(root, tid).unlink()
     _forget_root_grant(root, tid)
     line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"

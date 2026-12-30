@@ -156,13 +156,20 @@ def test_pool_drop_retries_staging_without_exposing_reason(tmp_path, monkeypatch
             eph.drop(tmp_path, "q-000000000001", "PRIVATE", notices.time.time(), refused=True)
         cli._spawn_notify_dropped(args)
         assert "PRIVATE" not in str(wakes)
+    kept = eph.kept_path(tmp_path, "q-000000000001")
+    assert kept.stat().st_mode & 0o077 == 0
+    assert eph._read_record(tmp_path, kept, trusted=True)["startup_retry"]
+    later = notices.time.time() + eph.DROPPED_VISIBLE_S + 1
+    monkeypatch.setattr(notices.time, "time", lambda: later)
     cli._spawn_notify_dropped(args)
     cli._spawn_notify_dropped(args)
+    assert "startup_retry" not in eph._read_record(tmp_path, kept, trusted=True)
     event, = FilesEvents(tmp_path / "events").pending("boss")
     assert len(wakes) == 1 and event.detail in wakes[0] and "PRIVATE" not in wakes[0]
 
 
-def test_drained_incident_is_retired_before_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("turn", [False, True])
+def test_drained_incident_is_retired_before_retry(tmp_path, monkeypatch, turn):
     monkeypatch.setattr(notices.time, "time", lambda: 100)
     stage(tmp_path)
     alerts.flush(tmp_path, lambda *_: False)
@@ -170,5 +177,13 @@ def test_drained_incident_is_retired_before_retry(tmp_path, monkeypatch):
     assert FilesEvents(tmp_path / "events").drain("boss")
     assert not alerts.unresolved(tmp_path, "boss")
     monkeypatch.setattr(notices.time, "time", lambda: 161)
-    notices.sweep(tmp_path, notices.Policy(), (None, None, lambda *_: pytest.fail("retyped")))
+
+    def retyped(*_):
+        pytest.fail("retyped")
+
+    if turn:
+        (tmp_path / "shantytown.toml").write_text('[notice_bundle]\nagents = ["boss"]\n')
+        notices.on_turn(tmp_path, "boss", retyped)
+    else:
+        notices.sweep(tmp_path, notices.Policy(), (None, None, retyped))
     assert states(tmp_path) == ["consumed"]
