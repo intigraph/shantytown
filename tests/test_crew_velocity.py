@@ -621,6 +621,61 @@ def test_another_ready_error_is_not_read_again(tmp_path, monkeypatch, refusal):
     assert children == ["ready"] and waits == []
 
 
+TRANSPORT = "push read UNKNOWN: local transport or pinned input unavailable"
+
+
+def test_another_callers_later_refusal_never_explains_a_transport_error(tmp_path, monkeypatch):
+    # A census once lost its ready read to a transport error, and a proof-budget
+    # refusal was seen about two seconds later. Nothing tied the two together,
+    # so the refusal must not make the transport error one that is read again.
+    # The replies after the error would complete a census that did retry.
+    from shantytown import cli
+    data, children, waits, _ = _refused_reads(
+        tmp_path, monkeypatch, TRANSPORT, PROOF_BUDGET, READY, [])
+    assert children == ["ready"] and waits == []
+    assert data["complete"] is False and "ready_p0" not in data
+    assert TRANSPORT in data["why"] and "proof_budget" not in data["why"]
+
+    # The same store, two seconds later on the same clock, refuses another caller.
+    published = (tmp_path / "out" / "v.json").read_bytes()
+    cv.time.sleep(2)
+    with pytest.raises(RuntimeError, match=r"\[reason=proof_budget\]"):
+        cli._priority_snapshot(None)
+    assert children == ["ready", "ready"] and waits == [2]
+    assert (tmp_path / "out" / "v.json").read_bytes() == published
+
+
+def test_a_transport_error_after_an_explicit_refusal_ends_the_pass(tmp_path, monkeypatch):
+    # The refusal earns one more read. It does not cover what that read reports.
+    data, children, waits, _ = _refused_reads(
+        tmp_path, monkeypatch, PROOF_BUDGET, TRANSPORT, READY, [])
+    assert children == ["ready", "ready"] and waits == [cv.REFUSED_WAIT_S]
+    assert data["complete"] is False
+    assert TRANSPORT in data["why"] and "proof_budget" not in data["why"]
+
+
+def test_the_last_allowed_reread_can_still_complete_the_census(tmp_path, monkeypatch):
+    data, children, waits, elapsed = _refused_reads(
+        tmp_path, monkeypatch, PROOF_BUDGET, PROOF_BUDGET, READY, [])
+    assert data["complete"] is True and data["ready_p0"] == 1
+    assert children == ["ready"] * 3 + ["list"]
+    assert waits == [cv.REFUSED_WAIT_S] * 2 and elapsed < vf.CENSUS_BUDGET_S
+
+
+@pytest.mark.parametrize("left, why", [
+    (cv.REFUSED_WAIT_S, "[reason=proof_budget]"),
+    (-cv.REFUSED_WAIT_S, "census read budget spent"),
+], ids=["no-room-for-the-wait", "refused-past-the-deadline"])
+def test_the_deadline_ends_rereads_before_their_count_does(tmp_path, monkeypatch, left, why):
+    # Two equal reads and one wait leave `left` seconds of the pass.
+    seconds = (vf.CENSUS_BUDGET_S - cv.REFUSED_WAIT_S - left) / 2
+    data, children, waits, elapsed = _refused_reads(
+        tmp_path, monkeypatch, PROOF_BUDGET, PROOF_BUDGET, READY, [], seconds=seconds)
+    assert elapsed == vf.CENSUS_BUDGET_S - left
+    assert children == ["ready", "ready"] and waits == [cv.REFUSED_WAIT_S]
+    assert data["complete"] is False and why in data["why"] and "ready_p0" not in data
+
+
 def test_config_defaults_off(tmp_path):
     cfg = _load(tmp_path, "")
     assert cfg.velocity_census == "" and cfg.velocity_writer == "" and cfg.velocity_repos == ()
