@@ -2076,6 +2076,33 @@ evidence is UNKNOWN. Neither age nor absence establishes current tracker
 demand or recruiter health. Check the ready-work event feed or ranked drain
 logs for recent activity. These diagnostics never poll or trigger a fill.
 
+One slot can be free now even if all three tasks in the last ready read
+were skipped. With [pool settings](configuration.md) `require_ready_label = "sprint"`
+and `recruit_max_priority = 1`, look for these two lines in status:
+
+```text
+recruiter: Chaski ready-work events + ranked drain; 1 recruitable slot(s) after queue and explicit reserve 0
+last ranked ready read: 2m ago, 0 candidate(s) then; skipped attempted 1, ineligible 1, priority 1
+```
+
+Tracker ready counts precede the pool’s eligibility checks. After basic
+ready selection, ranked refill counts only the first matching skip reason
+per row. Status groups counts by reason and lists them alphabetically.
+Check them in this order:
+
+1. `ineligible` — The label rule requires an explicit `task` with the exact
+   case-sensitive label. `Sprint` fails. Hauls and rows with `bound_members`
+   cannot be ranked individually.
+2. `attempted` — With that rule enabled, any prior job for the same item ID
+   counts, even an archived failure or a completed read-only probe. Editing
+   the task does not reset its history.
+3. `priority` — The ceiling admits P0 and P1 here. A fresh P2 task with
+   `sprint` stops here, before checks for holds, claims and open PRs.
+
+Chaski ready-work events share the priority ceiling but skip the ranked
+label and attempt checks. Check the separate local admission line for event
+activity. With `ready_hauls` enabled, only a grouped event can recruit a haul.
+
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
