@@ -783,10 +783,33 @@ st agent spawn --drain --dry-run
 sd haul show example-group --json
 ```
 
+**If the preview and ticket disagree**, keep the three checks separate.
+
+1. **Seeds readiness.** Suppose Seeds lists `example-group` at P1, the rank
+   of `example-one`. The dry run previews `example-one` then `example-two`
+   with `max_context_k=258`. Neither check submits work.
+2. **Queue receipt.** Suppose `QUEUED q-123456789abc` shows P2 and no context
+   limit. The receipt confirms submission and normally omits the limit.
+   Find that `id` in `st agent spawn --list --json`. Check `state` (`queued`),
+   `item` (`example-group`), `repo`, `harness`, ordered `bound_members`,
+   `priority` and `max_context_k` against the plan. An unread item stands
+   at P2 by default (`priority` is null with `item_unread` true). An explicit
+   `priority` of 2 alone doesn't explain the mismatch. The list supplies
+   the pool default when the ticket lacks a limit, so even a matching
+   number alone cannot prove the binding.
+3. **Verified startup.** Match a `live` job for the same haul, members,
+   repository, harness and budget to `sd haul show example-group --json`.
+   Seeds must show `state` as `running` and `job` equal to the live job's
+   `name`. A drain preview or a claimed ticket alone cannot confirm startup.
+
+If the binding remains unproved, save the receipt, preview and both listings
+for the launcher owner. Escalate the mismatch and exclude the haul from the
+eligible successor count. Do not split the members, retry submission or
+override priority or context to force a match.
+
 A waiting ticket can be absent from the immediate drain plan. Check limits,
-holds and governor decisions before taking further action. If the result is
-uncertain, reconcile the job and Seeds state before resubmitting. Never
-queue the members separately. For unfinished work, let the job checkpoint
+holds and governor decisions before taking further action. Never queue
+the members separately. For unfinished work, let the job checkpoint
 with `st haul handoff` as described below. Verify release and readiness
 before selecting those members again.
 
