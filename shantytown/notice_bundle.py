@@ -229,7 +229,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
             # Two events can render identically. Bind the complete prompt to
             # this attempt before the hook can race the pane return.
             from .attribution import ST_JOB_RESULT, attribute
-            body += f"\n[notice {batch}]"
+            body = body.replace("\n", f"\n[notice {batch}]\n", 1)
             fingerprint = hashlib.sha256(attribute(body, ST_JOB_RESULT).encode()).hexdigest()
             db.execute("""INSERT INTO pane_receipts (batch,destination,fingerprint)
                           VALUES (?,?,?)""", (batch, destination, fingerprint))
@@ -257,6 +257,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
         if not result:
+            db.execute("DELETE FROM pane_receipts WHERE batch=? AND session IS NULL", (batch,))
             # Recovery cannot withdraw an in-flight UNKNOWN. On definite
             # failure discard it if another low period now owns the latch.
             db.execute("""DELETE FROM notices WHERE batch=? AND kind='refill'

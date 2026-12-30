@@ -302,7 +302,7 @@ def test_urgent_retry_does_not_starve_new_or_due_rows(world):
     attempts.clear()
     notices.time.time = lambda: NOW + 1800
     result(unavailable, "second")
-    assert [text.splitlines()[2].split()[-2] for text in attempts] == ["first", "second", "routine"]
+    assert [text.split()[-2] for text in attempts] == ["first", "second", "routine"]
     notices.sweep(root, POLICY, routes)
     assert len(sent) == 1 and "first" in sent[0][1]
 
@@ -548,7 +548,7 @@ def test_received_p0_survives_restart_and_duplicate_hook(world, monkeypatch, cap
 
 def test_result_identity_includes_recipient_and_outcome(world):
     root, routes, sent = world
-    item(root, 0)
+    item(root, priority=1, due=60)
     for name, verdict in [("job", "done"), ("job", "blocked"), ("job", "done")]:
         result(world, name, verdict)
     rec = dict(name="job", job="task", item="task", repo="org/project", pr=42,
@@ -582,7 +582,7 @@ def test_inexact_prompt_keeps_decision_recoverable(world, monkeypatch, case):
 def test_old_attempt_cannot_ack_retry_or_identically_rendered_event(world, monkeypatch):
     from shantytown.attribution import ST_JOB_RESULT, attribute
     root, routes, sent = world
-    item(root, 0)
+    item(root, priority=1, due=60)
     attempts = []
 
     def wake(_, body):
