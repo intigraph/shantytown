@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -124,6 +125,40 @@ def _settle_ephemeral(root, panes, name, message, reason):
     return 'skipped-no-card'
 
 
+def _submission_target(reg, panes, name, now):
+    """Keep the original process binding so a later session cannot prove this send."""
+    if not callable(getattr(panes, 'observed_submission', None)):
+        return None
+    try:
+        pane = reg.get(name).pane
+        if not pane:
+            return None
+        session = panes.session_created(pane)
+        runtime = panes.runtime_identity(pane)
+    except (LookupError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if session is not None and runtime:
+        return dict(pane=pane, session=session, runtime=runtime, created=now)
+    return None
+
+
+def _submission_proven(panes, name, message, target):
+    from .attribution import ST_TEND, attribute
+    from .protocols import SubmissionObserved
+
+    # Older deferrals have no process binding. Missing evidence is still pending.
+    if not target:
+        return False
+    text = attribute(message, ST_TEND)
+    try:
+        pane = target['pane']
+        proof = panes.observed_submission(pane, text, target['session'],
+                                          target['created'], target['runtime'], name)
+    except (LookupError, AttributeError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+    return isinstance(proof, SubmissionObserved) and proof.matches(pane, text)
+
+
 def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
           push=None, page=None, log=print):
     from . import notify
@@ -238,8 +273,22 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
             if time.monotonic() >= deadline:
                 break
             why = []
-            if (push(reg, panes, name, data['message'], deferred=why) if reasoned
-                    else push(reg, panes, name, data['message'])):
+            entry = deferred.setdefault(name, {'first_deferred': now})
+            if entry.get('reason') == 'submission-unverified':
+                delivered = _submission_proven(panes, name, data['message'], entry.get('target'))
+                why.append('submission-unverified')
+            elif reasoned:
+                # A restart between typing and saving the outcome must also
+                # reconcile instead of typing the same transition again.
+                entry['reason'] = 'submission-unverified'
+                target = _submission_target(reg, panes, name, now)
+                if target:
+                    entry['target'] = target
+                write_json_atomic(path, data)
+                delivered = push(reg, panes, name, data['message'], deferred=why)
+            else:
+                delivered = push(reg, panes, name, data['message'])
+            if delivered:
                 data['pending'].remove(name)
                 deferred.pop(name, None)
                 write_json_atomic(path, data)
@@ -260,7 +309,8 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
             # A slow busy-Codex confirmation kept this pending, and the pending
             # alert fired twice with nothing saying why: record when and why,
             # and say so on every retry.
-            entry = deferred.setdefault(name, {'first_deferred': now})
+            if reason != 'submission-unverified':
+                entry.pop('target', None)
             entry['reason'] = reason
             # A slow refusal must not spend every probe's entire budget.
             data['pending'].remove(name)

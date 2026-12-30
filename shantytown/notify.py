@@ -271,7 +271,11 @@ def deferral_reason(exc: PaneNotAgent) -> str:
     if isinstance(exc, PaneSubmissionUnverified):
         # A busy Codex pane retains the body for idle recovery; every other
         # unverified submission may have typed keys. Operators act differently.
-        return 'busy-codex' if 'busy Codex' in str(exc) else 'submission-unverified'
+        if 'busy Codex' in str(exc):
+            return 'busy-codex'
+        if str(exc).endswith(('nothing typed', 'nothing added')):
+            return 'not-typed'
+        return 'submission-unverified'
     if isinstance(exc, PaneInMode):
         return 'pane-in-mode'
     if isinstance(exc, PaneTaskList):
