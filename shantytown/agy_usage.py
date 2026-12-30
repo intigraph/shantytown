@@ -6,6 +6,7 @@ be exhausted while the general Gemini bucket still reports 100% remaining.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import time
 from datetime import datetime
@@ -85,11 +86,15 @@ def ephemeral_refusal(root, model):
             return 'agy quota requires explicit agy_usage for ' + group
         readings = governor.reader_for(policy, now=time.time).read_all()
         now = time.time()
-        if governor.SEVEN_DAY not in readings:
+        if (governor.SEVEN_DAY not in readings
+                or readings.keys() - {governor.SEVEN_DAY, governor.FIVE_HOUR}):
             return 'agy weekly quota unknown for ' + group
         for reading in readings.values():
             if (reading.source != 'agy_usage' or reading.limit_id != group
-                    or reading.ok is not True or reading.lost(now, policy.max_age_seconds)
+                    or reading.ok is not True
+                    or any(type(n) not in (int, float) or not math.isfinite(n)
+                           for n in (reading.at, reading.reset_at, reading.pct))
+                    or reading.lost(now, policy.max_age_seconds)
                     or not reading.at <= now < reading.reset_at
                     or not 0 <= reading.pct < 100):
                 return 'agy quota exhausted or unverified for ' + group

@@ -94,7 +94,7 @@ def test_unverified_weekly_usage_is_unknown(case):
 
 @pytest.mark.parametrize("case", [
     "base only", "wrong group", "unknown model", "wrong source", "stale",
-    "future", "missing reset", "failed", "foreign reading", "short exhausted", "fresh",
+    "future", "missing reset", "infinite reset", "boolean pct", "failed", "foreign reading", "short exhausted", "fresh",
 ])
 def test_ephemeral_requires_own_group_without_inheriting_tiers(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -124,6 +124,7 @@ limit_id = "{group}"
                               reset_at=NOW + 600, pct=25)
     changes = {"stale": dict(at=NOW - 1000), "future": dict(at=NOW + 1),
                "missing reset": dict(reset_at=None), "failed": dict(ok=False),
+               "infinite reset": dict(reset_at=float("inf")), "boolean pct": dict(pct=False),
                "foreign reading": dict(limit_id=GENERAL)}
     readings = {governor.SEVEN_DAY: replace(weekly, **changes.get(case, {}))}
     if case == "short exhausted":
@@ -139,3 +140,31 @@ limit_id = "{group}"
     assert bool(refusal) == (case != "fresh")
     assert calls == ([] if case in ("base only", "wrong group", "unknown model", "wrong source")
                      else [ARGON])
+
+
+@pytest.mark.parametrize("job", ["task", "review"])
+def test_pool_checks_only_agy_and_cannot_borrow_general_quota(tmp_path, monkeypatch, job):
+    (tmp_path / "shantytown.toml").write_text("""
+[ephemeral.model_by_harness]
+agy = "gemini-4-argon-high"
+[governor.by_harness.agy]
+source = "agy_usage"
+limit_id = "Gemini 4 Argon"
+""")
+    data = response()
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    reader = agy_usage.AgyUsageReader
+    monkeypatch.setattr(agy_usage.time, "time", lambda: NOW)
+    monkeypatch.setattr(agy_usage, "AgyUsageReader", lambda *a, now: reader(*a, now=now, run=run))
+    monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda *args: "")
+    admits = cli._spawn_admits(SimpleNamespace(root=tmp_path), config.load(tmp_path), "admin", job)
+    assert admits("codex") and not calls
+    assert admits("agy")
+    data["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = 0
+    assert not admits("agy")
+    assert calls == [["agy", "-p", "/usage", "--output-format", "json"]] * 2
