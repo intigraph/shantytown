@@ -623,8 +623,8 @@ def test_review_only_host_approves_and_says_landing_is_elsewhere(store, monkeypa
     monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
         config.Ephemeral(review_only=True), None))
     bodies = []
-    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda rec, verdict, head, summary:
-                        bodies.append(cli._public_review_body(rec, verdict, head, summary))
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda rec, verdict, head, body:
+                        bodies.append(body)
                         or ("https://example.test/review", "posted"))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("armed"))
     monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a, **k: pytest.fail("landed"))

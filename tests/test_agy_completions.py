@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from shantytown import agy_hooks, harness, hook_bundles
+from shantytown import agy_hooks, harness, hook_bundles, tool_outcomes
 
 
 @pytest.fixture
@@ -64,6 +64,41 @@ def test_canonical_pair(settings):
         for call, cmd, event, error in [
             ("first", "true", "PostToolUse", ""),
             ("second", "false", "PostToolUseFailure", "denied")]]
+
+
+@pytest.mark.parametrize("extra, normalized, state, event, outcome", [
+    ({}, "", "success", "PostToolUse", "success"),
+    ({"error": ""}, "", "success", "PostToolUse", "success"),
+    ({"error": " \t\n"}, "", "success", "PostToolUse", "success"),
+    ({"error": " denied "}, "denied", "failed", "PostToolUseFailure", "failure"),
+])
+def test_stats_and_provider_agree(settings, extra, normalized, state, event, outcome):
+    request = native()
+    del request["error"]
+    calls = []
+
+    def runner(command, payload, *args):
+        assert payload["tool_response"] == {"error": normalized}
+        if command == "fixture record":
+            calls.append("provider")
+            assert payload["hook_event_name"] == event
+            assert "private" not in json.dumps(payload)
+            return 0, receipt(outcome=outcome), ""
+        assert "shantytown.stats capture" in command
+        calls.append("stats")
+        assert payload["hook_event_name"] == "PostToolUse"
+        assert tool_outcomes.end_state(payload) == state
+        return 0, "", ""
+
+    assert agy_hooks.dispatch("PostToolUse", request | extra, settings, runner=runner) == {}
+    assert calls == ["stats", "provider"]
+
+
+@pytest.mark.parametrize("error", [None, False, 0, [], {"detail": "private"}])
+def test_invalid_error_never_reaches_any_hook(settings, error):
+    with pytest.raises(agy_hooks.CompletionError, match="^invalid agy completion error$"):
+        agy_hooks.dispatch("PostToolUse", native() | {"error": error}, settings,
+                           runner=lambda *args: pytest.fail("hook executed"))
 
 
 @pytest.mark.parametrize("bad", [{"conversationId": ""}, {"error": []},
@@ -183,3 +218,51 @@ def test_native_read_denial_and_invalid_receipt_have_distinct_exit_status(settin
     assert after.returncode == 1
     assert json.loads(after.stdout) == {}
     assert after.stderr.strip() == "st agy hook: invalid agy completion receipt"
+
+
+def test_failed_call_replayed_through_rendered_hooks(settings, tmp_path):
+    import shlex
+    import sqlite3
+    import subprocess
+    import sys
+
+    # Lose the first receipt after recording, then return it on redelivery.
+    provider = tmp_path / "provider.py"
+    provider.write_text("""
+import json
+import sys
+from pathlib import Path
+
+payload = json.load(sys.stdin)
+assert payload["hook_event_name"] == "PostToolUseFailure"
+assert payload["tool_response"] == {"error": "denied"}
+assert "private" not in json.dumps(payload)
+saved = Path(__file__).with_suffix(".json")
+if saved.exists():
+    print(saved.read_text())
+else:
+    saved.write_text(json.dumps({
+        "payload": "agy-completion-v1", "source": "agy", "recorded": True,
+        "session_id": payload["session_id"], "tool_use_id": payload["tool_use_id"],
+        "outcome": "failure",
+    }))
+""")
+    data = json.loads(settings.read_text())
+    for group in data["hooks"]["PostToolUse"]:
+        for hook in group["hooks"]:
+            if hook["command"] == "fixture record":
+                hook["command"] = shlex.join([sys.executable, str(provider)])
+    settings.write_text(json.dumps(data))
+
+    for code in (1, 0):
+        result = subprocess.run(
+            [sys.executable, "-m", "shantytown.agy_hooks", "--settings", str(settings),
+             "--event", "PostToolUse"], input=json.dumps(native(failed=True)),
+            text=True, capture_output=True, timeout=15)
+        assert result.returncode == code
+        assert json.loads(result.stdout) == {}
+        assert result.stderr.strip() == ("st agy hook: invalid agy completion receipt" if code else "")
+        with sqlite3.connect(tmp_path / "stats.sqlite") as conn:
+            assert conn.execute("SELECT session, tool FROM events").fetchall() == [("session", "Bash")]
+            assert conn.execute("SELECT session, call_id, state FROM tool_outcomes").fetchall() == [
+                ("session", "second", "failed")]

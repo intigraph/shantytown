@@ -75,13 +75,22 @@ def routine(root, item, now, *, record=None, recorded=True, lost=False):
         if not row:
             return False
         priority = row["priority"]
-        if row["id"] != item or type(priority) is not int or not 1 <= priority <= 4:
+        if row["id"] != item or type(priority) is not int or not 0 <= priority <= 4:
             return False
         # An explicit empty field is a known absence. A missing field is unreadable.
         if row["due_at"] not in (None, ""):
             due = datetime.fromisoformat(row["due_at"])
-            if due.tzinfo is None or now <= due.timestamp() <= now + 7200:
+            if due.tzinfo is None or (priority != 0 and now <= due.timestamp() <= now + 7200):
                 return False
+        if priority == 0:
+            # Deadline alerts run separately. Only a clean result can wait.
+            from .job_evidence import requires_alert_evidence
+            return (record is not None and recorded is True and not lost
+                    and record["result"]["verdict"] in ("done", "approve")
+                    and not needs_decision(record, recorded)
+                    and not requires_alert_evidence(record)
+                    and ("landing" not in record or record["landing"]["state"] in
+                         ("merged", "enqueued", "auto-merge")))
         if record is not None:
             from .job_evidence import authorship_failure, requires_alert_evidence
             if (not recorded or authorship_failure(record) or requires_alert_evidence(record)
@@ -417,6 +426,16 @@ def _refill_transition(db, recipient, reading, now):
                    (key, recipient, reading.line, now))
 
 
+def needs_decision(rec, recorded):
+    from .job_evidence import authorship_failure
+    landing = rec.get("landing")
+    return (rec["result"]["verdict"] == "request-changes"
+            or rec.get("review_capped") or rec.get("lifecycle_refusal")
+            or (landing is not None and (not isinstance(landing, dict)
+                                         or landing.get("state") in ("unproved", "elsewhere")))
+            or not recorded or bool(authorship_failure(rec)))
+
+
 def result(root, policy, routes, recipient, rec, recorded):
     from .ephemeral import reported_pr_head
     from .job_evidence import authorship_failure
@@ -424,10 +443,7 @@ def result(root, policy, routes, recipient, rec, recorded):
     repo, pr, _ = reported_pr_head(rec)
     target = f"{repo}#{pr}" if pr else "PR —"
     failure = verdict in ("blocked", "failed")
-    decision = (verdict == "request-changes"
-                or rec.get("review_capped") or rec.get("lifecycle_refusal")
-                or (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"))
-    decision = decision or not recorded or bool(authorship_failure(rec))
+    decision = needs_decision(rec, recorded)
     heading = "Needs a decision" if decision or failure else "Approved" if verdict == "approve" else "Done"
     line = f"{rec['item']} {target} {rec['name']} {verdict}"
     if authorship_failure(rec):

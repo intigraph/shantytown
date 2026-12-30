@@ -813,7 +813,10 @@ with the provider's executable.
 
 The provider receives JSON on stdin with `session_id`, `tool_use_id`, `cwd`,
 `tool_name`, `tool_input`, `tool_response.error` and `hook_event_name`.
-A nonblank trimmed error selects `PostToolUseFailure`, otherwise `PostToolUse`.
+AGY trims the error before running post-tool hooks. Stats and the provider
+treat missing, empty or whitespace-only errors as success. A nonblank error
+selects `PostToolUseFailure` for the provider. A non-string error stops
+dispatch before any post-tool hook runs.
 Raw results, prompts and transcript paths are excluded. The provider must
 verify native support before writing, redact sensitive input and errors,
 and exit nonzero if it cannot confirm storage. After recording, exit zero
@@ -830,6 +833,11 @@ retry or disclosure of provider output. Hooks without a `payload` retain the
 ordinary hook input. The bridge does not inspect shell commands, so remove
 any legacy forwarding hooks when registering a provider. No provider is
 enabled by default.
+
+If a completion is delivered again after a lost receipt, local AGY stats
+count the same `session_id` and `tool_use_id` once, including failed calls.
+This count does not confirm provider storage. Each delivery still requires
+a valid receipt when a provider is configured.
 
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.
@@ -886,9 +894,13 @@ UID jobs remain unsupported. No dispatcher selects this adapter automatically.
 
 The child receives a fresh HOME without credentials and a stream-json user
 message containing the response contract followed by the full startup brief.
-Only explicit anonymous Quipu reads are supported. The fixture must exercise
-the native PreToolUse guard once per tool step. A denied attempt, missing or
-duplicate terminal event, or changed binding stops the review before reporting.
+Only anonymous Quipu reads explicitly approved by the job and enabled on the
+server are supported. Between init and result, the offline fixture accepts only
+tool call steps. Each must match one PreToolUse and one PostToolUse in order,
+with the same call ID, server, tool and arguments. The post hook requires
+nonblank MCP text and explicit `isError: false`. Any supplied hook status must
+be `SUCCESS`. A standalone result, denied attempt, missing or duplicate terminal
+event, or changed binding stops the review before reporting.
 A successful response must echo the job name, forge, repository, PR number and
 head. The adapter invokes the ordinary spawn report once and checks the stored
 receipt. Tests isolate signing, forge actions and delivery. Live authentication

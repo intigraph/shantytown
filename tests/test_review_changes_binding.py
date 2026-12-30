@@ -580,3 +580,102 @@ def test_request_changes_reports_unsupported_forge_without_contact():
         dict(JOB, forge="unknown"), HEAD, "changes", gh=unexpected, run=unexpected)
     assert notes == []
     assert "unsupported forge" in problem
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_native_replay_still_disarms_without_reposting(tmp_path, timeout):
+    from shantytown import review_scope as scope
+    f = ReviewForge()
+    if timeout:
+        f.post_reply = "timeout"
+    summary = f"REQUEST CHANGES\n{scope.IN}\n1. Fix save | loss\n{scope.OUT}\nPrivate note"
+    for _ in range(2):
+        f.node["autoMergeRequest"] = {"enabledAt": "rearmed"}
+        notes, problem = cli._spawn_request_changes(
+            dict(JOB, review_scope="save"), HEAD, summary, root=tmp_path,
+            gh=f.gh, run=f.run, comment_posted=True)
+        assert bool(problem) == timeout
+        assert f.node["autoMergeRequest"] is None
+    assert len(f.posted) == 1
+    assert f.posted[0]["body"] == (
+        f"{cli._CHANGES_REVIEW_MARK}\nREQUEST CHANGES at head {HEAD}\n\nIndependent review by st.\n")
+    if timeout:
+        assert "UNKNOWN" in problem
+    else:
+        assert any("review" in note and "read back" in note for note in notes)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_direct_comment_reuses_only_current_verdict_evidence(tmp_path, monkeypatch, timeout):
+    calls = []
+
+    def post(job, verdict, head, summary):
+        calls.append((head, verdict))
+        return ("", "timeout") if timeout else ("https://example.test/comment", "posted")
+
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", post)
+    def send(head, verdict):
+        return cli._spawn_direct_review_comment(tmp_path, JOB, verdict, head, "report")
+
+    url, _ = send(HEAD, "approve")
+    replay, note = send(HEAD, "approve")
+    assert replay == url and ("UNKNOWN" if timeout else "already posted") in note
+    send(HEAD, "request-changes")
+    send(HEAD, "approve")
+    send(OLD, "approve")
+    assert calls == [(HEAD, "approve"), (HEAD, "request-changes"),
+                     (HEAD, "approve"), (OLD, "approve")]
+
+
+@pytest.mark.parametrize("state", ["CHANGES_REQUESTED", "UNKNOWN", "DISMISSED", "wrong-head", "wrong-id"])
+def test_native_veto_after_approval(tmp_path, monkeypatch, state):
+    f = ReviewForge()
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("https://example.test/c", ""))
+
+    def report(verdict):
+        cli._spawn_direct_review_comment(tmp_path, JOB, verdict, HEAD, "report")
+        if verdict == "approve":
+            return cli._spawn_clear_own_changes(JOB, HEAD, gh=f.gh, run=f.run)
+        return cli._spawn_request_changes(JOB, HEAD, "report", root=tmp_path, gh=f.gh, run=f.run)
+
+    assert not report("request-changes")[1]
+    old = f.reviews[-1]
+    old["state"] = state
+    if state == "wrong-head":
+        old.update(state="DISMISSED", commit_id=OLD)
+    if state == "wrong-id":
+        old.update(state="DISMISSED", id=999)
+    assert not report("approve")[1]
+    for _ in range(2):
+        notes, problem = report("request-changes")
+        assert bool(problem) == (state not in ("CHANGES_REQUESTED", "DISMISSED"))
+        assert f.node["autoMergeRequest"] is None
+    assert len(f.posted) == (2 if state == "DISMISSED" else 1)
+    if state == "DISMISSED":
+        assert f.reviews[-1]["state"] == "CHANGES_REQUESTED"
+        assert any(f"review {f.reviews[-1]['id']} " in note for note in notes)
+
+
+def test_direct_interleaved_blockers_keep_their_own_receipts(tmp_path, monkeypatch):
+    from shantytown import review_scope as scope
+    bodies = []
+
+    def send(finding, note):
+        summary = f"REQUEST CHANGES\n{scope.IN}\n1. Fix {finding} | loss\n{scope.OUT}\nPrivate {note}"
+        return cli._spawn_direct_review_comment(
+            tmp_path, dict(JOB, review_scope="save"), "request-changes", HEAD, summary)
+
+    def post(job, verdict, head, body):
+        bodies.append(body)
+        if len(bodies) == 1:
+            assert send("load", "first")[0] == "https://example.test/load"
+            assert "UNKNOWN" in send("save", "pending")[1]
+            return "https://example.test/save", "posted"
+        return "https://example.test/load", "posted"
+
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", post)
+    assert send("save", "first")[0] == "https://example.test/save"
+    for finding in ("save", "load"):
+        assert send(finding, "edited")[0] == f"https://example.test/{finding}"
+    assert len(bodies) == 2
+    assert all("Private" not in body for body in bodies)
