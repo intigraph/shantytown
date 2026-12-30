@@ -1028,3 +1028,56 @@ def test_grouped_ready_requires_complete_list(monkeypatch):
                          (0, '[{"id":"it-a","issue_type":"haul"}]')]:
         with pytest.raises((RuntimeError, ValueError)):
             recruit.grouped_ready(tracker)
+
+
+@pytest.mark.parametrize("value", ['""', '"  "', '" sprint"', 'false', '1', '["sprint"]'])
+def test_invalid_required_ready_label(tmp_path, value):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f"[ephemeral.pool]\nrequire_ready_label = {value}\n")
+    with pytest.raises(config.ConfigError, match="require_ready_label"):
+        config.load(tmp_path)
+
+
+def sprint_task(item, **overrides):
+    return row(item, **{"labels": ["repo:o/n", "sprint"], "priority": 0,
+                        "issue_type": "task", **overrides})
+
+
+def test_labelled_refill_filters_before_pick_limit(tmp_path):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        '[ephemeral.pool]\nrequire_ready_label = "sprint"\nrecruit_max_priority = 0\n')
+    pol = config.load(tmp_path).ephemeral
+    assert not pol.recruit
+    rows = [sprint_task(f"epic-{i}", issue_type="epic") for i in range(recruit.PICK_LIMIT)]
+    rows += [row("missing", labels=["repo:o/n", "sprint"], priority=0),
+             sprint_task("haul", issue_type="haul"), sprint_task("group", bound_members=[]),
+             sprint_task("human", labels=["repo:o/n", "Sprint", "sprint-next"]),
+             sprint_task("lower", priority=1), sprint_task("owned", assignee="someone"),
+             sprint_task("work")]
+    from dataclasses import replace
+    fill(tmp_path, rows, pol=replace(pol, recruit=True, max_agents=4))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["work"]
+
+
+def test_labelled_refill_on_slot_release_skips_every_previous_attempt(tmp_path):
+    from shantytown import ephemeral_archive
+    pol = policy(max_agents=1, require_ready_label="sprint")
+    rows = [sprint_task(item) for item in ("a", "b", "c")]
+    failed = finished("eph-task-aaaaaa", "a", "failed", NOW - 86400)
+    eph.write(tmp_path, failed)
+    ephemeral_archive.move(tmp_path, failed)
+    probe = dict(finished("eph-task-bbbbbb", "b", "done", NOW), read_only=True)
+    eph.write(tmp_path, dict(probe, state=eph.LIVE))
+    assert fill(tmp_path, rows, pol=pol)[1] == []
+    eph.write(tmp_path, probe)
+    fill(tmp_path, rows, pol=pol, admits=lambda h: False)
+    assert not eph.tickets(tmp_path)
+    out, _ = fill(tmp_path, rows, pol=pol)
+    assert out.skipped["attempted"] == 2
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    fill(tmp_path, rows, pol=policy(max_agents=3, require_ready_label="sprint"))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    fill(tmp_path, rows, pol=policy(max_agents=3))
+    assert sorted(t["item"] for t in eph.tickets(tmp_path)) == ["a", "b", "c"]

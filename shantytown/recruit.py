@@ -67,6 +67,8 @@ class State:
     review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
     haul_requests: frozenset = frozenset()
+    require_ready_label: str | None = None
+    attempted: frozenset = frozenset()
 
 
 def repo_of(row) -> str | None:
@@ -122,6 +124,13 @@ def skip_reason(row, state: State) -> str | None:
     the counts: the first reason that applies is the one recorded."""
     from .ask_visibility import is_ask
     from .priority_advisory import priority
+    if state.require_ready_label is not None:
+        labels = row.get("labels")
+        if (row.get("issue_type") != "task" or "bound_members" in row
+                or not isinstance(labels, list) or state.require_ready_label not in labels):
+            return "ineligible"
+        if row.get("id") in state.attempted:
+            return "attempted"
     if state.max_priority is not None:
         level = priority(row)
         if level is None or not 0 <= level <= state.max_priority:
@@ -498,7 +507,7 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             now=None, max_priority=None, forge_of=None) -> State:
+             now=None, max_priority=None, forge_of=None, require_ready_label=None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown).
@@ -517,7 +526,10 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # changes by including them.
     items = {r.get("id") for r in rows} - {None}
     recs = eph.records(root, include_archive=True, where=lambda row: (
-        row.get("job") in ("task", "review") and row.get("item") in items))
+        row.get("item") in items and (require_ready_label is not None or row.get("job") in ("task", "review"))))
+    # A labelled task gets one automatic attempt even if an earlier probe
+    # was read-only or a failure has already cooled out of the retry window.
+    attempted = frozenset(r.get("item") for r in recs) if require_ready_label is not None else frozenset()
     from . import pr_events as pe
     history = pe.change_requests(recs)
     capped = frozenset(i for i in items if pe.change_rounds(history, i) >= pe.MAX_REVIEW_ROUNDS)
@@ -548,7 +560,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # Even a partial handoff consumes that event after its claims are released.
     haul_requests = frozenset(r["request_id"] for r in (*recs, *queued)
                               if r.get("bound_members") and r.get("request_id"))
-    return State(haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+    return State(require_ready_label=require_ready_label, attempted=attempted,
+                 haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
                  blocked_reports=blocked, review_capped=capped)
@@ -587,7 +600,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         return _observe(root, result, now, "unknown", log)
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
                      forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority,
-                     forge_of=forge_of)
+                     forge_of=forge_of, require_ready_label=policy.require_ready_label)
     forgejo = state.forgejo
     ranked = rank(rows, state)
     picks = ranked[:PICK_LIMIT]

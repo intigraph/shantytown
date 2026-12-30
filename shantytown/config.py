@@ -204,6 +204,7 @@ class Ephemeral:
     recruit: bool = False
     ready_capacity: dict | None = field(default=None, kw_only=True)
     ready_hauls: bool = field(default=False, kw_only=True)
+    require_ready_label: str | None = field(default=None, kw_only=True)
     recruit_max_priority: int | None = None
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
@@ -1998,7 +1999,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
     pool = _table(path, tbl, "pool")
-    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve", "ready_hauls", "ready_capacity"})
+    _refuse_unknown(path, "ephemeral.pool", pool, {
+        "recruit_max_priority", "reserve", "ready_hauls", "ready_capacity", "require_ready_label",
+    })
+    if "require_ready_label" in pool:
+        label = pool["require_ready_label"]
+        if not isinstance(label, str) or not label.strip() or label != label.strip():
+            raise ConfigError(f"{path}: ephemeral.pool.require_ready_label must be a nonempty, unpadded string")
+        values["require_ready_label"] = label
     if "ready_capacity" in pool:
         from . import ready_capacity
         try:
