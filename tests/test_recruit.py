@@ -2,6 +2,7 @@
 from forge_fixtures import GITHUB, FORGEJO
 import json
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -93,8 +94,6 @@ def test_fill_balances_each_reservation(tmp_path, verdict):
 
 
 def test_named_account_preference_only_routes_default_accounts(monkeypatch):
-    from types import SimpleNamespace
-
     account = SimpleNamespace(harness="claude", default=True)
     cfg = SimpleNamespace(accounts={"standard": account})
     monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "standard"))
@@ -686,7 +685,6 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
     # AdmissionUnavailable used to print only, so the job ended
     # "launch refused (see the spawner's stderr)" with no recorded cause.
     import contextlib
-    from types import SimpleNamespace
     from shantytown import cli, fleet_governor as fg
 
     @contextlib.contextmanager
@@ -706,7 +704,6 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
 def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypatch):
     # Back-to-back launches each hit the busy admission lock and
     # each refusal ended a job. The drain must stop at the first one, recruit included.
-    from types import SimpleNamespace
     from shantytown import cli
     for item in ("it-1", "it-2", "it-3"):
         req = eph.Request(job="task", item=item, repo="o/n", harness="claude")
@@ -960,7 +957,6 @@ def test_drain_rechecks_priority_before_reservation(store, monkeypatch, pin, oth
 
 
 def test_recruit_checks_each_priority(store, monkeypatch):
-    from types import SimpleNamespace
     root, _, _ = store
     priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
     admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
@@ -1032,7 +1028,6 @@ def test_drain_preview_counts_the_alternate_slot_once():
 
 
 def test_ready_event_uses_normalized_priority(store, monkeypatch):
-    from types import SimpleNamespace
     root, _, _ = store
     priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
     admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
@@ -1129,3 +1124,18 @@ def test_labelled_refill_rechecks_late_attempt(tmp_path, archive):
 
     fill(tmp_path, [sprint_task("a")], pol=policy(require_ready_label="sprint"), heads=heads)
     assert not eph.tickets(tmp_path)
+
+
+@pytest.mark.parametrize("change, required, labels, refused", [
+    ({}, "sprint", ("Sprint",), True),
+    ({}, "sprint", ("sprint",), False),
+    ({}, None, (), False),
+    ({"recruit": {"requester": "chaski", "source": recruit.READY_WORK_SOURCE}}, "sprint", (), False),
+    ({"requester": "boss", "recruit": None}, "sprint", (), False),
+])
+def test_only_a_ranked_pick_is_refused_for_a_lost_label(change, required, labels, refused):
+    ticket = {"item": "a", "requester": recruit.REQUESTER,
+              "recruit": {"source": "drain", "tier": "now"}, **change}
+    why = recruit.label_refusal(ticket, required, SimpleNamespace(labels=labels))
+    assert bool(why) is refused
+    assert recruit.label_refusal(ticket, required, None) == ""

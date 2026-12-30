@@ -182,6 +182,21 @@ def skip_reason(row, state: State) -> str | None:
     return None
 
 
+def label_refusal(ticket: dict, required: str | None, item) -> str:
+    """Why a ranked pick must not launch now that its item was read again, or "".
+
+    The fill checks the label once, then the ticket waits for its launch. An
+    item whose label was removed in that gap still launched. `item` is the
+    drain's own claim read; None (nothing read) refuses nothing. Chaski events
+    and manual launches never had this rule, so they do not gain it here."""
+    source = ticket.get("recruit")
+    if (required is None or item is None or ticket.get("requester") != REQUESTER
+            or not isinstance(source, dict) or source.get("requester") is not None
+            or required in item.labels):
+        return ""
+    return f"item {ticket['item']} no longer has the required label {required}"
+
+
 def rank(items, state: State) -> list[dict]:
     """The recruit order: one pick per eligible row, best first.
 
