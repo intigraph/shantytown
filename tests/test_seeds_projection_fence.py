@@ -407,6 +407,8 @@ def test_only_exact_missing_sibling_can_restart(wire, graph, code, body):
     (f"Content-Length: {len(MISSING)}", MISSING, True),
     (f"Content-Length: {len(MISSING) + 10}", MISSING, False),
     ("Content-Length: invalid", MISSING, False),
+    ("Bad header\r\nContent-Length: 999", MISSING, False),
+    ("X-Test: ok\r\nBad header\r\nContent-Length: 999", MISSING, False),
     ("Transfer-Encoding: unknown", MISSING, False),
     ("Transfer-Encoding: chunked\r\nContent-Length: 1", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), False),
     (f"Content-Length: {len(MISSING)}\r\nContent-Length: 999", MISSING, False),

@@ -327,6 +327,9 @@ def _missing_sibling(error, graph):
     if error.code != 400:
         return False
     with error:
+        # Parsing can stop before Content-Length, leaving even an empty mapping.
+        if getattr(error.headers, "defects", None):
+            return False
         headers = error.headers or {}
         lengths = [v.strip() for k, v in headers.items() if k.lower() == "content-length"]
         encodings = [v.lower() for k, v in headers.items() if k.lower() == "transfer-encoding"]
