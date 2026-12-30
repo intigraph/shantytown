@@ -97,7 +97,7 @@ def test_named_account_preference_only_routes_default_accounts(monkeypatch):
 
     account = SimpleNamespace(harness="claude", default=True)
     cfg = SimpleNamespace(accounts={"standard": account})
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "standard"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "standard"))
     assert cli._spawn_balance(None, cfg).prefer == "claude"
     account.default = False
     assert cli._spawn_balance(None, cfg) is None
@@ -135,7 +135,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     root, _, launched = store
     config = root / "shantytown.toml"
     config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2"))
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.REFRESH))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.REFRESH))
     for item in ("it-1", "it-2"):
         assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
     assert [card.harness for card in launched] == ["codex", "claude"]
@@ -145,7 +145,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
 def test_spawn_balance(store, monkeypatch, refused, override, expected):
     root, _, _ = store
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "base"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "base"))
     monkeypatch.setattr(cli, "_spawn_governor_refusal",
                         lambda a, card: "held" if card.harness == refused else "")
     args = ["--harness", override] if override else []
@@ -926,7 +926,7 @@ def priority_lanes(monkeypatch, floors):
     monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
     monkeypatch.setattr(cli, "_governors", lambda a: (cli.config.load(a.root), {"base": object()}))
     monkeypatch.setattr(cli, "_governor_for", lane)
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "codex"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "codex"))
     monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
 
 
@@ -1129,3 +1129,81 @@ def test_labelled_refill_rechecks_late_attempt(tmp_path, archive):
 
     fill(tmp_path, [sprint_task("a")], pol=policy(require_ready_label="sprint"), heads=heads)
     assert not eph.tickets(tmp_path)
+
+
+# --- the weekly preference with other governed lanes -------------------------------
+
+def job_balance(tmp_path, monkeypatch, usage, accounts=None, stale=()):
+    """The verdict a job gets from a real fleet governor. usage: {lane: weekly pct or None}."""
+    import time
+    from types import SimpleNamespace
+    from shantytown import fleet_governor as fg, governor as gov
+
+    now = time.time()
+    lanes = {}
+    for name, pct in usage.items():
+        at = now - 86400 if name in stale else now
+        reading = {} if pct is None else {gov.SEVEN_DAY: gov.Reading(pct=pct, at=at, reset_at=now + 6 * 86400)}
+        lanes[name] = gov.Governor(gov.Policy(), fg.FreshestReader({"here": reading}))
+    cfg = SimpleNamespace(accounts=accounts or {})
+    fleet = fg.FleetGovernor(fg.snapshot("here", lanes, [], hosts=["here"]), {}, tmp_path)
+    monkeypatch.setattr(cli, "_governors", lambda a: (cfg, lanes))
+    args = SimpleNamespace(_account_governor=fleet)
+    return cli._spawn_balance(args, cfg), cli._fleet_balance(args)
+
+
+def test_lane_no_job_can_use_does_not_hide_the_weekly_preference(tmp_path, monkeypatch):
+    usage = {"agy": None, "base": 3, "codex": 23, "opencode": None}
+    verdict, whole_fleet = job_balance(tmp_path, monkeypatch, usage)
+    assert (verdict.verdict, verdict.prefer) == (gb.PREFER, "base")
+    assert whole_fleet.verdict == gb.UNRATED
+    pol = policy(max_agents=3)
+    rows = [row(str(i)) for i in range(3)]
+    out, _ = fill(tmp_path / "open", rows, pol=pol, balance=verdict)
+    assert [t["harness"] for t in out.queued] == ["claude"] * 3
+    # A preference never opens a lane the governor holds, or raises its cap.
+    out, _ = fill(tmp_path / "held", rows, pol=pol, balance=verdict, admits=lambda h: h == "codex")
+    assert [t["harness"] for t in out.queued] == ["codex"] * 3
+    out, _ = fill(tmp_path / "capped", rows, balance=verdict,
+                  pol=policy(max_agents=3, max_agents_by_harness={"claude": 1}))
+    assert [t["harness"] for t in out.queued] == ["claude", "codex", "codex"]
+
+
+@pytest.mark.parametrize("usage,stale,expected", [
+    ({"agy": None, "base": 23, "codex": 3}, (), (gb.PREFER, "codex")),
+    ({"agy": 0, "base": 20, "codex": 20}, (), (gb.BALANCED, None)),
+    ({"agy": None, "base": 3, "codex": None}, (), (gb.UNRATED, None)),
+    ({"agy": 10, "base": 3, "codex": 23}, ("codex",), (gb.REFRESH, None)),
+    ({"agy": 1, "base": 3}, (), (gb.UNRATED, None)),
+])
+def test_job_lanes_still_need_two_fresh_readings(tmp_path, monkeypatch, usage, stale, expected):
+    verdict, _ = job_balance(tmp_path, monkeypatch, usage, stale=stale)
+    assert (verdict.verdict, verdict.prefer) == expected
+
+
+def test_named_accounts_of_job_harnesses_stay_in_the_comparison(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    accounts = {name: SimpleNamespace(harness=harness, default=default) for name, harness, default in [
+        ("main", "claude", True), ("spare", "claude", False),
+        ("codex", "codex", True), ("other", "agy", True)]}
+    usage = {"main": 3, "spare": 20, "codex": 23, "other": None}
+    assert job_balance(tmp_path, monkeypatch, usage, accounts)[0].prefer == "claude"
+    # The best account is not one an unpinned job may consume.
+    assert job_balance(tmp_path, monkeypatch, {**usage, "main": 20, "spare": 3}, accounts)[0] is None
+    assert job_balance(tmp_path, monkeypatch, {**usage, "spare": None}, accounts)[0].verdict == gb.UNRATED
+
+
+def test_ranked_status_names_the_label_that_kept_ready_work_out(tmp_path):
+    rows = [row("plain", issue_type="task"), row("urgent", issue_type="task", priority=0)]
+    pol = policy(require_ready_label="sprint")
+    out, _ = fill(tmp_path, rows, pol=pol)
+    assert not out.queued and out.skipped == {"ineligible": 2}
+
+    def ranked():
+        return recruit.status_lines(tmp_path, pol, eph.pool_state(tmp_path), [], [], NOW)[-1]
+
+    assert ranked().endswith('0 candidate(s) then; skipped ineligible 2; '
+                             'only tasks labelled "sprint" can be recruited')
+    fill(tmp_path, [sprint_task("a", labels=["repo:o/n", "sprint", "hold"])], pol=pol)
+    assert ranked().endswith("skipped held 1")

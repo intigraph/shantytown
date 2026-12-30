@@ -360,11 +360,11 @@ def status_lines(root, policy, pool, jobs, queued, now):
     lines.append(f"last local ready-work admission: {event}"
                  + ("; check the event feed" if check_feed and free > 0 else ""))
     if policy.recruit:
-        lines.append("last ranked ready read: " + _ranked_evidence(root, now))
+        lines.append("last ranked ready read: " + _ranked_evidence(root, now, policy.require_ready_label))
     return lines
 
 
-def _ranked_evidence(root, now):
+def _ranked_evidence(root, now, label=None):
     try:
         state = _observations(root)
         if not isinstance(state, dict):
@@ -381,7 +381,11 @@ def _ranked_evidence(root, now):
             raise ValueError("invalid candidate count")
         skips = [f"{reason} {n}" for reason, n in sorted(state.get("skipped", {}).items())
                  if re.fullmatch("[a-z-]{1,40}", reason) and type(n) is int and n > 0]
-        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "")
+        # Hundreds of "ineligible" rows read as a fault in the pool, when the
+        # sprint had simply run out of labelled tasks.
+        gate = (f'; only tasks labelled "{label}" can be recruited'
+                if label is not None and state.get("skipped", {}).get("ineligible") else "")
+        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "") + gate
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return "UNKNOWN (unreadable observation)"
 
