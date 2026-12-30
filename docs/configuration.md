@@ -945,6 +945,18 @@ and context window. Launch checks the current group again before starting.
 Turning the option off prevents queued grouped events from starting. Running
 hauls retain their usual handoff and yield rules.
 
+With `[ephemeral]` recruiting enabled (`recruit = true`), set
+`require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
+refill to explicit tasks carrying that exact, case-sensitive label. The value
+must be a nonempty string without surrounding whitespace. Invalid values
+prevent configuration loading. Any prior job for the same item ID, including
+an archived failure or a completed read-only probe, prevents automatic
+refill for that ID even after edits. A running haul applies the same rules
+when deciding whether to yield to ranked work. If the archive changes during
+ranking, refill waits for the next trigger. Omit the key for the usual ranking
+and retry rules. This option leaves Chaski events and manual launches unchanged
+and does not turn on recruitment by itself.
+
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
 The same table accepts `reserve`, a nonnegative number of slots withheld from

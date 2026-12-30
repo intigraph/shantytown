@@ -9583,3 +9583,17 @@ def test_busy_worktree_config_keeps_one_ticket_until_retry(store, monkeypatch):
     assert _st(root, "--drain") == cli.OK
     assert eph.tickets(root) == [] and len(launched) == 2
     assert sorted(r["item"] for r in eph.live(root)) == ["it-1", "it-2"]
+
+
+@pytest.mark.parametrize("labelled, attempted, yields", [
+    (False, False, False), (True, True, False), (True, False, True),
+])
+def test_bound_haul_labelled_challenger(haul_pool, labelled, attempted, yields):
+    haul_pool.configure(require_ready_label="sprint")
+    labels = ["repo:o/n", "sprint"] if labelled else ["repo:o/n"]
+    haul_pool.rows = [dict(id="it-urgent", issue_type="task", priority=0, labels=labels, title="Fix")]
+    if attempted:
+        eph.write(haul_pool.root, dict(name="eph-task-aaaaaa", job="task", item="it-urgent",
+                                       state=eph.DONE, read_only=True, ended_at=time.time(),
+                                       harness="codex", result={"verdict": "done"}))
+    assert haul_pool.check() == (("it-urgent", True) if yields else None)
