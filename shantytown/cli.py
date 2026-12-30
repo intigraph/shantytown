@@ -170,6 +170,7 @@ comment, and in a repo whose whole thesis is the exact count, that is the bug.
 from __future__ import annotations
 
 from . import publication_providers as providers
+from . import review_publication
 from .plate_capacity import PlateFull, CapacityUnknown
 import argparse
 import errno
@@ -4046,7 +4047,7 @@ def _run_command(a) -> int:
     return _not_yet(a.cmd)
 
 
-def _default_settings(root: Path, agents=()):
+def _default_settings(root: Path, agents=(), *, preview=False):
     """Resolve a card -> the settings file that wires its graph role's hooks.
 
     The file is EMITTED by `role set` / #6; #5 owns the launch seam,
@@ -4059,7 +4060,7 @@ def _default_settings(root: Path, agents=()):
     # (drain) without a role/trait change that could affect governor tiers.
     receivers = {a.reports_to for a in agents if a.reports_to}
 
-    def resolve(card):
+    def resolve(card, *, with_source=False):
         # PER-AGENT FIRST (GitHub #17). All workers sharing one file meant nothing
         # could differ per agent — so a card's own model, permissions or hooks had
         # nowhere to land. An agent file is used when it EXISTS; otherwise the
@@ -4079,6 +4080,10 @@ def _default_settings(root: Path, agents=()):
                 and (card.name in load(root).operator_capture_by_agent
                      or capture_stamp.is_file())):
             p, _, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
+            if preview:
+                # A job profile needs the proposed bytes even on first launch.
+                return (str(p), rendered) if with_source else str(p)
+            p.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(p, rendered)
             # Remember ownership so removing an opt-in restores the role default.
             write_text_atomic(capture_stamp, "managed\n")
@@ -4268,8 +4273,11 @@ def _launched_now(a, card_name: str, settings_path=None) -> None:
     (the stop is over — a record left behind would make its next real crash read as
     intentional, which is a fabricated decision and worse than no record).
     """
-    if settings_path:
-        _launches(a).record(card_name, settings_path)
+    launches = _launches(a)
+    if not settings_path or launches.record(card_name, settings_path) is None:
+        # A job may still be creating its private settings under another UID.
+        # An earlier session's stamp cannot establish what this one loaded.
+        launches.forget(card_name)
     cfg, _err = config.load_or_default(a.root)
     if cfg.accounts:
         from . import account_state
@@ -4447,7 +4455,10 @@ def _runtime(a, panes):
         agents = _registry(a).all().exact()
     except Exception:
         agents = []
-    return ClaudeRuntime(panes, _default_settings(a.root, agents), root=a.root)
+    resolve = _default_settings(a.root, agents, preview=getattr(a, "dry_run", False))
+    preview = _default_settings(a.root, agents, preview=True)
+    return ClaudeRuntime(panes, resolve, root=a.root,
+                         preview_settings=lambda card: preview(card, with_source=True))
 
 
 def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
@@ -5148,9 +5159,23 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
     return note, ""
 
 
-def _public_review_body(rec, verdict, head, summary):
+def _public_review_body(rec, verdict, head, summary, *, receipt_only=False):
     """Only reviewer findings can cross from the private report to the forge."""
     from . import entities_used, publication_text
+    if rec.get("review_scope"):
+        from . import review_scope
+        try:
+            inside, _ = review_scope.groups(summary, verdict=verdict)
+        except ValueError:
+            # Legacy or damaged reports may contain blockers after any heading.
+            pass
+        else:
+            if receipt_only:
+                summary = ""
+            elif verdict == "approve":
+                summary = REVIEW_ONLY_LANDING if summary.endswith("\n\n" + REVIEW_ONLY_LANDING) else ""
+            else:
+                summary = "\n".join(inside)
     findings = entities_used.public_text(summary).strip()
     # The bound job and item are private even without a deployment denylist.
     for key in ("name", "item"):
@@ -5165,7 +5190,8 @@ def _public_review_body(rec, verdict, head, summary):
     if verdict == "request-changes":
         findings = findings[:20000]
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
-    return f"{heading} at head {head}\n\n{findings}\n\nIndependent review by st.\n"
+    details = f"{findings}\n\n" if findings else ""
+    return f"{heading} at head {head}\n\n{details}Independent review by st.\n"
 
 
 #: An approve on a review-only host: the review counts, the landing is elsewhere.
@@ -5184,11 +5210,21 @@ def _spawn_review_only(a, job):
     return bool(getattr(policy, "review_only", False)) and not policy.verdict_graph
 
 
-def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
+def _spawn_direct_review_comment(root, rec, verdict, head, summary):
+    body = _public_review_body(rec, verdict, head, summary)
+    reservation, prior = review_publication.claim(root, rec, head, verdict, body=body)
+    if prior:
+        return prior.get("url", ""), review_publication.replay_note(prior)
+    url, note = _spawn_post_review_comment(rec, verdict, head, body)
+    if url:
+        review_publication.confirm(root, reservation, {"state": "posted", "url": url})
+    return url, note
+
+
+def _spawn_post_review_comment(rec, verdict, head, body, *, run=None):
     """Post the attended verdict and return its URL and private report note."""
     import subprocess
     run = run or subprocess.run
-    body = _public_review_body(rec, verdict, head, summary)
     if providers.for_record(rec).json_writes:
         try:
             result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
@@ -5365,7 +5401,7 @@ REVIEW_COMMENT_CHANGED = ("forge verdict comment kept queued: its record changed
 
 #: What the public body and its address come from. Other steps of the pass write
 #: other fields of the record meanwhile, and those must not hold a comment back.
-_REVIEW_BODY_FIELDS = ("name", "item", "job", "forge", "repo", "pr")
+_REVIEW_BODY_FIELDS = ("review_scope", "name", "item", "job", "forge", "repo", "pr")
 
 
 def _spawn_review_entry_view(root, name):
@@ -5419,15 +5455,21 @@ def _spawn_post_review_entry(a, name, sender):
         rec["review_comment"] = {**entry, "state": "posting", "at": time.time()}
         eph.write(a.root, rec)
     try:
-        send = sender(rec)
-        result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
-        comment_id = int(result["id"])
-        back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
-        if back.get("body") != body:
-            raise ValueError("verdict comment read back differs")
-        url = str(result.get("html_url") or "")
-        outcome = {"state": "posted", "id": comment_id, "url": url}
-        note = f"forge verdict comment posted {url}".rstrip() + " (read back)"
+        reservation, prior = review_publication.claim(
+            a.root, rec, entry["head"], entry["verdict"], body=body)
+        if prior:
+            outcome, note = prior, review_publication.replay_note(prior)
+        else:
+            send = sender(rec)
+            result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
+            comment_id = int(result["id"])
+            back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
+            if back.get("body") != body:
+                raise ValueError("verdict comment read back differs")
+            url = str(result.get("html_url") or "")
+            outcome = {"state": "posted", "id": comment_id, "url": url}
+            note = f"forge verdict comment posted {url}".rstrip() + " (read back)"
+            review_publication.confirm(a.root, reservation, outcome)
     except Exception as error:  # noqa: BLE001 - reported, the pass continues
         outcome = {"state": "unknown", "error": type(error).__name__}
         note = "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
@@ -5636,7 +5678,7 @@ def _spawn_same_account(repo, pr, gh):
         return False
 
 
-def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
+def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, comment_posted=False):
     """A review job's REQUEST CHANGES, made binding on the forge. Returns
     (notes, problem); never raises, because reporting and teardown follow.
 
@@ -5666,19 +5708,39 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     notes, problems = [], []
     try:
         body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
-            rec, "request-changes", head, summary)
-        review, error = _spawn_gh_write(
-            ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
-            {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
+            rec, "request-changes", head, summary, receipt_only=comment_posted)
+        reservation, prior = (review_publication.claim(
+            root, rec, head, "request-changes", native=True) if root is not None else (None, None))
+        back = None
+        if prior and prior["state"] == "posted":
+            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(prior['id'])}")
+            if (back.get("state") == "DISMISSED" and back.get("commit_id") == head
+                    and back.get("id") == prior["id"]):
+                reservation, prior = review_publication.claim(
+                    root, rec, head, "request-changes", native=True, dismissed_id=prior["id"])
+                back = None
+        if prior:
+            if prior["state"] != "posted":
+                review, error = None, "previous acknowledgement UNKNOWN, not sent again"
+            else:
+                review = prior
+        else:
+            review, error = _spawn_gh_write(
+                ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
+                {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
     except Exception as exc:  # noqa: BLE001 - a failed review must never skip withdrawal
         review, error = None, type(exc).__name__
     if review is None:
         problems.append("GitHub REQUEST_CHANGES review NOT posted: " + (error or "no review returned"))
     else:
         try:
-            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
-            if back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head:
+            if back is None:
+                back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
+            if (back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head
+                    or back.get("id") != int(review["id"])):
                 raise ValueError(f"read back {back.get('state')} at {back.get('commit_id')}")
+            if reservation:
+                review_publication.confirm(root, reservation, {"state": "posted", "id": int(review["id"])})
             notes.append(f"GitHub REQUEST_CHANGES review {review['id']} at {head[:12]} (read back)")
         except Exception as error:  # noqa: BLE001 - an unproved review is reported, not assumed
             problems.append("GitHub REQUEST_CHANGES review unproved: "
@@ -7271,7 +7333,8 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
     forge_of, heads = _recruit_forge_reader(policy, cfg)
     state = recruit.snapshot(a.root, rows, pr_heads=heads, focus=cfg.fleet.focus_epics,
                              forge_token=_recruit_forge_token(policy, cfg), forge_of=forge_of,
-                             max_priority=policy.recruit_max_priority)
+                             max_priority=policy.recruit_max_priority,
+                             require_ready_label=policy.require_ready_label)
     by_id = {row["id"]: row for row in [*rows, target]}
     def order(row, level):
         return (level, recruit.TIERS.index(recruit.tier(row, state.focus, by_id)),
@@ -7717,7 +7780,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if job.get("review_scope") and a.verdict in ("approve", "request-changes"):
                 from . import review_scope
                 try:
-                    review_scope.validate(a.verdict, summary)
+                    review_scope.validate(a.verdict, summary, tagged_followups=job.get("tagged_followups"))
                 except ValueError as error:
                     raise eph.Refused(str(error)) from None
             report_unsaved = False
@@ -7735,12 +7798,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             queued_comment = False
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 try:
+                    from .review_followups import public_summary
+                    public = public_summary(summary)
                     if _spawn_controller_posts_review(job, policy):
                         queued_comment = True
                         evidence, posted = _spawn_queue_review_comment(
-                            a.root, me, a.verdict, a.head, summary)
+                            a.root, me, a.verdict, a.head, public)
                     else:
-                        evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
+                        evidence, posted = _spawn_direct_review_comment(
+                            a.root, job, a.verdict, a.head, public)
                 except Exception as exc:  # noqa: BLE001 - still sign the veto and withdraw admission
                     if a.verdict != "request-changes":
                         raise
@@ -7765,7 +7831,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     value for value in (note, problem) if value)).strip()
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
-                notes, refused = _spawn_request_changes(job, a.head, findings, root=a.root)
+                notes, refused = _spawn_request_changes(
+                    job, a.head, findings, root=a.root, comment_posted=bool(evidence))
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else []),
                                      *([REVIEW_COMMENT_VETO_UNKNOWN] if queued_comment else [])]).strip()
                 if refused:
@@ -9159,7 +9226,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if rec.get("worktree_of") and eph.source_job(rec) and not uid_launch:
             from . import job_commit
             rec["publication_public"] = eph.public_source(rec)
-            rec["commit_lint"] = job_commit.install(rec["workspace"], public=rec["publication_public"])
+            rec["commit_lint"] = job_commit.install(
+                rec["workspace"], public=rec["publication_public"],
+                repo=rec.get("repo"), forge=rec.get("forge", "github"))
             if rec["commit_lint"] != "installed":
                 print(f"  commit lint unavailable: {rec['commit_lint']}", file=sys.stderr)
         if group:
@@ -12662,14 +12731,15 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                 if result:
                     verdict, summary = result['verdict'], result['summary']
                     if rec['job'] == 'review' and verdict in ('approve', 'request-changes'):
-                        from . import job_review
+                        from . import job_review, review_followups
                         from .gate_verdict import VerdictError
                         verified = False
                         if 'review' in result:
                             try:
                                 if rec.get("review_scope"):
                                     from . import review_scope
-                                    review_scope.validate(verdict, summary)
+                                    review_scope.validate(
+                                        verdict, summary, tagged_followups=rec.get("tagged_followups"))
                                 spec, digest = job_launch.load(rec['name'])
                                 provider = providers.lookup(rec.get("forge", providers.DEFAULT))
                                 if (provider is not None
@@ -12693,7 +12763,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         comment = None
                         if verified and _spawn_controller_posts_review(rec, reap_cfg.ephemeral):
                             comment, comment_note = _spawn_controller_review_comment(
-                                a, reap_cfg, rec['name'], verdict, result['review']['head'], summary)
+                                a, reap_cfg, rec['name'], verdict, result['review']['head'],
+                                review_followups.public_summary(summary))
                             if comment != 'posted':
                                 problems.append(f"{rec['name']}: {comment_note}")
                         posted = comment in (None, 'posted')
@@ -12742,6 +12813,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             landing["notes"] = "\n\n".join(notes)
                             _spawn_record_landing(a.root, rec["name"], landing)
                             summary += "\n\n" + landing["notes"]
+                        if verified and rec.get("review_scope"):
+                            review_followups.consume(a.root, rec, spec, result, lambda: _tracker(a))
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
@@ -13783,7 +13856,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         harness_mod.require_role_harness(card, root=a.root)
         if not dry_run and hasattr(runtime, "prepare_account_settings"):
             runtime.prepare_account_settings(card)
-        launch = runtime.compose(card)
+        if dry_run and isinstance(runtime, ClaudeRuntime):
+            launch = runtime.compose(card, preview=True)
+        else:
+            launch = runtime.compose(card)
     except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
             harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
         return _launch_refused(a, e)
@@ -13871,6 +13947,16 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             linked = prov_mod.skills_linked(card.workspace)
             if linked:
                 print(f"  linked {len(linked)} skill(s): {', '.join(linked)}")
+    pin_settings = (not uid_launch and isinstance(runtime, ClaudeRuntime)
+                    and harness_mod.name_for(card, root=a.root) == "claude")
+    if pin_settings:
+        # A clone or refresh can introduce a tracked .mcp.json. Recompute the
+        # kit flags while keeping the settings whose StopFailure hook was repaired.
+        try:
+            launch = runtime.compose(card, provisioned_settings=selected_settings)
+        except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
+                harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
+            return _launch_refused(a, e)
     # Spawn preflight runs before the workspace kit exists. Check again after
     # provisioning for every harness, before any session can execute the kit.
     if guard := _job_trust_guard(a, card):
@@ -13977,7 +14063,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     _check_admission(a)
     from .roster_events import mutation
     with mutation(a.root, launched=card.name):
-        runtime.start(card, session)
+        if pin_settings:
+            runtime.start(card, session, launch=launch)
+        else:
+            runtime.start(card, session)
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
@@ -13985,7 +14074,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # rather than silently unapplied. Best-effort on purpose: a stamp that cannot
     # be written leaves the agent reporting `unknown`, which is the truth. It must
     # never turn a successful launch into a failure.
-    _launched_now(a, card.name, runtime.settings_path(card))
+    _launched_now(a, card.name, selected_settings if pin_settings else runtime.settings_path(card))
     ledger_ok = _record_launch_unretirement(a, card)
     def note(why):
         if not getattr(a, "_startup_failure", ""):
@@ -16056,6 +16145,7 @@ def _emit_role_settings(root: Path, roles: set[str],
                   f"matcher={matcher!r} command={command!r}; "
                   "absent from regenerated settings; register intended hooks "
                   "with st ops hooks register before re-emitting", file=sys.stderr)
+        p.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(p, rendered)
         written.append(p)
     return written
@@ -16071,9 +16161,6 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
     program = harness_mod.get(harness_name)
     sdir = Path(root) / "settings"
     p = sdir / (program.agent_settings_name(agent) if agent else program.settings_name(role))
-    # mkdir per artifact, not once for sdir: a harness's name may carry
-    # directories (codex needs a DIRECTORY per role — CODEX_HOME names one).
-    p.parent.mkdir(parents=True, exist_ok=True)
     # Pass the root: the hook must reach THIS store, not cwd/.shanty (the
     # agent's own workspace, which has none) — see _stop_cmd.
     emitted = (settings_for_role(role, root=root, harness_name=harness_name) if agent is None

@@ -20,7 +20,7 @@ events in that projection can reach the bridge.
 | --- | --- | --- | --- |
 | Startup | `SessionStart` includes the resume brief and session anchor | Same event and builders | `SessionStart` writes a receipt before command execution. Context returns through `injectSteps`. |
 | User prompt | `UserPromptSubmit` runs incident recall | Same event with Codex recall | `PreInvocation` maps to `UserPromptSubmit` only at `invocationNum == 0`. It takes `lastUserInput` and inherits the Claude recall command. |
-| Before a tool | `PreToolUse` matches Bash, edits and configured MCP guards | Bash guard. No equivalent default edit or MCP policy matcher. | Catch-all `PreToolUse` translates native names and arguments before applying canonical matchers. |
+| Before a tool | `PreToolUse` matches Bash, edits and configured MCP guards | Bash, `^apply_patch$` via `codex_pre_edit` and configured `mcp__.*` guard ([#1836](https://github.com/intigraph/shantytown/pull/1836)). | Catch-all `PreToolUse` translates native names and arguments before applying canonical matchers. |
 | Result | Capture on `PostToolUse` and `PostToolUseFailure` | Both capture events added during provisioning | Only `PostToolUse`. Native `error` becomes `tool_response.error`. No distinct failure event reaches the bridge. |
 | Stop | Worker sends before haul. Blocking drain supported for receiving roles. | Same routing. A block needs a nonempty reason. | Worker only. A block can produce `continue` with a reason once per turn, only for `fullyIdle: true` and `terminationReason: NO_TOOL_CALL`. |
 | Recovery | Workspace `PreCompact` checkpoint and async `StopFailure` notification | Pre-cycle gate, no equivalent default events | Neither event is projected. No qualified automatic clear or blocking drain. |
@@ -31,8 +31,10 @@ Stop depends on [#1835](https://github.com/intigraph/shantytown/pull/1835).
 Its `tests/test_provider_capture.py` checks the actual invocation count.
 Older builders can register the same command twice for those events.
 The outcome recorder pairs on session, agent and `tool_use_id` or
-`tool_call_id`. AGY translation supplies neither ID, so capture cannot
-produce a paired outcome. Codex shell hooks can use an inner execution
+`tool_call_id`. AGY forwards a consistent native `id`, `callId` or
+`toolCallId` as `tool_use_id` and rejects conflicts. The fixture without an ID
+still cannot produce a paired outcome. The [opt-in completion provider](harnesses.md#antigravity-cli-agy-experimental)
+requires an ID and a storage receipt. Codex shell hooks can use an inner execution
 ID and lose exit status. Keep native transcript IDs separate and leave missing
 process status unknown. Never join on command text or timing.
 The canonical `PostToolUseFailure` and `StopFailure` entries have no native route.
@@ -56,6 +58,33 @@ or a successful key sequence. No session start, prompt delivery, tool execution
 or report follows from seeing this dialog. Earlier AGY 1.4.12 bridge evidence
 does not qualify 1.6.4 startup. Record the blocked state and require a separate
 authorized observation of startup and the native receipt before claiming success.
+
+## Stop feedback alongside session capture
+
+Keep the deployment's `SHANTY_STOP_CAPTURE` command independent of a feedback
+bundle. Register feedback as its own `Stop` command. Both can ask for work with
+`{"decision":"block","reason":"…"}`. Give each a nonempty reason and guard
+each request independently with `stop_hook_active` and a durable marker if
+it should run only once per session. A denied tool need not produce a result.
+Neither command should depend on seeing a subsequent `PostToolUse`.
+
+| Adapter | Handling of two requests |
+| --- | --- |
+| Claude Code and Codex | st emits both commands. The native harness controls scheduling and delivery. Avoid ordering dependencies. On a host that stops at the first block, use one blocking requester and a passive observer only if observer delivery is assured. |
+| AGY | The bridge joins both reasons in one eligible continuation. Replayed Stops still run observers with the active flag set. A new user turn resets the guard. |
+| OpenCode | After a chat message, session idle dispatches Stop. With a known model the bridge sends one prompt with both reasons. Nested idle during that prompt runs observers with the active flag set. Later idle events can request again once the prompt returns. |
+
+Within one rendered settings file, matching Stop declarations with the same
+matcher and equivalent command share one entry. The built-in entry wins,
+then the first registered entry in registry traversal order. Each delivered
+Stop can invoke capture again. Invocation and a new capture request are
+separate events.
+
+`st ops hooks check` reports a missing registered command or an unsupported
+event. Without a delivered Stop there is no feedback or capture through that
+event. `tests/test_stop_composition.py` checks rendered settings, simulates
+native responses and exercises both bridges with synthetic commands. It
+cannot certify live delivery or tool permissions.
 
 ## Evidence needed for a live claim
 

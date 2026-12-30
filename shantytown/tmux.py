@@ -368,6 +368,8 @@ class PaneNotAgent(RuntimeError):
     message was not delivered.
     """
 
+    pending_custody: str | None = None
+
 
 class PaneTaskList(PaneNotAgent):
     """No existing task is selected, so message input would create a task."""
@@ -873,11 +875,16 @@ class Tmux:
                             and observed.matches(pane, text)
                             and runtime and self.runtime_identity(pane) == runtime):
                         custody.submitted(observed, runtime)
-                except Exception:
+                except Exception as exc:
                     # A failed observation must not discard the original failure
                     # or its durable ownership record.
                     try:
                         custody.failed(self, multiline=True)
+                        # Only expose a durable handoff, never infer one from
+                        # the exception (a busy refusal can have no custody).
+                        if (isinstance(exc, PaneNotAgent) and custody.record
+                                and custody.record['state'] in ('queued', 'deferred')):
+                            exc.pending_custody = custody.record['id']
                     except Exception:
                         pass
                     raise
@@ -1481,6 +1488,26 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "-l", "--", key),
                        check=True)
 
+    def _job_size(self) -> tuple[int, int]:
+        width, height = 160, 88
+        override = os.environ.get("SHANTY_JOB_TMUX_SIZE", "")
+        if re.fullmatch(r"[0-9]{1,3}x[0-9]{1,3}", override):
+            cols, rows = map(int, override.split("x"))
+            if 80 <= cols <= 500 and 24 <= rows <= 300:
+                width, height = cols, rows
+
+        # A cold server has no options to query yet. On a running server
+        # preserve each larger dimension without changing its other sessions.
+        try:
+            result = subprocess.run(self._cmd("show-options", "-gv", "default-size"),
+                                    capture_output=True, text=True, timeout=2)
+        except subprocess.TimeoutExpired:
+            return width, height
+        if result.returncode == 0 and re.fullmatch(r"[0-9]+x[0-9]+", result.stdout.strip()):
+            cols, rows = map(int, result.stdout.split("x"))
+            return max(width, cols), max(height, rows)
+        return width, height
+
     def new_session(self, name: str, cwd: str | None = None) -> str:
         """Create a DETACHED, EMPTY session; return its address (the name).
 
@@ -1501,7 +1528,12 @@ class Tmux:
         """
         if self.exists(name):
             raise RuntimeError(f"session {name!r} already exists — stop it first")
+        from .ephemeral import is_ephemeral_name
+        job = name.startswith("st-") and is_ephemeral_name(name[3:])
         argv = ["new-session", "-d", "-s", name]
+        if job:
+            width, height = self._job_size()
+            argv += ["-x", str(width), "-y", str(height)]
         if cwd and Path(cwd).is_dir():
             # Only when it EXISTS: tmux fails the whole new-session on a missing
             # -c, and a launch refused because a directory is not there yet is a
@@ -1524,8 +1556,7 @@ class Tmux:
             try:
                 subprocess.run(
                     self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-                from .ephemeral import is_ephemeral_name
-                if name.startswith('st-') and is_ephemeral_name(name[3:]):
+                if job:
                     # Preserve native exit facts until ordinary job teardown.
                     subprocess.run(self._cmd('set-option', '-w', '-t', name,
                         'remain-on-exit', 'on'), check=True)

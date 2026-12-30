@@ -403,11 +403,66 @@ def test_new_dry_run_does_not_ensure_the_workspace(tmp_path, monkeypatch, capsys
     assert called == [], "dry-run cloned"
 
 
+def test_new_launches_and_stamps_the_repaired_private_settings(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = _world(tmp_path, workspace=str(ws), harness="claude")
+    role = root / "settings/worker.settings.json"
+    stale = json.dumps({"autoMemoryEnabled": True,
+                        "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"},
+                        "hooks": {"StopFailure": [{"hooks": [
+                            {"command": "python -m shantytown.stop_failure --root old"},
+                            {"command": "operator-failure"}]}]}})
+    role.write_text(stale)
+    panes = NullPanes(screen=READY, live=set())
+    monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: panes)
+    args = _Args(root=root)
+    assert cli._cmd_new(args) == cli.OK
+    argv = shlex.split(next(text for _, text in panes.sent if "--settings" in text))
+    effective = Path(argv[argv.index("--settings") + 1])
+    assert role.read_text() == stale
+    assert cli._launches(args).get("ellie").settings == str(effective)
+    assert cli._launches(args).snapshot("ellie") == effective.read_bytes()
+    settings = json.loads(effective.read_text())
+    assert settings["autoMemoryEnabled"] is False
+    assert settings["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    commands = [h["command"] for group in settings["hooks"]["StopFailure"]
+                for h in group["hooks"]]
+    assert "operator-failure" in commands
+    from shantytown.runtime import stop_failure_hooks
+    assert [c for c in commands if "shantytown.stop_failure" in c] == [
+        stop_failure_hooks(root)[0]["hooks"][0]["command"]]
+
+
+def test_dry_run_does_not_regenerate_capture_settings(tmp_path, monkeypatch):
+    root = _world(tmp_path, harness="claude")
+    marker = root / "settings/.operator-capture-ellie"
+    marker.write_text("previous")
+    monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: NullPanes(live=set()))
+    assert cli._cmd_new(_Args(root=root, dry_run=True)) == cli.OK
+    assert marker.read_text() == "previous"
+    assert not (marker.parent / "agent-ellie.settings.json").exists()
+
+
+@pytest.mark.parametrize("missing", [None, "missing.json"])
+def test_unobservable_launch_does_not_inherit_a_previous_stamp(tmp_path, missing):
+    args = _Args(root=_world(tmp_path))
+    launches = cli._launches(args)
+    assert launches.record("ellie", tmp_path / "settings/worker.settings.json")
+    cli._launched_now(args, "ellie", missing)
+    assert launches.get("ellie") is None
+
+
 def test_new_dry_run_prints_and_creates_nothing(tmp_path, monkeypatch, capsys):
     root = _world(tmp_path)
+    role = root / "settings/worker.settings.json"
+    stale = '{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}'
+    role.write_text(stale)
     panes = NullPanes(live=set())
     monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: panes)
     rc = cli._cmd_new(_Args(root=root, dry_run=True))
+    assert list(role.parent.iterdir()) == [role]
+    assert role.read_text() == stale
     assert rc == cli.OK
     out = capsys.readouterr().out
     assert "would launch" in out and "--settings" in out
@@ -1106,3 +1161,73 @@ def test_unverified_ephemeral_startup_records_failure_before_return(codex_startu
     assert diagnostic['pane_tail'] is not None
     assert diagnostic['prompt_chars'] == len(sent[0])
     assert diagnostic['prompt_bytes'] == len(sent[0].encode('utf-8'))
+
+
+def test_refresh_tracks_mcp_before_claude_send(tmp_path, monkeypatch):
+    import subprocess
+    from shantytown import provision
+    from shantytown.protocols import Agent
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = _world(tmp_path)
+    kit = root / "provision"
+    kit.mkdir()
+    (kit / provision.MCP_TEMPLATE).write_text(
+        '{"mcpServers":{"example":{"command":"example"}}}')
+    card = Agent("eph-task-abc123", role="worker", workspace=str(ws), harness="claude")
+    from shantytown import ephemeral
+    ephemeral.write(root, {"name": card.name, "spawned_at": 1, "state": "launching",
+                           "workspace": str(ws), "harness": card.harness})
+    args = _Args(root=root)
+    panes = NullPanes(screen=READY, live=set())
+    runtime = cli._runtime(args, panes)
+    assert "--strict-mcp-config" not in runtime.compose(card, preview=True)
+
+    def refresh(workspace):
+        subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+        (ws / ".mcp.json").write_text('{"mcpServers":{"repo":{}}}')
+        subprocess.run(["git", "add", ".mcp.json"], cwd=workspace, check=True)
+
+    monkeypatch.setattr(cli, "_refresh_clone", refresh)
+    monkeypatch.setattr(cli, "_job_trust_guard", lambda *args: None)
+    monkeypatch.setattr(cli, "_verify_live_hooks", lambda *args: cli.OK)
+    monkeypatch.setattr(cli, "_deliver_job_startup", lambda *args: True)
+    assert cli._launch_admitted(args, card, panes, runtime) == cli.OK
+    wrapper = shlex.split(panes.sent[0][1])
+    argv = shlex.split(wrapper[wrapper.index("--command") + 1])
+    shadow = ws / ".shantytown-mcp.json"
+    assert "example" in json.loads(shadow.read_text())["mcpServers"]
+    assert "--strict-mcp-config" in argv
+    assert argv[argv.index("--mcp-config") + 1] == str(shadow)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_refused_restart_preserves_capture_settings(tmp_path, monkeypatch, capsys, conflict):
+    from types import SimpleNamespace
+
+    root = _world(tmp_path, harness="claude")
+    marker = root / "settings/.operator-capture-ellie"
+    marker.write_text("previous")
+    settings = marker.parent / "agent-ellie.settings.json"
+    env = {"EXAMPLE": "previous"}
+    if conflict:
+        (root / "shantytown.toml").write_text(
+            '[env]\nDESIRE_PATH_METRICS_PUSHGATEWAY="https://metrics.invalid"\n'
+            'DESIRE_PATH_METRICS_PASSWORD_FILE="/fixture/password"\n')
+        env["DESIRE_PATH_METRICS_PUSHGATEWAY"] = "https://previous.invalid"
+    settings.write_text(json.dumps({"env": env}))
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in marker.parent.iterdir()}
+    args = _Args(root=root)
+    panes = NullPanes(live={"crew-ellie"})
+    card = cli._registry(args).get("ellie")
+    stopped = []
+    monkeypatch.setattr(cli, "_cmd_stop", lambda a: stopped.append(a) or cli.REFUSED)
+    rc, _ = cli._restart_cycle(args, card, card.name, card.pane, panes,
+        cli._runtime(args, panes), SimpleNamespace(mode=cli.cycle_mod.RELAUNCH),
+        SimpleNamespace(checkpoint="ready"))
+    assert rc == cli.REFUSED and not panes.sent
+    assert bool(stopped) is not conflict
+    if conflict:
+        assert "DP metrics migration required" in capsys.readouterr().err
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in marker.parent.iterdir()} == before

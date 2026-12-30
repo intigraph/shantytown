@@ -245,6 +245,38 @@ def test_unknown_ready_read_recruits_nothing(tmp_path):
     assert eph.tickets(tmp_path) == []
 
 
+@pytest.mark.parametrize("answer,category", [
+    (RuntimeError("br ready failed: push read UNKNOWN [reason=proof_budget]: private"), "proof_budget"),
+    (RuntimeError("br ready failed: sd: push read UNKNOWN [reason=proof_budget]"), "proof_budget"),
+    (RuntimeError("br ready failed: push read UNKNOWN [reason=unavailable]: "
+                  "private [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("br ready failed: push read UNKNOWN: private [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("private [reason=proof_budget_extra]"), "unavailable"),
+    (RuntimeError("board down\nprivate [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("x" * 300 + "[reason=proof_budget]"), "unavailable"),
+    (ConnectionError("private"), "unavailable"),
+    (["private"], "malformed"),
+])
+def test_unknown_ready_reason_is_bounded_and_single_read(tmp_path, answer, category):
+    out, reads = fill(tmp_path, answer, heads=lambda repo: pytest.fail("forge read"))
+    assert reads == [1] and not out.queued and not eph.tickets(tmp_path)
+    assert out.line() == f"recruit: UNKNOWN ready read ({category}); nothing recruited"
+    assert recruit._observations(tmp_path) == {
+        "at": NOW, "candidates": None, "skipped": {}, "totals": {"unknown": 1},
+        "unknown_reason": category,
+    }
+    assert recruit._ranked_evidence(tmp_path, NOW) == f"0m ago, candidates UNKNOWN ({category})"
+
+
+def test_unknown_reason_tracks_only_latest_ready_read(tmp_path):
+    fill(tmp_path, RuntimeError("[reason=proof_budget]"))
+    fill(tmp_path, [], now=NOW - 1)
+    fill(tmp_path, [], now=NOW + 1, disk_hold=lambda: "below floor")
+    assert recruit._observations(tmp_path)["unknown_reason"] == "proof_budget"
+    fill(tmp_path, [], now=NOW + 2)
+    assert "unknown_reason" not in recruit._observations(tmp_path)
+
+
 def test_disk_floor_holds_the_fill(tmp_path):
     out, reads = fill(tmp_path, [row("a")], disk_hold=lambda: "below floor")
     assert reads == [] and eph.tickets(tmp_path) == []
@@ -498,7 +530,7 @@ def test_recruitment_adapter_refuses_a_partial_ready_snapshot(tmp_path, monkeypa
                                                                caveat="truncated"))
     out = recruit.fill(tmp_path, policy(), read_ready=lambda: adapter.recruitment_ready().exact(),
                        admits=lambda h: True, pr_heads=lambda repo: [], now=NOW)
-    assert out.queued == [] and "UNKNOWN ready read" in out.line()
+    assert out.queued == [] and "UNKNOWN ready read (partial)" in out.line()
 
 
 # --- aegis-dj67: O(n) cooling, finished work, the spawn-queue feed ---------------
@@ -1028,3 +1060,72 @@ def test_grouped_ready_requires_complete_list(monkeypatch):
                          (0, '[{"id":"it-a","issue_type":"haul"}]')]:
         with pytest.raises((RuntimeError, ValueError)):
             recruit.grouped_ready(tracker)
+
+
+@pytest.mark.parametrize("value", ['""', '"  "', '" sprint"', 'false', '1', '["sprint"]'])
+def test_invalid_required_ready_label(tmp_path, value):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f"[ephemeral.pool]\nrequire_ready_label = {value}\n")
+    with pytest.raises(config.ConfigError, match="require_ready_label"):
+        config.load(tmp_path)
+
+
+def sprint_task(item, **overrides):
+    return row(item, **{"labels": ["repo:o/n", "sprint"], "priority": 0,
+                        "issue_type": "task", **overrides})
+
+
+def test_labelled_refill_filters_before_pick_limit(tmp_path):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        '[ephemeral.pool]\nrequire_ready_label = "sprint"\nrecruit_max_priority = 0\n')
+    pol = config.load(tmp_path).ephemeral
+    assert not pol.recruit
+    rows = [sprint_task(f"epic-{i}", issue_type="epic") for i in range(recruit.PICK_LIMIT)]
+    rows += [row("missing", labels=["repo:o/n", "sprint"], priority=0),
+             sprint_task("haul", issue_type="haul"), sprint_task("group", bound_members=[]),
+             sprint_task("human", labels=["repo:o/n", "Sprint", "sprint-next"]),
+             sprint_task("lower", priority=1), sprint_task("owned", assignee="someone"),
+             sprint_task("work")]
+    from dataclasses import replace
+    fill(tmp_path, rows, pol=replace(pol, recruit=True, max_agents=4))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["work"]
+
+
+def test_labelled_refill_on_slot_release_skips_every_previous_attempt(tmp_path):
+    from shantytown import ephemeral_archive
+    pol = policy(max_agents=1, require_ready_label="sprint")
+    rows = [sprint_task(item) for item in ("a", "b", "c")]
+    failed = finished("eph-task-aaaaaa", "a", "failed", NOW - 86400)
+    eph.write(tmp_path, failed)
+    ephemeral_archive.move(tmp_path, failed)
+    probe = dict(finished("eph-task-bbbbbb", "b", "done", NOW), read_only=True)
+    eph.write(tmp_path, dict(probe, state=eph.LIVE))
+    assert fill(tmp_path, rows, pol=pol)[1] == []
+    eph.write(tmp_path, probe)
+    fill(tmp_path, rows, pol=pol, admits=lambda h: False)
+    assert not eph.tickets(tmp_path)
+    out, _ = fill(tmp_path, rows, pol=pol)
+    assert out.skipped["attempted"] == 2
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    fill(tmp_path, rows, pol=policy(max_agents=3, require_ready_label="sprint"))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    fill(tmp_path, rows, pol=policy(max_agents=3))
+    assert sorted(t["item"] for t in eph.tickets(tmp_path)) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_labelled_refill_rechecks_late_attempt(tmp_path, archive):
+    from shantytown import ephemeral_archive
+
+    def heads(repo):
+        with eph.lock(tmp_path):
+            probe = dict(finished("eph-task-aaaaaa", "a", "done", NOW), read_only=True)
+            eph.write(tmp_path, probe)
+            if archive:
+                ephemeral_archive.move(tmp_path, probe)
+        return []
+
+    fill(tmp_path, [sprint_task("a")], pol=policy(require_ready_label="sprint"), heads=heads)
+    assert not eph.tickets(tmp_path)

@@ -274,7 +274,16 @@ def apply(settings: dict, role: str, harness: str, root) -> dict:
         # second time. So a tool can register a hook st still hard-codes, and it
         # fires ONCE; removing the hard-code afterwards changes nothing rendered.
         have = _commands_in(hooks.get(event))
-        fresh = [g for g in groups if not (_commands_in([g]) <= have)]
+        fresh = []
+        for group in groups:
+            keys = _commands_in([group])
+            if keys <= have:
+                continue
+            fresh.append(group)
+            # Overlapping bundles must not solicit the same capture twice.
+            # Tool hooks can have distinct payload contracts for one command.
+            if event == "Stop":
+                have.update(keys)
         if fresh:
             hooks[event] = hooks.get(event, []) + fresh
     out["hooks"] = hooks

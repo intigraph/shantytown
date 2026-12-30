@@ -303,7 +303,11 @@ on the third consecutive UNKNOWN probe. A shorter outage and its recovery
 send no crew notices. Status, metrics, administrator warnings and admission
 checks still reflect the first sample. Each sweep stops starting deliveries
 after 30 seconds. The current push finishes and remaining recipients stay
-pending for the next probe. Failed deliveries move behind other recipients. An ephemeral job's notice settles instead, with a receipt in the
+pending for the next probe. Definite refusals move behind other recipients
+for retry. If a send may have typed the notice, later probes check for proof
+of that exact submission in the original session without typing it again.
+Unproven sends remain visible as `submission-unverified` until settled or
+superseded by a new transition. An ephemeral job's notice can also settle with a receipt in the
 delivery ledger. If the job has ended, the notice is dropped (`recipient-ended`).
 If the job is live but has no card, it gets one try at its `st-<name>` pane
 (`delivered-pane`); when that fails, the notice is skipped (`skipped-no-card`).

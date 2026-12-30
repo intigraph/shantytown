@@ -16,6 +16,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 
+from .agy_read_guard import fingerprint, unique
 from . import cli, config, ephemeral as eph, job_launch, job_tools, publication_providers
 
 
@@ -54,7 +55,7 @@ def _binding(root, name):
                 or hashlib.sha256(path.read_bytes()).hexdigest()
                 != rec.get("kit_files_sha256", {}).get(rel)):
             raise ValueError("missing or changed provisioned agy kit")
-    native = json.loads(Path(".agents/mcp_config.json").read_text())["mcpServers"]
+    native = json.loads(Path(".agents/mcp_config.json").read_text(), object_pairs_hook=unique)["mcpServers"]
     servers = {}
     for server, fields in native.items():
         fields = dict(fields)
@@ -63,10 +64,16 @@ def _binding(root, name):
         fields["url"] = fields.pop("serverUrl")
         servers[server] = fields
     job_tools.check_tool_selection(servers, spec)
-    if not (set(servers) == set(spec["mcp_servers"]) == set(spec["mcp_tools"])
+    if not servers or not (set(servers) == set(spec["mcp_servers"]) == set(spec["mcp_tools"])
             == job_tools.anonymous_read_servers(servers, spec)):
         raise ValueError("requires explicit anonymous read tools on every server")
-    job_tools.filter_servers(servers, spec)
+    selected = job_tools.filter_servers(servers, spec)
+    job_tools.check_tool_selection(selected, spec)
+    spec["mcp_tools"] = {
+        server: sorted(set(spec["mcp_tools"][server]) & job_tools.QUIPU_READ_TOOLS)
+        for server in selected
+    }
+    spec["kit_files_sha256"] = rec["kit_files_sha256"]
     spec["verdicts"] = eph.job_verdicts(rec, spec)
     return target, rec["model"], spec, cli._spawn_job_prompt(rec), rec["deadline"]
 
@@ -79,32 +86,43 @@ def _guard(home, tools):
         "agy_read_guard.py")), str(denied), str(Path.cwd()), json.dumps(tools)])
     config = home / ".gemini/config"
     config.mkdir(parents=True)
-    hook = {"matcher": ".*", "hooks": [{"type": "command", "command": command}]}
-    (config / "hooks.json").write_text(json.dumps({"review": {"PreToolUse": [hook]}}))
+    hooks = {}
+    for event in ("PreToolUse", "PostToolUse"):
+        action = {"type": "command", "command": command + " " + event}
+        hooks[event] = [{"matcher": ".*", "hooks": [action]}]
+    (config / "hooks.json").write_text(json.dumps({"review": hooks}))
     return denied
 
 
-def _unique(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("ambiguous JSON")
-    return obj
-
-
 def _terminal(raw, model, target, spec, reads):
-    events = [json.loads(line, object_pairs_hook=_unique)
+    events = [json.loads(line, object_pairs_hook=unique)
               for line in raw.decode("utf-8").split("\n") if line.strip()]
     if (len(events) < 2 or any(not isinstance(e, dict) for e in events)
             or events[0].get("event") != "init" or events[-1].get("event") != "result"
-            or any(e.get("error") for e in events)
-            or any(e.get("event") != "step_update" or not isinstance(e.get("step_update"), dict)
-                   or not isinstance(e["step_update"].get("step_type"), str)
-                   or e["step_update"]["step_type"] == "error" or e["step_update"].get("error")
-                   for e in events[1:-1])):
+            or any(e.get("error") or e.get("denied_actions") for e in events)):
         raise ValueError("expected one init and one final result")
-    # A tool step with no matching native guard observation is unqualified.
-    steps = sum(e["step_update"].get("step_type") == "tool" for e in events[1:-1])
-    if steps != reads:
+    # A pre-hook allows an attempt. Only a matching successful post-hook
+    # proves the read returned, even when the outer result says SUCCESS.
+    expected = []
+    seen = set()
+    for event in events[1:-1]:
+        # Only the fixture's call steps are qualified. Skipping unknown
+        # steps could discard a standalone failure after a valid read.
+        step = event.get("step_update")
+        if (event.get("event") != "step_update" or set(event) != {"event", "step_update"}
+                or not isinstance(step, dict) or step.get("step_type") != "tool"
+                or set(step) != {"step_type", "toolCall"}):
+            raise ValueError("unqualified tool step")
+        call = step["toolCall"]
+        try:
+            digest = fingerprint(call, spec["mcp_tools"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("unverified native tool activity") from exc
+        if call["id"] in seen:
+            raise ValueError("duplicate native tool call")
+        seen.add(call["id"])
+        expected.extend([f"PreToolUse {digest}", f"PostToolUse {digest}"])
+    if not expected or expected != reads:
         raise ValueError("unverified native tool activity")
     init, result = events[0].get("init"), events[-1].get("result")
     if (not isinstance(init, dict) or init.get("model") != model
@@ -113,7 +131,7 @@ def _terminal(raw, model, target, spec, reads):
             or result.get("finished_reason") not in (None, "stop", "NO_TOOL_CALL")
             or not isinstance(result.get("response"), str)):
         raise ValueError("unproved agy completion")
-    value = json.loads(result["response"], object_pairs_hook=_unique)
+    value = json.loads(result["response"], object_pairs_hook=unique)
     if (not isinstance(value, dict) or set(value) != {*target, "verdict", "summary"}
             or type(value["pr"]) is not int or any(value[k] != v for k, v in target.items())):
         raise ValueError("terminal review target mismatch")
@@ -135,7 +153,7 @@ def run(root, name, *, binary):
         raise ValueError("expected a pinned executable path")
     choices = "|".join(v for v in ("approve", "request-changes", "blocked") if v in spec["verdicts"])
     contract = ("Return only JSON with these exact fields, replacing verdict and summary. "
-                "Use only allowed MCP reads. The adapter handles reporting.\n"
+                "Complete at least one approved MCP read. The adapter handles reporting.\n"
                 + json.dumps(dict(target, verdict=choices,
                                   summary="nonempty review")) + "\n\n")
     message = {"event": "user", "message": {"content": contract + brief}}
@@ -153,7 +171,7 @@ def run(root, name, *, binary):
         if denied.exists():
             raise ValueError("forbidden tool attempt")
         log = Path(tmp) / "reads"
-        reads = log.stat().st_size if log.exists() else 0
+        reads = log.read_text(encoding="ascii").splitlines() if log.exists() else []
         verdict, summary = _terminal(child.stdout, model, target, spec, reads)
     if _binding(root, name) != binding:
         raise ValueError("review binding changed during execution")

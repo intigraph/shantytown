@@ -151,6 +151,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_SD_PREFIX` | REQUIRED for the seeds backend: the id prefix the seeds store must report (`sd where`). Unset or a mismatch refuses. | none (required) |
 | `SHANTY_SD_BIN` | the `sd` executable used by the `seeds` backend (`SHANTY_BACKEND="seeds"`, opt-in). | `sd` |
 | `SHANTY_BEADS_REPOS_EXTRA` | ADDITIONAL bead stores to read plates and hauls from, beyond `SHANTY_BEADS_REPO`. A `,`/newline/`os.pathsep`-separated list (a JSON array is also accepted). **In `shantytown.toml` write a STRING, not a TOML array** — `deployment_default()` is `str | None`, so an array value is silently dropped and the setting appears to do nothing. Set this when an agent's work lives in a repo's own embedded store: without it that agent can never **self-feed**, because `hauls()` cannot see its queue, so it never advances at its own stop *and* reads as having no work — landing back on the coordinator for a hand dispatch every cycle. Reads are unioned and **raise** if any listed store is unreadable (a partial union is indistinguishable from "no work"). Writes and the inbox still go to the primary store only. A malformed value degrades to single-store rather than failing. | none (single store) |
+| `SHANTY_JOB_TMUX_SIZE` | Initial detached size for new ephemeral jobs across harnesses. Use `WIDTHxHEIGHT` with 80–500 columns and 24–300 rows. Invalid values use the default. Each dimension keeps a larger `default-size` from the selected running tmux server. | `160x88` |
 | `SHANTY_TMUX_SOCKET` | the named tmux server your agents live on. **A `socket` declared under `[tmux]` in `<root>/shantytown.toml` wins over this** — a socket declared in the store is read from there, not from your shell's ambient env, so the answer cannot change with which pane you ran `st` from. | bare tmux |
 | `SHANTY_CODEX_ENTER_RETRY` | Experimental ephemeral Codex retry gate: off preserves the existing owned-composer Enter/Tab retry; exactly `1` restricts it to one Enter-only retry after a retained capture proves the complete owned body, idle pane and no queue. Never resends the body; see [launch observation](ephemeral-agents.md#codex-launch-observation). | off |
 | `SHANTY_HOST` | WHICH RIG HOST this deployment is, as the graph and the cards spell it (for example `server-1`, `laptop`). **A `name` declared under `[host]` in `<root>/shantytown.toml` wins over this.** Never inferred from `hostname(1)`: the value decides which cards `roles sync` may write and where an ephemeral `st inbox` is relayed (`[host.peers.<name>] ssh/root`). Unset = single-host deployment. | unset |
@@ -934,6 +935,12 @@ work while its governor admits; Codex takes P0 and P1 work when Claude is
 refused. Left on by default, the drain was a second recruiter beside Chaski and
 launched jobs no Chaski condition had fired for.
 
+When a ranked read fails, pool status shows `candidates UNKNOWN` with a
+category from the last read. A Seeds proof budget refusal shows `proof_budget`,
+an incomplete answer shows `partial`, invalid data shows `malformed`, and other
+read failures show `unavailable`. The pool stores only the category in
+`recruit.json`, queues nothing and waits for the next trigger.
+
 Set `ready_hauls = true` in `[ephemeral.pool]` to accept grouped Chaski
 ready-work events for existing Seeds hauls. The default is false. This requires
 `sd ready --hauls --json`, attended writable tasks and publish-first enabled.
@@ -943,6 +950,18 @@ reserves its members using the first member’s priority and the planned harness
 and context window. Launch checks the current group again before starting.
 Turning the option off prevents queued grouped events from starting. Running
 hauls retain their usual handoff and yield rules.
+
+With `[ephemeral]` recruiting enabled (`recruit = true`), set
+`require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
+refill to explicit tasks carrying that exact, case-sensitive label. The value
+must be a nonempty string without surrounding whitespace. Invalid values
+prevent configuration loading. Any prior job for the same item ID, including
+an archived failure or a completed read-only probe, prevents automatic
+refill for that ID even after edits. A running haul applies the same rules
+when deciding whether to yield to ranked work. If the archive changes during
+ranking, refill waits for the next trigger. Omit the key for the usual ranking
+and retry rules. This option leaves Chaski events and manual launches unchanged
+and does not turn on recruitment by itself.
 
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
@@ -1006,6 +1025,27 @@ its name, because those classes name estate-internal detail, and they skip the
 bare tracker-item proof and the opaque digest check: an operational digest is
 private detail only when the world can read it. Generic private-key and token
 checks still apply on every target. Public repositories enforce every class.
+
+For a release checksum that needs repository-specific verification, the
+owning project must independently verify the artifacts against authenticated
+release evidence and review how the source uses each checksum. An operator
+can then record that review in an external deployment's `shantytown.toml`.
+Set `SHANTY_ROOT` to the absolute deployment directory outside the checkout.
+A policy discovered by walking up the candidate tree cannot grant an exception.
+
+Each `[[publication.release_pins]]` table names one exact `forge`, `repo`
+(owner/name) and `path` (repository relative). Set `file_sha256` to the
+SHA-256 of the complete reviewed UTF-8 file with LF endings and `checksums`
+to a nonempty array of verified SHA-256 values, each appearing exactly once.
+Use lowercase hexadecimal. The guard checks staged and committed contents
+against the reviewed policy. A merge is checked against each parent. For
+configured paths the guard also checks newly reachable side commits, even
+when a later commit restores the file. History already published on the
+destination or verified upstream base is excluded. The guard scans the complete
+reviewed file even when Git marks it binary and omits the patch. Any change
+to that file requires fresh review. At that destination
+and path these proofs replace generic release heuristics. Other destinations
+retain the usual checks. Configured denylist patterns still apply.
 
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
@@ -1515,9 +1555,14 @@ handed back to the queue does not trigger an incident. Check
 `st agent spawn --list` for current lost starts and replacement work before
 requeueing. The incident records the failure even after recovery.
 
-For results and dropped starts, P0, deadlines in the next two hours,
-unreadable priority or deadline, missing
-records, unproven authorship, review caps and first alerts bypass the wait.
+For P0, only recorded `done` and `approve` results that need no decision
+join the routine bundle, even when due within two hours. This leaves deadline
+alerts unchanged. Other P0 results and all P0 dropped starts bypass the wait,
+including approvals with a refused lifecycle action or unproved landing.
+
+For P1 through P4, deadlines in the next two hours bypass the wait.
+At every priority, unreadable priority or deadline, missing records,
+unproven authorship, review caps and first alerts bypass the wait.
 A blocked job, failed job or lost start on P1 also bypasses it unless a live or
 queued job covers the same target. Governance events and human questions retain
 their usual path.
@@ -1528,7 +1573,16 @@ Inspect `notice-bundles.sqlite3` under the state root with
 `SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
 wake counts once per represented kind. Count distinct sent pane batches in
 `notices` for a combined total. Compare result IDs against the job ledger.
-A delivery interrupted after claim stays `UNKNOWN`. After two minutes, an existing
+Result IDs distinguish recipients and outcomes even when a job name repeats.
+A delivery interrupted after claim stays `UNKNOWN`. Each pane attempt carries
+a unique notice marker. The prompt hook records the receiving session in
+`pane_receipts` only when the destination and complete attributed prompt match
+that attempt. It reads up to 65,536 characters plus one for overflow detection
+and stores no prompt text. A matching receipt prevents a reminder across
+restarts, including for P0 results, without changing the transport state.
+Missing, oversized or partial evidence leaves recovery available.
+
+After two minutes, an existing
 turn for that recipient can show the full grouped entries from an unconfirmed
 pane wake, even with no new notices. A confirmed turn retires that reminder.
 No pane wake repeats those entries. For an interrupted turn, later bundles

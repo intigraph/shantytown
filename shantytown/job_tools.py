@@ -411,7 +411,7 @@ def _require_agy_task(rec, name):
         raise ValueError("agy task identity is unproved")
 
 
-def prepare_settings(root, card, base):
+def prepare_settings(root, card, base, *, preview=False, source=None):
     from . import ephemeral as eph
     agy_task = False
     if card.harness == "agy" and eph.is_ephemeral_name(card.name):
@@ -438,7 +438,13 @@ def prepare_settings(root, card, base):
     if card.harness not in ("claude", "codex", "agy", "opencode"):
         raise ValueError("job tool profile is not supported by this harness")
     from . import codex
-    source = Path(base).read_text()
+    target = settings_target(root, card)
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError("job settings must not alias another settings artifact")
+    if card.harness == "agy" and not card.workspace:
+        raise ValueError("agy job tool profile requires the job workspace")
+    if source is None:
+        source = Path(base).read_text()
     if card.harness == "opencode":
         from .opencode import PLUGIN_NAME
         if (ambient := _ambient_opencode_mcp(card)):
@@ -493,9 +499,13 @@ def prepare_settings(root, card, base):
         for name, tools in spec["mcp_tools"].items():
             data["mcp_servers"][name] = dict(data["mcp_servers"][name], enabled_tools=tools)
         check_tool_selection(data["mcp_servers"], spec)
-        body = codex.dumps(data)
+        from .harness import merge_one_level
+        body = codex.dumps(merge_one_level(data, codex.memory_settings()))
     else:
         data = json.loads(source)
+        if card.harness == "claude":
+            from .memory_lifecycle import disable_auto_memory
+            disable_auto_memory(data)
         data["disableClaudeAiConnectors"] = not spec["claude_ai_connectors"]
         data["allowedMcpServers"] = [{"serverName": name} for name in spec["mcp_servers"]]
         # Exact allow rules are supplementary to the selected servers and their
@@ -507,7 +517,8 @@ def prepare_settings(root, card, base):
         hooks = data.setdefault("hooks", {})
         hooks.setdefault("PreToolUse", []).append(_gate_hook(root, card, agy_task=agy_task))
         body = json.dumps(data, sort_keys=True, indent=2) + "\n"
-    target = settings_target(root, card)
+    if preview:
+        return str(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink() or target.parent.is_symlink():
         raise ValueError("job settings must not alias another settings artifact")
@@ -523,8 +534,6 @@ def prepare_settings(root, card, base):
     if card.harness == "agy":
         # Point the workspace hook projection and the native launch file at this
         # job-owned canonical file; agy's SessionStart refuses a mismatch.
-        if not card.workspace:
-            raise ValueError("agy job tool profile requires the job workspace")
         # Record the hooks bytes written here (they replace provisioning's), or
         # the trust guard refuses st's own .agents/hooks.json (eph-task-ed2827).
         from .agy import project_hooks

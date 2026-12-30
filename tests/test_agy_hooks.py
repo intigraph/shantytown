@@ -115,7 +115,7 @@ def test_pre_tool_hooks_share_deadline(tmp_path, monkeypatch, capsys):
             if timeout < 35:
                 raise subprocess.TimeoutExpired('hook', timeout)
             self.returncode = 0
-            return '', ''
+            return b'', b''
 
         stdin = stdout = stderr = io.StringIO()
 

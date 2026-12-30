@@ -204,6 +204,7 @@ class Ephemeral:
     recruit: bool = False
     ready_capacity: dict | None = field(default=None, kw_only=True)
     ready_hauls: bool = field(default=False, kw_only=True)
+    require_ready_label: str | None = field(default=None, kw_only=True)
     recruit_max_priority: int | None = None
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
@@ -524,6 +525,7 @@ class Config:
     # administrator's delivery (aegis-oo2). None = the deployment never said.
     escalation_human_proxy: str | None = None
     publication_denylist: dict[str, str] = field(default_factory=dict)
+    publication_release_pins: dict = field(default_factory=dict)
     publication_item_prefix: str = ""
     publication_public_forgejo_repos: tuple[str, ...] = ()
     haul_frozen_items: tuple[str, ...] = ()
@@ -745,6 +747,30 @@ def _velocity(path, table) -> dict:
     return out
 
 
+def _release_pins(entries):
+    pins = {}
+    if not isinstance(entries, list):
+        raise ConfigError("publication.release_pins must be an array of tables")
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {
+                "forge", "repo", "path", "file_sha256", "checksums"}:
+            raise ConfigError("invalid publication.release_pins fields")
+        forge, repo, path = entry["forge"], entry["repo"], entry["path"]
+        checksums = entry["checksums"]
+        key = forge, repo, path
+        if (providers.lookup(forge) is None
+                or not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo)
+                or not isinstance(path, str) or not re.fullmatch(r"[\w./-]+", path)
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+                or not isinstance(checksums, list) or not checksums
+                or any(not isinstance(value, str) or not re.fullmatch("[a-f0-9]{64}", value)
+                       for value in [entry["file_sha256"], *checksums])
+                or len(set(checksums)) != len(checksums) or key in pins):
+            raise ConfigError("invalid or duplicate publication.release_pins proof")
+        pins[key] = entry["file_sha256"], frozenset(checksums)
+    return pins
+
+
 def load(root, *, refresh_source=False) -> Config:
     """Read <root>/shantytown.toml. Absent -> the built-in defaults. Malformed or
     unrecognised or unreadable -> ConfigError.
@@ -951,7 +977,7 @@ def _resolve(data: dict, path: Path) -> Config:
         raise ConfigError(f"{path}: overdue.spec_changes must be boolean")
     velocity = _velocity(path, _table(path, data, "velocity"))
     publication = _table(path, data, "publication")
-    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix", "public_forgejo_repos"})
+    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix", "public_forgejo_repos", "release_pins"})
     denylist = _table(path, publication, "denylist")
     for kind, pattern in denylist.items():
         if not re.fullmatch(r"[a-z][a-z0-9-]*", kind) or not isinstance(pattern, str) or not pattern:
@@ -998,6 +1024,7 @@ def _resolve(data: dict, path: Path) -> Config:
     return Config(capture=_capture_policy(path, data, capture_levels),
                   checkout_roots=_checkout_roots(path, _table(path, data, "checkouts")),
                   hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+                  publication_release_pins=_release_pins(publication.get("release_pins", [])),
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   **velocity,
@@ -1998,7 +2025,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
     pool = _table(path, tbl, "pool")
-    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve", "ready_hauls", "ready_capacity"})
+    _refuse_unknown(path, "ephemeral.pool", pool, {
+        "recruit_max_priority", "reserve", "ready_hauls", "ready_capacity", "require_ready_label",
+    })
+    if "require_ready_label" in pool:
+        label = pool["require_ready_label"]
+        if not isinstance(label, str) or not label.strip() or label != label.strip():
+            raise ConfigError(f"{path}: ephemeral.pool.require_ready_label must be a nonempty, unpadded string")
+        values["require_ready_label"] = label
     if "ready_capacity" in pool:
         from . import ready_capacity
         try:

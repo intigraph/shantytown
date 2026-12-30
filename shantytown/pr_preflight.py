@@ -922,7 +922,8 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
             git(checkout, "fetch", "--no-tags", "origin", "refs/heads/" + base)
             fresh_base = git(checkout, "rev-parse", "FETCH_HEAD^{commit}")
             publication_text.commits(lambda *args: git(checkout, *args),
-                                     fresh_base, head, public=public)
+                                     fresh_base, head, public=public,
+                                     repo=repo, forge=forge)
         except publication_text.Refused as error:
             raise Refused(str(error)) from None
         publication_text.check_push(checkout, urls, head, head_ref, run=push_read)
@@ -974,7 +975,9 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     try:
         publication_text.scan([("PR title", title), ("PR body", body)], item_exists=item_exists, public=public)
         publication_text.commits(lambda *args: git(checkout, *args),
-                                     final_candidate["base"], final_candidate["head"], item_exists=item_exists, public=public)
+                                 final_candidate["base"], final_candidate["head"],
+                                 item_exists=item_exists, public=public,
+                                 repo=repo, forge=forge)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
     review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft,
@@ -1054,7 +1057,8 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
                               item_exists=item_exists, public=public)
         publication_text.commits(lambda *args: git(checkout, *args),
                                  final_candidate["base"], final_candidate["head"],
-                                 item_exists=item_exists, public=public)
+                                 item_exists=item_exists, public=public,
+                                 repo=repo, forge=forge)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
     # No forge opens a pull request with a label in one call. A held one opens as

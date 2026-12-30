@@ -69,10 +69,12 @@ def test_claude_profile_selects_private_settings_and_explicit_mcp_config(tmp_pat
     ws = tmp_path / "ws"; ws.mkdir()
     rec, card = record(tmp_path, ws)
     base = tmp_path / "shared.json"
-    base.write_text('{"hooks":{"Stop":[]},"permissions":{"deny":["Write"]}}')
+    base.write_text('{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"},"hooks":{"Stop":[]},"permissions":{"deny":["Write"]}}')
     before = base.read_bytes(), base.stat().st_mtime_ns
     target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
     data = json.loads(target.read_text())
+    assert data["autoMemoryEnabled"] is False
+    assert data["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert data["disableClaudeAiConnectors"] is True
     assert data["allowedMcpServers"] == [{"serverName": "bobbin"}]
     assert data["hooks"]["Stop"] == []
@@ -100,12 +102,14 @@ def test_codex_profile_and_provisioning_never_rewrite_shared_config(tmp_path, mo
     rec, card = record(tmp_path, ws, "codex", spec)
     base = tmp_path / "settings/codex/worker/config.toml"
     base.parent.mkdir(parents=True)
-    base.write_text('model="fixture"\n[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n'
+    base.write_text('model="fixture"\nfeatures.memories=true\nmemories.use_memories=true\n[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n'
                     '[mcp_servers.gmail]\nurl="http://gmail.invalid/mcp"\n')
     before = base.read_bytes(), base.stat().st_mtime_ns
     target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
     assert target != base
     data = tomllib.loads(target.read_text())
+    assert data["features"]["memories"] is False
+    assert data["memories"] == {"generate_memories": False, "use_memories": False}
     assert set(data["mcp_servers"]) == {"bobbin"}
     assert data["mcp_servers"]["bobbin"]["enabled_tools"] == ["search"]
     templates = tmp_path / "provision"; templates.mkdir()
@@ -576,6 +580,9 @@ def test_agy_profile_gates_mcp_tools_through_the_native_hook_adapter(tmp_path):
     assert jobs.selected_settings(tmp_path, card, str(base)) == str(target)
     assert (base.read_bytes(), base.stat().st_mtime_ns) == before
     assert target.stat().st_mode & 0o777 == 0o600
+    canonical = json.loads(target.read_text())
+    assert "autoMemoryEnabled" not in canonical
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in canonical.get("env", {})
     # The launch passes the job's own native file, and the workspace hooks
     # name the job's canonical file (agy SessionStart refuses a mismatch).
     assert json.loads(agy.native_settings_path(target).read_text()) == {"useG1Credits": False}
@@ -604,7 +611,9 @@ def test_saved_agy_read_only_task_refuses_before_settings_projection(tmp_path, w
 
 
 @pytest.mark.parametrize("setting", ['[harness.by_role]\nworker = "agy"', '[harness]\ndefault = "agy"'])
-def test_compose_refuses_inherited_agy_read_only_task_without_profile(tmp_path, monkeypatch, setting):
+@pytest.mark.parametrize("preview", [True, False])
+def test_compose_refuses_inherited_agy_read_only_task_without_profile(
+        tmp_path, monkeypatch, setting, preview):
     from shantytown.runtime import ClaudeRuntime, SettingsError
 
     (tmp_path / "shantytown.toml").write_text(setting)
@@ -617,7 +626,8 @@ def test_compose_refuses_inherited_agy_read_only_task_without_profile(tmp_path, 
     monkeypatch.setattr(type(get_harness("agy")), "launch",
                         lambda *a, **kw: pytest.fail("reached AGY launch"))
     with pytest.raises(SettingsError, match="not enforceable on harness agy"):
-        runtime.compose(Agent(name=card.name, role=card.role, workspace=card.workspace))
+        runtime.compose(Agent(name=card.name, role=card.role, workspace=card.workspace),
+                        preview=preview)
 
 
 @pytest.mark.parametrize("job", [None, "review"])
@@ -1347,3 +1357,38 @@ def test_runtime_deny_checked_before_kit_publication(tmp_path, monkeypatch, prio
             assert kit.read_bytes() == b'{"mcpServers": {}}\n'
         else:
             assert not kit.exists()
+
+
+def test_profile_preview_refuses_symlink_before_overwriting_settings(tmp_path):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    _, card = record(tmp_path, tmp_path / "ws")
+    base = tmp_path / "shared.json"
+    base.write_text("{}")
+    target = jobs.settings_target(tmp_path, card)
+    target.parent.mkdir(exist_ok=True)
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+    assert str(target) in runtime.compose(card, preview=True)
+    assert not target.exists()
+    target.symlink_to(base)
+    before = base.read_bytes(), base.stat().st_mtime_ns
+    with pytest.raises(SettingsError, match="must not alias"):
+        runtime.compose(card, preview=True)
+    assert target.readlink() == base
+    assert (base.read_bytes(), base.stat().st_mtime_ns) == before
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_profile_preview_uses_unwritten_capture_settings(tmp_path):
+    from types import SimpleNamespace
+    from shantytown import cli
+
+    _, card = record(tmp_path, tmp_path / "ws")
+    settings = tmp_path / "settings"
+    settings.mkdir(exist_ok=True)
+    marker = settings / f".operator-capture-{card.name}"
+    marker.write_text("previous")
+    runtime = cli._runtime(SimpleNamespace(root=tmp_path), None)
+    assert str(jobs.settings_target(tmp_path, card)) in runtime.compose(card, preview=True)
+    assert list(settings.iterdir()) == [marker]
+    assert marker.read_text() == "previous"

@@ -437,12 +437,10 @@ retained with an explicit unsupported-option notice. Codex receives neither
 
 ## What does NOT work yet
 
-One gap, named because a gap you can see is cheaper than one you discover. It is not a
-TODO with no shape — each says what would close it.
-
-| gap | what you see | why it is not guessed |
-|---|---|---|
-| **The *remaining* matcher-scoped guards** | no yupana edit guard and no `SHANTY_MCP_GUARD` on a codex agent. **`SHANTY_BASH_GUARD` now IS emitted** — see below. | A matcher is a claim about the host program's **tool names**, and only the SHELL one has been measured. `probe-codex-pretooluse.sh` made codex call a shell tool and nothing else, so it says nothing about `Edit|Write|MultiEdit` or `mcp__.*`. Emitting on the strength of the Bash result would be guessing from an adjacent measurement — the same move this repo has already paid for once. Closing it is the same script with a prompt that makes codex edit a file. |
+Codex workers project the Bash guard, a patch adapter for `apply_patch` and
+the MCP matcher when `SHANTY_MCP_GUARD` is configured. See
+[worker hook contracts](hook-parity.md) for the difference between projection
+and verified native enforcement. Other tool spellings need independent proof.
 
 ### What CLOSED, and how
 
@@ -593,7 +591,8 @@ the agent runs.
 
 ### Writing another harness
 
-`shantytown/harness.py` and one card. The interface is in
+Start with `shantytown/harness.py` and one card. Use the
+[harness qualification checklist](harness-qualification.md) before enabling any role. The interface is in
 [`adapters.md`](adapters.md#what-the-second-implementation-actually-cost--the-seam-codex-moved);
 `ClaudeHarness` and `CodexHarness` are the full worked examples (`opencode.py` and `agy.py` are
 smaller ones), and `tests/test_codex_harness.py`
@@ -617,6 +616,27 @@ permissions survive. The launcher performs this before the agent starts; the
 agent never needs to edit its own settings. Already-running sessions pick up the
 change on their next launch. `st agent stats <agent>` verifies recorded events;
 an emitted hook alone is not proof that a running session has fired it.
+
+### Plain prompt retrieval on AGY and OpenCode
+
+A configured `UserPromptSubmit` command can return JSON
+`hookSpecificOutput.additionalContext` or a plain retrieval result. For a
+nonblank prompt, the command must succeed. Its plain stdout must fit in
+64 KiB of UTF-8 (including all line-ending bytes) and start with a header like the following followed by a nonempty body.
+
+```text
+Search found 2 relevant files (2 direct) [injection_id: example-1]:
+
+=== Source Files ===
+```
+
+The parenthesized counts are optional. Keep diagnostics on stderr. AGY delivers
+the note on the first invocation. OpenCode delivers it on the next system
+transform for that session and discards pending notes on replacement or idle.
+OpenCode rejects invalid UTF-8 in plain retrievals. Truncated output could hide
+a refusal. When hook stdout exceeds 1 MiB, OpenCode rejects the prompt for
+UserPromptSubmit, denies the tool for PreToolUse, and requests continuation
+for Stop.
 
 ### Incident recall on the first task message
 
@@ -813,7 +833,10 @@ with the provider's executable.
 
 The provider receives JSON on stdin with `session_id`, `tool_use_id`, `cwd`,
 `tool_name`, `tool_input`, `tool_response.error` and `hook_event_name`.
-A nonblank trimmed error selects `PostToolUseFailure`, otherwise `PostToolUse`.
+AGY trims the error before running post-tool hooks. Stats and the provider
+treat missing, empty or whitespace-only errors as success. A nonblank error
+selects `PostToolUseFailure` for the provider. A non-string error stops
+dispatch before any post-tool hook runs.
 Raw results, prompts and transcript paths are excluded. The provider must
 verify native support before writing, redact sensitive input and errors,
 and exit nonzero if it cannot confirm storage. After recording, exit zero
@@ -830,6 +853,11 @@ retry or disclosure of provider output. Hooks without a `payload` retain the
 ordinary hook input. The bridge does not inspect shell commands, so remove
 any legacy forwarding hooks when registering a provider. No provider is
 enabled by default.
+
+If a completion is delivered again after a lost receipt, local AGY stats
+count the same `session_id` and `tool_use_id` once, including failed calls.
+This count does not confirm provider storage. Each delivery still requires
+a valid receipt when a provider is configured.
 
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.
@@ -886,9 +914,13 @@ UID jobs remain unsupported. No dispatcher selects this adapter automatically.
 
 The child receives a fresh HOME without credentials and a stream-json user
 message containing the response contract followed by the full startup brief.
-Only explicit anonymous Quipu reads are supported. The fixture must exercise
-the native PreToolUse guard once per tool step. A denied attempt, missing or
-duplicate terminal event, or changed binding stops the review before reporting.
+Only anonymous Quipu reads explicitly approved by the job and enabled on the
+server are supported. Between init and result, the offline fixture accepts only
+tool call steps. Each must match one PreToolUse and one PostToolUse in order,
+with the same call ID, server, tool and arguments. The post hook requires
+nonblank MCP text and explicit `isError: false`. Any supplied hook status must
+be `SUCCESS`. A standalone result, denied attempt, missing or duplicate terminal
+event, or changed binding stops the review before reporting.
 A successful response must echo the job name, forge, repository, PR number and
 head. The adapter invokes the ordinary spawn report once and checks the stored
 receipt. Tests isolate signing, forge actions and delivery. Live authentication

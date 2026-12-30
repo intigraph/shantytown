@@ -93,8 +93,10 @@ def test_codex_remote_control_is_explicit_and_attaches_to_managed_daemon(tmp_pat
     socket = daemon_home / "app-server-control" / "app-server-control.sock"
     assert f"SHANTY_AGENT=ellie" in launch
     assert f"BEADS_ACTOR=ellie" in launch
-    assert f"CODEX_HOME={daemon_home} codex remote-control start --json" in launch
-    assert launch.count("codex remote-control start --json") == 1
+    assert f"CODEX_HOME={daemon_home} codex remote-control start -c features.memories=false" in launch
+    assert launch.count("codex remote-control start -c features.memories=false") == 1
+    for option in ("features.memories", "memories.generate_memories", "memories.use_memories"):
+        assert launch.count(f"-c {option}=false") == 2
     assert "-m shantytown.codex_ready --agent ellie -- env -u TMUX_PANE" in launch
     assert f"--remote unix://{socket}" in launch
     assert "--cd '/work with space'" in launch
@@ -1580,3 +1582,38 @@ def test_nonlinux_remote_launch_preserves_existing_package_path(tmp_path, monkey
     assert "-m shantytown.codex_ready" in launch
     assert "-m shantytown.codex_packages" not in launch
     assert "&&  &&" not in launch
+
+
+def test_memory_off_survives_hostile_settings_and_preserves_history(tmp_path):
+    existing = '{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0","KEEP":"yes"}}'
+    data = json.loads(CLAUDE.render(CLAUDE.settings("worker", tmp_path), existing))
+    assert data["autoMemoryEnabled"] is False
+    assert data["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert data["env"]["KEEP"] == "yes"
+
+    existing = """features.memories=true
+features.other=true
+memories.generate_memories=true
+memories.use_memories=true
+history.persistence="save-all"
+"""
+    for text in (codex.render(CODEX.settings("worker", tmp_path), existing),
+                 codex.with_workspace_hooks(existing, "worker", tmp_path)):
+        data = tomllib.loads(text)
+        assert data["features"] == {"memories": False, "other": True}
+        assert data["memories"] == {"generate_memories": False, "use_memories": False}
+        assert data["history"]["persistence"] == "save-all"
+
+
+def test_managed_resume_overrides_precede_prompt(tmp_path, monkeypatch):
+    import shlex
+    from shantytown import ephemeral
+    args = ["resume", "session", "-c", "features.memories=true", "--", "prompt with spaces"]
+    monkeypatch.setattr(ephemeral, "codex_daemon_sandbox_args", lambda *a: args)
+    card = Agent(name="ellie", role="worker", harness="codex")
+    launch = ClaudeRuntime(None, lambda card: str(tmp_path / "config.toml"), root=tmp_path).compose(card)
+    argv = shlex.split(launch)
+    assert argv[argv.index("resume"):] == [
+        "resume", "session", "-c", "features.memories=true",
+        "-c", "features.memories=false", "-c", "memories.generate_memories=false",
+        "-c", "memories.use_memories=false", "--", "prompt with spaces"]

@@ -142,6 +142,22 @@ PROJECT_DOC_MAX_BYTES = 262144
 FALLBACK_NOT_EMITTED = ("project_doc_fallback_filenames",)
 
 
+# Pin both operations as well as the feature gate. A profile or a newer
+# default must not silently re-enable one side of the memory pipeline.
+def memory_settings():
+    return {"features": {"memories": False},
+            "memories": {"generate_memories": False, "use_memories": False}}
+
+
+def memory_args(args=()):
+    """Override stale options last, but never turn overrides into prompt text."""
+    result = list(args)
+    end = result.index("--") if "--" in result else len(result)
+    result[end:end] = [arg for section, options in memory_settings().items() for key in options
+                       for arg in ("-c", f"{section}.{key}=false")]
+    return result
+
+
 def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     """The codex config.toml a role needs, as a dict (render() turns it to TOML).
 
@@ -201,6 +217,7 @@ def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
         # Remote Control has its own updater, so harness.py also normalizes the
         # shared pointer after daemon start (aegis-z50a0z).
         "check_for_update_on_startup": False,
+        **memory_settings(),
         "hooks": hooks,
     }
 
@@ -384,7 +401,8 @@ def with_workspace_hooks(existing: str, role: str, root=None, *, agent=None) -> 
             prompt.append({**group, "hooks": commands})
     from .runtime import notice_prompt_hooks
     hooks["UserPromptSubmit"] = notice_prompt_hooks(prompt + incident_recall_hooks("codex"), agent, root)
-    return dumps(cfg, existing=existing)
+    from .harness import merge_one_level
+    return dumps(merge_one_level(cfg, memory_settings()), existing=existing)
 
 
 def trust_projects(existing: str, workspaces) -> str:

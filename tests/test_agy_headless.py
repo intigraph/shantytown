@@ -15,6 +15,7 @@ import json, os, shlex, subprocess, sys
 from pathlib import Path
 
 assert "--sandbox" in sys.argv and "--print=" in sys.argv
+assert "--dangerously-skip-permissions" not in sys.argv
 assert "SHANTY_AGENT" not in os.environ
 assert "SHANTY_REMOTE_CONTROL" not in os.environ
 assert not {"--remote-control", "--remote-agent", "remote-control"}.intersection(sys.argv)
@@ -25,9 +26,12 @@ assert str(Path.cwd()) == workspace
 if case == "signed-out":
     sys.exit("Sign in required")
 hook = json.loads((Path.home()/".gemini/config/hooks.json").read_text())
-command = hook["review"]["PreToolUse"][0]["hooks"][0]["command"]
+def invoke(event, native):
+    command = hook["review"][event][0]["hooks"][0]["command"]
+    answer = subprocess.check_output(shlex.split(command), input=json.dumps(native).encode())
+    return json.loads(answer)["decision"]
 args = dict(ServerName="facts", ToolName="quipu_search", Arguments={"query": "λ"})
-call = dict(name="call_mcp_tool", args=args)
+call = dict(id="read-1", name="call_mcp_tool", args=args)
 if case == "write":
     args["ToolName"] = "quipu_write"
 if case == "outside":
@@ -35,11 +39,45 @@ if case == "outside":
 if case == "shell":
     call["name"] = "run_command"
 native = dict(workspacePaths=[workspace], toolCall=call)
-answer = subprocess.check_output(shlex.split(command), input=json.dumps(native).encode())
-assert json.loads(answer)["decision"] == ("deny" if case in ("write","outside","shell") else "allow")
+if case != "no-read":
+    denied = case in ("write", "outside", "shell")
+    assert invoke("PreToolUse", native) == ("deny" if denied else "allow")
+    if not denied and case != "no-post":
+        native["toolResult"] = dict(isError=False, content=[dict(type="text", text="facts")])
+        if case == "post-denied":
+            native["status"] = "DENIED"
+        if case == "post-error":
+            native["error"] = "permission denied"
+        if case == "mcp-error":
+            native["toolResult"]["isError"] = True
+        if case == "empty":
+            native["toolResult"]["content"] = []
+        if case == "blank":
+            native["toolResult"]["content"][0]["text"] = " "
+        if case == "no-result":
+            del native["toolResult"]
+        if case == "drift":
+            args["Arguments"]["query"] = "other"
+        invoke("PostToolUse", native)
+        if case == "duplicate-post":
+            invoke("PostToolUse", native)
 print(json.dumps(dict(event="init",init=dict(model="other" if case=="model" else "test"))))
-for _ in range(2 if case == "unguarded" else 1):
-    print(json.dumps(dict(event="step_update", step_update=dict(step_type="tool"))))
+if case == "stream-drift":
+    call["id"] = "other"
+if case not in ("no-read", "missing-step"):
+    for _ in range(2 if case == "unguarded" else 1):
+        step = dict(step_type="tool", toolCall=call)
+        if case == "step-denied":
+            step["status"] = "DENIED"
+        print(json.dumps(dict(event="step_update", step_update=step)))
+if case == "failed-result":
+    step = dict(step_type="tool_result", toolResult=dict(isError=True, content=[]))
+    print(json.dumps(dict(event="step_update", step_update=step)))
+if case == "unexpected-result":
+    step = dict(step_type="message", toolResult=native["toolResult"])
+    print(json.dumps(dict(event="step_update", step_update=step)))
+if case == "unknown-tool":
+    print(json.dumps(dict(event="step_update", step_update=dict(step_type="tool_start"))))
 if case == "bad-step":
     print(json.dumps(dict(event="step_update", step_update={})))
 if case == "missing":
@@ -84,7 +122,8 @@ def review(tmp_path, monkeypatch):
                jobspec=job_tools.bind(policy, "review", "agy"), kit_files_sha256={})
     for rel, data in [(".agents/hooks.json", {"shantytown": {}}),
                       (".agents/mcp_config.json", {"mcpServers": {"facts": {
-                          "serverUrl": "https://example.invalid/mcp"}}})]:
+                          "serverUrl": "https://example.invalid/mcp",
+                          "enabled_tools": ["quipu_search", "quipu_query"]}}})]:
         Path(rel).write_text(json.dumps(data))
         rec["kit_files_sha256"][rel] = hashlib.sha256(Path(rel).read_bytes()).hexdigest()
     eph.write(root, rec)
@@ -127,7 +166,11 @@ def test_one_accepted_report(review, monkeypatch):
     assert len(reports) == 1
 
 
-@pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
+@pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell",
+                                  pytest.param("outside", id="advertised-query-outside-search-grant"),
+                                  "step-denied", "no-read", "no-post", "post-error", "mcp-error", "empty", "blank",
+                                  "failed-result", "unexpected-result", "unknown-tool",
+                                  "post-denied", "missing-step", "no-result", "drift", "stream-drift", "duplicate-post",
                                   "bad-step", "signed-out-result", "denied", "invalid-response",
                                   "unguarded", "duplicate", "duplicate-key", "missing", "malformed", "signed-out", "verdict"])
 def test_no_report(review, case):
@@ -187,5 +230,34 @@ def test_moved_binding_before_report(review, monkeypatch):
 
     monkeypatch.setattr(agy_headless, "_terminal", moved)
     with pytest.raises(ValueError, match="binding changed"):
+        run()
+    assert not reports
+
+
+@pytest.mark.parametrize("case", ["disabled", "different-read", "writer", "empty", "other-harness"])
+def test_unapproved_profile_never_starts(review, monkeypatch, case):
+    run, root, rec, reports = review
+    if case in ("disabled", "different-read"):
+        path = Path(".agents/mcp_config.json")
+        kit = json.loads(path.read_text())
+        server = kit["mcpServers"]["facts"]
+        if case == "disabled":
+            server["disabled_tools"] = ["quipu_search"]
+        else:
+            server["enabled_tools"] = ["quipu_query"]
+        path.write_text(json.dumps(kit))
+        rec["kit_files_sha256"][str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    elif case == "other-harness":
+        rec["harness"] = "codex"
+    else:
+        profile = {"mcp_servers": ["facts"]}
+        if case == "writer":
+            profile["mcp_tools"] = {"facts": ["quipu_search", "quipu_write"]}
+        policy = config.Ephemeral(jobs=job_tools.validate_specs({"review": profile}, eph.JOBS))
+        rec["jobspec"] = job_tools.bind(policy, "review", "agy")
+    eph.write(root, rec)
+    monkeypatch.setattr(agy_headless.subprocess, "run",
+                        lambda *a, **kw: pytest.fail("unapproved profile launched"))
+    with pytest.raises(ValueError):
         run()
     assert not reports

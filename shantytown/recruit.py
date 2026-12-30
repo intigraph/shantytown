@@ -25,6 +25,7 @@ from functools import cache
 from types import SimpleNamespace
 
 from . import ephemeral as eph, queue_priority
+from .answer import PartialAnswer
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
@@ -67,6 +68,8 @@ class State:
     review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
     haul_requests: frozenset = frozenset()
+    require_ready_label: str | None = None
+    attempted: frozenset = frozenset()
 
 
 def repo_of(row) -> str | None:
@@ -122,6 +125,13 @@ def skip_reason(row, state: State) -> str | None:
     the counts: the first reason that applies is the one recorded."""
     from .ask_visibility import is_ask
     from .priority_advisory import priority
+    if state.require_ready_label is not None:
+        labels = row.get("labels")
+        if (row.get("issue_type") != "task" or "bound_members" in row
+                or not isinstance(labels, list) or state.require_ready_label not in labels):
+            return "ineligible"
+        if row.get("id") in state.attempted:
+            return "attempted"
     if state.max_priority is not None:
         level = priority(row)
         if level is None or not 0 <= level <= state.max_priority:
@@ -230,12 +240,31 @@ def harness_for(policy, room, admitted, balance, default):
     return eph.balanced_harness(policy, default, room, eligible, balance)
 
 
+_READY_FAILURES = ("proof_budget", "partial", "malformed", "unavailable")
+
+
+def _ready_failure(error: Exception) -> str:
+    if isinstance(error, PartialAnswer):
+        return "partial"
+    if isinstance(error, ValueError):
+        return "malformed"
+    # Tracker errors can include item text. Inspect only the diagnostic header
+    # and never copy the message or an adapter-defined class name into status.
+    if isinstance(error, RuntimeError) and error.args and isinstance(error.args[0], str):
+        diagnostic = error.args[0][:256].removeprefix("br ready failed: ").removeprefix("sd: ")
+        header = diagnostic.partition("\n")[0].partition(":")[0]
+        if header in ("push read UNKNOWN [reason=proof_budget]", "[reason=proof_budget]"):
+            return "proof_budget"
+    return "unavailable"
+
+
 @dataclass
 class Fill:
     free: int = 0
     queued: list = field(default_factory=list)
     reason: str = ""
     skipped: dict = field(default_factory=dict)
+    unknown_reason: str | None = None
 
     def line(self) -> str:
         if self.reason:
@@ -265,6 +294,10 @@ def _observe(root, result, now, outcome, log, candidates=None):
             # Full and held attempts count, but neither observed tracker readiness.
             if outcome not in ("full", "held") and now >= state.get("at", 0):
                 state.update(at=now, candidates=candidates, skipped=result.skipped)
+                if result.unknown_reason:
+                    state["unknown_reason"] = result.unknown_reason
+                else:
+                    state.pop("unknown_reason", None)
             write_json_atomic(eph.ledger_dir(root) / "recruit.json", state)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         log(f"recruit: metrics UNKNOWN ({type(error).__name__})")
@@ -341,7 +374,9 @@ def _ranked_evidence(root, now):
         age = _age(state["at"], now)
         count = state["candidates"]
         if count is None:
-            return f"{age}, candidates UNKNOWN"
+            reason = state.get("unknown_reason")
+            suffix = f" ({reason})" if reason in _READY_FAILURES else ""
+            return f"{age}, candidates UNKNOWN{suffix}"
         if type(count) is not int or count < 0:
             raise ValueError("invalid candidate count")
         skips = [f"{reason} {n}" for reason, n in sorted(state.get("skipped", {}).items())
@@ -428,12 +463,25 @@ def _live(recs) -> list[dict]:
     return [r for r in recs if r.get("state") in (eph.LAUNCHING, eph.LIVE, eph.ENDING)]
 
 
-def occupancy(root, policy):
-    if not policy.ready_hauls:
+def _archive_cursor(root):
+    """An archive move appends to the index before removing the hot record."""
+    from .ephemeral_archive import index_path
+    try:
+        stat = index_path(root).stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size
+
+
+def occupancy(root, policy, *, attempted=None):
+    if not policy.ready_hauls and attempted is None:
         return eph.live(root), eph.tickets(root)
     # A skipped ledger file could be the one holding the other members.
     try:
-        return eph.live_jobs(eph.records(root, strict=True)), eph.tickets(root, strict=True)
+        jobs = eph.records(root, strict=True)
+        if attempted is not None:
+            attempted.update(job.get("item") for job in jobs)
+        return eph.live_jobs(jobs), eph.tickets(root, strict=True)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         raise eph.Refused("pool occupancy UNKNOWN") from error
 
@@ -498,7 +546,7 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             now=None, max_priority=None, forge_of=None) -> State:
+             now=None, max_priority=None, forge_of=None, require_ready_label=None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown).
@@ -517,7 +565,10 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # changes by including them.
     items = {r.get("id") for r in rows} - {None}
     recs = eph.records(root, include_archive=True, where=lambda row: (
-        row.get("job") in ("task", "review") and row.get("item") in items))
+        row.get("item") in items and (require_ready_label is not None or row.get("job") in ("task", "review"))))
+    # A labelled task gets one automatic attempt even if an earlier probe
+    # was read-only or a failure has already cooled out of the retry window.
+    attempted = frozenset(r.get("item") for r in recs) if require_ready_label is not None else frozenset()
     from . import pr_events as pe
     history = pe.change_requests(recs)
     capped = frozenset(i for i in items if pe.change_rounds(history, i) >= pe.MAX_REVIEW_ROUNDS)
@@ -548,7 +599,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # Even a partial handoff consumes that event after its claims are released.
     haul_requests = frozenset(r["request_id"] for r in (*recs, *queued)
                               if r.get("bound_members") and r.get("request_id"))
-    return State(haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+    return State(require_ready_label=require_ready_label, attempted=attempted,
+                 haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
                  blocked_reports=blocked, review_capped=capped)
@@ -583,11 +635,14 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
-        result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
+        result.unknown_reason = _ready_failure(error)
+        result.reason = f"UNKNOWN ready read ({result.unknown_reason}); nothing recruited"
         return _observe(root, result, now, "unknown", log)
+    labelled = policy.require_ready_label is not None
+    cursor = _archive_cursor(root) if labelled else None
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
                      forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority,
-                     forge_of=forge_of)
+                     forge_of=forge_of, require_ready_label=policy.require_ready_label)
     forgejo = state.forgejo
     ranked = rank(rows, state)
     picks = ranked[:PICK_LIMIT]
@@ -607,9 +662,18 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
         # read of the live jobs and the queue; the loop counts its own adds.
-        live_now, queued_now = occupancy(root, policy)
+        # A probe can finish during forge reads. Count even ended jobs in
+        # the same hot pass. If any moved to cold storage, defer to a fresh
+        # snapshot instead of scanning the archive under the lock.
+        attempted = set() if labelled else None
+        live_now, queued_now = occupancy(root, policy, attempted=attempted)
+        if labelled and cursor != _archive_cursor(root):
+            result.reason = "archive changed during ranking; refill deferred"
+            picks = []
         room = free_slots(root, policy, live_now, queued_now)
         taken = claimed(root, live_now, queued_now)
+        if attempted:
+            taken.update(attempted)
         rooms = eph.harness_rooms(policy, live_now, queued_now)
         for pick in picks:
             if room <= 0:

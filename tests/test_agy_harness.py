@@ -35,6 +35,8 @@ def test_unproven_router_and_missing_workspace_refuse(tmp_path):
 def test_hooks_are_separate_private_idempotent_and_preserve_user(tmp_path):
     config=tmp_path/'settings.json'
     config.write_text(get('agy').render(get('agy').settings('worker',tmp_path)))
+    assert 'autoMemoryEnabled' not in config.read_text()
+    assert 'CLAUDE_CODE_DISABLE_AUTO_MEMORY' not in config.read_text()
     assert json.loads(config.read_text())['useG1Credits'] is False
     assert get('agy').read_stop_directions(config.read_text())=={'send'}
     ws=tmp_path/'workspace';ws.mkdir();(ws/'.agents').mkdir()

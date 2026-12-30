@@ -307,3 +307,47 @@ def test_failed_low_during_escalation_still_needs_delivery(tmp_path, recede_befo
     assert notices.on_turn(tmp_path, "boss", lambda *_: True)
     observe(tmp_path)
     assert [r["state"] for r in rows(tmp_path)] == ["sent"]
+
+
+@pytest.mark.parametrize("low_sent", [False, True])
+def test_idle_pool_wakes_admin_once_after_low_buffer(tmp_path, low_sent):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    policy = config.load(tmp_path).notice_bundle
+    wakes = []
+
+    def sweep():
+        notices.sweep(tmp_path, policy, (None, None, lambda to, body: wakes.append((to, body)) or True))
+
+    for n in (1, 2):
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+    low, = rows(tmp_path)
+    assert "2/2 slots" in low["line"]
+    if low_sent:
+        sweep()
+        assert len(wakes) == 1
+        wakes.clear()
+
+    for n in (1, 2):
+        _ticket(tmp_path, n, not_before=time.time() + 600)
+    observe(tmp_path)
+    notices.sweep(tmp_path, policy, (None, None, lambda *_: False))
+    pending, = [row for row in rows(tmp_path) if row["state"] == "pending"]
+    assert "0/2 slots" in pending["line"]
+    assert (low["id"] == pending["id"]) == (not low_sent)
+
+    for _ in range(3):
+        observe(tmp_path)
+        sweep()
+    (recipient, body), = wakes
+    assert recipient == "boss"
+    assert "Refill job pool: 0/2 slots" in body and "2 general" in body
+
+    for n in range(5):
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+    for n in range(5):
+        _ticket(tmp_path, n, not_before=time.time() + 600)
+    observe(tmp_path)
+    sweep()
+    assert len(wakes) == 2
