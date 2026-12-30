@@ -122,7 +122,8 @@ def review(tmp_path, monkeypatch):
                jobspec=job_tools.bind(policy, "review", "agy"), kit_files_sha256={})
     for rel, data in [(".agents/hooks.json", {"shantytown": {}}),
                       (".agents/mcp_config.json", {"mcpServers": {"facts": {
-                          "serverUrl": "https://example.invalid/mcp"}}})]:
+                          "serverUrl": "https://example.invalid/mcp",
+                          "enabled_tools": ["quipu_search", "quipu_query"]}}})]:
         Path(rel).write_text(json.dumps(data))
         rec["kit_files_sha256"][rel] = hashlib.sha256(Path(rel).read_bytes()).hexdigest()
     eph.write(root, rec)
@@ -165,7 +166,8 @@ def test_one_accepted_report(review, monkeypatch):
     assert len(reports) == 1
 
 
-@pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
+@pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell",
+                                  pytest.param("outside", id="advertised-query-outside-search-grant"),
                                   "step-denied", "no-read", "no-post", "post-error", "mcp-error", "empty", "blank",
                                   "failed-result", "unexpected-result", "unknown-tool",
                                   "post-denied", "missing-step", "no-result", "drift", "stream-drift", "duplicate-post",
