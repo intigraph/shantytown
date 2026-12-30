@@ -752,6 +752,25 @@ def capture(root: Path, payload: dict) -> None:
             _safe_scrub_transcript(payload.get("transcript_path"))
             ti = payload.get("tool_input") or {}
             tool = payload.get("tool_name") or "?"
+            call = payload.get("tool_use_id")
+            if (hook == "PostToolUse" and os.environ.get("QUIPU_HARNESS") == "agy"
+                    and isinstance(session, str) and session.strip()
+                    and isinstance(call, str) and call.strip()):
+                # A lost provider receipt can cause redelivery. Claim the pair
+                # in the event transaction so a failed insert cannot consume it.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agy_stats_calls ("
+                    "session TEXT NOT NULL, call_id TEXT NOT NULL, "
+                    "PRIMARY KEY(session, call_id)) WITHOUT ROWID"
+                )
+                claimed = conn.execute(
+                    "INSERT INTO agy_stats_calls(session, call_id) VALUES (?, ?) "
+                    "ON CONFLICT(session, call_id) DO NOTHING", (session, call),
+                )
+                if not claimed.rowcount:
+                    conn.commit()
+                    _publish_task_order(root, conn, payload, agent, capture_ok)
+                    return
             # `detail` holds the invoked binary for Bash, so CLI-via-Bash usage
             # (yupana/bobbin/bd/git/…) is attributable, not just "Bash×N"
             # (aegis-rcyd Phase 0). `file` stays the edited/read path — keeping

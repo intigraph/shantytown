@@ -87,11 +87,17 @@ def translated(event, native):
             if any(not isinstance(v, str) or not v.strip() or v != ids[0] for v in ids):
                 raise ValueError('invalid or conflicting agy call identifiers')
             identity['tool_use_id'] = ids[0]
+    error = native.get('error', '')
+    if event == 'PostToolUse':
+        # Stats runs before the provider, so both need the same validated error.
+        if not isinstance(error, str):
+            raise CompletionError('invalid agy completion error')
+        error = error.strip()
     return {**identity, 'hook_event_name': event, 'session_id': native.get('conversationId'),
             'transcript_path': native.get('transcriptPath'),
             'cwd': paths[0] if paths else None,
             'tool_name': TOOLS.get(name, name), 'tool_input': value,
-            'tool_response': {'error': native.get('error', '')},
+            'tool_response': {'error': error},
             'prompt': native.get('lastUserInput', ''), 'stop_hook_active': False}
 
 
@@ -136,9 +142,6 @@ def _completion(payload):
            for k in ('session_id', 'tool_use_id', 'tool_name')):
         raise CompletionError('missing agy completion identity')
     error = payload['tool_response']['error']
-    if not isinstance(error, str):
-        raise CompletionError('invalid agy completion error')
-    error = error.strip()
     fields['hook_event_name'] = 'PostToolUseFailure' if error else 'PostToolUse'
     fields['tool_response'] = {'error': error}
 
