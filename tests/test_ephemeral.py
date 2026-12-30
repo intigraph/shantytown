@@ -7962,6 +7962,40 @@ def test_bound_haul_yield_is_not_a_failure(bound_store, monkeypatch):
     assert [r["item"] for r in eph.live(root)] == ["it-b"]
 
 
+@pytest.mark.parametrize("case, expected", [
+    ("prior", "current member unstarted at yield"),
+    ("finished", "current Haul member's publication"),
+    ("edited", "ownership unconfirmed"),
+    ("other-head", "ownership unconfirmed"),
+])
+def test_queue_refuses_merged_haul_link(bound_store, monkeypatch, capsys, case, expected):
+    run = _yielded_haul(bound_store, monkeypatch)
+    root, panes, launched, tracker = bound_store
+    panes.verified_actor = "boss"
+    eph.teardown(root, run.name, kill_session=lambda _: None)
+    launched.clear()
+    item = "it-a" if case == "finished" else "it-b"
+    body = "Bound haul pull request: https://example.org/o/n/pull/7" if case == "finished" else _posted(run)
+    if case == "edited":
+        body += " private-note"
+    _member_comments(tracker, monkeypatch, {item: [(run.name, body)]})
+    _git("remote", "set-url", "origin", "https://example.org/o/n.git", cwd=root.parent / "fixture-src")
+    repo = dict(full_name="o/n")
+    info = dict(number=7, state="closed", merged=True, base=dict(repo=repo),
+                body=run.created[0].body, head=dict(repo=repo, ref="wt/" + run.name,
+                                                   sha="a" * 40 if case == "other-head" else run.head))
+    monkeypatch.setattr(cli, "_spawn_api", lambda *args: lambda path: info)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda *args: "open")
+    req = eph.Request("task", item, repo="o/n", harness="codex")
+    eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=1, requester="boss", now=time.time()))
+    capsys.readouterr()
+    _st(root, "--drain")
+    err = capsys.readouterr().err
+    assert expected in err and "already merged" in err and "--despite-landed REASON" in err
+    assert "private-note" not in err and run.head not in err and body not in err
+    assert not launched and not eph.tickets(root) and not eph.live(root)
+
+
 def test_bound_haul_yield_without_finished_work_opens_nothing(running_haul, monkeypatch):
     root, rec, _ = running_haul
     comments = []
