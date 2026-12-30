@@ -12203,8 +12203,9 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
 
     if a.dry_run:
         with eph.lock(a.root):
-            free = recruit_mod.free_slots(a.root, policy)
-        print(f"would recruit into {max(0, free)} free slot(s) from ranked ready work")
+            total, ordinary = recruit_mod.slot_room(a.root, policy)
+        print(f"would recruit into {max(0, total)} free slot(s) from ranked ready work "
+              f"({max(0, total) - max(0, ordinary)} P0-only)")
         return OK
     has_credential = _recruit_forge_token(policy, cfg)
     result = recruit_mod.fill(

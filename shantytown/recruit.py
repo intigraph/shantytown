@@ -321,7 +321,7 @@ def _admission_times(root, jobs, queued):
 
 def status_lines(root, policy, pool, jobs, queued, now):
     """Event admissions and ranked reads are independent evidence of recruitment."""
-    total, ordinary = _slot_room(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
+    total, ordinary = slot_room(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
     free = max(0, total if policy.recruit else ordinary)
     split = f" ({max(0, ordinary)} ordinary, {free - max(0, ordinary)} P0-only)" if policy.recruit else ""
     source = "Chaski ready-work events" + (" + ranked drain" if policy.recruit else " (ranked drain off)")
@@ -409,10 +409,10 @@ def target(policy) -> int:
 
 def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> int:
     """Ordinary room for callers that cannot assume a P0 candidate."""
-    return _slot_room(root, policy, live, queued, pool=pool, now=now)[1]
+    return slot_room(root, policy, live, queued, pool=pool, now=now)[1]
 
 
-def _slot_room(root, policy, live=None, queued=None, *, pool=None, now=None) -> tuple[int, int]:
+def slot_room(root, policy, live=None, queued=None, *, pool=None, now=None) -> tuple[int, int]:
     """Total and ordinary room after the review reserve. Recount under eph.lock before enqueue."""
     pool = eph.pool_state(root) if pool is None else pool
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
@@ -598,11 +598,12 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     tracker and forge reads, so a spawn or a tend never waits on them. The
     recount under the lock is the one that decides, so concurrent triggers
     cannot recruit past the target (aegis-dj67)."""
+    fixed_time = now is not None
     now = time.time() if now is None else now
     result = Fill()
     # An early exit only, read without the lock (ledger and ticket writes are
     # atomic renames): the recount under the enqueue lock below decides.
-    result.free, _ = _slot_room(root, policy, now=now)
+    result.free, _ = slot_room(root, policy, now=now)
     if result.free <= 0:
         result.reason = "pool full; nothing read"
         return _observe(root, result, now, "full", log)
@@ -648,11 +649,13 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         if labelled and cursor != _archive_cursor(root):
             result.reason = "archive changed during ranking; refill deferred"
             picks = []
-        total, ordinary = _slot_room(root, policy, live_now, queued_now, now=now)
+        # A hold may have expired while the tracker or forge was answering.
+        checked_at = now if fixed_time else time.time()
+        total, ordinary = slot_room(root, policy, live_now, queued_now, now=checked_at)
         taken = claimed(root, live_now, queued_now)
         if attempted:
             taken.update(attempted)
-        reservations = [t for t in queued_now if not eph.on_hold(t, now)]
+        reservations = [t for t in queued_now if not eph.on_hold(t, checked_at)]
         for pick in picks:
             if total <= 0:
                 break

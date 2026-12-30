@@ -1149,3 +1149,29 @@ def test_ranked_p0_respects_harness_cap_and_governor(tmp_path):
     rows = [row("first", priority=0), row("second", priority=0), row("third", priority=0)]
     out, _ = fill(tmp_path, rows, pol=pol, admits=lambda h: h == "codex")
     assert [t["harness"] for t in out.queued] == ["codex", "codex"]
+
+
+def test_ranked_dry_run_shows_p0_only_room(recruiting, capsys):
+    root, _, _ = recruiting
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace("max_agents = 2", "max_agents = 2\npriority_slots = 1"))
+    fill(root, [row("ordinary")])
+    assert _st(root, "--recruit", "--dry-run") == cli.OK
+    assert "1 free slot(s) from ranked ready work (1 P0-only)" in capsys.readouterr().out
+    assert len(eph.tickets(root)) == 1
+
+
+def test_ranked_recounts_expired_hold_before_enqueue(tmp_path, monkeypatch):
+    pol = policy(priority_slots=1)
+    out, _ = fill(tmp_path, [row("ordinary"), row("held-job", priority=0)], pol=pol)
+    held, = [t for t in out.queued if t["priority"] == 0]
+    with eph.lock(tmp_path):
+        eph.release(tmp_path, held["id"], held="busy", not_before=NOW + 1)
+    monkeypatch.setattr(recruit.time, "time", lambda: NOW)
+
+    def heads(repo):
+        monkeypatch.setattr(recruit.time, "time", lambda: NOW + 1)
+        return []
+
+    out, _ = fill(tmp_path, [row("new", priority=0)], pol=pol, heads=heads, now=None)
+    assert out.free == 1 and not out.queued
