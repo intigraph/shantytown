@@ -1579,7 +1579,10 @@ members it can still identify as UNKNOWN and continues serving unrelated work.
 
 `--harness` pins a job to the requested harness. Otherwise, spawn and pool
 recruitment favor the governor’s preferred lane when it admits the job and
-has room. With no usable preference (balanced, stale or unrated readings),
+has room. The preference compares only the Claude and Codex lanes, including
+named accounts on them: another governed lane without a weekly reading does
+not remove it, although `st crew --governor`, which compares every lane, then
+prints `UNRATED`. With no usable preference (balanced, stale or unrated readings),
 they choose the smaller fraction of occupied slots, counting live jobs and
 queued tickets against each harness cap. `[ephemeral.harness_by_job]` breaks
 ties, defaulting to Codex. A direct spawn configured for a harness outside
@@ -2146,7 +2149,7 @@ and `recruit_max_priority = 1`, look for these two lines in status:
 
 ```text
 recruiter: Chaski ready-work events + ranked drain; 1 recruitable slot(s) after queue and explicit reserve 0
-last ranked ready read: 2m ago, 0 candidate(s) then; skipped attempted 1, ineligible 1, priority 1
+last ranked ready read: 2m ago, 0 candidate(s) then; skipped attempted 1, ineligible 1, priority 1; only tasks labelled "sprint" can be recruited
 ```
 
 Tracker ready counts precede the pool’s eligibility checks. After basic
