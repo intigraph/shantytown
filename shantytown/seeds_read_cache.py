@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -326,7 +327,18 @@ def _missing_sibling(error, graph):
     if error.code != 400:
         return False
     with error:
-        body = error.read(4097)
+        headers = error.headers or {}
+        lengths = [v.strip() for k, v in headers.items() if k.lower() == "content-length"]
+        encodings = [v.lower() for k, v in headers.items() if k.lower() == "transfer-encoding"]
+        if encodings and (lengths or encodings != ["chunked"]):
+            return False
+        try:
+            body = error.read(4097)
+        except HTTPException:
+            return False
+        # A bounded HTTPResponse.read can return a valid JSON prefix on early EOF.
+        if lengths and (len(lengths) != 1 or lengths[0].lstrip("0") != str(len(body))):
+            return False
     if len(body) > 4096:
         return False
     # Preserve duplicate keys so an ambiguous error cannot authorize recovery.

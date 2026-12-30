@@ -1,5 +1,6 @@
 """Exact owner reads tolerate unrelated commits, never membership changes."""
 import json
+from http.client import HTTPResponse
 from io import BytesIO
 from urllib.error import HTTPError
 from types import SimpleNamespace
@@ -400,3 +401,29 @@ def test_only_exact_missing_sibling_can_restart(wire, graph, code, body):
     state["on_feed"] = on_feed
     assert not plate.owner_rows(proof, "worker").complete
     assert state["queries"] == 2
+
+
+@pytest.mark.parametrize("headers,payload,complete", [
+    (f"Content-Length: {len(MISSING)}", MISSING, True),
+    (f"Content-Length: {len(MISSING) + 10}", MISSING, False),
+    ("Content-Length: invalid", MISSING, False),
+    ("Transfer-Encoding: unknown", MISSING, False),
+    ("Transfer-Encoding: chunked\r\nContent-Length: 1", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), False),
+    (f"Content-Length: {len(MISSING)}\r\nContent-Length: 999", MISSING, False),
+    ("Transfer-Encoding: chunked", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), True),
+    ("Transfer-Encoding: chunked", b"%x\r\n%s\r\n" % (len(MISSING), MISSING), False),
+])
+def test_missing_sibling_requires_complete_response(wire, headers, payload, complete):
+    proof, state = wire
+
+    def on_feed(graph, url):
+        if graph == SIBLING:
+            state.update(step=0)
+            raw = f"HTTP/1.1 400 Bad Request\r\n{headers}\r\n\r\n".encode() + payload
+            response = HTTPResponse(SimpleNamespace(makefile=lambda mode: BytesIO(raw)))
+            response.begin()
+            raise HTTPError(url, response.status, response.reason, response.headers, response)
+
+    state["on_feed"] = on_feed
+    assert plate.owner_rows(proof, "worker").complete is complete
+    assert state["queries"] == (4 if complete else 2)
