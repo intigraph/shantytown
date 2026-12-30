@@ -2767,6 +2767,8 @@ _LIVE_PROMPT = "\x1b[1m›\x1b[0m "
     ("history\n" * 88 + _LIVE_PROMPT + "private-sentinel", "clipped-view"),
     (_LIVE_PROMPT + "private-sentinel", "queued"),
     ("Working (1s) · esc to interrupt\n" + _LIVE_PROMPT, None),
+    ("private-sentinel", None),
+    pytest.param(None, None, id="capture-error"),
 ])
 def test_codex_startup_unknown_state_stays_private_in_receipt(
         store, monkeypatch, capsys, queued, screen, category):
@@ -2783,8 +2785,15 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(
         assert _st(root, *spawn, "it-2") == cli.OK
         assert _st(root, "--stop", first["name"]) == cli.OK
 
+    wakes = []
+    monkeypatch.setattr(cli, "_spawn_result_route",
+                        lambda *_: (None, None, lambda to, text: wakes.append((to, text)) or True))
     sentinel = "private-sentinel"
     pane = NullPanes(screen=screen)
+    if screen is None:
+        def fail_capture(*args, **kwargs):
+            raise OSError(sentinel)
+        monkeypatch.setattr(pane, "capture", fail_capture)
     if category == "unknown":
         monkeypatch.setattr(triage, "input_state", lambda screen: "future-" + sentinel)
     if category is None:
@@ -2800,15 +2809,35 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(
     else:
         assert _st(root, *spawn, "it-2") == cli.CANNOT_TELL
     record = eph.read(root, launched[-1].name)
+    incidents = [e for e in FilesEvents(root / "events").pending("boss")
+                 if e.reason == "ephemeral-startup-failed"]
+    incident, = incidents
+    assert incident.item == "it-2" and incident.frm == record["name"]
+    if screen is not None:
+        assert "before-typing" in incident.detail
+    assert sentinel not in str(incident) + str(wakes)
+    if category == "clipped-view":
+        observation = record["startup_composer"]
+        assert observation["clipped"] and observation["window_start"] == 1
+        assert observation["gate"] == "refused"
+    assert [(to, incident.detail in text) for to, text in wakes] == [("boss", True)]
     assert record.get("startup_composer_refusal") == category
     assert sentinel not in json.dumps(record)
     result = record["result"]
     assert result["cause"] == "launch failed"
     line, _, log = result["summary"].splitlines()[0].partition("; launcher log: ")
     assert bool(log) is queued
-    if category is None:
+    if screen is None:
+        assert "startup delivery failed (OSError)" in line
+        assert "startup_composer" not in record
+    elif category is None:
         assert line == "job not started: startup composer not ready after 60s; nothing typed"
         assert "startup_composer_refusal" not in record
+        observation = record["startup_composer"]
+        assert observation["gate"] == "waiting"
+        assert observation["look"] == 121
+        assert observation["absent"] is (screen == sentinel)
+        assert observation["busy"] is (screen != sentinel)
     else:
         state = "queued" if category == "queued" else "unknown"
         capture = "no-attributes" if category == "unknown" else "observed-attributes"
@@ -2818,6 +2847,70 @@ def test_codex_startup_unknown_state_stays_private_in_receipt(
     assert sentinel not in json.dumps(result) + str(capsys.readouterr())
     assert not pane.sent and not pane.controls and not pane.picked
     assert not getattr(pane, "submits", []) and not getattr(pane, "selects", [])
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("styled", [False, True])
+@pytest.mark.parametrize("width,size,rows", [
+    (80, 6960, 88), (80, 6961, 89), (120, 6961, 60),
+])
+def test_codex_startup_composer_measurements(
+        store, monkeypatch, queued, styled, width, size, rows):
+    import hashlib
+    from dataclasses import replace
+    from shantytown.protocols import SubmissionObserved
+
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    spawn = ("--ephemeral", "--job", "task", "--repo", "o/n", "--item")
+    if queued:
+        assert _st(root, *spawn, "it-1") == cli.OK
+        first, = eph.records(root)
+        assert _st(root, *spawn, "it-2") == cli.OK
+        assert _st(root, "--stop", first["name"]) == cli.OK
+
+    history = "x" * size
+    prompt = _LIVE_PROMPT + "\x1b[2mprivate-sentinel\x1b[0m" if styled else "› private-sentinel"
+    screen = "\n".join(history[i:i + width] for i in range(0, size, width))
+    pane = NullPanes(screen=screen + "\n" + prompt + "\n  \n ")
+    captures = []
+
+    def capture(*args, **kwargs):
+        captures.append(kwargs)
+        return pane.screen
+
+    def send(session, text):
+        pane.sent.append((session, text))
+        return SubmissionObserved(session, hashlib.sha256(text.encode()).hexdigest())
+
+    monkeypatch.setattr(pane, "capture", capture)
+    monkeypatch.setattr(pane, "send", send)
+    ready = styled and rows <= 88
+
+    def deliver(a):
+        card = replace(launched[-1], harness="codex")
+        assert bool(cli._deliver_job_startup(a, card, pane, card.pane)) is ready
+
+    panes.behaviour.update(rc=cli.OK if ready else cli.CANNOT_TELL, delivered=ready, during=deliver)
+    if queued:
+        _st(root, "--drain")
+    else:
+        assert _st(root, *spawn, "it-2") == (cli.OK if ready else cli.CANNOT_TELL)
+    record = eph.read(root, launched[-1].name)
+    assert len(captures) == 1 and len(pane.sent) == int(ready)
+    assert "private-sentinel" not in json.dumps(record)
+    assert record["startup_composer"] == {
+        "gate": "ready" if ready else "refused", "look": 1,
+        "rows": rows + 2, "max_row_chars": width, "trimmed_rows": rows,
+        "window_start": max(0, rows - 88), "clipped": rows > 88,
+        "styled": styled, "busy": False, "absent": False,
+    }
+    if ready:
+        assert "startup_composer_refusal" not in record
+    else:
+        assert record["startup_composer_refusal"] == (
+            "clipped-view" if rows > 88 else "prompt-style-absent")
 
 
 def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, monkeypatch, capsys):
@@ -3117,6 +3210,10 @@ def test_a_twice_crashing_ticket_fails_and_the_next_drain_launches_the_other(sto
     assert _st(root, "--drain") != cli.OK          # the crash is reported, not raised
     err = capsys.readouterr().err
     assert "launch crashed: FileNotFoundError" in err
+    incident, = [e for e in FilesEvents(root / "events").pending("boss")
+                 if e.reason == "ephemeral-startup-failed"]
+    assert incident.frm == bad["id"] and "crash" in incident.detail
+    assert "checkout" not in incident.detail
     assert eph.live(root) == []                    # a process that crashed takes no other ticket
     assert _st(root, "--drain") == cli.OK
     assert [r["item"] for r in eph.live(root)] == ["it-good"]
@@ -4340,6 +4437,7 @@ def test_unverified_launch_requeues_once_in_a_fresh_pane(store, monkeypatch):
     first = launched[0].name
     retry, = eph.tickets(root)
     assert retry['submission_retry'] and eph.read(root, first) is None
+    assert not FilesEvents(root / "events").pending("boss")
     assert not panes.exists('st-' + first)
     assert _st(root, '--drain') == cli.CANNOT_TELL
     assert len(launched) == 2 and launched[1].name != first
@@ -9562,3 +9660,23 @@ def test_busy_worktree_config_keeps_one_ticket_until_retry(store, monkeypatch):
     assert _st(root, "--drain") == cli.OK
     assert eph.tickets(root) == [] and len(launched) == 2
     assert sorted(r["item"] for r in eph.live(root)) == ["it-1", "it-2"]
+
+
+def test_lost_start_alert_is_independent_of_requester_receipt(tmp_path):
+    rec = _rec(tmp_path, spawned_by="requester", state=eph.LAUNCHING)
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+    sent = []
+
+    def wake(to, text):
+        sent.append(to)
+        return to == "requester"
+
+    for _ in range(2):
+        eph.finish(tmp_path, rec["name"], "failed", "nothing typed", "launch failed",
+                   now=NOW, persist_event=events.persist, comment=lambda *a: None,
+                   schedule_teardown=lambda n: None, card_of=cards, is_up=up, wake=wake)
+    assert sent == ["boss", "requester"]
+    assert not events.pending("requester")
+    incident, = events.pending("boss")
+    assert incident.reason == "ephemeral-startup-failed" and "before-typing" in incident.detail

@@ -1,0 +1,131 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import pytest
+
+from shantytown import notice_bundle as notices, startup_alert as alerts
+from shantytown.events import FilesEvents
+
+
+def stage(root, n=0, **fields):
+    rec = dict(item=f"it-{n}", job="task", name=f"eph-task-{n:06x}",
+               administrator="boss", spawned_at=10, spawned_by="lead", **fields)
+    assert alerts.stage(root, rec, "nothing typed: PRIVATE", 12)
+
+
+def states(root):
+    with closing(notices.connect(root)) as db:
+        return [row[0] for row in db.execute("SELECT state FROM notices ORDER BY id")]
+
+
+@pytest.mark.parametrize("priority", [None, 0, 1, 2, 3, 4])
+def test_incident_precedes_wake_without_tracker(tmp_path, monkeypatch, priority):
+    monkeypatch.setattr(notices, "read_item", lambda *_: pytest.fail("tracker read"))
+    events = FilesEvents(tmp_path / "events")
+    stage(tmp_path, priority=priority)
+
+    def wake(to, text):
+        assert to == "boss"
+        incident, = events.pending(to)
+        assert incident.detail in text and "PRIVATE" not in text
+        assert "it-0 task eph-task-000000" in text and "spawn --list" in text
+        assert states(tmp_path) == ["UNKNOWN"]
+        return True
+
+    alerts.flush(tmp_path, wake)
+    stage(tmp_path, priority=priority)
+    alerts.flush(tmp_path, lambda *_: pytest.fail("replayed"))
+    assert states(tmp_path) == ["sent"]
+    assert len(events.pending("boss")) == 1
+
+
+@pytest.mark.parametrize("fault", ["event", "queue"])
+def test_interrupted_transfer_recovers(tmp_path, monkeypatch, fault):
+    stage(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise OSError("private")
+
+    with monkeypatch.context() as patch:
+        if fault == "event":
+            patch.setattr(FilesEvents, "persist", fail)
+        else:
+            patch.setattr(notices, "connect", fail)
+        alerts.flush(tmp_path, lambda *_: pytest.fail("premature wake"))
+    assert list(alerts.directory(tmp_path).glob("*.json"))
+    alerts.flush(tmp_path, lambda *_: True)
+    assert states(tmp_path) == ["sent"]
+    assert len(FilesEvents(tmp_path / "events").pending("boss")) == 1
+
+
+@pytest.mark.parametrize("sent", [False, None])
+def test_failed_wake_keeps_incident_and_uncertain_send_never_retypes(tmp_path, monkeypatch, sent):
+    monkeypatch.setattr(notices.time, "time", lambda: 100)
+    stage(tmp_path)
+    alerts.flush(tmp_path, lambda *_: sent)
+    assert states(tmp_path) == ["pending" if sent is False else "UNKNOWN"]
+    assert len(FilesEvents(tmp_path / "events").pending("boss")) == 1
+    monkeypatch.setattr(notices.time, "time", lambda: 200)
+    wakes = []
+    notices.sweep(tmp_path, notices.Policy(), (None, None, lambda *a: wakes.append(a) or True))
+    assert len(wakes) == int(sent is False)
+
+
+def test_concurrent_batch_and_later_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr(notices.time, "time", lambda: 100)
+    for n in range(6):
+        stage(tmp_path, n)
+    wakes = []
+
+    def drain(_):
+        alerts.flush(tmp_path, lambda to, text: wakes.append(text) or True)
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(drain, range(2)))
+    assert len(wakes) == 1
+    assert states(tmp_path).count("sent") >= 1
+    assert len(FilesEvents(tmp_path / "events").pending("boss")) == 6
+    stage(tmp_path, 6)
+    drain(0)
+    assert len(wakes) == 1
+    monkeypatch.setattr(notices.time, "time", lambda: 161)
+    notices.sweep(tmp_path, notices.Policy(), (None, None, lambda _, text: wakes.append(text) or True))
+    assert len(wakes) == 2
+    assert states(tmp_path) == ["sent"] * 7
+    for n in range(7):
+        assert sum(f"it-{n} " in text for text in wakes) == 1
+
+
+def test_reap_after_transfer_before_first_wake(tmp_path, monkeypatch):
+    stage(tmp_path)
+
+    def crash(*_):
+        raise SystemExit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(notices, "startup", crash)
+        with pytest.raises(SystemExit):
+            alerts.flush(tmp_path, pytest.fail)
+    assert not list(alerts.directory(tmp_path).glob("*.json"))
+    assert states(tmp_path) == ["pending"]
+    wakes = []
+    routes = (None, None, lambda to, text: wakes.append(to) or True)
+    for _ in range(2):
+        alerts.flush(tmp_path, routes[2])
+        notices.sweep(tmp_path, notices.Policy(), routes)
+    assert wakes == ["boss"] and states(tmp_path) == ["sent"]
+
+
+def test_failed_nudge_reaches_stop_as_an_incident_even_after_name_reuse(tmp_path):
+    from shantytown import stop_event
+
+    for at in (1, 2):
+        rec = dict(item="it-1", job="task", name="eph-task-abcdef",
+                   administrator="boss", spawned_at=at)
+        assert alerts.stage(tmp_path, rec, "PRIVATE", at, grant=at == 2)
+        alerts.flush(tmp_path, lambda *_: False)
+    events = FilesEvents(tmp_path / "events").pending("boss")
+    text = stop_event._compose_reason(events, {}, now=100)
+    assert "Ephemeral startup incidents" in text
+    assert text.count("it-1 task eph-task-abcdef") == 2 and "grant only" in text
+    assert "PRIVATE" not in text and "agent(s) stopped" not in text

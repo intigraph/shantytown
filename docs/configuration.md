@@ -1490,11 +1490,24 @@ for later starts. Delayed and expired tickets do not count. The estimate
 does not check the tracker or authorize launches.
 
 The drain never wakes a pane for this request. A turn or the usual bundle
-dispatch delivers it. Further drains stay quiet until all openings are
+dispatch delivers it. A pending request updates in place. After delivery,
+a low buffer can escalate once when general or P0-only capacity opens,
+and again when no slots are used or planned and work can start. A P0-only
+opening still requires P0 work. The alerts reset when all openings are
 covered and at least three successors remain. Recovery also withdraws a
 still-pending request and prevents a failed delivery from requeuing it.
 Overlapping drains trigger a fresh local check without waiting for each
 other. A held or unreadable pool leaves the prior state alone.
+
+Terminal startup failures also go directly to the administrator, even without
+bundle configuration or a known priority. Each failed attempt leaves a durable
+event before the first pane wake. The administrator receives one classified
+incident per attempt. Lost-start lines and Stop reminders omit the original
+diagnostic, which stays in the job or dropped ticket. Further failures within a minute join the
+next turn or reaper batch. An unconfirmed wake is never typed again. A launch
+handed back to the queue does not trigger an incident. Check
+`st agent spawn --list` for current lost starts and replacement work before
+requeueing. The incident records the failure even after recovery.
 
 For results and dropped starts, P0, deadlines in the next two hours,
 unreadable priority or deadline, missing
