@@ -305,6 +305,35 @@ def _cron_repoint(ws, name):
     return source
 
 
+@pytest.mark.parametrize("missing_beta", [False, True], ids=["valid", "missing"])
+def test_crew_withdrawal_precedes_remaining_source_check(kit, missing_beta):
+    root, ws, _, data, _ = kit
+    sources = root / "reviewed/v1"
+    for name in ("alpha", "beta"):
+        (sources / name).mkdir(parents=True)
+        (sources / name / "SKILL.md").write_text(name)
+    data["skills"] = {name: str(sources / name) for name in ("alpha", "beta")}
+    P.provision(card(ws), root)
+    homes = [ws / ".claude/skills", ws / ".agents/skills"]
+    for home in homes:
+        assert (home / "alpha").readlink() == sources / "alpha"
+        (home / "personal").symlink_to(sources / "alpha")
+
+    del data["skills"]["alpha"]
+    if missing_beta:
+        (sources / "beta/SKILL.md").unlink()
+        with pytest.raises(P.ProvisionError, match="^canonical skill source unavailable: beta$"):
+            P.provision(card(ws), root)
+    else:
+        P.provision(card(ws), root)
+        assert P.missing_kit(card(ws), root) == []
+
+    for home in homes:
+        assert not (home / "alpha").is_symlink()
+        assert (home / "personal").readlink() == sources / "alpha"
+        assert (home / "beta").readlink() == sources / "beta"
+
+
 def test_retiring_a_skill_survives_the_cron_repointed_claude_link(kit):
     """aegis-adttz8: a */30 cron re-points the claude half at the clone's own
     skills/ source. That is a target shantytown itself produces, so retiring the
