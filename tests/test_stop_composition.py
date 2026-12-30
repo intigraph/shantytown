@@ -161,7 +161,7 @@ child.spawn = (_, args) => {
     const payload = JSON.parse(input);
     if (cmd === "fixture-capture" || cmd === "fixture-feedback") {
       calls.push([cmd, payload.hook_event_name, payload.stop_hook_active]);
-      proc.stdout.emit("data", JSON.stringify({decision:"block", reason:cmd}));
+      proc.stdout.emit("data", Buffer.from(JSON.stringify({decision:"block", reason:cmd})));
     }
     if (cmd === "fixture-deny") {
       proc.stderr.emit("data", "tool refused");
