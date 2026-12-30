@@ -245,6 +245,34 @@ def test_unknown_ready_read_recruits_nothing(tmp_path):
     assert eph.tickets(tmp_path) == []
 
 
+@pytest.mark.parametrize("answer,category", [
+    (RuntimeError("br ready failed: push read UNKNOWN [reason=proof_budget]: private"), "proof_budget"),
+    (RuntimeError("private [reason=proof_budget_extra]"), "unavailable"),
+    (RuntimeError("board down\nprivate [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("x" * 300 + "[reason=proof_budget]"), "unavailable"),
+    (ConnectionError("private"), "unavailable"),
+    (["private"], "malformed"),
+])
+def test_unknown_ready_reason_is_bounded_and_single_read(tmp_path, answer, category):
+    out, reads = fill(tmp_path, answer, heads=lambda repo: pytest.fail("forge read"))
+    assert reads == [1] and not out.queued and not eph.tickets(tmp_path)
+    assert out.line() == f"recruit: UNKNOWN ready read ({category}); nothing recruited"
+    assert recruit._observations(tmp_path) == {
+        "at": NOW, "candidates": None, "skipped": {}, "totals": {"unknown": 1},
+        "unknown_reason": category,
+    }
+    assert recruit._ranked_evidence(tmp_path, NOW) == f"0m ago, candidates UNKNOWN ({category})"
+
+
+def test_unknown_reason_tracks_only_latest_ready_read(tmp_path):
+    fill(tmp_path, RuntimeError("[reason=proof_budget]"))
+    fill(tmp_path, [], now=NOW - 1)
+    fill(tmp_path, [], now=NOW + 1, disk_hold=lambda: "below floor")
+    assert recruit._observations(tmp_path)["unknown_reason"] == "proof_budget"
+    fill(tmp_path, [], now=NOW + 2)
+    assert "unknown_reason" not in recruit._observations(tmp_path)
+
+
 def test_disk_floor_holds_the_fill(tmp_path):
     out, reads = fill(tmp_path, [row("a")], disk_hold=lambda: "below floor")
     assert reads == [] and eph.tickets(tmp_path) == []
@@ -498,7 +526,7 @@ def test_recruitment_adapter_refuses_a_partial_ready_snapshot(tmp_path, monkeypa
                                                                caveat="truncated"))
     out = recruit.fill(tmp_path, policy(), read_ready=lambda: adapter.recruitment_ready().exact(),
                        admits=lambda h: True, pr_heads=lambda repo: [], now=NOW)
-    assert out.queued == [] and "UNKNOWN ready read" in out.line()
+    assert out.queued == [] and "UNKNOWN ready read (partial)" in out.line()
 
 
 # --- aegis-dj67: O(n) cooling, finished work, the spawn-queue feed ---------------

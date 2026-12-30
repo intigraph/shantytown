@@ -935,6 +935,12 @@ work while its governor admits; Codex takes P0 and P1 work when Claude is
 refused. Left on by default, the drain was a second recruiter beside Chaski and
 launched jobs no Chaski condition had fired for.
 
+When a ranked read fails, pool status shows `candidates UNKNOWN` with a
+category from the last read. A Seeds proof budget refusal shows `proof_budget`,
+an incomplete answer shows `partial`, invalid data shows `malformed`, and other
+read failures show `unavailable`. The pool stores only the category in
+`recruit.json`, queues nothing and waits for the next trigger.
+
 Set `ready_hauls = true` in `[ephemeral.pool]` to accept grouped Chaski
 ready-work events for existing Seeds hauls. The default is false. This requires
 `sd ready --hauls --json`, attended writable tasks and publish-first enabled.
