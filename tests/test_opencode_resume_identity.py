@@ -181,3 +181,81 @@ def test_bridge_refuses_redirected_state_before_dispatch(fleet, capfd):
     assert "completion state does not match job" in capfd.readouterr().err
     assert not list(other.iterdir())
     assert fleet.effects() == []
+
+
+# Independent module instances meet just before the real exclusive open.
+# A timeout fails the test even if only one worker got far enough to dispatch.
+RACING_HOST = """
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {Worker, isMainThread, workerData} from 'node:worker_threads';
+import {once} from 'node:events';
+import assert from 'node:assert/strict';
+
+if (isMainThread) {
+  const arrivals = new Int32Array(new SharedArrayBuffer(4));
+  const run = async () => {
+    const worker = new Worker(new URL(import.meta.url), {workerData: arrivals});
+    const [code] = await once(worker, 'exit');
+    assert.equal(code, 0);
+  };
+  await Promise.all([run(), run()]);
+  assert.equal(Atomics.load(arrivals, 0), 2);
+} else {
+  const open = fs.openSync;
+  fs.openSync = (path, ...args) => {
+    if (String(path).startsWith(process.env.XDG_STATE_HOME + '/completion-')) {
+      if (Atomics.add(workerData, 0, 1) === 0) {
+        assert.notEqual(Atomics.wait(workerData, 0, 1, 10000), 'timed-out');
+      } else {
+        Atomics.notify(workerData, 0);
+      }
+    }
+    return open(path, ...args);
+  };
+  syncBuiltinESMExports();
+  await import('./single.mjs');
+}
+"""
+
+
+def test_simultaneous_bridges_claim_once_per_private_job(fleet):
+    (fleet.root / "single.mjs").write_text(HOST)
+    (fleet.root / "host.mjs").write_text(RACING_HOST)
+    for job in ("A", "B"):
+        fleet.launch(job, "ok:s:c")
+    a, b = (str(fleet.root / f"settings/opencode/job-{card.name}/home")
+            for card in fleet.cards.values())
+    assert fleet.homes() == [a, a, b, b]
+    assert fleet.effects() == ["A:s:c", "B:s:c"]
+    assert fleet.stats() == (2, [("A:s:c", "unpaired", "success"),
+                                 ("B:s:c", "unpaired", "success")])
+
+
+def test_interruption_before_first_observer_loses_completion_on_resume(fleet):
+    """At-most-once dispatch trades recovery for duplicate suppression."""
+    fleet.launch("A", "pre:s:c")
+    state = Path(fleet.homes()[0]) / ".state"
+    assert not list(state.iterdir())
+    host = fleet.root / "host.mjs"
+    host.write_text("""
+import childProcess from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+childProcess.spawn = () => process.exit(73);
+syncBuiltinESMExports();
+""" + HOST)
+    with pytest.raises(subprocess.CalledProcessError) as interrupted:
+        fleet.launch("A", "ok:s:c")
+    assert interrupted.value.returncode == 73
+    marker, = state.glob("completion-*")
+    assert marker.is_file()
+    assert fleet.effects() == []
+    assert fleet.stats() == (0, [("A:s:c", "paired", "open")])
+
+    # Unlike a lost acknowledgement, no receiver committed an effect. The
+    # surviving claim still suppresses replay, leaving the original call open.
+    host.write_text(HOST)
+    fleet.launch("A", "ok:s:c ok:s:c ok:s:other")
+    assert fleet.effects() == ["A:s:other"]
+    assert fleet.stats() == (1, [("A:s:c", "paired", "open"),
+                                 ("A:s:other", "unpaired", "success")])
