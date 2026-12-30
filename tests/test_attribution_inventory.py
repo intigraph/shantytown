@@ -56,26 +56,11 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         ATTRIBUTED_HERE,
         "quiet-time hold/lift notice to a live ephemeral job whose card is gone, "
         "typed into its launch pane; sender is `st fleet tend`."),
-    ("notify.py", "wake_recipient"): (
+    ("notify.py", "_send_notice"): (
         ATTRIBUTED_HERE,
-        "blocked-worker push into a coordinator's pane; sender is `st fleet tend`."),
-    ("notify.py", "push_to_own_pane"): (
-        ATTRIBUTED_HERE,
-        "cycle prompt + haul feed/handoff into an agent's own pane. The chokepoint "
-        "for those message composers, so a NEW tend message is signed by default."),
-    ("notify.py", "push_to_role"): (
-        ATTRIBUTED_HERE,
-        "idle-fleet, blocked-stale and stalled escalations into the admin's pane "
-        "(push_to_admin delegates here), and new-seed/unranked notices into the "
-        "[triage] recipient's pane."),
-    ("notify.py", "deliver_backstop"): (
-        ATTRIBUTED_HERE,
-        "Operator-ask escalation to Hammond from the existing tend pass; "
-        "attribute(text, ST_TEND) signs the verified recipient's pane message."),
-    ("notify.py", "_deliver_agent"): (
-        ATTRIBUTED_HERE,
-        "StalledAlerter's self-heal nudge; the one tend push that does not route "
-        "through the three helpers above."),
+        "Worker wakes, cycle and haul prompts, role alerts, operator escalations "
+        "and self-heal nudges share the fleet tend sender. The Codex pointer "
+        "retains that attribution in both the composer and the saved notice."),
     ("cli.py", "_observe_live"): (
         BARE,
         "runtime.trust_answer() — an ANSWER consumed by the folder-trust chooser "

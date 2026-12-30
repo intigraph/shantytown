@@ -1110,3 +1110,24 @@ def test_split_token_never_authorizes_recovery(tmp_path, monkeypatch, state):
     [record] = records(tmp_path)
     assert record['state'] == state and not record['recovery_attempted']
     assert keys(calls) == []
+
+
+@pytest.mark.parametrize('kind', ['mail', 'short', 'quiet'])
+def test_pointer_requires_long_producer_notice(tmp_path, monkeypatch, kind):
+    from shantytown import notify
+    from shantytown.attribution import ST_TEND, attribute
+    from shantytown.quiet_notice import NOTICE_MARK
+
+    panes, calls = local(monkeypatch, tmp_path, [BUSY])
+    message = {'mail': NOTICE, 'short': 'Check pending work',
+               'quiet': 'GOVERNOR HOLD ' + NOTICE + NOTICE_MARK}[kind]
+    text = attribute(message, ST_TEND)
+    with pytest.raises(tmux.PaneBusyDeferred):
+        if kind == 'mail':
+            panes.send('worker', text)
+        else:
+            notify._send_notice(panes, 'worker', message)
+    [record] = records(tmp_path)
+    assert record['text'] == text
+    assert not list((tmp_path / 'delivery').glob('n-*.json'))
+    assert keys(calls) == []

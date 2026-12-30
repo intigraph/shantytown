@@ -86,16 +86,11 @@ def blocked_workers(agents, panes, runtime):
 
 
 def _send_notice(panes, pane, message):
-    from .quiet_notice import is_notice
-
-    text = attribute(message, ST_TEND)
-    # Quiet-time supersession and native receipts depend on the original body.
     # Only the producer can opt in. A sender prefix in ordinary mail cannot.
-    send = getattr(panes, 'send_fleet_notice', None)
-    if send and text.startswith(attribute('', ST_TEND)) and not is_notice(text):
-        send(pane, text)
-    else:
-        panes.send(pane, text)
+    options = {}
+    if getattr(panes, 'supports_notice_pointer', False) is True:
+        options['fleet_notice'] = True
+    panes.send(pane, attribute(message, ST_TEND), **options)
 
 
 def wake_recipient(reg, panes, worker: str, message: str, *, catalog=None) -> str | None:

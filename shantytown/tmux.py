@@ -845,8 +845,7 @@ class Tmux:
             f"nothing typed. Its mode was left alone; retry once it exits, or use "
             f"st inbox -d so the message waits.")
 
-    def send_fleet_notice(self, pane: str, text: str) -> None:
-        self.send(pane, text, fleet_notice=True)
+    supports_notice_pointer = True
 
     def send(self, pane: str, text: str, *, allow_shell: bool = False,
              fleet_notice: bool = False) -> SubmissionObserved | None:
@@ -954,7 +953,11 @@ class Tmux:
                     raise PaneCodexSignedOut(
                         f"Codex is signed out in {pane} (sign-in screen, no composer); "
                         f"nothing typed")
-                if fleet_notice and len(text.encode()) > 76:
+                from .attribution import ST_TEND, attribute
+                from .quiet_notice import is_notice
+                # Quiet-time supersession and native receipts require the original text.
+                if (fleet_notice and len(text.encode()) > 76
+                        and text.startswith(attribute('', ST_TEND)) and not is_notice(text)):
                     if custody is None:
                         raise PaneSubmissionUnverified("No custody for long fleet notice")
                     text = custody.notice_pointer(text)
