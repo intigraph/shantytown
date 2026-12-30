@@ -599,6 +599,123 @@ def test_agy_profile_gates_mcp_tools_through_the_native_hook_adapter(tmp_path):
         agy_hooks.dispatch("PreToolUse", _agy_call(ws, "gmail", "search"), str(target))
 
 
+@pytest.mark.parametrize("with_profile", [True, False])
+def test_saved_agy_read_only_task_refuses_before_settings_projection(tmp_path, with_profile):
+    rec, card = record(tmp_path, tmp_path / "ws", "agy")
+    if not with_profile:
+        del rec["jobspec"]
+    eph.write(tmp_path, dict(rec, read_only=True))
+    with pytest.raises(ValueError, match="not enforceable on harness agy"):
+        jobs.prepare_settings(tmp_path, card, "unused")
+    assert not jobs.settings_target(tmp_path, card).exists()
+
+
+@pytest.mark.parametrize("setting", ['[harness.by_role]\nworker = "agy"', '[harness]\ndefault = "agy"'])
+@pytest.mark.parametrize("preview", [True, False])
+def test_compose_refuses_inherited_agy_read_only_task_without_profile(
+        tmp_path, monkeypatch, setting, preview):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    (tmp_path / "shantytown.toml").write_text(setting)
+    rec, card = record(tmp_path, tmp_path / "ws", "agy")
+    del rec["jobspec"]
+    eph.write(tmp_path, dict(rec, read_only=True))
+    base = tmp_path / "base.json"
+    base.write_text("{}")
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+    monkeypatch.setattr(type(get_harness("agy")), "launch",
+                        lambda *a, **kw: pytest.fail("reached AGY launch"))
+    with pytest.raises(SettingsError, match="not enforceable on harness agy"):
+        runtime.compose(Agent(name=card.name, role=card.role, workspace=card.workspace),
+                        preview=preview)
+
+
+@pytest.mark.parametrize("job", [None, "review"])
+def test_compose_checks_plain_agy_read_only_record_before_job_kind(tmp_path, monkeypatch, job):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    card = Agent(name="raptor-3f9a1c", role="worker", harness="agy", workspace=str(tmp_path / "ws"))
+    rec = {"name": card.name, "harness": "agy", "read_only": True, "workspace": card.workspace}
+    if job is not None:
+        rec["job"] = job
+    eph.write(tmp_path, rec)
+    base = tmp_path / "base.json"
+    base.write_text("{}")
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+
+    class ReachedLaunch(Exception):
+        pass
+
+    def launch(self, card, settings_path, **kwargs):
+        assert settings_path == str(base)
+        raise ReachedLaunch
+
+    monkeypatch.setattr(type(get_harness("agy")), "launch", launch)
+    with pytest.raises(SettingsError, match="not enforceable on harness agy"):
+        runtime.compose(card)
+
+    eph.write(tmp_path, dict(rec, job="task", read_only=False))
+    with pytest.raises(ReachedLaunch):
+        runtime.compose(card)
+
+
+def test_agy_task_hook_rejects_input_past_limit_even_after_valid_json(tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+
+    _, card = record(tmp_path, tmp_path / "ws", "agy")
+    monkeypatch.setattr(sys, "argv", ["job_tools", "--root", str(tmp_path), "--job", card.name, "--agy-task"])
+    monkeypatch.setattr(jobs, "_AGY_LIMIT", 128)
+    raw = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {}})
+    for size in (128, 129):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw.ljust(size)))
+        jobs.main()
+        output = json.loads(capsys.readouterr().out)
+        if size == 128:
+            assert output == {}
+        else:
+            assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_agy_task_hook_rechecks_mode_on_every_native_action(tmp_path):
+    from shantytown import agy_hooks
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "agy", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "base.json"
+    base.write_text('{"hooks":{"Stop":[]}}')
+    target = jobs.prepare_settings(tmp_path, card, str(base))
+    (ws / ".agents/mcp_config.json").write_text(json.dumps({"mcpServers": {"bobbin": {}}}))
+
+    def decision(call):
+        return agy_hooks.dispatch("PreToolUse", call, target)["decision"]
+
+    calls = [_agy_call(ws, "bobbin", "search")]
+    for name, args in [
+        ("run_command", {"CommandLine": "git push"}),
+        ("write_file", {"Path": "out", "Content": "x" * (70 * 1024)}),
+        ("replace_file_content", {"TargetFile": "out", "ReplacementContent": "é" * 500_000}),
+        ("replace_file_content", {"TargetFile": "out"}),
+        ("multi_replace_file_content", {"TargetFile": "out"}),
+        ("view_file", {"AbsolutePath": "out"}),
+    ]:
+        calls.append({"workspacePaths": [str(ws)], "toolCall": {"name": name, "args": args}})
+    # These are permission decisions only. No synthetic action is executed.
+    assert all(decision(call) == "allow" for call in calls)
+    large_mcp = _agy_call(ws, "bobbin", "search")
+    large_mcp["toolCall"]["args"]["Arguments"] = {"query": "x" * (70 * 1024)}
+    assert decision(large_mcp) == "deny"
+    eph.write(tmp_path, dict(rec, read_only=True))
+    assert all(decision(call) == "deny" for call in calls)
+    assert decision(_agy_call(ws, "bobbin", "write")) == "deny"
+    for call in ({}, {"toolCall": {"name": "unknown"}},
+                 {"toolCall": {"name": "run_command", "args": ["bad"]}}):
+        with pytest.raises(ValueError):
+            decision(call)
+    eph.write(tmp_path, dict(rec, read_only="false"))
+    assert decision(calls[0]) == "deny"
+
+
 def test_agy_profiled_provision_replaces_a_stale_workspace_kit(tmp_path, monkeypatch):
     from shantytown.harness import get
     monkeypatch.setattr(type(get("agy")), "provision", lambda *a, **kw: [])

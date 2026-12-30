@@ -1268,7 +1268,9 @@ If the identity is missing, conflicting or ambiguous, or the start time is
 unreadable, teardown lists the PID as unknown and skips it for the rest of
 the pass. Teardown pins each target with a pidfd before checking
 ancestry and checks again before signalling. If an ancestor disappears during
-either check, the receipt lists the target as unknown and teardown spares it.
+either check, teardown spares the target and lists it as unknown unless the
+pidfd confirms the target itself has exited. This also covers a target whose
+process information disappears during inspection.
 An unreadable recorded scope never triggers the fallback. Neither executable
 names nor working directories establish ownership. Each pass appends a receipt to `scope_stops`, with the pid, executable
 basename (or `?` if unreadable) and last signal of each process it stopped.

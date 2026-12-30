@@ -4477,8 +4477,8 @@ def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
     answered = False
     chrome_answered = False
     attempts = _LIVE_ATTEMPTS
-    if (card is not None and _LIVE_DELAY > 0
-            and harness_mod.name_for(card, root=getattr(runtime, "_root", None)) == "codex"):
+    harness = harness_mod.name_for(card, root=getattr(runtime, "_root", None)) if card else None
+    if harness == "codex" and _LIVE_DELAY > 0:
         from .codex_ready import TIMEOUT
         import math
         # Allow the entire daemon readiness wait, then the normal UI window.
@@ -4497,6 +4497,23 @@ def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
             attempts += math.ceil(allowance / _LIVE_DELAY)
     for _ in range(attempts):
         screen = panes.capture(session)
+        if harness == "agy":
+            # Never fall through to Claude's numbered, repository or Chrome answers.
+            from . import agy
+            if agy.workspace_prompt(screen):
+                if not answered:
+                    answered = True
+                    refusal = agy.accept_workspace(
+                        screen, panes, session, card.workspace, trust_guard, _LIVE_DELAY)
+                    if refusal:
+                        note(f"folder-trust dialog refused: {refusal}; no confirmation sent")
+                        return False
+                    print(f"  confirmed first-run workspace trust in {session}", file=sys.stderr)
+            elif runtime.is_live(screen):
+                return True
+            if _LIVE_DELAY:
+                time.sleep(_LIVE_DELAY)
+            continue
         if runtime.is_live(screen):
             return True
         # THE FOLDER-TRUST GATE (measured 2026-07-20). A fresh workspace blocks on
@@ -4590,7 +4607,12 @@ def _job_trust_guard(a, card):
 
     def guard():
         servers, unavailable, error, source = _kit_for_guard(a.root)
-        return _eph.trust_surface_refusal(_eph.read(a.root, card.name),
+        record = _eph.read(a.root, card.name)
+        if (record and getattr(card, "workspace", None)
+                and str(card.workspace) != record.get("workspace")
+                and harness_mod.name_for(card, root=a.root) == "agy"):
+            return "card workspace differs from the job record"
+        return _eph.trust_surface_refusal(record,
                                           expected_servers=servers,
                                           kit_unavailable=unavailable,
                                           kit_error=error, kit_source=source)
@@ -14245,6 +14267,9 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                     from .triage import INPUT_QUEUED, _SGR
                     # This reaches the terminal job receipt. Describe only what
                     # the capture shows, never the input or a future enum value.
+                    if job is not None:
+                        from .launch_prompt import record_composer_refusal
+                        record_composer_refusal(a.root, job, before, state)
                     reason = "queued" if state == INPUT_QUEUED else "unknown"
                     if _SGR.search(before):
                         capture = "observed-attributes"

@@ -31,6 +31,7 @@ from . import hook_eligibility
 from .hook_eligibility import EventLog, Opportunity
 
 SCHEMA = "st.hook-bundle/1"
+AGY_COMPLETION = "agy-completion-v1"
 REGISTRY_DIR = "hook-bundles"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 HARNESSES = ("claude", "codex", "opencode", "agy")
@@ -65,9 +66,13 @@ class BundleHook:
     evidence_command: str | None = None
     evidence_max_age: int | None = None
 
+    payload: str | None = None
+
     def group(self) -> dict[str, Any]:
         """The matcher group this hook renders to, in the harness's own shape."""
         hook: dict[str, Any] = {"type": "command", "command": self.command}
+        if self.payload is not None:
+            hook["payload"] = self.payload
         if self.timeout is not None:
             hook["timeout"] = self.timeout
         grp: dict[str, Any] = {"hooks": [hook]}
@@ -152,6 +157,10 @@ def validate(obj: Any) -> list[str]:
             ma = ev.get("max_age_seconds") if isinstance(ev, dict) else None
             if not isinstance(ma, int) or isinstance(ma, bool) or ma <= 0:
                 errs.append(f"{where}.evidence.max_age_seconds must be a positive integer")
+        if "payload" in h and (h["payload"] != AGY_COMPLETION
+                               or h.get("event") != "PostToolUse"
+                               or h.get("harnesses") != ["agy"]):
+            errs.append(f"{where}.payload must be {AGY_COMPLETION} for agy-only PostToolUse")
         hs = h.get("harnesses", list(HARNESSES))
         if (not isinstance(hs, list) or not hs
                 or any(x not in HARNESSES for x in hs)):
@@ -166,7 +175,7 @@ def parse(obj: dict, source: str = "") -> Bundle:
         roles=tuple(obj["roles"]), source=source,
         codex_notify=tuple(obj["codex_notify"]) if obj.get("codex_notify") else None,
         hooks=tuple(BundleHook(event=h["event"], command=h["command"],
-                               matcher=h.get("matcher"), timeout=h.get("timeout"),
+                               payload=h.get("payload"), matcher=h.get("matcher"), timeout=h.get("timeout"),
                                harnesses=tuple(h.get("harnesses", HARNESSES)),
                                evidence_command=(h.get("evidence") or {}).get("command"),
                                evidence_max_age=(h.get("evidence") or {}).get("max_age_seconds"))

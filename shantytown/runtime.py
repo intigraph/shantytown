@@ -41,7 +41,7 @@ import shutil
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
@@ -1928,11 +1928,13 @@ class ClaudeRuntime:
             )
         from .job_tools import prepare_settings as prepare_job_settings
         try:
+            # A saved card can inherit its harness from the role or fleet.
+            job_card = replace(card, harness=program.name) if not card.harness else card
             if preview and provisioned_settings is None:
                 settings_path = prepare_job_settings(
-                    self._root, card, settings_path, preview=True, source=source)
+                    self._root, job_card, settings_path, preview=True, source=source)
             elif provisioned_settings is None:
-                settings_path = prepare_job_settings(self._root, card, settings_path)
+                settings_path = prepare_job_settings(self._root, job_card, settings_path)
         except (OSError, ValueError) as exc:
             raise SettingsError(f"job tool profile not prepared: {exc}") from None
         if preview and program.name == "claude":
