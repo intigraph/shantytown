@@ -784,3 +784,66 @@ and natural events at both receivers with no missed or duplicate pages or
 false clears. Roll back by stopping the shadow owner and reverting producer
 hooks while retaining journal and cursors. Only owned configuration may
 retire the prior readers after approval.
+
+## GitHub agent publication boundary (proposed)
+
+`github_publication.checked_publication` is isolated. No sender calls it and
+no production Yupana client, footer renderer or consent grant is installed
+by this change. The tests inject decisions and make no posts. Keep existing
+publication restrictions in force. A successful branch push says nothing
+about permission to post text.
+
+For integration, resolve the actual GitHub host and canonical repository
+immediately before writing. Use the GitHub repository response (`id` and
+`full_name`) and the bound slug. Stop on an alias, redirect, unknown host,
+missing binding or changed target. Keep the precise operation and target
+(including parent, head and base as applicable) bound in the sender.
+Supply the author and an
+independently verified session or launch name. For queued sends recover
+the original author from the job binding and compare with the reloaded
+record. Never derive it from credentials, the controller, a marker or the
+proposed text. Keep human edits, reads and other forges outside the adapter.
+
+Yupana owns both decisions. The deployment contract calls for matching the
+whole owner case-insensitively across all repositories of each owner
+in trusted operator configuration. Agent descriptions, comments, reviews and replies there need
+exactly one final paragraph, separated by a blank line, with the verified
+name substituted for `AGENT_ID`.
+
+```text
+-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `AGENT_ID`
+```
+
+Outside those owners, omit the footer and stop for explicit operator consent
+for that specific publication. Until Yupana can verify and consume one-use
+proof, refuse. Repository access and previous approvals give no consent.
+Never sweep old posts or rewrite human text.
+
+The Python client mirrors Yupana's Rust `Policies::check`. It passes
+`Publication(destination=(owner, repository), body, author)` and separate
+`Session` or `BoundJob` evidence. The joint installation is intended to
+supply both defaults through the Yupana repository pendant. A protected
+bridge must load that projection, authenticate evidence independently of
+tool input, invoke the Rust check and map its result. Neither a transport
+nor an atomic consent consumer is supplied here. The Rust check validates
+already rendered text. A trusted rendering step is still needed. Pass the fully rendered,
+scrubbed text to the final evaluation, including on edits and retries. Only
+map an explicit Yupana allow for this exact request to `Decision.ALLOW`. Return the
+checked body unchanged to the sender. Fail closed on errors and refer
+refusals to the operator without logging the body or proof. Do not cache
+decisions or retry an unknown write. Resolve conflicts with existing public
+name redaction before activation. Keep all current scans and size checks on
+the final payload.
+
+### Publication paths to cover before activation
+
+| Path | Final text and existing safeguards |
+| --- | --- |
+| PR creation | `pr_binding` and task publication feed `pr_preflight.run`. Include the item trailer and overlap appendix before checking the POST. Keep canonical identity, draft, head/base and lost-response reconciliation. |
+| PR updates | `task_checkpoint.update_metadata` and `finalize` build PATCH bodies. Preserve retained prose, fenced marker handling, trailers and readback. Skip title-only patches. |
+| Holds and succession | `hold_comment.write` serves new, renewed and pending explanations. Keep the pending one-line JSON separate from the checked body. Preserve first-line matching and freshness checks. `pr_lineage.retire` posts to the predecessor. `pr_triage.close_superseded` uses `publication_providers.GitHub.close_superseded`. Check each comment before its associated close. |
+| Lifecycle and workflow | `pr_binding` checks the lifecycle marker across comment pages and reads it back. `workflow_approval` posts approval and waiting receipts. Preserve the journal's attempted state and duplicate suppression. |
+| Review comments | In `cli._spawn_direct_review_comment`, use the final public body for `review_publication.claim` and `_spawn_post_review_comment`. Keep head/verdict keys and blocker body hashes stable on replay. `agy_job` also posts an advisory comment from a file. |
+| Controller queue | `cli._spawn_queue_review_comment` through `_spawn_post_review_entry` currently serves Forgejo. Preserve launch checks, locking, exact body readback and unknown states. The queued controller hold path in `pr_hold` also targets Forgejo. |
+| Native reviews | `cli._spawn_request_changes` prefixes the review marker and binds the commit. Preserve reservation, prior review lookup and dismissal checks. Audit the dismissal message in `_spawn_clear_own_changes` separately. |
+| Skills and direct commands | `skills/dispatch-work/dispatch.py` and `skills/session-retro/file_improvement.py` can create issues via `gh`. Resolve host and default repo first. Raw CLI instructions in `ephemeral`, external tools, issue edits and inline replies need independent coverage wherever they bypass Python. Never use them to bypass a refusal. |
