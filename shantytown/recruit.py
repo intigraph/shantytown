@@ -67,6 +67,7 @@ class State:
     review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
     haul_requests: frozenset = frozenset()
+    directives: frozenset[str] | None = None
 
 
 def repo_of(row) -> str | None:
@@ -81,12 +82,12 @@ def repo_of(row) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
-def tier(row, focus, by_id) -> str:
+def tier(row, state, by_id) -> str:
     from .epic_focus import belongs
     from .refill import lane
-    if row.get("directive_links"):
+    if state.directives and row["id"] in state.directives:
         return "directive"
-    if focus and belongs(row, focus, by_id):
+    if state.focus and belongs(row, state.focus, by_id):
         return "focus"
     return lane(row) or "unlaned"
 
@@ -172,7 +173,7 @@ def skip_reason(row, state: State) -> str | None:
     return None
 
 
-def rank(items, state: State) -> list[dict]:
+def rank(items, state: State, *, read_directives=None) -> list[dict]:
     """The recruit order: one pick per eligible row, best first.
 
     Candidates come through the crew refill's own selection (refill.ordered:
@@ -182,13 +183,19 @@ def rank(items, state: State) -> list[dict]:
     from .refill import ordered
     from .priority_advisory import priority
     by_id = {r.get("id"): r for r in items if r.get("id")}
-    picks = []
+    eligible = []
     for row in ordered([r for r in items if r.get("id")]):
         if row.get("issue_type") == "haul" or "bound_members" in row or skip_reason(row, state) is not None:
             continue
+        eligible.append(row)
+    if read_directives is not None:
+        from dataclasses import replace
+        state = replace(state, directives=read_directives([r["id"] for r in eligible]))
+    picks = []
+    for row in eligible:
         picks.append({"item": row["id"], "repo": repo_of(row), "priority": priority(row),
-                      "rank": row.get("rank"), "tier": tier(row, state.focus, by_id)})
-    return sorted(picks, key=lambda p: TIERS.index(p["tier"]))
+                      "rank": row.get("rank"), "tier": tier(row, state, by_id)})
+    return sorted(picks, key=lambda p: (p["priority"], TIERS.index(p["tier"])))
 
 
 def skipped(items, state: State) -> dict:
@@ -556,7 +563,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
 
 def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), forgejo=frozenset(),
          forge_token=False, disk_hold=lambda: "",
-         source="event", now=None, comment=None, log=print, forge_of=None) -> Fill:
+         source="event", now=None, comment=None, log=print, forge_of=None,
+         read_directives=None) -> Fill:
     """Queue task tickets for ranked ready work into the pool's free slots.
 
     read_ready() returns the ready rows or raises; any failure, partial read
@@ -589,7 +597,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
                      forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority,
                      forge_of=forge_of)
     forgejo = state.forgejo
-    ranked = rank(rows, state)
+    ranked = rank(rows, state, read_directives=read_directives)
     picks = ranked[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers

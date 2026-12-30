@@ -7317,14 +7317,15 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
     rows = [row for row in rows if row["id"] not in held]
     if not rows:
         return None
-    target, = tracker.directive_rows([target])
+    from .directive_rank import recruitment_links
     forge_of, heads = _recruit_forge_reader(policy, cfg)
     state = recruit.snapshot(a.root, rows, pr_heads=heads, focus=cfg.fleet.focus_epics,
                              forge_token=_recruit_forge_token(policy, cfg), forge_of=forge_of,
                              max_priority=policy.recruit_max_priority)
     by_id = {row["id"]: row for row in [*rows, target]}
+    state.directives = recruitment_links(tracker, by_id, root=a.root)
     def order(row, level):
-        return (level, recruit.TIERS.index(recruit.tier(row, state.focus, by_id)),
+        return (level, recruit.TIERS.index(recruit.tier(row, state, by_id)),
                 rank_order(row.get("rank"), row.get("due_at"), row.get("created_at")))
 
     rooms = eph.harness_rooms(policy, live, queued)
@@ -12184,11 +12185,21 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     if not admin:
         raise eph.Refused("no administrator card on this host; a recruit could never launch")
 
+    tracker = None
+
     def read_ready():
+        nonlocal tracker
         from . import feed_check
         if policy.ready_hauls:
-            return [r for r in recruit_mod.grouped_ready(_spawn_reader(a)) if "bound_members" not in r]
-        return feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+            tracker = _spawn_reader(a)
+            return [r for r in recruit_mod.grouped_ready(tracker) if "bound_members" not in r]
+        adapter = feed_check.backend_adapter(a.root, None)
+        tracker = getattr(adapter, "tracker", None)
+        return adapter.recruitment_ready().exact()
+
+    def read_directives(ids):
+        from .directive_rank import recruitment_links
+        return recruitment_links(tracker, ids, root=a.root)
 
     admits = _spawn_admits(a, cfg, admin)
 
@@ -12208,6 +12219,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     has_credential = _recruit_forge_token(policy, cfg)
     result = recruit_mod.fill(
         a.root, policy, read_ready=read_ready, admits=admits, pr_heads=pr_heads,
+        read_directives=read_directives,
         balance=_spawn_balance(a, cfg),
         focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=has_credential,
         disk_hold=disk_hold, source=source, comment=_spawn_item_comment(a),

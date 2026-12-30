@@ -35,8 +35,8 @@ def test_rank_orders_directive_then_focus_then_lanes():
     rows = [row("later-1", lane="later"), row("unlaned-1"), row("next-1", lane="next"),
             row("now-1", lane="now"), row("child", parent="epic-a", lane="later"),
             row("epic-a", issue_type="epic", lane="later"),
-            row("dir-1", lane="later", directive_links=["om-1"])]
-    picks = recruit.rank(rows, state(focus=frozenset({"epic-a"})))
+            row("dir-1", lane="later")]
+    picks = recruit.rank(rows, state(focus=frozenset({"epic-a"}), directives=frozenset({"dir-1"})))
     # The epic is the focus, not task work: the shared ready selection drops it.
     assert [p["item"] for p in picks] == ["dir-1", "child", "now-1", "next-1",
                                           "unlaned-1", "later-1"]
@@ -459,20 +459,69 @@ def test_capacity_is_rechecked_after_governor_probe(tmp_path):
     assert [t["item"] for t in eph.tickets(tmp_path)] == ["other"]
 
 
-def test_recruitment_adapter_supplies_tracker_directive_evidence(tmp_path, monkeypatch):
-    from shantytown import feed_check, sd
-    from shantytown import br
+def test_recruitment_reads_only_typed_direct_links_once_before_cap(tmp_path, monkeypatch):
+    from rdflib import Graph
+    from types import SimpleNamespace
+    from shantytown import directive_rank, quipu, seeds_plate
 
-    tracker = object.__new__(sd.SdTracker)
-    tracker._directive_index = {"linked": {"om-test"}}
-    monkeypatch.setattr(feed_check, "_br_tracker", lambda root, reg: tracker)
-    monkeypatch.setattr(br, "ready", lambda tracker: [row("ordinary", lane="now"),
-                                                    row("linked", lane="later")])
-    adapter = feed_check.TrackerAdapter(tmp_path, None)
-    marked = adapter.recruitment_ready().exact()
-    assert marked[1]["directive_links"] == ["om-test"]
-    out, _ = fill(tmp_path, marked, pol=policy(max_agents=1))
+    graph = Graph().parse(data="""
+        @prefix q: <https://w3id.org/intigraph/quechua/ns#> .
+        @prefix x: <https://example.org/> .
+        x:one a q:Directive ; q:trackedBy x:linked ; q:aboutWorkItem x:about .
+        x:two q:trackedBy x:untyped .
+        x:three a q:Directive ; q:trackedBy x:held, x:parent .
+    """, format="turtle")
+    calls = []
+
+    def query(proof, sparql, timeout):
+        calls.append(sparql)
+        results = [{"target": str(r.target)} for r in graph.query(sparql)]
+        return dict(rows=results, count=len(results), truncated=False)
+
+    monkeypatch.setattr(quipu, "resolve_onto", lambda root: "https://example.org/")
+    monkeypatch.setattr(seeds_plate, "root_context_query", query)
+    tracker = SimpleNamespace(prove_store=lambda: object())
+    rows = [row("ordinary" + str(i), rank="1") for i in range(recruit.PICK_LIMIT)]
+    rows += [row("held", labels=["repo:o/n", "hold"]), row("about", lane="now"),
+             row("untyped", lane="now"), row("linked", lane="later", rank="99"),
+             row("child", parent="parent", directive_links=["label:directive"], lane="now")]
+    out, _ = fill(tmp_path, rows, pol=policy(max_agents=1),
+                  read_directives=lambda ids: directive_rank.recruitment_links(tracker, ids))
+    assert len(calls) == 1 and "<https://example.org/held>" not in calls[0]
     assert [(t["item"], t["recruit"]["tier"]) for t in out.queued] == [("linked", "directive")]
+
+
+def test_directives_never_cross_priority_or_override_holds_and_ties():
+    rows = [row("z", rank="8"), row("a", rank="8"), row("ordinary", rank="1", lane="now"),
+            row("urgent", priority=0, lane="later"), row("held", labels=["repo:o/n", "held"]),
+            row("outside", priority=3), row("claimed")]
+    snapshot = state(directives=frozenset({"z", "a", "held", "outside", "claimed"}),
+                     claimed=frozenset({"claimed"}), max_priority=2)
+    for order in (rows, rows[::-1]):
+        assert [p["item"] for p in recruit.rank(order, snapshot)] == ["urgent", "a", "z", "ordinary"]
+
+
+def test_recruitment_unknown_does_not_trust_row_text(monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import directive_rank, seeds_plate
+
+    calls = []
+    tracker = SimpleNamespace(prove_store=lambda: object())
+
+    def query(*args):
+        calls.append(args)
+        return dict(rows=[{"target": "https://seeds.local/item/b"}], count=1, truncated=True)
+
+    monkeypatch.setattr(seeds_plate, "root_context_query", query)
+    read = directive_rank.recruitment_links
+    assert read(tracker, [str(i) for i in range(directive_rank.MAX_CANDIDATES + 1)]) is None
+    assert read(tracker, ["bad>"]) is None
+    assert not calls
+    assert read(tracker, ["a", "b"]) is None
+    assert len(calls) == 1
+    rows = [row("b", rank="9", directive_links=["om-1"], title="Directive trackedBy b"),
+            row("a", rank="1")]
+    assert [p["item"] for p in recruit.rank(rows, state())] == ["a", "b"]
 
 
 @pytest.mark.parametrize("actor,allowed", [("worker", False), ("boss", True), ("lead", True)])

@@ -2103,9 +2103,12 @@ selection (`refill.ordered`: unassigned, workable, a real priority, not deferred
 with directive evidence from the tracker adapter. The complete snapshot is
 filtered and ranked before capping eligible picks at 50; this is not a
 50-row tracker read. A failed, partial or malformed read recruits nothing and
-logs `recruit: UNKNOWN`. Picks are ordered by tier, then by priority and seeds
-rank within the tier: directive-linked work, children of `[fleet] focus_epics`,
-lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
+logs `recruit: UNKNOWN`. Priority comes first. Within each priority, picks
+follow direct Directive links, children of `[fleet] focus_epics`, then Now, Next,
+unlaned and Later, with seeds rank breaking ties. One bounded read checks up to
+512 eligible IDs for a typed Directive with a direct `trackedBy` edge. Labels,
+ancestry and `aboutWorkItem` do not qualify. Larger snapshots, failed reads and
+incomplete evidence leave linkage unknown and give no boost. Skipped, and counted on the log line: held,
 blocked, parked and decision-gated items; items assigned to a crew member (a crew
 plate is theirs); items a live job or a queued ticket already references; items
 whose pool ticket was dropped in the last 24 h or whose task failed or reported

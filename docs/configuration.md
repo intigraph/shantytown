@@ -926,8 +926,8 @@ the ready-item recruiter: its tickets launch whatever this key says. Set
 `recruit = true` to also let the pool drain fill its own
 free slots from ranked ready work: a job ending, a slot releasing, a queue drain
 that ends with room, or `st agent spawn --recruit` queues one `task` ticket per
-free slot, and the normal drain launches them. Picks follow directive-linked
-work, then `[fleet] focus_epics`, then lanes Now, Next, unlaned and Later, in
+free slot, and the normal drain launches them. Picks follow priority first. Within a priority, work directly tracked
+by a typed Directive comes first, then `[fleet] focus_epics`, then lanes Now, Next, unlaned and Later, in
 rank order within each. Held, blocked, parked, decision-gated and assigned items,
 items a job or ticket already holds, items with an open PR whose head names them,
 and items with no single `repo:owner/name` label are skipped. Claude takes the
