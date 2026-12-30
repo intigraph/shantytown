@@ -743,15 +743,79 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 
 ## Running a bound haul
 
-An attended task with `task_publish_first` enabled can take a ready Seeds
-bound haul as its item. Preview the
-plan and member order without starting the job or changing Seeds.
+### Queue and verify a haul as a sprint lead
+
+Use an attended, writable task with `task_publish_first` enabled. Check for
+existing tickets, jobs and ready hauls before creating one. Choose related
+tasks that can share one pull request. Keep each haul within one repository
+and one harness budget. Replace the example member IDs in execution order.
 
 ```sh
-st agent spawn --ephemeral --job task --item example-group --repo owner/repo --dry-run
+st agent spawn --pool status
+st agent spawn --list --json
+sd ready --hauls --json
+sd haul create "Parser and regression tests" example-one example-two --for-harness codex --json
 ```
 
-Remove `--dry-run` to launch. The controller needs an `sd` with `haul show`,
+Creation groups the work in Seeds. It does not submit a job to st. Use the
+returned haul ID in place of `example-group` below. If a suitable haul already
+exists, skip creation. Check that the grouped ready list shows the haul at
+its first member's rank and that the plan shows the expected ordered members,
+repository and harness. Use at least two distinct members and stay within
+the plan's `ceiling`. Check their estimates against the window after the
+plan fraction, reserve and session limit described below.
+
+```sh
+sd haul show example-group --json
+sd ready --hauls --json
+st agent spawn --ephemeral --job task --item example-group --repo owner/repo --harness codex --dry-run
+```
+
+If the preview matches and admission is allowed, submit **once** using the
+haul ID. Then check for one queued ticket or running job on that ID, verify
+the harness and compare the drain preview with the pool status.
+
+```sh
+st agent spawn --ephemeral --job task --item example-group --repo owner/repo --harness codex
+st agent spawn --list --json
+st agent spawn --pool status
+st agent spawn --drain --dry-run
+sd haul show example-group --json
+```
+
+A waiting ticket can be absent from the immediate drain plan. Check limits,
+holds and governor decisions before taking further action. If the result is
+uncertain, reconcile the job and Seeds state before resubmitting. Never
+queue the members separately. For unfinished work, let the job checkpoint
+with `st haul handoff` as described below. Verify release and readiness
+before selecting those members again.
+
+Manual submission does not require `ready_hauls`. Automated Chaski intake
+requires `[ephemeral.pool] ready_hauls = true` and a grouped event with
+ordered member revisions. The drain rechecks grouped readiness. An ordinary
+single-item event cannot recruit the group.
+
+### Read the refill request
+
+The buffer target is three locally eligible **successors** after immediate
+starts. Each waiting haul counts once, regardless of member count. A planned
+start consumes one slot and leaves the buffer. The following cases use one
+two-member P1 haul, three slots, one P0 reservation and no tighter limits.
+
+| Running before the plan | Planned starts | General open | P0-only open | Successors | Short by |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 1 | 1 | 1 | 0 | 3 |
+| Two P1 | 0 | 0 | 1 | 1 | 2 |
+| Two P1 and one P0 | 0 | 0 | 0 | 1 | 2 |
+
+A low buffer calls for preparing more eligible work even when the pool is
+full. Open general room can take eligible ordinary work now, subject to
+harness, task and admission limits. Only genuine P0 work can use the
+reserved opening. Leave it free while the P1 haul waits.
+
+### Admission and execution
+
+The controller needs an `sd` with `haul show`,
 `haul start` and `haul finish`. It uses the first member for queue priority
 and governor admission. A single slot, session, worktree and pull request
 cover the group. A queued or running job holds all its members. A closed
