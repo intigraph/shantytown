@@ -72,6 +72,7 @@ every chapter; this page routes by task.
 |---|---|
 | Why it is built this way | [Vision](vision.md), [design](design.md) |
 | Plan dispatch, merge-back and recovery with per-agent stores | [Per-agent minis](per-agent-minis.md) |
+| Host verified, pinned skills for the crew and jobs | [Skills from pendants](designs/pendant-skills.md) |
 | Delivery and safety choices | [Stop policy](stop-policy-spec.md), [MCP containment](mcp-containment.md), [private-key checks](private-key-checks.md) |
 | Messages and handoffs | [Message graph](message-graph.md), [handoff envelope](handoff-envelope.md), [browser handoffs](inbox-bridge.md) |
 

@@ -43,6 +43,7 @@
   - [Phone access to crew conversations](android-crew-sessions.md)
     - [Phone acceptance evidence](demos/android-crew-sessions/record.md)
   - [Local models and OpenCode](local-models.md)
+  - [Design: skills hosted from pendants](designs/pendant-skills.md)
   - [Design: the `agy` harness](design/agy-harness.md)
 - [Incident recall](incident-recall.md)
 - [Private stop samples](stop-samples.md)
