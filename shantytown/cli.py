@@ -5816,7 +5816,7 @@ def _spawn_release_own_hold(root, rec, head, *, gh=None, run=None):
     return ([note] if note else []), problem
 
 
-def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
+def _spawn_clear_own_changes(rec, head, *, root=None, gh=None, run=None):
     """An approve at `head` dismisses st's own REQUEST_CHANGES reviews on
     OLDER heads (those carrying the st mark), proved by read-back. Without
     this, the review st posted stays its login's latest review and blocks
@@ -5844,6 +5844,16 @@ def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
         try:
             if not re.fullmatch(r"[0-9a-f]{40}", review.get("commit_id") or ""):
                 raise ValueError("review head is unproved")
+            if type(rid) is not int or rid <= 0:
+                raise ValueError("invalid review ID")
+            if rec.get("job") != "review":
+                raise ValueError("dismissal requires a review job")
+            from . import github_publication
+            path = f"pulls/{pr}/reviews/{rid}/dismissals"
+            message = github_publication.approved(
+                gh, repo, "review.dismiss", f"{path}@{head}",
+                f"superseded by an independent review job's APPROVE at {head}",
+                job=(root, rec), number=pr, head=head)
             # A later arm refusal cannot restore a review we already dismissed.
             current = _spawn_current_head(repo, pr, gh)
             if current != head:
@@ -5852,9 +5862,8 @@ def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
             problems.append(f"st change reviews not cleared ({type(error).__name__}): {str(error)[:160]}")
             break
         _answer, error = _spawn_gh_write(
-            ["-X", "PUT", f"repos/{repo}/pulls/{pr}/reviews/{rid}/dismissals"],
-            {"message": f"superseded by an independent review job's APPROVE at {head}",
-             "event": "DISMISS"}, run)
+            ["-X", "PUT", f"repos/{repo}/{path}"],
+            {"message": message, "event": "DISMISS"}, run)
         try:
             back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(rid)}")
             if back.get("state") != "DISMISSED":
@@ -7851,7 +7860,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_record_landing(a.root, me, {"state": "unproved", "head": a.head,
                                                    "error": REVIEW_COMMENT_LANDING_HELD})
             if landable:
-                cleared, uncleared = _spawn_clear_own_changes(job, a.head)
+                cleared, uncleared = _spawn_clear_own_changes(job, a.head, root=a.root)
                 released, unreleased = _spawn_release_own_hold(a.root, job, a.head)
                 cleared, uncleared = cleared + released, "; ".join(
                     p for p in (uncleared, unreleased) if p)
@@ -12774,7 +12783,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         elif verified and verdict == "approve":
                             notes = []
                             cleared, uncleared = _spawn_clear_own_changes(
-                                rec, result['review']['head'])
+                                rec, result['review']['head'], root=a.root)
                             released, unreleased = _spawn_release_own_hold(
                                 a.root, rec, result['review']['head'])
                             cleared, uncleared = cleared + released, "; ".join(

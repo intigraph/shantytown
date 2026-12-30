@@ -853,7 +853,8 @@ refusal to the operator. Never retry an uncertain write automatically.
 
 The adapter accepts `issue.edit` for a specific `issues/N` target. There is
 no built-in issue description editor, comment editor or inline reply sender.
-The legacy review prompt for jobs that post directly with `gh pr comment`
-bypasses this adapter. Review dismissal messages are separate from review
-bodies. Direct writers need their own enforcement before use. Leave human
-content and historical posts alone.
+With Yupana installed, GitHub reviews require a controller-posted verdict.
+Shantytown refuses the legacy prompt that asks the job to post its own comment.
+Each dismissal message goes through `review.dismiss` for
+`pulls/{pr}/reviews/{id}/dismissals@{head}` using the approving job's bound head.
+An invalid review ID or a refused message stops further dismissals.

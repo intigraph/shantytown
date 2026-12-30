@@ -5883,6 +5883,11 @@ def prompt(rec: dict) -> str:
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
+    if rec["job"] == "review" and providers.for_record(rec).github_publication and not attended_review(rec):
+        from . import github_publication
+        if github_publication.installed():
+            # Legacy reports require a comment URL and cannot delegate the post.
+            raise Refused("GitHub reviews with Yupana require a controller-posted verdict")
     job_prompt = (_PROTECTED_TRIAGE if rec["job"] == "triage" and rec.get("uid_binding")
                   else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
