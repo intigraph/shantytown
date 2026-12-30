@@ -1347,3 +1347,93 @@ def test_runtime_deny_checked_before_kit_publication(tmp_path, monkeypatch, prio
             assert kit.read_bytes() == b'{"mcpServers": {}}\n'
         else:
             assert not kit.exists()
+
+
+class AmbientOpenCodeState(AssertionError):
+    """Only observed canaries qualify as known isolation failures."""
+
+
+@pytest.fixture
+def opencode_launches(tmp_path, monkeypatch):
+    """Probe the adapter boundary without installing or invoking a provider."""
+    from dataclasses import replace
+    import subprocess
+
+    from shantytown.opencode import bridge_options
+
+    record_a, a, base, workspace = _opencode_job(tmp_path, monkeypatch)
+    other = tmp_path / "second workspace"
+    other.mkdir()
+    (other / ".mcp.json").write_bytes((workspace / ".mcp.json").read_bytes())
+    b = replace(a, name="eph-task-d4e5f6", workspace=str(other))
+    eph.write(tmp_path, dict(record_a, name=b.name, workspace=b.workspace))
+
+    # Only env and our recording stub are on PATH. Even an installed OpenCode
+    # must never see these settings or interpret a plugin.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "env").symlink_to("/usr/bin/env")
+    stub = bin_dir / "opencode"
+    stub.write_text(r"""#!/bin/sh
+# Read only the synthetic paths passed by the test.
+for path in "$HOME/.config/opencode/AGENTS.md" "$XDG_CONFIG_HOME/opencode/opencode.json" \
+            "$XDG_DATA_HOME/opencode/prior-memory" "$XDG_STATE_HOME/opencode/prior-memory" \
+            "$XDG_CACHE_HOME/opencode/prior-memory"; do
+    case "$path" in
+        "$PROBE_ROOT"/*) if [ -f "$path" ]; then
+            IFS= read -r value < "$path"
+            printf '%s' "$value"
+        fi ;;
+    esac
+    printf '\0'
+done
+printf '%s\0' "$SHANTY_AGENT" "$OPENCODE_CONFIG" "$OPENCODE_CONFIG_CONTENT" "$@"
+""")
+    stub.chmod(0o700)
+    ambient = {"HOME": tmp_path / "home", "XDG_CONFIG_HOME": tmp_path / "xdg",
+               "XDG_DATA_HOME": tmp_path / "data", "XDG_STATE_HOME": tmp_path / "state",
+               "XDG_CACHE_HOME": tmp_path / "cache"}
+    for key, directory in ambient.items():
+        directory.mkdir()
+        monkeypatch.setenv(key, str(directory))
+    hostile = json.dumps({"plugin": ["foreign-plugin"], "instructions": ["foreign.md"]})
+    config = ambient["XDG_CONFIG_HOME"] / "opencode"
+    config.mkdir()
+    (config / "opencode.json").write_text(hostile)
+    (config / "foreign.md").write_text("foreign instruction")
+    for key in ("HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        relative = ".config/opencode/AGENTS.md" if key == "HOME" else "opencode/prior-memory"
+        source = ambient[key] / relative
+        source.parent.mkdir(parents=True)
+        source.write_text("prior-job-only")
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", hostile)
+    env = dict(ambient, PATH=str(bin_dir), PROBE_ROOT=str(tmp_path), OPENCODE_CONFIG_CONTENT=hostile)
+    launches = []
+    for card in (a, b, a):
+        target = jobs.prepare_settings(tmp_path, card, str(base))
+        command = get_harness("opencode").launch(card, target, root=tmp_path)
+        raw = subprocess.check_output(["/bin/sh", "-c", command], env=env, timeout=5)
+        fields = raw.decode().split("\0")[:-1]
+        agent, selected, content, *args = fields[5:]
+        assert agent == card.name
+        assert Path(selected) == tmp_path / f"settings/opencode/job-{agent}/opencode.json"
+        assert bridge_options(Path(selected).read_text())["hooks"]["PreToolUse"]
+        assert not {"--continue", "-c", "--session", "-s"}.intersection(args)
+        launches.append(dict(zip(ambient, fields[:5], strict=True), OPENCODE_CONFIG_CONTENT=content))
+    return launches
+
+
+@pytest.mark.parametrize("key", [
+    "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "OPENCODE_CONFIG_CONTENT",
+])
+@pytest.mark.xfail(strict=True, raises=AmbientOpenCodeState,
+                   reason="The adapter inherits ambient OpenCode state across job launches")
+def test_opencode_job_excludes_ambient_state(opencode_launches, key):
+    exposed = []
+    phases = ("fresh A", "fresh B", "relaunched A")
+    for phase, launch in zip(phases, opencode_launches, strict=True):
+        if any(marker in launch[key] for marker in ("prior-job-only", "foreign-plugin", "foreign.md")):
+            exposed.append(phase)
+    if exposed:
+        raise AmbientOpenCodeState(key, exposed)

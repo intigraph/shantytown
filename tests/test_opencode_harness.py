@@ -346,3 +346,39 @@ def test_bridge_refresh_failure_refuses_provisioning(tmp_path, monkeypatch):
     monkeypatch.setattr(opencode, "private_write", denied)
     with pytest.raises(provision.ProvisionError, match="cannot refresh OpenCode bridge"):
         provision.provision(card, root, settings_path=str(config))
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="native bridge requires Node/Bun")
+def test_bridge_preserves_only_current_session_history_on_resume(tmp_path):
+    from shantytown.opencode_bridge import SOURCE
+
+    (tmp_path / "bridge.mjs").write_text(SOURCE)
+    (tmp_path / "runner.mjs").write_text("""
+import plugin from './bridge.mjs';
+import assert from 'node:assert/strict';
+const hooks = {UserPromptSubmit: [{hooks: [{
+  type: 'command', command: 'python3 note.py'
+}]}]};
+const bridge = await plugin({client: {}, directory: process.cwd()}, {hooks});
+async function send(sessionID, text) {
+  await bridge['chat.message']({sessionID}, {parts: [{type: 'text', text}]});
+}
+async function system(sessionID) {
+  const output = {system: ['current instructions']};
+  await bridge['experimental.chat.system.transform']({sessionID}, output);
+  return output.system;
+}
+await send('A', 'first A');
+assert.deepEqual(await system('B'), ['current instructions']);
+await send('B', 'private B');
+await send('A', 'second A');
+assert.deepEqual(await system('A'), ['current instructions', 'first A', 'second A']);
+assert.deepEqual(await system('B'), ['current instructions', 'private B']);
+""")
+    (tmp_path / "note.py").write_text(
+        'import json, sys\nprint(json.dumps({"systemMessage": json.load(sys.stdin)["prompt"]}))\n')
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
+        env[f"XDG_{kind}_HOME"] = str(tmp_path / kind)
+    subprocess.run([shutil.which("node"), "runner.mjs"], cwd=tmp_path, env=env,
+                   check=True, timeout=15)
