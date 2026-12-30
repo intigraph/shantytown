@@ -7733,12 +7733,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             queued_comment = False
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 try:
+                    from .review_followups import public_summary
+                    public = public_summary(summary)
                     if _spawn_controller_posts_review(job, policy):
                         queued_comment = True
                         evidence, posted = _spawn_queue_review_comment(
-                            a.root, me, a.verdict, a.head, summary)
+                            a.root, me, a.verdict, a.head, public)
                     else:
-                        evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
+                        evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, public)
                 except Exception as exc:  # noqa: BLE001 - still sign the veto and withdraw admission
                     if a.verdict != "request-changes":
                         raise
@@ -12637,7 +12639,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                 if result:
                     verdict, summary = result['verdict'], result['summary']
                     if rec['job'] == 'review' and verdict in ('approve', 'request-changes'):
-                        from . import job_review
+                        from . import job_review, review_followups
                         from .gate_verdict import VerdictError
                         verified = False
                         if 'review' in result:
@@ -12668,7 +12670,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         comment = None
                         if verified and _spawn_controller_posts_review(rec, reap_cfg.ephemeral):
                             comment, comment_note = _spawn_controller_review_comment(
-                                a, reap_cfg, rec['name'], verdict, result['review']['head'], summary)
+                                a, reap_cfg, rec['name'], verdict, result['review']['head'],
+                                review_followups.public_summary(summary))
                             if comment != 'posted':
                                 problems.append(f"{rec['name']}: {comment_note}")
                         posted = comment in (None, 'posted')
@@ -12717,6 +12720,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             landing["notes"] = "\n\n".join(notes)
                             _spawn_record_landing(a.root, rec["name"], landing)
                             summary += "\n\n" + landing["notes"]
+                        if verified and rec.get("review_scope"):
+                            review_followups.consume(a.root, rec, spec, result, lambda: _tracker(a))
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary

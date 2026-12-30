@@ -6190,5 +6190,22 @@ accepts only numbered findings. A format refusal saves nothing. Correct
 the listed errors and send the report again. Leave empty sections blank.
 Only in-scope issues justify requesting changes.
 Lost work, security holes, a broken main and mandatory stack boundary violations
-always qualify. The review preserves follow-ups for later filing and leaves
-them out of the repair prompt. The reviewer opens no items.
+always qualify. The repair prompt omits follow-ups. The reviewer opens no items.
+
+For a low-risk task, include a reason and a way to verify the change on one
+numbered line under the follow-ups heading. For example, use
+`2. [P3 low-risk] Rename the save button | Outside the data fix. Check the label in the editor.`
+Only `[P3 low-risk]` and `[P2 low-risk]` opt in. These lines stay off the
+verdict comment. Other findings remain in the report for manual review.
+
+After a verified isolated review, the controller files each distinct tagged
+finding as an independent, unassigned Seeds task in Later. It records the
+source item, repository, PR and reviewed head in the description. Another
+review of the same finding on that PR reuses the original filing even if
+the head or line number changed. Filing has no effect on landing.
+
+If a write or its readback is uncertain, inspect pending rows in the private
+`review-followups.sqlite3` under the state root. Check the saved item ID or
+search Seeds for the title marker and compare the full description before
+acting. A created task may still need its Later lane. Replay checks for
+delivery without repeating the create or lane change.
