@@ -2044,4 +2044,73 @@ def test_binary_merge_differs_only_from_second_parent(pins_repo, allowed):
     other = read("commit-tree", read("write-tree").strip(), "-p", "HEAD", "-m", "other").strip()
     read("restore", "--staged", "--worktree", "--", _SOURCE)
     read("merge", "--no-commit", "--no-ff", "-s", "ours", other)
-    _check_both(read, None if allowed else "digest provenance")
+    if not allowed:
+        _check_both(read, "digest provenance")
+        return
+    base = read("rev-parse", "HEAD")
+    guard.staged(read, "merge", public=True, repo=_TARGET)
+    read("commit", "-qm", "merge")
+    head = read("rev-parse", "HEAD")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, head, repo=_TARGET)
+    guard.commits(read, base, head, repo=_TARGET, public_base=lambda: other)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("binary", [False, True])
+def test_restored_side_history(pins_repo, path, text, binary, tmp_path, monkeypatch):
+    from shantytown import workspace
+
+    read, stage, _ = pins_repo
+    if binary:
+        stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "baseline")
+    base = read("rev-parse", "HEAD")
+    tree = read("write-tree")
+    stage(path, text + "unreviewed\n")
+    bad = read("commit-tree", read("write-tree"), "-p", base, "-m", "change")
+    restored = read("commit-tree", tree, "-p", bad, "-m", "restore")
+    read("restore", "--staged", "--worktree", "--", path)
+    read("commit", "--allow-empty", "-qm", "topic")
+    read("merge", "--no-edit", restored)
+    head = read("rev-parse", "HEAD")
+    guard.commits(read, restored, head, repo=_TARGET)
+    guard.commits(read, base, head, repo="other/project")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, head, repo=_TARGET)
+
+    # A tracking ref alone must not exempt a side branch from the push check.
+    read("update-ref", "refs/remotes/origin/main", restored)
+    read("remote", "add", "origin", f"https://github.com/{_TARGET}.git")
+    main = base
+
+    def github(url):
+        return {
+            f"repos/{_TARGET}": {"visibility": "public", "default_branch": "main"},
+            f"repos/{_TARGET}/commits/topic": {"sha": base},
+            f"repos/{_TARGET}/git/ref/heads/main": {"object": {"sha": main}},
+        }[url]
+
+    run = workspace.run_with_group_timeout
+
+    def local_fetch(command, *args, **kwargs):
+        if command[3] == "fetch":
+            command = [*command[:-2], str(tmp_path), command[-1]]
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(p, "github", github)
+    monkeypatch.setattr(workspace, "run_with_group_timeout", local_fetch)
+    pushes = []
+
+    def push(*args):
+        pushes.append(args)
+        return 0, "", ""
+
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert not result.ok and "digest provenance" in result.reason
+    assert not pushes
+    main = restored
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert result.ok, result.reason
+    assert len(pushes) == 1

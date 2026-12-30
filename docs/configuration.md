@@ -1019,7 +1019,10 @@ Each `[[publication.release_pins]]` table names one exact `forge`, `repo`
 SHA-256 of the complete reviewed UTF-8 file with LF endings and `checksums`
 to a nonempty array of verified SHA-256 values, each appearing exactly once.
 Use lowercase hexadecimal. The guard checks staged and committed contents
-offline. A merge is checked against each parent. The guard scans the complete
+against the reviewed policy. A merge is checked against each parent. For
+configured paths the guard also checks newly reachable side commits, even
+when a later commit restores the file. History already published on the
+destination or verified upstream base is excluded. The guard scans the complete
 reviewed file even when Git marks it binary and omits the patch. Any change
 to that file requires fresh review. At that destination
 and path these proofs replace generic release heuristics. Other destinations

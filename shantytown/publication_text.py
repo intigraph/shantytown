@@ -480,7 +480,8 @@ def inventory_digests(read, commit):
         return ()
 
 
-def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge="github"):
+def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge="github",
+            public_base=None):
     """Scan branch-authored messages and additions, excluding imported history."""
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     if not re.fullmatch(sha, base or "") or not re.fullmatch(sha, head or ""):
@@ -510,7 +511,7 @@ def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists, public=public)
     _scan_patch(read, patch, head, item_exists=item_exists, public=public,
-                repo=repo, forge=forge)
+                repo=repo, forge=forge, base=base, public_base=public_base)
 
 
 def staged(read, message, *, public, repo=None, forge="github"):
@@ -850,7 +851,8 @@ def _release_lines(read, commit, path, proof, item_exists):
     return lines
 
 
-def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github", merging=()):
+def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github",
+                merging=(), base=None, public_base=None):
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
@@ -891,6 +893,24 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
             if revision != head:
                 _release_lines(read, head, name, proofs[name], item_exists)
         return reviewed
+
+    # A side branch can restore a file before merging, leaving every parent
+    # diff empty. Walk the graph without path simplification for pins only.
+    # A local tracking ref cannot prove that a side commit is already public.
+    remaining = set()
+    if proofs and head:
+        try:
+            exclusions = ["^" + base]
+            published = public_base() if public_base else None
+            if published is not None and published != base:
+                if not re.fullmatch(sha, published):
+                    raise ValueError
+                exclusions.append("^" + published)
+            remaining = set(read("rev-list", head, *exclusions).splitlines())
+            if any(not re.fullmatch(sha, rev) for rev in remaining):
+                raise ValueError
+        except Exception:
+            raise Refused("publication refused: release history unreadable") from None
 
     pin_lines = {} if head else reviewed_lines("")
 
@@ -938,6 +958,7 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
         if re.fullmatch(sha, line):
             flush()
             commit = line
+            remaining.discard(commit)
             pin_lines = reviewed_lines(commit)
             in_hunk = False
         elif line.startswith("diff --git "):
@@ -974,6 +995,16 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
         elif in_hunk and line.startswith(" "):
             new_line += 1
     flush()
+    for revision in remaining:
+        reviewed_lines(revision)
+
+
+def fetch_public_base(read, remote, revision):
+    """Fetch the exact forge-observed base even if local tracking refs lag."""
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision or ""):
+        raise Refused("publication refused: public base unproved")
+    read("fetch", "--no-tags", remote, revision)
+    return revision
 
 
 def check_push(checkout, urls, src, dst, *, run):
@@ -994,7 +1025,8 @@ def check_push(checkout, urls, src, dst, *, run):
         if not parsed or not from_host(parsed[0]).cli_transport:
             continue
         repo = "/".join(parsed[1:])
-        public = public_target(github, repo, forge="github")
+        info = read_target(github, repo, forge="github")
+        public = target_visibility(info, repo, forge="github")
         head = read("rev-parse", "--verify", src + "^{commit}").strip()
         try:
             remote = github(f"repos/{repo}/commits/{quote(dst, safe='')}")
@@ -1010,5 +1042,13 @@ def check_push(checkout, urls, src, dst, *, run):
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             raise Refused("publication refused: destination history unreadable")
         read("fetch", "--no-tags", url, base)
+
+        def public_base():
+            default = info.get("default_branch")
+            if not default or default == dst:
+                return None
+            ref = github(f"repos/{repo}/git/ref/heads/{quote(default, safe='/')}")
+            return fetch_public_base(read, url, ref["object"]["sha"])
+
         commits(read, base, head, item_exists=item_exists, public=public, repo=repo,
-                forge=from_host(parsed[0]).name)
+                forge=from_host(parsed[0]).name, public_base=public_base)
