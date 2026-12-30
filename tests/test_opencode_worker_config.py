@@ -19,6 +19,7 @@ def worker(tmp_path, monkeypatch):
     home = tmp_path / "private home"
     home.mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("shantytown.runtime._hook_interpreter", lambda: "python3")
     root = home / "store"
     card = Agent("local", role="worker", harness="opencode")
     program = get(card.harness)
