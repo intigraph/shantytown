@@ -299,6 +299,17 @@ def test_ticket_fit_uses_local_caps_and_item_wait(tmp_path):
     assert "fits general" not in out
 
 
+@pytest.mark.parametrize("reason", ["proof_budget", "private", ["private"], None])
+def test_ranked_status_only_displays_known_reasons(tmp_path, reason):
+    path = eph.ledger_dir(tmp_path) / "recruit.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"at": NOW, "candidates": None, "unknown_reason": reason}))
+    out = _status(tmp_path, max_agents=3, recruit=True)
+    suffix = " (proof_budget)" if reason == "proof_budget" else ""
+    assert f"last ranked ready read: 0m ago, candidates UNKNOWN{suffix}" in out.splitlines()
+    assert "private" not in out
+
+
 def test_event_and_ranked_evidence_are_independent(tmp_path):
     t = _ticket(tmp_path, "first", 1, NOW - 60, "1" * 12)
     eph._put(tmp_path, dict(t, recruit={"source": "chaski:ready-work"}))

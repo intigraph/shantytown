@@ -25,6 +25,7 @@ from functools import cache
 from types import SimpleNamespace
 
 from . import ephemeral as eph, queue_priority
+from .answer import PartialAnswer
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
@@ -239,12 +240,31 @@ def harness_for(policy, room, admitted, balance, default):
     return eph.balanced_harness(policy, default, room, eligible, balance)
 
 
+_READY_FAILURES = ("proof_budget", "partial", "malformed", "unavailable")
+
+
+def _ready_failure(error: Exception) -> str:
+    if isinstance(error, PartialAnswer):
+        return "partial"
+    if isinstance(error, ValueError):
+        return "malformed"
+    # Tracker errors can include item text. Inspect only the diagnostic header
+    # and never copy the message or an adapter-defined class name into status.
+    if isinstance(error, RuntimeError) and error.args and isinstance(error.args[0], str):
+        diagnostic = error.args[0][:256].removeprefix("br ready failed: ").removeprefix("sd: ")
+        header = diagnostic.partition("\n")[0].partition(":")[0]
+        if header in ("push read UNKNOWN [reason=proof_budget]", "[reason=proof_budget]"):
+            return "proof_budget"
+    return "unavailable"
+
+
 @dataclass
 class Fill:
     free: int = 0
     queued: list = field(default_factory=list)
     reason: str = ""
     skipped: dict = field(default_factory=dict)
+    unknown_reason: str | None = None
 
     def line(self) -> str:
         if self.reason:
@@ -274,6 +294,10 @@ def _observe(root, result, now, outcome, log, candidates=None):
             # Full and held attempts count, but neither observed tracker readiness.
             if outcome not in ("full", "held") and now >= state.get("at", 0):
                 state.update(at=now, candidates=candidates, skipped=result.skipped)
+                if result.unknown_reason:
+                    state["unknown_reason"] = result.unknown_reason
+                else:
+                    state.pop("unknown_reason", None)
             write_json_atomic(eph.ledger_dir(root) / "recruit.json", state)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         log(f"recruit: metrics UNKNOWN ({type(error).__name__})")
@@ -350,7 +374,9 @@ def _ranked_evidence(root, now):
         age = _age(state["at"], now)
         count = state["candidates"]
         if count is None:
-            return f"{age}, candidates UNKNOWN"
+            reason = state.get("unknown_reason")
+            suffix = f" ({reason})" if reason in _READY_FAILURES else ""
+            return f"{age}, candidates UNKNOWN{suffix}"
         if type(count) is not int or count < 0:
             raise ValueError("invalid candidate count")
         skips = [f"{reason} {n}" for reason, n in sorted(state.get("skipped", {}).items())
@@ -609,7 +635,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
-        result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
+        result.unknown_reason = _ready_failure(error)
+        result.reason = f"UNKNOWN ready read ({result.unknown_reason}); nothing recruited"
         return _observe(root, result, now, "unknown", log)
     labelled = policy.require_ready_label is not None
     cursor = _archive_cursor(root) if labelled else None
