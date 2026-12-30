@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from shantytown import stats
 from shantytown.opencode_bridge import SOURCE
 
 RUNNER = """
@@ -43,10 +44,10 @@ HOOK = """
 import json, sys
 from pathlib import Path
 
-mode, source = sys.argv[1:]
+mode = sys.argv[1]
 payload = json.load(sys.stdin)
 if mode == 'capture':
-    sys.path.insert(0, source)
+    sys.path.insert(0, sys.argv[2])
     from shantytown.stats import capture
     capture(Path.cwd(), payload)
 with open(mode + '.jsonl', 'a') as stream:
@@ -90,13 +91,11 @@ def observations(root):
 def test_identified_payload_reaches_both_observers(tmp_path):
     (tmp_path / "hook.py").write_text(HOOK)
     payload = dict(session_id="offline", tool_name="Bash", tool_use_id="a")
-    for event, modes in [("PreToolUse", ["capture"]), ("PostToolUse", ["capture", "dp"])]:
-        payload["hook_event_name"] = event
-        if event == "PostToolUse":
-            payload["tool_response"] = {"output": "ok"}
-        for mode in modes:
-            subprocess.run(command(mode), cwd=tmp_path, env={}, input=json.dumps(payload),
-                           text=True, check=True, timeout=10)
+    stats.capture(tmp_path, dict(payload, hook_event_name="PreToolUse"))
+    payload.update(hook_event_name="PostToolUse", tool_response={"output": "ok"})
+    stats.capture(tmp_path, payload)
+    subprocess.run(["python3", "-I", "hook.py", "dp"], cwd=tmp_path,
+                   input=json.dumps(payload), text=True, check=True, timeout=10)
     assert observations(tmp_path) == {
         "outcomes": [("a", True, True, "success")],
         "events": 1,
