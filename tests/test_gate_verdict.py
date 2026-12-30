@@ -885,7 +885,7 @@ def test_replayed_scoped_approval_signs_original_comment_link(root, q, monkeypat
     summary = f"APPROVE\n{scope.IN}\n{scope.OUT}\nPrivate note"
     posted = []
     monkeypatch.setattr(cli, "_spawn_post_review_comment",
-                        lambda *args: posted.append(cli._public_review_body(*args)) or (url, "posted"))
+                        lambda *args: posted.append(args[-1]) or (url, "posted"))
     for _ in range(2):
         evidence, _ = cli._spawn_direct_review_comment(root, rec, "approve", HEAD, summary)
     assert len(posted) == 1 and "Private" not in posted[0]

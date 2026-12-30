@@ -6021,11 +6021,14 @@ stay in the private report. If the scope is missing or unclear, the comment
 keeps the redacted findings. When the comment already carries the blockers,
 the required GitHub blocking review can carry just the marked receipt.
 
-Jobs sharing a state root reuse the latest comment receipt for the same forge,
-repository, PR, head and verdict. An uncertain acknowledgement stays unknown
-and requires reconciliation before another attempt. A changed verdict or new
-head gets its own comment. Replaying a native veto still checks the review
-and withdraws merge admission. No comment history is edited.
+Jobs sharing a state root reuse comment receipts for the same forge,
+repository, PR, head and verdict. Each distinct set of public blockers gets
+its own receipt, even when jobs overlap. Private edits do not trigger a post.
+An uncertain acknowledgement requires reconciliation before another attempt.
+A changed verdict or new head gets its own comment. Replaying a native veto
+still checks the review and withdraws merge admission. Only a confirmed
+`DISMISSED` state for the recorded review ID and head permits a replacement.
+No comment history is edited.
 
 On an existing public PR the ending preserves authored text, including edits by
 a person. It removes an older generated section starting at the unfenced

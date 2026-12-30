@@ -827,3 +827,21 @@ def test_optional_filing_after_landing_is_private(tmp_path, monkeypatch, quiet_i
         assert "auto-merge armed" in ending[3]
     else:
         assert ending[2] == "blocked" and not reap.order
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_changed_public_blocker_across_jobs(tmp_path, quiet_items, fail):
+    from shantytown import review_scope as scope
+    forge = Forge(fail=OSError("timeout") if fail else None)
+    for i, finding in enumerate(("save", "load", "save", "load")):
+        name = f"eph-review-abc12{i}"
+        summary = f"REQUEST CHANGES\n{scope.IN}\n1. Fix {finding} | loss\n{scope.OUT}\nPrivate {i}"
+        _job(tmp_path, name, review_scope="save")
+        cli._spawn_queue_review_comment(tmp_path, name, "request-changes", HEAD, summary)
+        _drain(tmp_path, forge)
+        entry = eph.read(tmp_path, name)["review_comment"]
+        assert entry["state"] == ("unknown" if fail else "posted")
+    posts = [payload["body"] for _, payload in forge.calls if payload]
+    assert len(posts) == 2
+    assert "Fix save" in posts[0] and "Fix load" in posts[1]
+    assert all("Private" not in body for body in posts)

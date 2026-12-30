@@ -5200,20 +5200,20 @@ def _spawn_review_only(a, job):
 
 
 def _spawn_direct_review_comment(root, rec, verdict, head, summary):
-    reservation, prior = review_publication.claim(root, rec, head, verdict)
+    body = _public_review_body(rec, verdict, head, summary)
+    reservation, prior = review_publication.claim(root, rec, head, verdict, body=body)
     if prior:
         return prior.get("url", ""), review_publication.replay_note(prior)
-    url, note = _spawn_post_review_comment(rec, verdict, head, summary)
+    url, note = _spawn_post_review_comment(rec, verdict, head, body)
     if url:
         review_publication.confirm(root, reservation, {"state": "posted", "url": url})
     return url, note
 
 
-def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
+def _spawn_post_review_comment(rec, verdict, head, body, *, run=None):
     """Post the attended verdict and return its URL and private report note."""
     import subprocess
     run = run or subprocess.run
-    body = _public_review_body(rec, verdict, head, summary)
     if providers.for_record(rec).json_writes:
         try:
             result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
@@ -5444,7 +5444,8 @@ def _spawn_post_review_entry(a, name, sender):
         rec["review_comment"] = {**entry, "state": "posting", "at": time.time()}
         eph.write(a.root, rec)
     try:
-        reservation, prior = review_publication.claim(a.root, rec, entry["head"], entry["verdict"])
+        reservation, prior = review_publication.claim(
+            a.root, rec, entry["head"], entry["verdict"], body=body)
         if prior:
             outcome, note = prior, review_publication.replay_note(prior)
         else:
@@ -5699,6 +5700,14 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, 
             rec, "request-changes", head, summary, receipt_only=comment_posted)
         reservation, prior = (review_publication.claim(
             root, rec, head, "request-changes", native=True) if root is not None else (None, None))
+        back = None
+        if prior and prior["state"] == "posted":
+            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(prior['id'])}")
+            if (back.get("state") == "DISMISSED" and back.get("commit_id") == head
+                    and back.get("id") == prior["id"]):
+                reservation, prior = review_publication.claim(
+                    root, rec, head, "request-changes", native=True, dismissed_id=prior["id"])
+                back = None
         if prior:
             if prior["state"] != "posted":
                 review, error = None, "previous acknowledgement UNKNOWN, not sent again"
@@ -5714,8 +5723,10 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, 
         problems.append("GitHub REQUEST_CHANGES review NOT posted: " + (error or "no review returned"))
     else:
         try:
-            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
-            if back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head:
+            if back is None:
+                back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
+            if (back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head
+                    or back.get("id") != int(review["id"])):
                 raise ValueError(f"read back {back.get('state')} at {back.get('commit_id')}")
             if reservation:
                 review_publication.confirm(root, reservation, {"state": "posted", "id": int(review["id"])})
