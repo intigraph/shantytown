@@ -240,7 +240,23 @@ def harness_for(policy, room, admitted, balance, default):
     return eph.balanced_harness(policy, default, room, eligible, balance)
 
 
-_READY_FAILURES = ("proof_budget", "partial", "malformed", "unavailable")
+# One refusal by the local push reader cost the whole pass, and nothing tried
+# again until the next event, so a slot could stay empty although the same read
+# passed seconds later. These refusals clear by themselves. The pause is the
+# retry hint the reader gives for its own start; it bounds a pass, not a poll.
+READ_REPEATS = 2
+READ_PAUSE_S = 5
+_REPEATABLE = ("proof_budget", "transport", "freshness")
+_READY_FAILURES = (*_REPEATABLE, "partial", "malformed", "unavailable")
+# A refusal the reader sends carries a reason code; one the client raises before
+# or after the exchange is only fixed text.
+_REFUSAL_CODES = {"proof_budget": "proof_budget", "transport_unavailable": "transport",
+                  "freshness_unknown": "freshness"}
+_REFUSAL = re.compile(
+    r"(?:push read UNKNOWN )?\[reason=(?P<code>[a-z_]+)\](?::|$)"
+    r"|push read UNKNOWN: (?:(?P<transport>local transport or pinned input unavailable)"
+    r"|(?P<freshness>IPC binding or end-to-end freshness mismatch|replica bounded freshness is UNKNOWN))"
+    r"(?:[:;]|$)")
 
 
 def _ready_failure(error: Exception) -> str:
@@ -251,10 +267,13 @@ def _ready_failure(error: Exception) -> str:
     # Tracker errors can include item text. Inspect only the diagnostic header
     # and never copy the message or an adapter-defined class name into status.
     if isinstance(error, RuntimeError) and error.args and isinstance(error.args[0], str):
-        diagnostic = error.args[0][:256].removeprefix("br ready failed: ").removeprefix("sd: ")
-        header = diagnostic.partition("\n")[0].partition(":")[0]
-        if header in ("push read UNKNOWN [reason=proof_budget]", "[reason=proof_budget]"):
-            return "proof_budget"
+        # sd names its error code in the JSON envelope, so the reader puts
+        # REFUSED before the text. Without that prefix here every refusal of
+        # an installed sd was "unavailable", the proof budget included.
+        diagnostic = (error.args[0][:256].removeprefix("br ready failed: ")
+                      .removeprefix("sd: ").removeprefix("REFUSED: "))
+        if refusal := _REFUSAL.match(diagnostic.partition("\n")[0]):
+            return _REFUSAL_CODES.get(refusal["code"], "unavailable") if refusal["code"] else refusal.lastgroup
     return "unavailable"
 
 
@@ -613,6 +632,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
 
     read_ready() returns the ready rows or raises; any failure, partial read
     or malformed answer recruits nothing (UNKNOWN is a refusal, not a guess).
+    A refusal that clears by itself (_REPEATABLE) is read again from the start,
+    at most READ_REPEATS times, while the pool still has room and no hold.
     The ledger lock is held only to recount free slots and enqueue: one read of
     the live jobs and the queue. Every other ledger read (claimed, cooling,
     finished work) happens once, before it, outside the lock, as do the
@@ -621,23 +642,31 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     cannot recruit past the target (aegis-dj67)."""
     now = time.time() if now is None else now
     result = Fill()
-    # An early exit only, read without the lock (ledger and ticket writes are
-    # atomic renames): the recount under the enqueue lock below decides.
-    result.free = free_slots(root, policy)
-    if result.free <= 0:
-        result.reason = "pool full; nothing read"
-        return _observe(root, result, now, "full", log)
-    if hold := disk_hold():
-        result.reason = f"held by the {'host' if hold.startswith('host') else 'disk floor'} ({hold}); nothing read"
-        return _observe(root, result, now, "held", log)
-    try:
-        rows = read_ready()
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-            raise ValueError("malformed ready answer")
-    except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
-        result.unknown_reason = _ready_failure(error)
-        result.reason = f"UNKNOWN ready read ({result.unknown_reason}); nothing recruited"
-        return _observe(root, result, now, "unknown", log)
+    unread = "nothing read"
+    for repeats_left in range(READ_REPEATS, -1, -1):
+        # An early exit only, read without the lock (ledger and ticket writes are
+        # atomic renames): the recount under the enqueue lock below decides.
+        result.free = free_slots(root, policy)
+        if result.free <= 0:
+            result.reason = f"pool full; {unread}"
+            return _observe(root, result, now, "full", log)
+        if hold := disk_hold():
+            result.reason = f"held by the {'host' if hold.startswith('host') else 'disk floor'} ({hold}); {unread}"
+            return _observe(root, result, now, "held", log)
+        try:
+            rows = read_ready()
+            if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+                raise ValueError("malformed ready answer")
+            break
+        except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
+            failure = _ready_failure(error)
+        if failure not in _REPEATABLE or not repeats_left:
+            result.unknown_reason = failure
+            result.reason = f"UNKNOWN ready read ({failure}); nothing recruited"
+            return _observe(root, result, now, "unknown", log)
+        log(f"recruit: ready read refused ({failure}); reading again in {READ_PAUSE_S}s")
+        unread = f"not read again after a refused ready read ({failure})"
+        time.sleep(READ_PAUSE_S)
     labelled = policy.require_ready_label is not None
     cursor = _archive_cursor(root) if labelled else None
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,

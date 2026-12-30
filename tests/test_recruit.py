@@ -9,6 +9,7 @@ from shantytown import cli
 from shantytown import ephemeral as eph
 from shantytown import governor_balance as gb
 from shantytown import recruit
+from shantytown.answer import PartialAnswer
 from shantytown.config import Ephemeral
 
 from test_ephemeral import _st, store  # noqa: F401 — the shared spawn fixture
@@ -246,15 +247,18 @@ def test_unknown_ready_read_recruits_nothing(tmp_path):
 
 
 @pytest.mark.parametrize("answer,category", [
-    (RuntimeError("br ready failed: push read UNKNOWN [reason=proof_budget]: private"), "proof_budget"),
-    (RuntimeError("br ready failed: sd: push read UNKNOWN [reason=proof_budget]"), "proof_budget"),
     (RuntimeError("br ready failed: push read UNKNOWN [reason=unavailable]: "
                   "private [reason=proof_budget]"), "unavailable"),
     (RuntimeError("br ready failed: push read UNKNOWN: private [reason=proof_budget]"), "unavailable"),
     (RuntimeError("private [reason=proof_budget_extra]"), "unavailable"),
     (RuntimeError("board down\nprivate [reason=proof_budget]"), "unavailable"),
     (RuntimeError("x" * 300 + "[reason=proof_budget]"), "unavailable"),
+    (RuntimeError("br ready failed: REFUSED: push read UNKNOWN [reason=binding_mismatch]: private"), "unavailable"),
+    (RuntimeError("br ready failed: REFUSED: push read UNKNOWN: private "
+                  "local transport or pinned input unavailable"), "unavailable"),
     (ConnectionError("private"), "unavailable"),
+    (PartialAnswer("private"), "partial"),
+    (ValueError("push read UNKNOWN [reason=proof_budget]"), "malformed"),
     (["private"], "malformed"),
 ])
 def test_unknown_ready_reason_is_bounded_and_single_read(tmp_path, answer, category):
@@ -268,7 +272,107 @@ def test_unknown_ready_reason_is_bounded_and_single_read(tmp_path, answer, categ
     assert recruit._ranked_evidence(tmp_path, NOW) == f"0m ago, candidates UNKNOWN ({category})"
 
 
-def test_unknown_reason_tracks_only_latest_ready_read(tmp_path):
+PUSH = "br ready failed: REFUSED: push read UNKNOWN"
+# The texts the installed sd prints, through the reader that adds its error code.
+REFUSALS = [
+    (f"{PUSH} [reason=proof_budget]: push read UNKNOWN: read exceeded proof budget "
+     "(bound 5042 ms, cap 5000 ms); no primary polling fallback", "proof_budget"),
+    ("br ready failed: sd: push read UNKNOWN [reason=proof_budget]", "proof_budget"),
+    (f"{PUSH} [reason=transport_unavailable]: private", "transport"),
+    (f"{PUSH}: local transport or pinned input unavailable; no primary polling fallback", "transport"),
+    (f"{PUSH}: local transport or pinned input unavailable: snapshot parent; private", "transport"),
+    (f"{PUSH} [reason=freshness_unknown]: replica bounded freshness is UNKNOWN", "freshness"),
+    (f"{PUSH}: IPC binding or end-to-end freshness mismatch; no primary polling fallback", "freshness"),
+]
+
+
+def refused_fill(root, monkeypatch, *answers, on_pause=lambda: None, **kw):
+    """fill() against one answer per read, on a fake pause. Returns the fill, reads and pauses."""
+    reads, pauses, answers = [], [], list(answers)
+
+    def pause(seconds):
+        with eph.lock(root):  # a pause that held the ledger would stall every spawn
+            pauses.append(seconds)
+        on_pause()
+
+    def read_ready():
+        reads.append(1)
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(recruit.time, "sleep", pause)
+    out = recruit.fill(root, kw.pop("pol", policy()), read_ready=read_ready, admits=lambda h: True,
+                       pr_heads=lambda repo: [], now=NOW, log=lambda line: None, **kw)
+    return out, reads, pauses
+
+
+@pytest.mark.parametrize("text,category", REFUSALS, ids=range(len(REFUSALS)))
+def test_a_refused_ready_read_is_read_again_and_queues_once(tmp_path, monkeypatch, text, category):
+    out, reads, pauses = refused_fill(tmp_path, monkeypatch, RuntimeError(text), [row("a")])
+    assert len(reads) == 2 and pauses == [recruit.READ_PAUSE_S]
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["a"] == [t["item"] for t in out.queued]
+    seen = recruit._observations(tmp_path)
+    assert seen["totals"] == {"queued": 1} and "unknown_reason" not in seen
+
+
+@pytest.mark.parametrize("text,category", REFUSALS, ids=range(len(REFUSALS)))
+def test_three_refusals_queue_nothing_and_count_one_unknown(tmp_path, monkeypatch, text, category):
+    out, reads, pauses = refused_fill(tmp_path, monkeypatch, *[RuntimeError(text)] * 3, [row("a")])
+    assert len(reads) == 3 and len(pauses) == 2
+    assert out.queued == [] and eph.tickets(tmp_path) == []
+    assert out.line() == f"recruit: UNKNOWN ready read ({category}); nothing recruited"
+    seen = recruit._observations(tmp_path)
+    assert seen["totals"] == {"unknown": 1} and seen["unknown_reason"] == category
+    assert recruit._ranked_evidence(tmp_path, NOW) == f"0m ago, candidates UNKNOWN ({category})"
+
+
+def test_a_pool_filled_between_tries_is_not_read_again(tmp_path, monkeypatch):
+    out, reads, pauses = refused_fill(
+        tmp_path, monkeypatch, RuntimeError(REFUSALS[0][0]), [row("c")],
+        on_pause=lambda: fill(tmp_path, [row("a"), row("b")]))
+    assert len(reads) == len(pauses) == 1 and out.queued == [] and out.free == 0
+    assert sorted(t["item"] for t in eph.tickets(tmp_path)) == ["a", "b"]
+    assert out.line() == "recruit: pool full; not read again after a refused ready read (proof_budget)"
+    assert recruit._observations(tmp_path)["totals"] == {"queued": 1, "full": 1}
+
+
+def test_a_hold_raised_between_tries_is_not_read_again(tmp_path, monkeypatch):
+    holds = ["", "below floor"]
+    out, reads, _ = refused_fill(tmp_path, monkeypatch, RuntimeError(REFUSALS[0][0]), [row("a")],
+                                 disk_hold=lambda: holds.pop(0))
+    assert len(reads) == 1 and eph.tickets(tmp_path) == [] and "below floor" in out.line()
+    assert recruit._observations(tmp_path)["totals"] == {"held": 1}
+
+
+@pytest.mark.parametrize("bad,category", [
+    (ValueError("private"), "malformed"), (["private"], "malformed"), (PartialAnswer("private"), "partial")])
+def test_a_malformed_or_partial_answer_gets_no_further_read(tmp_path, monkeypatch, bad, category):
+    out, reads, pauses = refused_fill(tmp_path, monkeypatch, bad, [row("a")])
+    assert len(reads) == 1 and pauses == [] and out.unknown_reason == category
+    # The same answer after a refusal ends the pass as well.
+    out, reads, pauses = refused_fill(
+        tmp_path, monkeypatch, RuntimeError(REFUSALS[0][0]), bad, [row("a")])
+    assert len(reads) == 2 and len(pauses) == 1 and out.unknown_reason == category
+    assert eph.tickets(tmp_path) == []
+
+
+def test_the_reader_keeps_the_refusal_the_recruiter_reads(tmp_path):
+    # The code comes from the tracker's own JSON envelope, not from this module.
+    from shantytown import br
+    text = REFUSALS[0][0].removeprefix("br ready failed: REFUSED: ")
+
+    class Tracker(br.BrTracker):
+        def _bd(self, *args):
+            return subprocess.CompletedProcess(
+                args, 5, json.dumps({"error": {"code": "REFUSED", "message": text}}), "")
+    with pytest.raises(RuntimeError) as refused:
+        br.ready(Tracker())
+    assert recruit._ready_failure(refused.value) == "proof_budget"
+
+
+def test_unknown_reason_tracks_only_latest_ready_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(recruit.time, "sleep", lambda seconds: None)
     fill(tmp_path, RuntimeError("[reason=proof_budget]"))
     fill(tmp_path, [], now=NOW - 1)
     fill(tmp_path, [], now=NOW + 1, disk_hold=lambda: "below floor")
