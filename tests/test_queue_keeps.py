@@ -149,7 +149,8 @@ def test_a_report_that_arrives_while_the_ticket_waits_still_stops_the_launch(pul
     assert pull.launched == [] and eph.tickets(pull.root) == []
     (gone,) = eph.dropped(pull.root, time.time())
     (told,) = pull.notices
-    assert "reported done" in told and str(eph.kept_path(pull.root, gone["id"])) in told
+    assert "reported done" in gone["reason"] and "reported done" not in told
+    assert "startup failed" in told and str(eph.kept_path(pull.root, gone["id"])) in told
     assert f"st agent spawn --requeue {gone['id']}" in told
 
 
@@ -663,7 +664,9 @@ def test_requeue_does_not_carry_root_or_suggest_repeating_it(q, monkeypatch):
         eph._put(q.root, dict(ticket, allow_root="unverified reason"))
     _st(q.root, "--drain")
     notice = q.notices[-1]
-    assert "no record" in notice and f"--requeue {tid}" in notice
+    (gone,) = eph.dropped(q.root, time.time())
+    assert "no record" in gone["reason"] and "no record" not in notice
+    assert "startup failed" in notice and f"--requeue {tid}" in notice
     assert "the ticket asked for root; the administrator decides that again" in notice.lower()
     assert "--allow-root" not in notice and "unverified reason" not in notice
     asked = []
