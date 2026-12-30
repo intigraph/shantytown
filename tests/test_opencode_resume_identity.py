@@ -261,23 +261,36 @@ syncBuiltinESMExports();
                                  ("A:s:other", "unpaired", "success")])
 
 
-def test_interruption_between_observers_loses_second_delivery_on_resume(fleet):
-    fleet.launch("A", "pre:s:c")
-    host = fleet.root / "host.mjs"
-    host.write_text("""
+SECOND_OBSERVER_HOST = """
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 const spawn = childProcess.spawn;
 let attempts = 0;
 childProcess.spawn = (...args) => {
-  if (++attempts === 2) process.exit(73);
-  return spawn(...args);
+  if (++attempts !== 2) return spawn(...args);
+  if (interrupt) process.exit(73);
+  const child = spawn(...args);
+  let reply = '';
+  child.stdout.on('data', chunk => {reply += chunk;});
+  child.on('close', code => console.log(JSON.stringify([code, reply.trim()])));
+  return child;
 };
 syncBuiltinESMExports();
-""" + HOST)
+""" + HOST
+
+
+def interrupt_after_capture(fleet):
+    (fleet.root / "host.mjs").write_text("const interrupt = true;\n" + SECOND_OBSERVER_HOST)
     with pytest.raises(subprocess.CalledProcessError) as interrupted:
         fleet.launch("A", "ok:s:c")
     assert interrupted.value.returncode == 73
+
+    (fleet.root / "host.mjs").write_text(HOST)
+
+
+def test_interruption_between_observers_loses_second_delivery_on_resume(fleet):
+    fleet.launch("A", "pre:s:c")
+    interrupt_after_capture(fleet)
 
     def captures():
         return [(p["hook_event_name"], p["session_id"], call_id(p))
@@ -291,7 +304,6 @@ syncBuiltinESMExports();
 
     # The claim covers both observers. Replay neither repeats capture nor
     # delivers the missed notification to the second receiver.
-    host.write_text(HOST)
     fleet.launch("A", "ok:s:c")
     assert captures() == captured
     assert fleet.effects() == []
@@ -302,3 +314,62 @@ syncBuiltinESMExports();
     assert captures() == captured + [("PreToolUse", "s", "other"), ("PostToolUse", "s", "other")]
     assert fleet.effects() == ["A:s:other"]
     assert fleet.stats() == (2, completed + [("A:s:other", "paired", "success")])
+
+
+def restart_evidence(state, database):
+    """Compare logical records across runs, ignoring clocks and filesystem metadata."""
+    files = {path.name: path.read_bytes() for path in state.iterdir()}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        events = db.execute("SELECT count(*) FROM events WHERE kind='tool'").fetchone()[0]
+        outcomes = db.execute(
+            "SELECT agent, session, call_id, started IS NOT NULL, ended IS NOT NULL, state "
+            "FROM tool_outcomes ORDER BY agent, session, call_id"
+        ).fetchall()
+    return files, events, outcomes
+
+
+def test_secondary_delivery_unknown_after_restart(tmp_path, monkeypatch, capfd):
+    records = {}
+    oracles = {}
+    for case in ("partial", "lost-ack", "confirmed"):
+        root = tmp_path / case
+        root.mkdir()
+        fleet = Fleet(root, monkeypatch)
+        fleet.launch("A", "pre:s:c")
+        if case == "partial":
+            interrupt_after_capture(fleet)
+        else:
+            if case == "lost-ack":
+                (fleet.shared / "lose-ack").touch()
+            host = root / "host.mjs"
+            host.write_text("const interrupt = false;\n" + SECOND_OBSERVER_HOST)
+            fleet.launch("A", "ok:s:c")
+            host.write_text(HOST)
+        reply = capfd.readouterr().out.strip()
+
+        # Restart without sending another completion. Only the private claim and
+        # the stats store are available to a diagnostic in the new process.
+        fleet.launch("A", "")
+        agent = fleet.cards["A"].name
+        state = root / "settings" / "opencode" / f"job-{agent}" / "home" / ".state"
+        records[case] = restart_evidence(state, fleet.shared / "stats.sqlite")
+        files, events, outcomes = records[case]
+        marker, = files
+        assert marker.startswith("completion-") and files[marker] == b""
+        assert events == 1
+        assert outcomes == [(agent, "s", "c", 1, 1, "success")]
+        oracles[case] = fleet.effects(), json.loads(reply) if reply else None
+
+    assert records["partial"] == records["lost-ack"] == records["confirmed"]
+    # A unique history could identify delivery. These records admit all three,
+    # even though the first observer has a paired, successful completion.
+    for observed in records.values():
+        possible = [case for case, evidence in records.items() if evidence == observed]
+        diagnosis = possible[0] if len(possible) == 1 else "UNKNOWN"
+        assert diagnosis == "UNKNOWN"
+
+    assert oracles["partial"] == ([], None)
+    assert oracles["lost-ack"] == (["A:s:c"], [1, ""])
+    effects, (code, ack) = oracles["confirmed"]
+    assert effects == ["A:s:c"] and code == 0
+    assert json.loads(ack) == {"received": True}
