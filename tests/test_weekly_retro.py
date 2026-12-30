@@ -121,6 +121,23 @@ def test_stale_usage_alert_does_not_veto_healthy_sibling(fleet):
     assert len(fleet.state()["items"]) == 1
 
 
+def test_weekly_compile_requires_roadmap_and_outcomes(fleet):
+    fleet.tick(codex=85)
+    ident, = fleet.state()["reports"]
+    instructions = fleet.tracker.get(ident).description
+    for requirement in (
+        "During the current sprint, prepare an outcome plan for the next seven days",
+        "start and end dates", "cite the roadmap revision",
+        "Inventory all active epics, including those with no scheduled work",
+        "evidence of completion", "remaining gaps",
+        "For each lane, name the owner", "dated, verifiable exit criterion",
+        "available capacity against commitments", "deferred and why",
+        "Reject a jobs-only list", "Use sprint-pages when available",
+        "Review the plan against the roadmap and lane reports before publication",
+    ):
+        assert requirement in instructions
+
+
 def test_down_overdue_and_unverified_completion_alert_then_handoff(fleet):
     fleet.panes.exists = lambda pane: False
     assert "down" in fleet.tick(codex=85)[0]

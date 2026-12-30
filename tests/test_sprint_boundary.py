@@ -101,6 +101,7 @@ def test_each_lead_gets_one_report_and_the_compile_item_lists_them(tmp_path):
     assert compiled.assignee == "sattler" and sb.COMPILE_LABEL in labels(compiled)
     assert all(ident in compiled.description for ident in out["lanes"].values())
     assert "st writes no Quipu facts" in compiled.description
+    assert "outcome plan" not in compiled.description
 
 
 def test_configured_lanes_and_administrator_win(tmp_path):

@@ -213,7 +213,18 @@ fallback overdue across restarts until spend or full coverage is observed.
 Tend starts the owner under normal card, model, stop and admission rules.
 The owner receives a durable pointer to the compile item. The item requests
 process and epic coverage, archived Grafana graphs and data, and assigned
-gap items ranked by worklane for ordinary dispatch. Close the lane reports
+gap items ranked by worklane for ordinary dispatch.
+
+During the current sprint, prepare a dated outcome plan for the next seven
+days. Cite the roadmap revision and compare completion evidence with the
+target for every active epic, including those with no work scheduled.
+Identify remaining gaps. For each lane, give an owner, an outcome and a
+dated exit criterion the reviewer can verify. Compare commitments with
+available capacity and explain deferrals. A list of jobs alone is
+insufficient. Use `sprint-pages` when available. Review the plan against
+the roadmap and lane reports before publication.
+
+Close the lane reports
 and add a separate line such as `Report URL: https://reports.example/week`
 to the compile item's notes before closing it. Use an HTTP or HTTPS URL
 with a valid hostname or IP address and an optional port from 1 to 65535.

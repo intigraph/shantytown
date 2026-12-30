@@ -221,7 +221,17 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None, participan
                 "durable links to the archived graphs and underlying data for week-over-week "
                 "comparison. Create or link a normal work item for each gap, assign and rank "
                 "it by worklane for next sprint, and have the leads work these through normal "
-                "dispatch. Record ranked IDs here. In the item notes, add a separate line "
+                "dispatch. Record ranked IDs here.\n\n"
+                "During the current sprint, prepare an outcome plan for the next seven days. "
+                "Give the start and end dates and cite the roadmap revision. Inventory all "
+                "active epics, including those with no scheduled work. For each epic, compare "
+                "evidence of completion with the roadmap target and identify remaining gaps. "
+                "For each lane, name the owner, the outcome and a dated, verifiable exit "
+                "criterion. Show available capacity against commitments and explain what "
+                "you deferred and why. Reject a jobs-only list. Use sprint-pages when "
+                "available. Review the plan against the roadmap and lane reports before "
+                "publication.\n\n"
+                "In the item notes, add a separate line "
                 "for the podcast using the format 'Report URL: https://...'. "
                 "Close only after verification.")
         compile_item = tracker.create(
