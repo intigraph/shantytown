@@ -1,5 +1,6 @@
 """Offline integration checks for the isolated launch candidates."""
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -250,3 +251,161 @@ def test_queued_quota_timeout(quiet, monkeypatch, job, fail_at):
     assert _st(root, "--drain") == cli.OK
     assert len(calls) == fail_at and len(eph.tickets(root)) == 1
     assert not launched and not panes._live and not eph.live(root)
+
+
+@pytest.fixture
+def aging(monkeypatch):
+    """One unchanging funded answer. Only the clock can make it unusable."""
+    clock = time.time
+    offset = [0]
+    monkeypatch.setattr(time, "time", lambda: clock() + offset[0])
+    reset = datetime.fromtimestamp(int(clock()) + 600, timezone.utc)
+    bucket = dict(window="weekly", remaining_fraction=0.8,
+                  reset_time=reset.isoformat().replace("+00:00", "Z"))
+    answer = json.dumps(dict(status="SUCCESS", num_turns=0, command=dict(
+        name="usage", data=dict(groups=[dict(name="Gemini Models", buckets=[bucket])]))))
+    events = []
+
+    def usage(argv, **kwargs):
+        assert argv[1:] == ["-p", "/usage", "--output-format", "json"]
+        events.append("usage")
+        return subprocess.CompletedProcess(argv, 0, answer)
+
+    def expire():
+        # Short of the job deadline and the reading's age limit, so neither of
+        # those can be what stops the launch.
+        offset[0] = reset.timestamp() - clock() + 1
+
+    return events, usage, expire
+
+
+def _launch_aging(configured, source_home, tmp_path, monkeypatch, route, events, usage):
+    root, card, binary = configured
+    run = subprocess.run
+
+    def start(argv, **kwargs):
+        events.append("start")
+        raise ValueError("synthetic stop before model execution")
+
+    def offline(argv, **kwargs):
+        if argv[-1] in ("--version", "--st-unknown-isolation-control"):
+            return run(argv, **kwargs)
+        return (usage if "/usage" in argv else start)(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", offline)
+    with pytest.raises(ValueError) as error:
+        if route == "pane":
+            with agy_isolation.interactive(root, card, binary=binary, source_home=source_home) as (argv, cwd, env):
+                start(argv, cwd=cwd, env=env)
+        elif route == "headless":
+            agy_headless.run(root, card.name, binary=binary, isolated=True, source_home=source_home)
+        else:
+            auth = tmp_path / "auth"
+            auth.write_text("fixture")
+            auth.chmod(0o600)
+            monkeypatch.setattr(agy_job.shutil, "which", lambda name: str(binary))
+            monkeypatch.setattr(subprocess, "Popen", start)
+            agy_job.run_review("fixture", MODEL, tmp_path / "out", auth=auth,
+                               lock_root=tmp_path / "locks")
+    return str(error.value)
+
+
+@pytest.mark.parametrize("route", ["pane", "headless", "review"])
+@pytest.mark.parametrize("crossing", ["never", "before launch", "during probe", "after answer"])
+def test_weekly_reading_ages_out_after_admission(configured, review, source_home, tmp_path,
+                                                 monkeypatch, aging, route, crossing):
+    root = configured[0]
+    events, usage, expire = aging
+    assert not agy_usage.ephemeral_refusal(root, MODEL, run=usage)
+    assert events == ["usage"]
+    events.clear()
+
+    def crossing_usage(argv, **kwargs):
+        result = usage(argv, **kwargs)
+        if crossing == "during probe":
+            expire()
+        return result
+
+    read = agy_usage.AgyUsageReader._read
+
+    def crossing_read(reader):
+        readings = read(reader)
+        if crossing == "after answer":
+            expire()
+        return readings
+
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "_read", crossing_read)
+    if crossing == "before launch":
+        expire()
+    error = _launch_aging(configured, source_home, tmp_path, monkeypatch, route,
+                          events, crossing_usage)
+    assert events == (["usage", "start"] if crossing == "never" else ["usage"])
+    assert ("synthetic stop" if crossing == "never" else "quota") in error
+    assert not review[3]
+
+
+class StartedAfterReset(AssertionError):
+    pass
+
+
+# The probe is the last clock check. The credential and binding rechecks that
+# follow it do not look at the reset time again.
+@pytest.mark.xfail(strict=True, raises=StartedAfterReset,
+                   reason="a reading that expires after its probe still starts")
+@pytest.mark.parametrize("route", ["pane", "headless"])
+def test_weekly_reading_ages_out_after_probe(configured, review, source_home, tmp_path,
+                                             monkeypatch, aging, route):
+    from shantytown import agy_auth
+
+    events, usage, expire = aging
+    revalidate = agy_auth.revalidate
+
+    def slow_revalidate(*args):
+        revalidate(*args)
+        expire()
+
+    monkeypatch.setattr(agy_auth, "revalidate", slow_revalidate)
+    _launch_aging(configured, source_home, tmp_path, monkeypatch, route, events, usage)
+    assert events[0] == "usage"
+    if events != ["usage"]:
+        raise StartedAfterReset(events)
+
+
+@pytest.mark.parametrize("job", ["task", "review"])
+@pytest.mark.parametrize("crossing", [False, True])
+def test_weekly_reading_ages_out_during_provisioning(store, monkeypatch, aging, job, crossing):
+    from shantytown import cli
+    from test_ephemeral import _agy_quota, _st
+
+    root, panes, launched = store
+    read_all = agy_usage.AgyUsageReader.read_all
+    read = agy_usage.AgyUsageReader._read
+    _agy_quota(root, monkeypatch)
+    events, usage, expire = aging
+
+    def offline_read(reader):
+        reader.run = usage
+        return read(reader)
+
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "read_all", read_all)
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "_read", offline_read)
+    provision = cli._ensure_job_role_settings
+
+    def slow_provision(root, card):
+        written = provision(root, card)
+        assert Path(card.workspace).is_dir() and eph.live(root)
+        events.append("provisioned")
+        if crossing:
+            expire()
+        return written
+
+    monkeypatch.setattr(cli, "_ensure_job_role_settings", slow_provision)
+    args = ["--pr", "3"] if job == "review" else []
+    rc = _st(root, "--ephemeral", "--job", job, "--item", "it-1",
+             "--harness", "agy", "--repo", "o/n", *args)
+    assert events == ["usage", "provisioned", "usage"]
+    if crossing:
+        assert rc == cli.REFUSED
+        assert not launched and not panes._live and not eph.live(root)
+    else:
+        assert rc == cli.OK and len(launched) == 1 and len(panes._live) == 1
