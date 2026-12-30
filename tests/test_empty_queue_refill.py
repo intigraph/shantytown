@@ -58,7 +58,7 @@ def pool(store, monkeypatch):  # noqa: F811
     eph.write(root, {"name": LAST, "job": "task", "item": "it-last", "harness": "codex",
                      "state": eph.DONE, "ended_at": 1_800_000_000.0, "result": {"verdict": "done"}})
     assert eph.live(root) == [] and eph.tickets(root) == []
-    return root, panes, launched, reads
+    return root, panes, launched, reads, rows
 
 
 def release(root, monkeypatch):
@@ -72,7 +72,7 @@ def release(root, monkeypatch):
 
 @pytest.mark.parametrize("overlap", [False, True], ids=["one-after-another", "during-the-launch"])
 def test_last_release_on_an_empty_queue_admits_the_p0_item_once(pool, monkeypatch, overlap):
-    root, panes, launched, reads = pool
+    root, panes, launched, reads, _rows = pool
     first, = release(root, monkeypatch)
     duplicate, = release(root, monkeypatch)
     assert first == duplicate == ["--root", str(root), "agent", "spawn", "--drain"]
@@ -97,8 +97,42 @@ def test_last_release_on_an_empty_queue_admits_the_p0_item_once(pool, monkeypatc
 
 
 def test_the_same_release_starts_nothing_when_the_pool_does_not_recruit(pool, monkeypatch):
-    root, _panes, launched, reads = pool
+    root, _panes, launched, reads, _rows = pool
     toml = root / "shantytown.toml"
     toml.write_text(toml.read_text().replace("\nrecruit = true", "\nrecruit = false"))
     assert release(root, monkeypatch) == []
     assert launched == [] and reads == [] and eph.live(root) == []
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["eligible-p2", "none-eligible"])
+def test_last_release_only_launches_fresh_sprint_work_once(pool, monkeypatch, fresh):
+    root, _panes, launched, reads, rows = pool
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace(
+        "recruit_max_priority = 0",
+        'recruit_max_priority = 2\nrequire_ready_label = "sprint-ready"'))
+    policy = config.load(root).ephemeral
+    assert (policy.require_ready_label, policy.recruit_max_priority) == ("sprint-ready", 2)
+
+    # A done verdict or a recent failure would exclude this item even without
+    # the sprint's previous-attempt check.
+    last, = eph.records(root)
+    eph.write(root, dict(last, ended_at=1_600_000_000.0, result={"verdict": "failed"}))
+    sprint = {"issue_type": "task", "labels": ["repo:o/n", "sprint-ready"]}
+    rows[:] = [ready_row("it-unlabelled", 0, issue_type="task"),
+               ready_row("it-last", 1, **sprint),
+               ready_row("it-below", 3, **sprint)]
+    if fresh:
+        rows.append(ready_row("it-fresh", 2, **sprint))
+
+    first, = release(root, monkeypatch)
+    duplicate, = release(root, monkeypatch)
+    assert first == duplicate == ["--root", str(root), "agent", "spawn", "--drain"]
+    assert [cli.main(first), cli.main(duplicate)] == [cli.OK, cli.OK]
+    assert len(reads) == 2
+    expected = ["it-fresh"] if fresh else []
+    live = eph.live(root)
+    assert [job["item"] for job in live] == expected
+    assert [card.name for card in launched] == [job["name"] for job in live]
+    assert eph.tickets(root) == []
+    assert sorted(job["item"] for job in eph.records(root)) == sorted(["it-last", *expected])
