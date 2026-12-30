@@ -491,11 +491,13 @@ def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge
             raise ValueError("ambiguous or missing merge base")
         span = ancestor + ".." + head
         # Following all parents imports main's messages and additions through a
-        # merge-forward. Only the branch's non-merge commits introduce work.
+        # merge-forward. Keep merge IDs for reviewed paths without importing
+        # a first-parent patch containing the other branch's changes.
         options = ("--first-parent", "--no-merges")
         messages = read("log", *options, "--format=%B%x00", span)
         # Forcing text makes binary assets fail the caller's UTF-8 decode.
-        patch = read("log", *options, "--format=%H", "--patch", "--unified=0",
+        patch = read("log", "--first-parent", "--diff-merges=off", "--format=%H",
+                     "--patch", "--unified=0",
                      "--no-ext-diff", "--no-textconv", "--no-renames", span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
@@ -525,7 +527,7 @@ def staged(read, message, *, public, repo=None, forge="github"):
         patch = _common_additions([patch] + [read("diff", "--cached", *options, parent)
                                              for parent in merging])
     # The empty revision makes post-image reads use :path from the same index.
-    _scan_patch(read, patch, "", item_exists=item_exists, public=public,
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public, merging=merging,
                 repo=repo, forge=forge)
 
 
@@ -809,7 +811,7 @@ def _release_proofs(read, forge, repo):
     return proofs
 
 
-def _release_lines(read, commit, path, proof):
+def _release_lines(read, commit, path, proof, item_exists):
     """Only an independently reviewed whole file can bind a checksum to its use."""
     expected, checksums = proof
     try:
@@ -839,10 +841,16 @@ def _release_lines(read, commit, path, proof):
                 lines.setdefault(number, []).append((line, match.start() + 1))
     if seen != checksums:
         raise Refused("public publication refused: missing release digest")
+    # Attributes can suppress every hunk. The reviewed hash proves identity,
+    # but only the listed digest positions may escape the ordinary scan.
+    for _, kind, number, column in findings([("release file", text)], item_exists=item_exists):
+        if kind == "digest" and any(col == column for _, col in lines.get(number, ())):
+            continue
+        raise Refused(f"public publication refused: release file: {kind} at {number}:{column}")
     return lines
 
 
-def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github"):
+def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github", merging=()):
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
@@ -861,18 +869,27 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
         # configured files changed even when there are no additions to scan.
         if not proofs:
             return {}
-        command = (("diff-tree", "--root", "-r", "--no-commit-id", revision)
-                   if revision else ("diff", "--cached"))
+        # A merge can agree with its first parent and differ from another.
+        # Use the union of parent diffs for both the index and recorded merges.
+        if revision:
+            commands = [("diff-tree", "--root", "-m", "-r", "--no-commit-id", revision)]
+        else:
+            commands = [("diff", "--cached"), *(("diff", "--cached", parent) for parent in merging)]
+        changed = set()
         try:
-            names = read(*command, "--name-only", "-z", "--no-renames", "--",
-                         *(":(literal)" + name for name in proofs))
+            for command in commands:
+                names = read(*command, "--name-only", "-z", "--no-renames", "--",
+                             *(":(literal)" + name for name in proofs))
+                if names and not names.endswith("\0"):
+                    raise ValueError
+                changed.update(names.split("\0"))
         except Exception:
             raise Refused("publication refused: release paths unreadable") from None
         reviewed = {}
-        for name in proofs.keys() & set(names.split("\0")):
-            reviewed[name] = _release_lines(read, revision, name, proofs[name])
+        for name in proofs.keys() & changed:
+            reviewed[name] = _release_lines(read, revision, name, proofs[name], item_exists)
             if revision != head:
-                _release_lines(read, head, name, proofs[name])
+                _release_lines(read, head, name, proofs[name], item_exists)
         return reviewed
 
     pin_lines = {} if head else reviewed_lines("")

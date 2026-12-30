@@ -1861,11 +1861,13 @@ def test_unreviewed_post_image_refused(pins_repo, path, text):
 
 
 @pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
-@pytest.mark.parametrize("failure", ["missing", "shift", "size", "configured", "unlisted"])
+@pytest.mark.parametrize("failure", ["missing", "shift", "size", "configured", "configured-binary", "unlisted"])
 def test_proof_fails_closed(pins_repo, path, text, failure):
     read, stage, config = pins_repo
     stage(path, text)
-    if failure == "configured":
+    if failure == "configured-binary":
+        stage(".gitattributes", f"{path} binary\n")
+    if failure.startswith("configured"):
         config.write_text(config.read_text().replace(
             "[publication.denylist]", "[publication.denylist]\ndigest = '[a-f0-9]{64}'"))
     if failure == "unlisted":
@@ -1881,7 +1883,7 @@ def test_proof_fails_closed(pins_repo, path, text, failure):
             return read(*args).replace(f"{len(text)}\t", "0\t")
         return read(*args)
 
-    _check_both(inconsistent, "configured-digest" if failure == "configured" else "digest")
+    _check_both(inconsistent, "configured-digest" if failure.startswith("configured") else "digest")
 
 
 @pytest.mark.parametrize("explicit", [True, False])
@@ -2009,3 +2011,37 @@ def test_binary_change_to_reviewed_file_refused(pins_repo, staged, path, text):
             guard.staged(read, "pin", public=True, repo=_TARGET)
         else:
             guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("binary", [False, True])
+def test_merge_only_release_change(pins_repo, path, text, binary):
+    read, stage, _ = pins_repo
+    if binary:
+        stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "baseline")
+    base = read("rev-parse", "HEAD")
+    tree = read("write-tree").strip()
+    other = read("commit-tree", tree, "-p", base, "-m", "other").strip()
+    read("commit", "--allow-empty", "-qm", "topic")
+    read("merge", "--no-commit", other)
+    stage(path, text + "changed\n")
+    _check_both(read, "digest provenance")
+    stage(path, text)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_binary_merge_differs_only_from_second_parent(pins_repo, allowed):
+    read, stage, _ = pins_repo
+    stage(".gitattributes", f"{_SOURCE} binary\n")
+    stage(_SOURCE, _CODE if allowed else _CODE + "changed\n")
+    read("commit", "-qm", "baseline")
+    stage(_SOURCE, "other\n")
+    other = read("commit-tree", read("write-tree").strip(), "-p", "HEAD", "-m", "other").strip()
+    read("restore", "--staged", "--worktree", "--", _SOURCE)
+    read("merge", "--no-commit", "--no-ff", "-s", "ours", other)
+    _check_both(read, None if allowed else "digest provenance")
