@@ -43,7 +43,8 @@ Lead with the outcome or decision and what the reader should do next.
 
 ## Build and check offline
 
-Copy [the synthetic example](assets/page.html) into a local staging directory.
+Copy [the synthetic example](assets/page.html) and [its index](assets/index.html)
+into a local staging directory. Keep both files at mode `0644`.
 Replace all sample content, set the document language, title and date, and
 escape source text as text. Use a unique name such as
 `2030-04-12-retro-search.html`. Keep published dated HTML immutable.
@@ -51,7 +52,8 @@ On collision compare bytes. Reuse identical content, otherwise issue a
 new revision such as `2030-04-12-retro-search-r2.html` with a correction
 note and a link back. Never overwrite an earlier edition.
 
-Maintain a stable `index.html` using the same shell. List the latest plan,
+Update the sample link when renaming the page. Maintain a stable
+`index.html` using the same shell. List the latest plan,
 retro and design notices first with descriptive relative links, dates and
 revision labels. Retain older entries. Link each page back to the index.
 Keep reading self-contained with inline CSS, embedded illustrations with
@@ -78,7 +80,7 @@ Record browser, widths, zoom, failures and fixes. Recheck after edits.
    mismatch, stale cache, login page or uncertain read, stop before notifying.
 3. For an authorized weekly retro, prepare a short spoken summary with
    verified outcomes, caveats and ranked actions. Include it in the report.
-   Follow the [weekly workflow](../../docs/dream.md) when enabled. After
+   Follow the [weekly workflow](https://github.com/intigraph/shantytown/blob/main/docs/dream.md) when enabled. After
    lane reports close, put exactly one standalone line in the compile notes
    using the verified dated URL, for example
    `Report URL: https://example.org/2030-04-12-retro-search.html`.
@@ -96,7 +98,7 @@ Record browser, widths, zoom, failures and fixes. Recheck after edits.
 
 [skills.json](skills.json) is the contents of the tooling manifest's
 `skills` map to merge with existing entries. The source root denotes the
-checkout containing this directory. See [tooling](../../docs/harnesses.md)
+checkout containing this directory. See [tooling](https://github.com/intigraph/shantytown/blob/main/docs/harnesses.md)
 for resolution. This input grants no activation. The repository pendant
 builder stages tracked files from the release revision. Staging alone
 proves neither export of skill text nor receiver installation.
