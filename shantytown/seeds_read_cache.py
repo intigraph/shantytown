@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -259,8 +260,10 @@ def stale_lookup(parts, validate, *, ttl=None, owner_display=False):
 @contextmanager
 def projection_reads(budget=None):
     """Collect the oldest observation used by one exact owner projection."""
+    fallback = (budget or {}).get("missing_sibling")
     token = _PROJECTION.set({"mark": None, "paths": set(), "epoch": None,
-                              "refresh": False, "pending": [], "budget": budget,
+                              "refresh": fallback is not None, "fallback": fallback,
+                              "pending": [], "budget": budget,
                               "watermark": None, "server": None, "failure": None,
                               "parent": _PROJECTION.get()})
     try:
@@ -320,6 +323,49 @@ def routed_read(server, fetch):
     return result
 
 
+def _missing_sibling(error, graph):
+    if error.code != 400:
+        return False
+    with error:
+        # Parsing can stop before Content-Length, leaving even an empty mapping.
+        if getattr(error.headers, "defects", None):
+            return False
+        # HTTPResponse can silently consume malformed chunk delimiters.
+        # Only a single fixed length lets us check for a short read here.
+        lengths = []
+        headers = error.headers or {}
+        # HTTPMessage can fold a second framing field into an unrelated
+        # value without recording a defect. Inspect values before unfolding.
+        fields = headers.raw_items() if hasattr(headers, "raw_items") else headers.items()
+        for name, value in fields:
+            if "\r" in value or "\n" in value:
+                return False
+            if name.lower() in ("transfer-encoding", "content-encoding"):
+                return False
+            if name.lower() == "content-length":
+                lengths.append(value.strip(" \t").lstrip("0"))
+        if len(lengths) != 1:
+            return False
+        length = lengths[0]
+        if len(length) > 4 or not length.isascii() or not length.isdecimal():
+            return False
+        expected = int(length)
+        if expected > 4096:
+            return False
+        try:
+            body = error.read(4097)
+        except HTTPException:
+            return False
+        if len(body) != expected:
+            return False
+    # Preserve duplicate keys so an ambiguous error cannot authorize recovery.
+    try:
+        pairs = json.loads(body.decode("utf-8"), object_pairs_hook=tuple)
+    except (ValueError, RecursionError):
+        return False
+    return pairs == (("error", "unknown graph IRI: " + graph),)
+
+
 def certify_projection(server, graphs, entities, membership, timeout, opener):
     """Prove no relevant scoped changes since ANY query/cache observation.
 
@@ -328,6 +374,15 @@ def certify_projection(server, graphs, entities, membership, timeout, opener):
     The source change log retains whole transactions, including retractions.
     """
     scope = _projection_check(server)
+    fallback = scope and scope["fallback"]
+    if fallback is not None:
+        old_server, primary, old_store, floor, old_epoch = fallback
+        mark = scope["mark"]
+        if (server.rstrip("/") != old_server or tuple(graphs) != (primary, primary + "#seeds-ephemeral")
+                or seeds_reader.split() or "routed" in scope or mark is None
+                or mark[0] != old_store or mark[1] < floor):
+            raise ValueError("projection source changed during sibling recovery")
+        scope["epoch"] = old_epoch
     if scope is not None and (seeds_reader.split() or "routed" in scope):
         if scope["mark"] is not None or not seeds_reader.split():
             raise StoreChanged("Seeds route changed during projection")
@@ -361,7 +416,21 @@ def certify_projection(server, graphs, entities, membership, timeout, opener):
             request = Request(server.rstrip("/") + "/changes?" + urlencode(
                 {"since": cursor, "graph": graph, "limit": _CHANGE_TX_LIMIT,
                  "capture": "new_values"}), headers=headers)
-            with open_read(server, request, timeout=remaining, opener=opener) as response:
+            try:
+                feed = open_read(server, request, timeout=remaining, opener=opener)
+            except HTTPError as error:
+                # Older boards register the sibling on first use. Its absence
+                # cannot prove that no temporary item appeared during selection.
+                if (fallback is not None or scope["budget"] is None or target is None
+                        or len(graphs) != 2 or graph != graphs[0] + "#seeds-ephemeral"
+                        or cursor != since or error.url != request.full_url
+                        or not _missing_sibling(error, graph)):
+                    raise
+                _forget_projection(scope)
+                scope["budget"]["missing_sibling"] = (
+                    server.rstrip("/"), graphs[0], store, target, epoch)
+                raise WatermarkMoved("missing ephemeral feed requires fresh projection") from error
+            with feed as response:
                 if response.status != 200:
                     raise ValueError("projection change feed unavailable")
                 body = response.read(_LIMIT + 1)
@@ -414,6 +483,8 @@ def certify_projection(server, graphs, entities, membership, timeout, opener):
                 scope["epoch"] = epoch
                 _publish_projection(scope, (store, target))
                 return
+            if fallback is not None:
+                raise ValueError("global watermark advanced during sibling recovery")
             if next_tx >= target or len(transactions) < _CHANGE_TX_LIMIT:
                 break
             cursor = next_tx

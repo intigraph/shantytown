@@ -2,6 +2,7 @@
 from forge_fixtures import GITHUB, FORGEJO
 import json
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -93,11 +94,9 @@ def test_fill_balances_each_reservation(tmp_path, verdict):
 
 
 def test_named_account_preference_only_routes_default_accounts(monkeypatch):
-    from types import SimpleNamespace
-
     account = SimpleNamespace(harness="claude", default=True)
     cfg = SimpleNamespace(accounts={"standard": account})
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "standard"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "standard"))
     assert cli._spawn_balance(None, cfg).prefer == "claude"
     account.default = False
     assert cli._spawn_balance(None, cfg) is None
@@ -135,7 +134,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     root, _, launched = store
     config = root / "shantytown.toml"
     config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2"))
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.REFRESH))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.REFRESH))
     for item in ("it-1", "it-2"):
         assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
     assert [card.harness for card in launched] == ["codex", "claude"]
@@ -145,7 +144,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
 def test_spawn_balance(store, monkeypatch, refused, override, expected):
     root, _, _ = store
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "base"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "base"))
     monkeypatch.setattr(cli, "_spawn_governor_refusal",
                         lambda a, card: "held" if card.harness == refused else "")
     args = ["--harness", override] if override else []
@@ -686,7 +685,6 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
     # AdmissionUnavailable used to print only, so the job ended
     # "launch refused (see the spawner's stderr)" with no recorded cause.
     import contextlib
-    from types import SimpleNamespace
     from shantytown import cli, fleet_governor as fg
 
     @contextlib.contextmanager
@@ -706,7 +704,6 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
 def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypatch):
     # Back-to-back launches each hit the busy admission lock and
     # each refusal ended a job. The drain must stop at the first one, recruit included.
-    from types import SimpleNamespace
     from shantytown import cli
     for item in ("it-1", "it-2", "it-3"):
         req = eph.Request(job="task", item=item, repo="o/n", harness="claude")
@@ -926,7 +923,7 @@ def priority_lanes(monkeypatch, floors):
     monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
     monkeypatch.setattr(cli, "_governors", lambda a: (cli.config.load(a.root), {"base": object()}))
     monkeypatch.setattr(cli, "_governor_for", lane)
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "codex"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "codex"))
     monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
 
 
@@ -960,7 +957,6 @@ def test_drain_rechecks_priority_before_reservation(store, monkeypatch, pin, oth
 
 
 def test_recruit_checks_each_priority(store, monkeypatch):
-    from types import SimpleNamespace
     root, _, _ = store
     priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
     admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
@@ -1032,7 +1028,6 @@ def test_drain_preview_counts_the_alternate_slot_once():
 
 
 def test_ready_event_uses_normalized_priority(store, monkeypatch):
-    from types import SimpleNamespace
     root, _, _ = store
     priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
     admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
@@ -1261,3 +1256,18 @@ def test_claim_counts_even_after_ordinary_limit_drops(tmp_path):
     waiting, claimed = eph.tickets(tmp_path)
     claimed["state"] = eph.CLAIMED
     assert recruit.slot_room(tmp_path, pol, queued=[waiting, claimed]) == (1, 0)
+
+
+@pytest.mark.parametrize("change, required, labels, refused", [
+    ({}, "sprint", ("Sprint",), True),
+    ({}, "sprint", ("sprint",), False),
+    ({}, None, (), False),
+    ({"recruit": {"requester": "chaski", "source": recruit.READY_WORK_SOURCE}}, "sprint", (), False),
+    ({"requester": "boss", "recruit": None}, "sprint", (), False),
+])
+def test_only_a_ranked_pick_is_refused_for_a_lost_label(change, required, labels, refused):
+    ticket = {"item": "a", "requester": recruit.REQUESTER,
+              "recruit": {"source": "drain", "tier": "now"}, **change}
+    why = recruit.label_refusal(ticket, required, SimpleNamespace(labels=labels))
+    assert bool(why) is refused
+    assert recruit.label_refusal(ticket, required, None) == ""

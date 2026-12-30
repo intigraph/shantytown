@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from types import SimpleNamespace
+import os
 import time
 
 import pytest
@@ -72,6 +73,50 @@ def test_deficits_discount_starts_and_respect_lanes(tmp_path):
     assert "1 general, 1 P0-only" in row["line"]
     assert "0 locally eligible successors, short by 3" in row["line"]
     assert eph.tickets(tmp_path) == before
+
+
+def test_pending_general_start_across_reserved_and_general_releases(tmp_path, monkeypatch):
+    _deployment(tmp_path, POOL.format(size=3) + "priority_slots = 1\n" + BUNDLE)
+    monkeypatch.setattr(notices, "dispatch", lambda *a: pytest.fail("immediate wake"))
+    _live(tmp_path, 1, priority=0)
+    _live(tmp_path, 2, priority=2)
+    _ticket(tmp_path, 1, priority=2, state=eph.CLAIMED,
+            claimed_at=time.time(), claimed_by=os.getpid())
+    claim, = eph.tickets(tmp_path)
+    holders = {job["priority"]: job for job in eph.live(tmp_path)}
+
+    observe(tmp_path)
+    original, = rows(tmp_path)
+    assert "3/3 slots" in original["line"] and "0 general, 0 P0-only" in original["line"]
+
+    for priority, used, general in [(0, 2, 0), (2, 1, 1)]:
+        eph.write(tmp_path, dict(holders[priority], state=eph.DONE))
+        observe(tmp_path)
+        pending, = rows(tmp_path)
+        assert pending["id"] == original["id"] and pending["state"] == "pending"
+        assert f"{used}/3 slots" in pending["line"]
+        assert f"{general} general, 1 P0-only" in pending["line"]
+        assert "0 locally eligible successors, short by 3" in pending["line"]
+        assert eph.tickets(tmp_path) == [claim]
+
+    delivered = []
+    notices.on_turn(tmp_path, "boss", lambda to, body: delivered.append(body) or True)
+    assert len(delivered) == 1 and pending["line"] in delivered[0]
+
+    # Filling both openings still leaves the buffer one short.
+    _ticket(tmp_path, 2, priority=0)
+    for n in (3, 4, 5):
+        _ticket(tmp_path, n, priority=2)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["sent"]
+    _ticket(tmp_path, 6, priority=2)
+    observe(tmp_path)
+    _ticket(tmp_path, 2, priority=0, not_before=time.time() + 600)
+    observe(tmp_path)
+    sent, fresh = rows(tmp_path)
+    assert sent["state"] == "sent" and fresh["state"] == "pending"
+    assert "2/3 slots" in fresh["line"] and "0 general, 1 P0-only" in fresh["line"]
+    assert "3 locally eligible successors, short by 0" in fresh["line"]
 
 
 def test_p0_uses_reserve_first(tmp_path):

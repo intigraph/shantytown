@@ -182,6 +182,21 @@ def skip_reason(row, state: State) -> str | None:
     return None
 
 
+def label_refusal(ticket: dict, required: str | None, item) -> str:
+    """Why a ranked pick must not launch now that its item was read again, or "".
+
+    The fill checks the label once, then the ticket waits for its launch. An
+    item whose label was removed in that gap still launched. `item` is the
+    drain's own claim read; None (nothing read) refuses nothing. Chaski events
+    and manual launches never had this rule, so they do not gain it here."""
+    source = ticket.get("recruit")
+    if (required is None or item is None or ticket.get("requester") != REQUESTER
+            or not isinstance(source, dict) or source.get("requester") is not None
+            or required in item.labels):
+        return ""
+    return f"item {ticket['item']} no longer has the required label {required}"
+
+
 def rank(items, state: State) -> list[dict]:
     """The recruit order: one pick per eligible row, best first.
 
@@ -362,11 +377,11 @@ def status_lines(root, policy, pool, jobs, queued, now):
     lines.append(f"last local ready-work admission: {event}"
                  + ("; check the event feed" if check_feed and free > 0 else ""))
     if policy.recruit:
-        lines.append("last ranked ready read: " + _ranked_evidence(root, now))
+        lines.append("last ranked ready read: " + _ranked_evidence(root, now, policy.require_ready_label))
     return lines
 
 
-def _ranked_evidence(root, now):
+def _ranked_evidence(root, now, label=None):
     try:
         state = _observations(root)
         if not isinstance(state, dict):
@@ -383,7 +398,11 @@ def _ranked_evidence(root, now):
             raise ValueError("invalid candidate count")
         skips = [f"{reason} {n}" for reason, n in sorted(state.get("skipped", {}).items())
                  if re.fullmatch("[a-z-]{1,40}", reason) and type(n) is int and n > 0]
-        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "")
+        # Hundreds of "ineligible" rows read as a fault in the pool, when the
+        # sprint had simply run out of labelled tasks.
+        gate = (f'; only tasks labelled "{label}" can be recruited'
+                if label is not None and state.get("skipped", {}).get("ineligible") else "")
+        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "") + gate
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return "UNKNOWN (unreadable observation)"
 
@@ -434,23 +453,35 @@ def target(policy) -> int:
 
 
 def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> int:
-    """Ordinary room for callers that cannot assume a P0 candidate."""
-    return slot_room(root, policy, live, queued, pool=pool, now=now)[1]
+    """Signed ordinary room, including the backlog even when already over capacity."""
+    usage = _slot_usage(root, policy, live, queued, pool, now)
+    if usage is None:
+        return 0
+    holders, waiting = usage
+    used = [*holders, *waiting]
+    return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
+               target(policy) - sum(not eph.urgent(job) for job in used))
 
 
 def slot_room(root, policy, live=None, queued=None, *, pool=None, now=None) -> tuple[int, int]:
     """Total and ordinary room after the review reserve. Recount under eph.lock before enqueue."""
+    usage = _slot_usage(root, policy, live, queued, pool, now)
+    if usage is None:
+        return 0, 0
+    return _remaining(*usage, policy.max_agents - policy.recruit_reserve, target(policy))
+
+
+def _slot_usage(root, policy, live, queued, pool, now):
     pool = eph.pool_state(root) if pool is None else pool
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
-        return 0, 0
+        return None
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
     # A ticket kept for a passing reason wants no slot until it is due. Counting
     # it let one red repository stop recruitment for all the others.
     now = time.time() if now is None else now
     waiting = [t for t in eph.taking_slots(queued) if not eph.on_hold(t, now)]
-    return _remaining(eph.slot_holders(live), waiting,
-                      policy.max_agents - policy.recruit_reserve, target(policy))
+    return eph.slot_holders(live), waiting
 
 
 def _remaining(holders, tickets, cap, ordinary_cap):

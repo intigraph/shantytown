@@ -1,5 +1,8 @@
 """Exact owner reads tolerate unrelated commits, never membership changes."""
 import json
+from http.client import HTTPResponse
+from io import BytesIO
+from urllib.error import HTTPError
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -42,6 +45,8 @@ def wire(monkeypatch, tmp_path):
         params = parse_qs(parsed.query)
         graph, since = params["graph"][0], int(params["since"][0])
         state["feeds"].append((graph, since))
+        if "on_feed" in state:
+            state["on_feed"](graph, request.full_url)
         entity = plate.SEEDS + "item/other"
         attribute = state.get("attribute", plate.SCHEMA + "description")
         mode = state["mode"]
@@ -332,3 +337,106 @@ def test_legacy_blocker_change_restarts_owner_selection(wire, monkeypatch):
     assert not plate.owner_rows(proof, "worker").complete
     # A field-only repair takes four queries and would miss a membership change.
     assert state["queries"] == 6
+
+
+SIBLING = G + "#seeds-ephemeral"
+MISSING = json.dumps({"error": "unknown graph IRI: " + SIBLING}).encode()
+
+
+def test_stable_primary_needs_no_sibling_feed(wire):
+    proof, state = wire
+    state.update(step=0)
+    assert plate.owner_rows(proof, "worker").complete
+    assert state["feeds"] == [(G, 10)]
+
+
+@pytest.mark.parametrize("race", ["stable", "first-create", "store", "epoch", "rollback"])
+def test_missing_sibling_restarts_with_fresh_global_proof(wire, race):
+    proof, state = wire
+
+    def on_feed(graph, url):
+        if graph == SIBLING:
+            state.update(step=0, title="fresh")
+            if race == "store":
+                state["store"] = "replacement"
+            if race == "epoch":
+                state["mode"] = "epoch-change"
+            if race == "rollback":
+                state["tx"] -= 1
+            raise HTTPError(url, 400, "Bad Request", {"Content-Length": str(len(MISSING))}, BytesIO(MISSING))
+        if race == "first-create" and len(state["feeds"]) == 3:
+            # First temporary item commits between fresh selection and proof.
+            state["tx"] += 1
+
+    state["on_feed"] = on_feed
+    result = plate.owner_rows(proof, "worker")
+    if race == "stable":
+        assert result.exact()[0]["title"] == "fresh"
+    else:
+        assert not result.complete
+    assert state["queries"] == 4
+    assert [g for g, _ in state["feeds"]][:2] == [G, SIBLING]
+    assert len(state["feeds"]) <= 3
+
+
+@pytest.mark.parametrize("graph,code,body", [
+    (G, 400, json.dumps({"error": "unknown graph IRI: " + G}).encode()),
+    (SIBLING, 403, MISSING),
+    (SIBLING, 400, MISSING.replace(b"ephemeral", b"other")),
+    (SIBLING, 400, MISSING[:-1] + b', "extra":true}'),
+    (SIBLING, 400, b'{"error":"other",' + MISSING[1:]),
+    (SIBLING, 400, b"bad json"),
+    (SIBLING, 400, b" " * 10000 + MISSING),
+    (SIBLING, None, None),
+])
+def test_only_exact_missing_sibling_can_restart(wire, graph, code, body):
+    proof, state = wire
+
+    def on_feed(current, url):
+        if current == graph:
+            if code is None:
+                raise OSError("offline")
+            raise HTTPError(url, code, "refused", {"Content-Length": str(len(body))}, BytesIO(body))
+
+    state["on_feed"] = on_feed
+    assert not plate.owner_rows(proof, "worker").complete
+    assert state["queries"] == 2
+
+
+@pytest.mark.parametrize("headers,payload,complete", [
+    (f"Content-Length: {len(MISSING)}", MISSING, True),
+    (f"Content-Length: {len(MISSING) + 10}", MISSING, False),
+    ("Content-Length: 4096", MISSING.ljust(4096), True),
+    ("Content-Length: 4097", MISSING.ljust(4097), False),
+    ("X-Test: ok", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\nContent-Encoding: identity", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\ncontent-length: {len(MISSING)}", MISSING, False),
+    (f"Content-Length: {len(MISSING)}, {len(MISSING)}", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\nX-Test: ok\r\n Transfer-Encoding: chunked", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\nX-Test: ok\r\n\tContent-Length: 999", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\nX-Test: ok\r\n Content-Encoding: gzip", MISSING, False),
+    (f"Content-Length: {len(MISSING)}\r\nBad header", MISSING, False),
+    ("Content-Length: invalid", MISSING, False),
+    ("Bad header\r\nContent-Length: 999", MISSING, False),
+    ("X-Test: ok\r\nBad header\r\nContent-Length: 999", MISSING, False),
+    ("Transfer-Encoding: unknown", MISSING, False),
+    ("Transfer-Encoding: chunked\r\nContent-Length: 1", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), False),
+    (f"Content-Length: {len(MISSING)}\r\nContent-Length: 999", MISSING, False),
+    ("Transfer-Encoding: chunked", b"%x\r\n%s\r\n0\r\n\r\n" % (len(MISSING), MISSING), False),
+    ("Transfer-Encoding: chunked", b"%x\r\n%sXX0\r\n\r\n" % (len(MISSING), MISSING), False),
+    ("Transfer-Encoding: chunked", b"%x\r\n%s\r\n" % (len(MISSING), MISSING), False),
+])
+def test_missing_sibling_requires_complete_response(wire, headers, payload, complete):
+    proof, state = wire
+
+    def on_feed(graph, url):
+        if graph == SIBLING:
+            state.update(step=0)
+            raw = f"HTTP/1.1 400 Bad Request\r\n{headers}\r\nContent-Type: application/json\r\n\r\n".encode() + payload
+            response = HTTPResponse(SimpleNamespace(makefile=lambda mode: BytesIO(raw)))
+            response.begin()
+            raise HTTPError(url, response.status, response.reason, response.headers, response)
+
+    state["on_feed"] = on_feed
+    assert plate.owner_rows(proof, "worker").complete is complete
+    assert state["queries"] == (4 if complete else 2)
