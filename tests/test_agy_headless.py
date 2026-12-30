@@ -437,6 +437,12 @@ def test_pane_rejects_replaced_kit(pane):
             pytest.fail("accepted replaced hooks")
 
 
+def _hook_env(env):
+    # Hooks run from a synthetic workspace. Exercise this checkout even when
+    # the interpreter has no editable install or has a different release.
+    return dict(env, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+
+
 def test_pane_executes_job_gate(pane, source_home, caplog, capsys, monkeypatch):
     monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
     import shlex
@@ -469,7 +475,7 @@ token.write_text("rotated")
             args = dict(ServerName="facts", ToolName=method, Arguments={})
             call = dict(id="pane-read", name="call_mcp_tool", args=args)
             payload = dict(workspacePaths=[str(ws)], conversationId="fixture", toolCall=call)
-            out = subprocess.check_output(command, cwd=ws, env=env, input=json.dumps(payload),
+            out = subprocess.check_output(command, cwd=ws, env=_hook_env(env), input=json.dumps(payload),
                                           text=True, timeout=15)
             assert json.loads(out)["decision"] == expected
             assert "fixture-only" not in out
@@ -700,7 +706,7 @@ def _exercise_hooks(pane, monkeypatch, route, case):
                 native["toolResult"] = dict(isError=False, content=[dict(type="text", text="ok")])
             command = hooks[event][0]["hooks"][0]["command"]
             before = log.read_bytes() if log.exists() else b""
-            out = subprocess.check_output(shlex.split(command), cwd=ws, env=env,
+            out = subprocess.check_output(shlex.split(command), cwd=ws, env=_hook_env(env),
                                           input=json.dumps(native), text=True, timeout=10)
             after = log.read_bytes() if log.exists() else b""
             assert (after != before) == allow
