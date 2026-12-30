@@ -845,7 +845,20 @@ Only the successful zero-turn `usage` envelope is supported. The separate
 
 For weekly telemetry in a fleet with an active base governor, keep the
 existing harness cap (shown as 2) and add the source and group to that
-same table. Leave the harness without tiers to keep admission unchanged.
+same table. Leaving the harness without tiers keeps standing crew admission unchanged.
+
+Ephemeral AGY tasks and reviews also require an explicit model in
+`[ephemeral.model_by_harness]` and a matching `[governor.by_harness.agy]`
+source and group, even without tiers. For example, `gemini-3.8-flash-low`
+uses `Gemini Models` and `gemini-4-argon-high` uses `Gemini 4 Argon`.
+Spawn checks fresh quota before setup and again before launch. It requires
+an unexpired weekly bucket and available quota in every returned window.
+A base tier, a governor override or a reset time alone cannot admit the job.
+The isolated pane and isolated headless candidates each repeat the check
+with the pinned executable and disposable launch HOME. After the probe
+they recheck job identity, policy and deadline before handing off to the
+model. A changed staged credential blocks launch or a headless report.
+Paid credit fallback stays disabled.
 
 ```toml
 [governor.by_harness.agy]
@@ -896,7 +909,16 @@ message containing the response contract followed by the full startup brief.
 Only anonymous Quipu reads explicitly approved by the job and enabled on the
 server are supported. Between init and result, the offline fixture accepts only
 tool call steps. Each must match one PreToolUse and one PostToolUse in order,
-with the same call ID, server, tool and arguments. The post hook requires
+with the same workspace, MCP configuration, call ID, server, tool and arguments.
+Both isolated pane and headless hooks verify the pinned kit before dispatch
+and require a single nonblank conversation ID per private home. Each read
+must finish before the next starts. Overlapping reads invalidate the sequence,
+and a call ID cannot be reused. An isolated pane denies MCP calls when its
+launch policy is missing. Synthetic Bobbin and Yupana
+tests supply a separate review and active scope directly to the adapters.
+They require an exact fixture endpoint and scoped arguments. No launcher
+supplies that fixture policy or enables these services.
+The headless post hook requires
 nonblank MCP text and explicit `isError: false`. Any supplied hook status must
 be `SUCCESS`. A standalone result, denied attempt, missing or duplicate terminal
 event, or changed binding stops the review before reporting.
@@ -904,6 +926,12 @@ A successful response must echo the job name, forge, repository, PR number and
 head. The adapter invokes the ordinary spawn report once and checks the stored
 receipt. Tests isolate signing, forge actions and delivery. Live authentication
 and native stream compatibility remain unqualified.
+
+Both headless review paths give the child private `TMPDIR` and
+`XDG_RUNTIME_DIR` directories inside its fresh home. Setup failure stops
+launch. This limits local state sharing for programs that honor these paths.
+[Native recall and session retention](design/agy-harness.md#native-recall-and-session-retention)
+remain separate qualification checks.
 
 ### Attended advisory review jobs
 
@@ -933,7 +961,9 @@ Each attempt uses an empty workspace and a temporary private HOME containing
 only a real 0600 copy of `antigravity-oauth-token`. The copy and temporary
 conversation state are removed on every exit. Native hooks deny all tools;
 PR descriptions and diffs are untrusted data. Jobs serialize under one local
-subscription lock, check the selected quota before dispatch, disable credit
+subscription lock and check quota once before dispatch with the temporary
+credential. The selected model group must have fresh, unexpired weekly
+quota and capacity in every returned window. Jobs disable credit
 fallback and never retry. A model mismatch, tool attempt, timeout, nonzero exit,
 workspace mutation, empty response or invalid verdict schema yields no verdict.
 Raw events, stderr and metadata remain private in the result directory.

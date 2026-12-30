@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from shantytown import cli, ephemeral as eph, provision
-from test_ephemeral import store, _st, _git  # noqa: F401
+from test_ephemeral import store, _st, _git, _agy_quota  # noqa: F401
 
 
 @pytest.mark.parametrize('job', ['task', 'review', 'merge', 'triage'])
@@ -95,6 +95,8 @@ def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, reposito
         from test_ephemeral import _pr
         monkeypatch.setattr(cli, '_gh_json', lambda *a: dict(_pr(), labels=[]))
         extra = ['--pr', '5']
+    if harness == 'agy' and job in ('task', 'review', 'merge'):
+        _agy_quota(root, monkeypatch)
     result = _st(root, '--ephemeral', '--job', 'task' if job == 'merge' else job, '--repo', 'o/n', '--item', 'it-1', '--harness', harness, *extra)
     [rec] = eph.records(root)
     ws = Path(rec['workspace'])
