@@ -146,40 +146,42 @@ def pr_owned(info, item, *, job_names=(), job_prs=()):
 def merged_link_context(root, repo, item, info, comments, host):
     """Explain a refusal only. A haul PR body may also name unfinished members."""
     from . import bound_haul, job_context, publication_binding
-    unknown = "current item ownership unconfirmed"
     head = info.get("head") or {}
     branch = head.get("ref")
-    if not isinstance(branch, str) or not branch.startswith("wt/"):
-        return unknown
+    if info["state"] != "closed" or not isinstance(branch, str) or not branch.startswith("wt/"):
+        return None
     name = branch[3:]
     if not eph.name_fits(name, "task"):
-        return unknown
+        return None
     rec = eph.read(root, name) or {}
     if (not publication_binding._final(rec, name, repo, info["number"], branch)
             or head.get("sha") != rec["publication"]["head"]
             or (head.get("repo") or {}).get("full_name") != repo):
-        return unknown
+        return None
     group = rec.get("bound_haul")
     if not group:
-        return "current item's publication" if rec.get("item") == item else unknown
+        return "current item's publication" if rec.get("item") == item else None
     members = [m for m in group["members"] if m["id"] == item]
     if len(members) != 1 or group.get("undelivered"):
-        return unknown
+        return None
     member, = members
+    outcomes = [m["outcome"] for m in group["actuals"]["members"] if m["id"] == item]
+    if outcomes != [member.get("outcome", "not-started")]:
+        return None
     if member.get("outcome") == "done":
         return "current Haul member's publication"
     if (group.get("handoff") != "yield" or (rec.get("result") or {}).get("verdict") != "yielded"
             or "base" in member or "outcome" in member or "commit" in member
             or not bound_haul.completed(rec)
             or info["number"] not in pr_links(repo, rec["publication"]["url"], host)):
-        return unknown
+        return None
     for row in comments:
         if row.get("text") != member.get("checkpoint_comment"):
             continue
         proven = job_context._proven_checkpoint(root, item, row)
         if proven and proven[0] == rec:
             return "yielded Haul checkpoint for prior members, current member unstarted at yield"
-    return unknown
+    return None
 
 
 def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False,
@@ -213,7 +215,7 @@ def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False,
             context = "current item ownership unconfirmed"
             if merged_context:
                 try:
-                    context = merged_context(info)
+                    context = merged_context(info) or context
                 except Exception:  # A diagnostic read must never displace the merge refusal.
                     pass
             refuse_landed_pr(repo, number, f"already merged ({context}). Verify remaining work on main")

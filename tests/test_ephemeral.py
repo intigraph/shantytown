@@ -7967,6 +7967,8 @@ def test_bound_haul_yield_is_not_a_failure(bound_store, monkeypatch):
     ("finished", "current Haul member's publication"),
     ("edited", "ownership unconfirmed"),
     ("other-head", "ownership unconfirmed"),
+    ("other-author", "ownership unconfirmed"),
+    ("started", "ownership unconfirmed"),
 ])
 def test_queue_refuses_merged_haul_link(bound_store, monkeypatch, capsys, case, expected):
     run = _yielded_haul(bound_store, monkeypatch, host="github.com")
@@ -7978,7 +7980,12 @@ def test_queue_refuses_merged_haul_link(bound_store, monkeypatch, capsys, case, 
     body = "Bound haul pull request: https://github.com/o/n/pull/7" if case == "finished" else _posted(run)
     if case == "edited":
         body += " private-note"
-    _member_comments(tracker, monkeypatch, {item: [(run.name, body)]})
+    if case == "started":
+        rec = eph.read(root, run.name)
+        rec["bound_haul"]["members"][1]["base"] = run.head
+        eph.write(root, rec)
+    author = "stranger" if case == "other-author" else run.name
+    _member_comments(tracker, monkeypatch, {item: [(author, body)]})
     _git("remote", "set-url", "origin", "https://github.com/o/n.git", cwd=root.parent / "fixture-src")
     repo = dict(full_name="o/n")
     info = dict(number=7, state="closed", merged=True, base=dict(repo=repo),
@@ -7992,6 +7999,7 @@ def test_queue_refuses_merged_haul_link(bound_store, monkeypatch, capsys, case, 
     _st(root, "--drain")
     err = capsys.readouterr().err
     assert expected in err and "already merged" in err and "--despite-landed REASON" in err
+    assert "Verify remaining work on main" in err
     assert "private-note" not in err and run.head not in err and body not in err
     assert not launched and not eph.tickets(root) and not eph.live(root)
 

@@ -5986,7 +5986,7 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
                                   where=lambda row: row.get("item") == req.item)
            if r.get("item") == req.item and r.get("repo") == req.repo]
     job_prs = {r.get("pr") for r in own} | {(r.get("publication") or {}).get("pr") for r in own}
- 
+
     def merged_context(info):
         comments = (dict(rows[i - 1], text=body) for i, body in bound
                     if info["number"] in pr_links(req.repo, body, host))
