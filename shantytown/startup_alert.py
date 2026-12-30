@@ -23,7 +23,7 @@ def _identity(value):
 
 
 def stage(root, rec, reason, now, *, crashed=False, grant=False):
-    """Under the ledger lock, save only controller classifications and identities."""
+    """Return False for exclusions, None for a retryable storage failure."""
     if re.search("already has a (task job|review)", reason):
         return False
     try:
@@ -44,7 +44,20 @@ def stage(root, rec, reason, now, *, crashed=False, grant=False):
         return True
     except Exception as exc:
         print(f"startup incident NOT saved ({type(exc).__name__})", file=sys.stderr)
-        return False
+        return None
+
+
+def retry_drop(root, ticket):
+    """The dropped ticket owns the incident until staging succeeds."""
+    try:
+        with eph.lock(root):
+            path = eph.queue_dir(root) / "dropped" / eph._ticket_path(root, ticket["id"]).name
+            saved = eph._read_record(root, path, trusted=True)
+            if saved.get("startup_retry") and stage(root, saved, saved["reason"], saved["dropped_at"]):
+                del saved["startup_retry"]
+                eph._write_record(root, path, saved)
+    except Exception as exc:
+        print(f"startup incident retry pending ({type(exc).__name__})", file=sys.stderr)
 
 
 def _publish(root, db, path, cfg):

@@ -282,3 +282,24 @@ def test_interrupted_refill_retains_receipt_and_allows_escalation(tmp_path):
     _ticket(tmp_path, 1)
     observe(tmp_path)
     assert [dict(row) for row in rows(tmp_path)] == [dict(original)]
+
+
+def test_failed_low_during_escalation_still_needs_delivery(tmp_path):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+
+    def worsen_during_send(*_):
+        _ticket(tmp_path, 1, not_before=time.time() + 600)
+        observe(tmp_path)
+        return False
+
+    assert notices.on_turn(tmp_path, "boss", worsen_during_send) is False
+    _ticket(tmp_path, 1)
+    observe(tmp_path)
+    warning, = rows(tmp_path)
+    assert warning["state"] == "pending" and "2/2 slots" in warning["line"]
+    assert notices.on_turn(tmp_path, "boss", lambda *_: True)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["sent"]

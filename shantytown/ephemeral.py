@@ -2698,7 +2698,8 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False,
         from . import startup_alert
         incident = startup_alert.stage(root, t, reason, now)
     out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason,
-                                   **({"startup_incident": True} if incident else {}),
+                                   **({"startup_incident": True} if incident is not False else {}),
+                                   **({"startup_retry": True} if incident is None else {}),
                                    **({"lost": True} if lost else {})),
                               indent=2, sort_keys=True))
     _ticket_path(root, tid).unlink()
@@ -2744,7 +2745,8 @@ def write_kept(path: Path, ticket: dict) -> None:
     os.replace(tmp, path)
 
 
-def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
+def dropped(root, now: float, within: float = DROPPED_VISIBLE_S, *,
+            include_retries=False) -> list[dict]:
     """Tickets dropped in the last `within` seconds, newest first, so --list
     shows a ticket that failed instead of letting it vanish (aegis-za4f.16)."""
     out = []
@@ -2753,7 +2755,7 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
             t = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if now - (t.get("dropped_at") or 0) <= within:
+        if now - (t.get("dropped_at") or 0) <= within or (include_retries and t.get("startup_retry")):
             out.append(t)
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 

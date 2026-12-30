@@ -12038,9 +12038,10 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
     if ticket.get("lost") or ticket["job"] in ("apply", "review") and not started:
         # No job record exists to carry this failure to the item. An apply that
         # waited and was then refused says so there too: the wake can be missed.
+        reason = "startup failed" if ticket.get("startup_retry") else ticket["reason"]
         try:
             _spawn_item_comment(a)(ticket["item"], f"Queued {ticket['job']} job {ticket['id']} "
-                                   f"failed before it started: {ticket['reason']}. "
+                                   f"failed before it started: {reason}. "
                                    "Nothing will retry it by itself. "
                                    + eph.requeue_hint(a.root, ticket))
         except Exception as error:  # noqa: BLE001 — --list still shows the failure
@@ -12077,11 +12078,19 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
 def _spawn_notify_dropped(a):
     """Tell each requester, once, why its ticket is gone and how to queue it again."""
     from . import ephemeral as eph, startup_alert
+    now = time.time()
+    tickets = eph.dropped(a.root, now, include_retries=True)
+    for ticket in tickets:
+        if ticket.get("startup_retry"):
+            startup_alert.retry_drop(a.root, ticket)
     if startup_alert.directory(a.root).exists():
         startup_alert.flush(a.root, _spawn_result_route(a, _panes(a))[2])
-    for ticket in eph.dropped(a.root, time.time()):
+    for ticket in tickets:
+        if now - (ticket.get("dropped_at") or 0) > eph.DROPPED_VISIBLE_S:
+            continue
         hint = eph.requeue_hint(a.root, ticket)
-        _spawn_queue_notice(a, ticket, f"dropped {ticket['id']}: {ticket['reason']}"
+        reason = "startup failed" if ticket.get("startup_retry") else ticket["reason"]
+        _spawn_queue_notice(a, ticket, f"dropped {ticket['id']}: {reason}"
                             + (f". {hint}" if hint else ""))
 
 

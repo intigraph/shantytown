@@ -129,3 +129,46 @@ def test_failed_nudge_reaches_stop_as_an_incident_even_after_name_reuse(tmp_path
     assert "Ephemeral startup incidents" in text
     assert text.count("it-1 task eph-task-abcdef") == 2 and "grant only" in text
     assert "PRIVATE" not in text and "agent(s) stopped" not in text
+
+
+def test_pool_drop_retries_staging_without_exposing_reason(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral as eph, recruit
+    from test_stop_policy_pool import _deployment, _ticket
+
+    _deployment(tmp_path)
+    _ticket(tmp_path, 1, requester=recruit.REQUESTER)
+    wakes = []
+    monkeypatch.setattr(cli, "_panes", lambda _: None)
+    monkeypatch.setattr(cli, "_spawn_result_route",
+                        lambda *_: (None, None, lambda _, text: wakes.append(text) or True))
+    write = eph._write_record
+
+    def fail_pending(root, path, data):
+        if path.parent == alerts.directory(root):
+            raise OSError("PRIVATE")
+        write(root, path, data)
+
+    args = SimpleNamespace(root=tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(eph, "_write_record", fail_pending)
+        with eph.lock(tmp_path):
+            eph.drop(tmp_path, "q-000000000001", "PRIVATE", notices.time.time(), refused=True)
+        cli._spawn_notify_dropped(args)
+        assert "PRIVATE" not in str(wakes)
+    cli._spawn_notify_dropped(args)
+    cli._spawn_notify_dropped(args)
+    event, = FilesEvents(tmp_path / "events").pending("boss")
+    assert len(wakes) == 1 and event.detail in wakes[0] and "PRIVATE" not in wakes[0]
+
+
+def test_drained_incident_is_retired_before_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(notices.time, "time", lambda: 100)
+    stage(tmp_path)
+    alerts.flush(tmp_path, lambda *_: False)
+    assert alerts.unresolved(tmp_path, "boss")
+    assert FilesEvents(tmp_path / "events").drain("boss")
+    assert not alerts.unresolved(tmp_path, "boss")
+    monkeypatch.setattr(notices.time, "time", lambda: 161)
+    notices.sweep(tmp_path, notices.Policy(), (None, None, lambda *_: pytest.fail("retyped")))
+    assert states(tmp_path) == ["consumed"]

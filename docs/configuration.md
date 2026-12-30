@@ -1496,6 +1496,8 @@ and again when no slots are used or planned and work can start. A P0-only
 opening still requires P0 work. The alerts reset when all openings are
 covered and at least three successors remain. Recovery also withdraws a
 still-pending request and prevents a failed delivery from requeuing it.
+If a warning fails to send during escalation, the next drain can still
+request the earlier warning when the shortage recedes.
 Overlapping drains trigger a fresh local check without waiting for each
 other. A held or unreadable pool leaves the prior state alone.
 
@@ -1504,7 +1506,9 @@ bundle configuration or a known priority. Each failed attempt leaves a durable
 event before the first pane wake. The administrator receives one classified
 incident per attempt. Lost-start lines and Stop reminders omit the original
 diagnostic, which stays in the job or dropped ticket. Further failures within a minute join the
-next turn or reaper batch. An unconfirmed wake is never typed again. A launch
+next turn or reaper batch. If staging fails, the dropped ticket retains
+the retry without sending the diagnostic to the administrator. Reading the
+event retires any pending wake. An unconfirmed wake is never typed again. A launch
 handed back to the queue does not trigger an incident. Check
 `st agent spawn --list` for current lost starts and replacement work before
 requeueing. The incident records the failure even after recovery.

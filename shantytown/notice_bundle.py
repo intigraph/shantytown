@@ -126,6 +126,9 @@ def connect(root, *, timeout=2):
         CREATE TABLE IF NOT EXISTS refill (
             recipient TEXT PRIMARY KEY, notice TEXT, level INTEGER DEFAULT 1, prior INTEGER DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS refill_inflight (
+            notice TEXT PRIMARY KEY, recipient TEXT, level INTEGER, prior INTEGER
+        );
         CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
         CREATE TABLE IF NOT EXISTS pane_recovery (
             batch TEXT PRIMARY KEY, claim TEXT, attempted REAL, confirmed INTEGER DEFAULT 0
@@ -193,7 +196,7 @@ def reminders(db, recipient, now, *, turn):
     return summaries, panes
 
 
-def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None, startup=False):
+def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None, startup=False, root=None):
     # Commit the ambiguous state BEFORE crossing the pane boundary. A kill
     # after typing and before receipt must never turn into an automatic replay.
     with db:
@@ -211,6 +214,14 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
                                  AND (? OR (urgent=1 AND id=?) OR (urgent=0 AND ? IS NULL))
                                  ORDER BY urgent DESC, created, rowid""",
                               (recipient, turn, urgent_id, urgent_id)).fetchall()
+        if startup or turn:
+            from .events import FilesEvents
+            events = FilesEvents(Path(root) / "events")
+            consumed = {r["id"] for r in rows if r["kind"] == "startup"
+                        and not events.pending_key(recipient, r["id"])}
+            db.executemany("UPDATE notices SET state='consumed' WHERE id=?",
+                           [(key,) for key in consumed])
+            rows = [r for r in rows if r["id"] not in consumed]
         if not rows and not turn:
             return
         bundle = list(bundle_entries(rows))
@@ -242,6 +253,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
         print(f"notice_bundle: delivery UNKNOWN for {recipient} ({batch})", file=sys.stderr)
         return
     with db:
+        db.execute("BEGIN IMMEDIATE")
         if panes:
             if result:
                 db.executemany("UPDATE pane_recovery SET confirmed=1 WHERE batch=?",
@@ -251,6 +263,16 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
         if result and rows:
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
+        for attempt in db.execute("""SELECT * FROM refill_inflight WHERE notice IN
+                                     (SELECT id FROM notices WHERE batch=?)""", (batch,)).fetchall():
+            if not result:
+                # A second escalation may itself still be awaiting a receipt.
+                args = (attempt["prior"], recipient, attempt["level"])
+                db.execute("UPDATE refill_inflight SET prior=? WHERE recipient=? AND prior=?", args)
+                db.execute("UPDATE refill SET prior=? WHERE recipient=? AND prior=?", args)
+                db.execute("""UPDATE refill SET level=? WHERE recipient=? AND level=?
+                              AND notice IS NULL""", args)
+            db.execute("DELETE FROM refill_inflight WHERE notice=?", (attempt["notice"],))
         if not result:
             # Recovery cannot withdraw an in-flight UNKNOWN. On definite
             # failure discard it if another low period now owns the latch.
@@ -264,7 +286,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
 def startup(root, db, policy, recipient, wake, now):
     from . import halt
     if wake is not None and halt.active(root) is None:
-        deliver(db, policy, recipient, recipient, wake, now, startup=True)
+        deliver(db, policy, recipient, recipient, wake, now, startup=True, root=root)
 
 
 def dispatch(root, db, policy, recipient, routes, now):
@@ -352,6 +374,7 @@ def _refill_transition(db, recipient, reading, now):
         if reading.level == RefillLevel.HEALTHY:
             db.execute("""DELETE FROM notices WHERE state='pending' AND id IN
                           (SELECT notice FROM refill WHERE recipient=?)""", (recipient,))
+            db.execute("DELETE FROM refill_inflight WHERE recipient=?", (recipient,))
             db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
             return
 
@@ -378,6 +401,12 @@ def _refill_transition(db, recipient, reading, now):
             return
         if reading.level <= prior:
             return
+
+        # An escalation can overtake a sender before its receipt arrives.
+        # Keep its identity so only that period can roll back a definite miss.
+        if latch and latch["state"] == "UNKNOWN":
+            db.execute("INSERT OR IGNORE INTO refill_inflight VALUES (?,?,?,?)",
+                       (latch["notice"], recipient, latch["level"], latch["prior"]))
 
         # Sent and UNKNOWN batches retain their original line and receipt.
         key = "refill:" + uuid.uuid4().hex
@@ -435,7 +464,7 @@ def on_turn(root, me, emit):
         cfg, error = load_or_default(root)
         if not error and me in cfg.notice_bundle.agents:
             with closing(connect(root)) as db:
-                return deliver(db, cfg.notice_bundle, me, me, emit, time.time(), turn=True)
+                return deliver(db, cfg.notice_bundle, me, me, emit, time.time(), turn=True, root=root)
     except Exception as exc:
         print(f"notice_bundle: turn UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
