@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -789,105 +790,50 @@ def _scan_script_lock(read, commit, path, item_exists):
     return text.splitlines()
 
 
-# Public archive pins from intigraph/desire-path releases/download/v0.19.2/checksums.txt.
-# Keep the trust root outside the candidate tree. The offline test reconstructs
-# the published manifest, including the two archives outside this policy.
-DARWIN_AMD64_SHA256 = "9c95c94879a0b73b458bc18765488072217072f3221ca4cf23236943ab68c837"
-DARWIN_ARM64_SHA256 = "ee10b38e942c16bd0a060718861798e76f5b7efe53765e22c92e5302cc6b191b"
-LINUX_AMD64_SHA256 = "4177afb13736e722b6bd5022dea44d0dd798b11ffe4b51fab5d645eb36e3378f"
-LINUX_ARM64_SHA256 = "e3f14db721124e3c0b144c8e29b7dfe398ab8ed893eff9067b9c959aa06f5b4f"
-_DESIRE_PATH_SUMS = {
-    "darwin_amd64": DARWIN_AMD64_SHA256,
-    "darwin_arm64": DARWIN_ARM64_SHA256,
-    "linux_amd64": LINUX_AMD64_SHA256,
-    "linux_arm64": LINUX_ARM64_SHA256,
-}
-_TAMBO_PINS = "builtins/pins.toml"
-_TAMBO_CREW = "src/crew.rs"
-
-# Reviewed against the wheel and SHA256SUMS from the public v0.68.0 release.
-SHANTYTOWN_WHEEL_SHA256 = "65afe6579c1c616307f3768503006d4f2a7cdb0f06d4b9dea3a2c7ad5f0226ee"
-_WHEEL_PIN = (
-    'const SHANTYTOWN_VERSION: &str = "0.68.0";',
-    'const SHANTYTOWN_WHEEL_SHA256: &str =',
-    f'    "{SHANTYTOWN_WHEEL_SHA256}";',
-)
-_WHEEL_DOWNLOAD = """    let wheel = download
-        .path()
-        .join(format!("shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"));
-    download_https(
-        &format!(
-            "https://github.com/intigraph/shantytown/releases/download/v{SHANTYTOWN_VERSION}/shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"
-        ),
-        &wheel,
-    )?;
-    verify_fixed_checksum(&wheel, SHANTYTOWN_WHEEL_SHA256, "Shantytown wheel")?;"""
+def _release_proofs(read, forge, repo):
+    # Walk-up discovery can find a policy supplied by the candidate itself.
+    root = os.environ.get("SHANTY_ROOT")
+    if not root or not Path(root).is_absolute() or not isinstance(repo, str):
+        return {}
+    proofs = {path: proof for (provider, target, path), proof
+              in policy().publication_release_pins.items()
+              if provider == forge and target == repo}
+    if proofs:
+        from .config import config_path
+        try:
+            tree = Path(read("rev-parse", "--show-toplevel").strip()).resolve(strict=True)
+            if config_path(root).resolve().is_relative_to(tree):
+                raise ValueError
+        except Exception:
+            raise Refused("publication refused: release policy origin unproved") from None
+    return proofs
 
 
-def tambo_release_target(repo, forge):
-    from .publication_providers import GitHub, lookup
-    return repo == "intigraph/tambo" and isinstance(lookup(forge), GitHub)
-
-
-def _wheel_checksum_lines(read, commit):
-    """Prove the split Rust literal even when only its value is in the hunk."""
+def _release_lines(read, commit, path, proof):
+    """Only an independently reviewed whole file can bind a checksum to its use."""
+    expected, checksums = proof
     try:
-        text = read("show", f"{commit}:{_TAMBO_CREW}")
+        spec = f"{commit}:{path}"
+        text = read("show", spec)
+        data = text.encode("utf-8")
+        # Text-mode Git readers can normalize CRLF or strip a final newline.
+        if (len(data) != int(read("cat-file", "-s", spec))
+                or hashlib.sha256(data).hexdigest() != expected):
+            raise ValueError
     except Exception:
-        return {}
-    # Reject ambiguous declarations instead of picking a matching copy.
-    for name in ("SHANTYTOWN_VERSION", "SHANTYTOWN_WHEEL_SHA256"):
-        if len(re.findall(r"\bconst\s+" + name + r"\b", text)) != 1:
-            return {}
-    lines = text.split("\n")
-    if _WHEEL_PIN[0] not in lines:
-        return {}
-    start = lines.index(_WHEEL_PIN[0])
-    if tuple(lines[start:start + 3]) != _WHEEL_PIN:
-        return {}
-    # A second URL or a commented-out copy cannot establish the download.
-    if text.count("shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl") != 2:
-        return {}
-    before, found, _ = text.partition("\n" + _WHEEL_DOWNLOAD + "\n")
-    if not found or "/*" in before or 'r#"' in before:
-        return {}
-    literal = _WHEEL_PIN[2]
-    return {start + 3: (literal, literal.index(SHANTYTOWN_WHEEL_SHA256) + 1)}
-
-
-def _tambo_checksum_lines(read, commit):
-    """Bind canonical target assignments to the parsed package and release."""
-    try:
-        text = read("show", f"{commit}:{_TAMBO_PINS}")
-        package = tomllib.loads(text).get("desire-path", {})
-    except Exception:
-        raise Refused("public publication refused: unreadable release pins") from None
-    if isinstance(package, dict) and "sha256" not in package:
-        return {}
-    expected = {
-        "repo": "intigraph/desire-path",
-        "tag": "v{version}",
-        "version": "0.19.2",
-        "revision": "9c0e11c4978bfb36b327362dfbe9af3415f25a6c",
-        "asset": "desire-path_{version}_{target}.tar.gz",
-        "sums_asset": "checksums.txt",
-        "sha256": _DESIRE_PATH_SUMS,
-    }
-    if package != expected and package != dict(expected, program="dp"):
-        raise Refused("public publication refused: unproved release digest")
-    # A multiline string could contain a second, apparent table and assignments.
-    if '"""' in text or "'" * 3 in text:
-        return {}
-    proven = {}
-    active = False
+        raise Refused("public publication refused: release digest provenance unproved") from None
+    lines = {}
+    seen = set()
     for number, line in enumerate(text.split("\n"), 1):
-        if line.lstrip().startswith("["):
-            active = line.strip() == "[desire-path.sha256]"
-        elif active:
-            match = re.fullmatch(r'[ \t]*([a-z0-9_]+)[ \t]*=[ \t]*"([a-f0-9]{64})"[ \t]*', line)
-            if match and _DESIRE_PATH_SUMS.get(match[1]) == match[2]:
-                proven[number] = (line, match.start(2) + 1)
-    return proven
+        for match in _PATTERNS["digest"].finditer(line):
+            if match.group() in checksums:
+                if match.group() in seen:
+                    raise Refused("public publication refused: ambiguous release digest")
+                seen.add(match.group())
+                lines.setdefault(number, []).append((line, match.start() + 1))
+    if seen != checksums:
+        raise Refused("public publication refused: missing release digest")
+    return lines
 
 
 def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github"):
@@ -902,14 +848,14 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
     post_images = {}
     script_lines = None
     pending_script = False
+    proofs = _release_proofs(read, forge, repo) if public else {}
     pin_lines = {}
 
     def prove_literal(value, number):
-        proof = pin_lines.get(number)
-        if proof and proof[0] == value:
-            proven_literals.add((len(additions), proof[1]))
-            return
-        if path == _TAMBO_PINS:
+        if path in proofs:
+            for line, column in pin_lines.get(number, ()):
+                if line == value:
+                    proven_literals.add((len(additions), column))
             return
         literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
         if not literal:
@@ -933,7 +879,7 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
         if pending_script:
             raise Refused("public publication refused: missing script lock post-image")
         hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
-             workflow_checksums=workflow, release_checksums=path != _TAMBO_PINS,
+             workflow_checksums=workflow, release_checksums=path not in proofs,
              public=public, test_vectors=test_path(path),
              lockfile_checksums=lockfile_kind(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
@@ -961,12 +907,10 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
             pending_script = False
         elif not in_hunk and line.startswith("+++ b/"):
             path = line[6:].removesuffix("\t")
-            pin_lines = {}
-            if public and tambo_release_target(repo, forge):
-                if path == _TAMBO_PINS:
-                    pin_lines = _tambo_checksum_lines(read, commit)
-                elif path == _TAMBO_CREW:
-                    pin_lines = _wheel_checksum_lines(read, commit)
+            if path in proofs:
+                pin_lines = _release_lines(read, commit, path, proofs[path])
+                if commit != head:
+                    _release_lines(read, head, path, proofs[path])
             if public and path.endswith(".py.lock"):
                 script_lines = _scan_script_lock(read, commit, path, item_exists)
                 pending_script = False

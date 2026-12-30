@@ -1,5 +1,6 @@
 """Early publication feedback for source jobs. Publication rechecks the actual commits."""
 
+import json
 import os
 from pathlib import Path
 import shlex
@@ -47,8 +48,8 @@ exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" 
             return "existing commit-msg hook preserved"
         marker = gitdir / _MARKER
         mode = "public" if public else "internal"
-        if public and publication_text.tambo_release_target(repo, forge):
-            mode = "public github intigraph/tambo"
+        if public and repo:
+            mode = json.dumps([forge, repo])
         if marker.is_symlink():
             return "unexpected marker"
         if not marker.exists():
@@ -64,9 +65,9 @@ exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" 
 def main(marker, message):
     try:
         mode = Path(marker).read_text()
-        repo = "intigraph/tambo" if mode == "public github intigraph/tambo" else None
+        forge, repo = (None, None) if mode in {"internal", "public"} else json.loads(mode)
         publication_text.staged(lambda *args: _git(".", *args), Path(message).read_text(),
-                                public=mode != "internal", repo=repo)
+                                public=mode != "internal", repo=repo, forge=forge)
     except publication_text.Refused as exc:
         print(exc, file=sys.stderr)
         return 1

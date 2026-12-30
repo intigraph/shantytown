@@ -1736,273 +1736,196 @@ def test_script_lock_patch_must_match_post_image(script_repo):
         guard.staged(mismatch, "lock", public=True)
 
 
-_TAMBO = "intigraph/tambo"
-_PINS = """[desire-path]
-repo = "intigraph/desire-path"
-tag = "v{version}"
-version = "0.19.2"
-revision = "9c0e11c4978bfb36b327362dfbe9af3415f25a6c"
-asset = "desire-path_{version}_{target}.tar.gz"
-sums_asset = "checksums.txt"
-program = "dp"
+_TARGET = "example/project"
+_PINS = "builtins/pins.toml"
+_SOURCE = "src/crew.rs"
+_SUM = hashlib.sha256(b"archive").hexdigest()
+_OTHER = hashlib.sha256(b"wheel").hexdigest()
+_TABLE = f'[checksums]\nlinux = "{_SUM}"\nmac = "{_OTHER}"\n'
+_CODE = f'''const WHEEL_SHA256: &str =
+    "{_OTHER}";
 
-[desire-path.sha256]
-""" + "".join(f'{target} = "{value}"\n' for target, value in guard._DESIRE_PATH_SUMS.items())
+fn install() {{
+    let wheel = download();
+    verify(wheel, WHEEL_SHA256);
+}}
+'''
 
 
-def test_release_archive_pins_match_published_manifest():
-    windows_amd64_sha256 = "3d2567b9154cc935474740aee26aed79eea53dc6744fa69ad6d660a7d83a1518"
-    windows_arm64_sha256 = "b6b88d66a524447580fd6789fff2a8934f739bee82f66f6681dbeaa2d93d74a0"
-    manifest_sha256 = "7164c17f2053155d8e2aa08228edf1b352c111f17de7f9701c643bdc5a71428b"
-    assert set(guard._DESIRE_PATH_SUMS) == {
-        "darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"}
-    manifest = "".join(
-        f"{digest}  desire-path_0.19.2_{target}.tar.gz\n"
-        for target, digest in sorted(guard._DESIRE_PATH_SUMS.items()))
-    manifest += f"{windows_amd64_sha256}  desire-path_0.19.2_windows_amd64.zip\n"
-    manifest += f"{windows_arm64_sha256}  desire-path_0.19.2_windows_arm64.zip\n"
-    assert hashlib.sha256(manifest.encode()).hexdigest() == manifest_sha256
+def _proof(path, text, checksums):
+    import json
+    return f"""
+[[publication.release_pins]]
+forge = "github"
+repo = "{_TARGET}"
+path = "{path}"
+file_sha256 = "{hashlib.sha256(text.encode()).hexdigest()}"
+checksums = {json.dumps(checksums)}
+"""
 
 
 @pytest.fixture
-def pins_repo(tmp_path, script_repo):
+def pins_repo(script_repo, tmp_path, tmp_path_factory, publication_policy, monkeypatch):
     read, *_ = script_repo
+    root = tmp_path_factory.mktemp("policy")
+    config = root / "shantytown.toml"
+    config.write_text((publication_policy / config.name).read_text()
+                      + _proof(_PINS, _TABLE, [_SUM, _OTHER])
+                      + _proof(_SOURCE, _CODE, [_OTHER]))
+    monkeypatch.setenv("SHANTY_ROOT", str(root))
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
 
-    def stage(text, path="builtins/pins.toml"):
-        pins = tmp_path / path
-        pins.parent.mkdir(parents=True, exist_ok=True)
-        pins.write_text(text)
+    def stage(path, text):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
         read("add", path)
-        return pins
+        return file
 
-    return read, stage
+    return read, stage, config
 
 
-def test_release_pins_bound_to_index_and_each_commit(pins_repo):
-    read, stage = pins_repo
+def _check_both(read, error=None, repo=_TARGET, forge="github"):
+    from contextlib import nullcontext
+
+    def check():
+        return pytest.raises(guard.Refused, match=error) if error else nullcontext()
+
     base = read("rev-parse", "HEAD")
-    pins = stage(_PINS)
-    bad = _PINS.replace("linux_arm64", "linux_other")
-    pins.write_text(bad)
-    guard.staged(read, "pin", public=True, repo=_TAMBO)
-    read("commit", "-qm", "pin")
-    guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
-    stage(bad)
-    pins.write_text(_PINS)
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.staged(read, "pin", public=True, repo=_TAMBO)
-    read("commit", "-qm", "wrong target")
-    stage(_PINS)
-    read("commit", "-qm", "restore")
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
-
-
-@pytest.mark.parametrize("repo,forge,path", [
-    (None, "github", "builtins/pins.toml"),
-    ("other/tambo", "github", "builtins/pins.toml"),
-    (_TAMBO, "forgejo", "builtins/pins.toml"),
-    (_TAMBO, None, "builtins/pins.toml"),
-    (_TAMBO, "github", "other/builtins/pins.toml"),
-])
-def test_release_pin_scope(pins_repo, repo, forge, path):
-    read, stage = pins_repo
-    stage(_PINS, path)
-    with pytest.raises(guard.Refused, match="digest"):
+    with check():
         guard.staged(read, "pin", public=True, repo=repo, forge=forge)
-    base = read("rev-parse", "HEAD")
     read("commit", "-qm", "pin")
-    with pytest.raises(guard.Refused, match="digest"):
+    with check():
         guard.commits(read, base, read("rev-parse", "HEAD"), repo=repo, forge=forge)
 
 
-@pytest.mark.parametrize("old,new", [
-    ("intigraph/desire-path", "other/desire-path"),
-    ("[desire-path]", "[other]"),
-    ("v{version}", "other-{version}"),
-    ("0.19.2", "0.19.3"),
-    ("9c0e11c4", "00000000"),
-    ("{target}", "linux_arm64"),
-    ("checksums.txt", "other.txt"),
-    ("linux_arm64", "linux_amd64"),
-    ("linux_arm64", "windows_arm64"),
-    (guard.LINUX_ARM64_SHA256, guard.DARWIN_ARM64_SHA256),
-    (guard.LINUX_ARM64_SHA256, "aa" * 32),
-    (guard.LINUX_ARM64_SHA256, "short"),
-    ('program = "dp"', 'program = "dp"\nprogram = "dp"'),
-    ("[desire-path.sha256]", "[desire-path.sha256"),
-    ("[desire-path.sha256]", "[other.sha256]"),
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_reviewed_release_uses_index_and_each_commit(pins_repo, path, text):
+    read, stage, _ = pins_repo
+    bad = text.replace(_OTHER, "ab" * 32)
+    stage(path, text.replace(_OTHER, "old"))
+    read("commit", "-qm", "baseline")
+    stage(path, text).write_text(bad)
+    _check_both(read)
+    base = read("rev-parse", "HEAD")
+    stage(path, bad).write_text(text)
+    _check_both(read, "digest")
+    stage(path, text)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("repo,forge,prefix", [
+    (None, "github", ""),
+    ("other/project", "github", ""),
+    (_TARGET, "forgejo", ""),
+    (_TARGET, None, ""),
+    (_TARGET, "github", "other/"),
 ])
-def test_release_pin_unproved(pins_repo, old, new):
-    read, stage = pins_repo
-    stage(_PINS.replace(old, new))
-    with pytest.raises(guard.Refused) as exc:
-        guard.staged(read, "pin", public=True, repo=_TAMBO)
-    assert guard.LINUX_AMD64_SHA256 not in str(exc.value)
+def test_reviewed_release_scope(pins_repo, path, text, repo, forge, prefix):
+    read, stage, _ = pins_repo
+    stage(prefix + path, text)
+    _check_both(read, "digest", repo, forge)
+
+
+@pytest.mark.parametrize("text", [
+    f'version = "1"\nsha256 = "{_SUM}"\n',
+    'assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "' + _SUM + '"\n);\n',
+])
+@pytest.mark.parametrize("repo", ["other/project", _TARGET])
+def test_generic_proofs_only_excluded_for_bound_target(pins_repo, text, repo):
+    read, stage, _ = pins_repo
+    stage(_PINS, text)
+    _check_both(read, "digest" if repo == _TARGET else None, repo)
+
+
+@pytest.mark.parametrize("path,text", [
+    (_SOURCE, _CODE.replace("    let wheel", '    let decoy = r##"\n    let wheel')
+     .replace("\n}", '\n"##;\n}')),
+    (_SOURCE, _CODE.replace("verify(", "skip(")),
+    (_SOURCE, _CODE.replace("download()", "different()")),
+    (_SOURCE, _CODE.replace("const WHEEL", "// const WHEEL")),
+    (_PINS, _TABLE.replace("linux", "other")),
+    (_PINS, _TABLE.replace("[checksums]", "[other]")),
+    (_PINS, _TABLE + f'# {_OTHER}\n'),
+    (_PINS, _TABLE.replace(_SUM, _OTHER)),
+    (_PINS, _TABLE.replace(_SUM, "short")),
+    (_PINS, _TABLE + 'other_sha256 = "' + "aa" * 32 + '"\n'),
+])
+def test_unreviewed_post_image_refused(pins_repo, path, text):
+    read, stage, _ = pins_repo
+    stage(path, text)
+    _check_both(read, "digest provenance")
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("failure", ["missing", "shift", "size", "configured", "unlisted"])
+def test_proof_fails_closed(pins_repo, path, text, failure):
+    read, stage, config = pins_repo
+    stage(path, text)
+    if failure == "configured":
+        config.write_text(config.read_text().replace(
+            "[publication.denylist]", "[publication.denylist]\ndigest = '[a-f0-9]{64}'"))
+    if failure == "unlisted":
+        config.write_text(config.read_text().replace(_OTHER, "ac" * 32))
+
+    def inconsistent(*args):
+        if args[0] == "show":
+            if failure == "missing":
+                raise OSError
+            if failure == "shift":
+                return "\n" + read(*args)
+        if args[0] == "cat-file" and failure == "size":
+            return "0"
+        return read(*args)
+
+    _check_both(inconsistent, "configured-digest" if failure == "configured" else "digest")
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_candidate_cannot_supply_policy(pins_repo, publication_policy, monkeypatch, explicit):
+    read, stage, config = pins_repo
+    (publication_policy / config.name).write_text(config.read_text())
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: publication_policy)
+    if explicit:
+        monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    else:
+        monkeypatch.delenv("SHANTY_ROOT")
+    stage(_SOURCE, _CODE)
+    _check_both(read, "origin unproved" if explicit else "digest")
 
 
 @pytest.mark.parametrize("extra,kind", [
-    ('[other]\nlinux_arm64 = "' + guard.LINUX_ARM64_SHA256 + '"', "digest"),
-    ('[other]\nother_sha256 = "' + "aa" * 32 + '"', "digest"),
-    ("# " + guard.DARWIN_ARM64_SHA256, "digest"),
-    ('[other]\ntoken = "' + "z" * 30 + '"', "token"),
+    ("# " + _SUM, "digest"),
+    ('token = "' + "z" * 30 + '"', "token"),
     ("# node.example.test", "configured-internal-host"),
+    ("# " + _OTHER, "ambiguous"),
 ])
-def test_release_pin_other_hits_still_refuse(pins_repo, extra, kind):
-    read, stage = pins_repo
-    stage(_PINS + extra + "\n")
-    with pytest.raises(guard.Refused, match=kind):
-        guard.staged(read, "pin", public=True, repo=_TAMBO)
+def test_reviewed_file_other_hits_refuse(pins_repo, extra, kind):
+    read, stage, config = pins_repo
+    text = _CODE + extra + "\n"
+    config.write_text(config.read_text().replace(
+        _proof(_SOURCE, _CODE, [_OTHER]), _proof(_SOURCE, text, [_OTHER])))
+    stage(_SOURCE, text)
+    _check_both(read, kind)
 
 
-@pytest.mark.parametrize("repo,allowed", [(_TAMBO, True), ("other/tambo", False)])
-def test_release_pin_commit_hook_uses_job_binding(script_repo, tmp_path, monkeypatch,
-                                                  publication_policy, repo, allowed):
+@pytest.mark.parametrize("repo,allowed", [(_TARGET, True), ("other/project", False)])
+def test_release_pin_commit_hook_uses_job_binding(pins_repo, tmp_path, repo, allowed):
     from shantytown import job_commit
 
-    read, *_ = script_repo
-    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    read, *_ = pins_repo
     job = tmp_path / "job"
     read("worktree", "add", "-b", "pins", str(job))
     assert job_commit.install(job, public=True, repo=repo) == "installed"
-    pins = job / "builtins/pins.toml"
+    pins = job / _PINS
     pins.parent.mkdir()
-    pins.write_text(_PINS)
-    read("-C", str(job), "add", "builtins/pins.toml")
+    pins.write_text(_TABLE)
+    read("-C", str(job), "add", _PINS)
     result = git("-C", job, "commit", "-m", "pin")
     if allowed:
         assert result.returncode == 0, result.stderr
     else:
         assert result.returncode and "digest" in result.stderr
-
-
-def test_release_pin_configured_digest_still_refuses(pins_repo, publication_policy):
-    read, stage = pins_repo
-    stage(_PINS)
-    with (publication_policy / "shantytown.toml").open("a") as config:
-        config.write("digest = '[a-f0-9]{64}'\n")
-    with pytest.raises(guard.Refused, match="configured-digest"):
-        guard.staged(read, "pin", public=True, repo=_TAMBO)
-
-
-@pytest.mark.parametrize("missing", [True, False])
-def test_release_pin_requires_matching_post_image(pins_repo, missing):
-    read, stage = pins_repo
-    stage(_PINS)
-
-    def inconsistent(*args):
-        if args[0] == "show":
-            if missing:
-                raise OSError
-            return "\n" + read(*args)
-        return read(*args)
-
-    with pytest.raises(guard.Refused, match="unreadable release pins|digest"):
-        guard.staged(inconsistent, "pin", public=True, repo=_TAMBO)
-
-
-_WHEEL_PATH = "src/crew.rs"
-WHEEL_SHA256 = "65afe6579c1c616307f3768503006d4f2a7cdb0f06d4b9dea3a2c7ad5f0226ee"
-_WHEEL_SOURCE = '''const SHANTYTOWN_VERSION: &str = "0.68.0";
-const SHANTYTOWN_WHEEL_SHA256: &str =
-    "HASH";
-
-fn install_shantytown() -> Result<()> {
-    let wheel = download
-        .path()
-        .join(format!("shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"));
-    download_https(
-        &format!(
-            "https://github.com/intigraph/shantytown/releases/download/v{SHANTYTOWN_VERSION}/shantytown-{SHANTYTOWN_VERSION}-py3-none-any.whl"
-        ),
-        &wheel,
-    )?;
-    verify_fixed_checksum(&wheel, SHANTYTOWN_WHEEL_SHA256, "Shantytown wheel")?;
-}
-'''.replace("HASH", WHEEL_SHA256)
-
-
-def test_wheel_pin_index_and_history(pins_repo):
-    read, stage = pins_repo
-    stage(_WHEEL_SOURCE.replace(WHEEL_SHA256, "old"), _WHEEL_PATH)
-    read("commit", "-qm", "baseline")
-    base = read("rev-parse", "HEAD")
-    source = stage(_WHEEL_SOURCE, _WHEEL_PATH)
-    source.write_text("")
-    guard.staged(read, "upgrade", public=True, repo=_TAMBO)
-    read("commit", "-qm", "upgrade")
-    guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
-    stage(_WHEEL_SOURCE.replace(WHEEL_SHA256, "ab" * 32), _WHEEL_PATH)
-    source.write_text(_WHEEL_SOURCE)
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.staged(read, "wrong", public=True, repo=_TAMBO)
-    read("commit", "-qm", "wrong")
-    stage(_WHEEL_SOURCE, _WHEEL_PATH)
-    read("commit", "-qm", "restore")
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TAMBO)
-
-
-@pytest.mark.parametrize("repo,forge,path", [
-    (None, "github", _WHEEL_PATH),
-    ("other/tambo", "github", _WHEEL_PATH),
-    (_TAMBO, "forgejo", _WHEEL_PATH),
-    (_TAMBO, None, _WHEEL_PATH),
-    (_TAMBO, "github", "other/src/crew.rs"),
-])
-def test_wheel_pin_scope(pins_repo, repo, forge, path):
-    read, stage = pins_repo
-    stage(_WHEEL_SOURCE, path)
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.staged(read, "pin", public=True, repo=repo, forge=forge)
-    base = read("rev-parse", "HEAD")
-    read("commit", "-qm", "pin")
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.commits(read, base, read("rev-parse", "HEAD"), repo=repo, forge=forge)
-
-
-@pytest.mark.parametrize("old,new", [
-    ("0.68.0", "0.68.1"),
-    ("const SHANTYTOWN_VERSION", "// const SHANTYTOWN_VERSION"),
-    ("const SHANTYTOWN_WHEEL_SHA256", "const OTHER_SHA256"),
-    ("intigraph/shantytown", "other/shantytown"),
-    ("download/v", "download/"),
-    ("any.whl", "any.zip"),
-    ("verify_fixed_checksum", "skip_checksum"),
-    ("    let wheel", "    /*\n    let wheel"),
-    (".join(format!", ".join(other!"),
-    (WHEEL_SHA256, "ab" * 32),
-    (WHEEL_SHA256, WHEEL_SHA256 + '"; // '),
-    ("fn install", 'const SHANTYTOWN_VERSION: &str = "1";\nfn install'),
-    ("fn install", "// " + WHEEL_SHA256 + "\nfn install"),
-])
-def test_wheel_pin_unproved(pins_repo, old, new):
-    read, stage = pins_repo
-    stage(_WHEEL_SOURCE.replace(old, new), _WHEEL_PATH)
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.staged(read, "pin", public=True, repo=_TAMBO)
-
-
-@pytest.mark.parametrize("missing", [True, False])
-def test_wheel_pin_post_image(pins_repo, missing):
-    read, stage = pins_repo
-    stage(_WHEEL_SOURCE, _WHEEL_PATH)
-
-    def inconsistent(*args):
-        if args[0] == "show":
-            if missing:
-                raise OSError
-            return "\n" + read(*args)
-        return read(*args)
-
-    with pytest.raises(guard.Refused, match="digest"):
-        guard.staged(inconsistent, "pin", public=True, repo=_TAMBO)
-
-
-def test_wheel_pin_configured_digest(pins_repo, publication_policy):
-    read, stage = pins_repo
-    stage(_WHEEL_SOURCE, _WHEEL_PATH)
-    with (publication_policy / "shantytown.toml").open("a") as config:
-        config.write("digest = '[a-f0-9]{64}'\n")
-    with pytest.raises(guard.Refused, match="configured-digest"):
-        guard.staged(read, "pin", public=True, repo=_TAMBO)

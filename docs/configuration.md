@@ -1007,12 +1007,21 @@ bare tracker-item proof and the opaque digest check: an operational digest is
 private detail only when the world can read it. Generic private-key and token
 checks still apply on every target. Public repositories enforce every class.
 
-For GitHub publication to `intigraph/tambo`, the guard checks the staged or
-committed file for each release pin. In `builtins/pins.toml` it verifies the
-Desire Path 0.19.2 package and target checksums. In `src/crew.rs` it admits
-the split `SHANTYTOWN_WHEEL_SHA256` literal only at the reviewed 0.68.0
-declaration with the matching wheel download and verification code. A new
-release needs a new review. Configured denylist patterns still apply.
+For a release checksum that needs repository-specific verification, the
+owning project must independently verify the artifacts against authenticated
+release evidence and review how the source uses each checksum. An operator
+can then record that review in an external deployment's `shantytown.toml`.
+Set `SHANTY_ROOT` to the absolute deployment directory outside the checkout.
+A policy discovered by walking up the candidate tree cannot grant an exception.
+
+Each `[[publication.release_pins]]` table names one exact `forge`, `repo`
+(owner/name) and `path` (repository relative). Set `file_sha256` to the
+SHA-256 of the complete reviewed UTF-8 file with LF endings and `checksums`
+to a nonempty array of verified SHA-256 values, each appearing exactly once.
+Use lowercase hexadecimal. The guard checks staged and committed contents
+offline. Any change to that file requires fresh review. At that destination
+and path these proofs replace generic release heuristics. Other destinations
+retain the usual checks. Configured denylist patterns still apply.
 
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
