@@ -7542,7 +7542,7 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     return ahead.returncode != 0 or ahead.stdout.strip() not in ("0", "")
 
 
-def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None,
+def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None, root=None,
                        expected: str | None = None) -> str:
     """Source jobs ending blocked/failed recover committed work before reporting.
 
@@ -7557,7 +7557,7 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
     if rec.get("read_only"):
         return ""
     if rec.get("job") == "triage":
-        return _publish_stranded_triage(rec, git=git, gh=gh)
+        return _publish_stranded_triage(rec, git=git, gh=gh, root=root)
     ws, name = rec.get("workspace"), rec.get("name")
     if rec.get("job") != "task" or not ws or not name or not Path(ws).is_dir():
         return ""
@@ -7610,7 +7610,7 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
     return f"pushed {branch} to origin at {sha}; remote SHA verified"
 
 
-def _publish_stranded_triage(rec, *, git, gh):
+def _publish_stranded_triage(rec, *, git, gh, root):
     """Recover PR repairs through their lease, never a substitute job branch.
 
     Publication owns the write guards; uncertain replies survive teardown
@@ -7639,7 +7639,7 @@ def _publish_stranded_triage(rec, *, git, gh):
             return (f"triage commit {sha} NOT published: "
                     "not a descendant of the leased PR head; work is local-only")
         from . import task_publication
-        receipt = task_publication.publish(rec, sha, gh=gh, git=git)
+        receipt = task_publication.publish(rec, sha, gh=gh, git=git, root=root)
     except Refused as exc:
         reason = str(exc)
         if "UNKNOWN" in reason or "unacknowledged" in reason:

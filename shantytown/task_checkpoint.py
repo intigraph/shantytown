@@ -506,7 +506,7 @@ def _sanitize(api, repo, forge, fields, *, public=None):
     return values, public, sorted({kind for _, kind in removed})
 
 
-def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
+def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=False):
     """Set the job's own PR title and/or body after a verified publication.
 
     Task jobs may not run `gh pr edit` or `gh api` (exec policy), yet the task
@@ -570,6 +570,8 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
                 patch['title'] = wanted
     if not patch:
         return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
+    if 'body' in patch:
+        patch['body'] = _approved_edit(api, rec, root, pr, patch['body'])
     api(path, patch, method='PATCH')
     info = api(path)
     if task_publication.pr_binding(repo, pr, info, forge=forge) != current:
@@ -590,7 +592,14 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
             **({'title_kept': kept} if kept else {})}
 
 
-def finalize(rec, receipt, title, body, *, api, public=None):
+def _approved_edit(api, rec, root, pr, body):
+    from . import github_publication
+    return github_publication.approved(
+        api, rec['repo'], 'pull.edit', f'pulls/{pr}', body,
+        forge=providers.for_record(rec).name, job=(root, rec), number=pr)
+
+
+def finalize(rec, receipt, title, body, *, api, public=None, root=None):
     """Bring an existing job PR to its DONE state: real title/body, not draft.
 
     GitHub does not re-run checks when a draft is merely undrafted after a stale
@@ -639,6 +648,9 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     if append_summary and body is not None:
         # The job wrote this body during its run; replacing it with the summary
         # silently lost its install notes and deployment values.
+        from . import github_publication
+        if providers.provider_for(forge).github_publication and github_publication.installed():
+            current = github_publication.without_footer(current, rec['name'])
         composed = kept_body(current, body)
         if composed is not None and len(composed.encode()) > METADATA_BODY_MAX:
             body, body_kept = info.get('body') or '', 'kept as is; the summary would pass the size limit'
@@ -658,6 +670,8 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     patch = {'body': body} if body is not None else {}
     if info.get('title') != title:
         patch['title'] = title
+    if 'body' in patch:
+        body = patch['body'] = _approved_edit(api, rec, root, pr, body)
     if patch:
         api(path, patch, method='PATCH')
     if not providers.provider_for(forge).title_drafts and info.get('draft') and not parked:
@@ -848,8 +862,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     # PR continues on it; the existing-PR path re-proves the branch, head,
     # ancestry and lease against the forge before it pushes.
     if rec.get('pr'):
-        receipt = task_publication.publish(rec, head, gh=api, git=git, ending_public=public)
-        return finalize(rec, receipt, title, body, api=api, public=public) if final else receipt
+        receipt = task_publication.publish(rec, head, gh=api, git=git, ending_public=public, root=root)
+        return finalize(rec, receipt, title, body, api=api, public=public, root=root) if final else receipt
     if (rec.get('job') != 'task' or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)):
         raise eph.Refused('draft checkpoint requires a live attended task job')
@@ -883,7 +897,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
         options['hold_details'] = rec['hold_details']
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                               create=True, draft=as_draft, api=api, hold_paths=True, ending_public=public, **options)
+                               create=True, draft=as_draft, api=api, job=(root, rec), hold_paths=True, ending_public=public, **options)
     except Exception as error:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
@@ -1027,7 +1041,7 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 with (api_context() if api_context else nullcontext(api)) as request:
                     outcome['hold'] = pr_hold.hold_existing(
                         request, rec['repo'], pr, forge=rec.get('forge', 'github'),
-                        details=rec.get('hold_details'))
+                        details=rec.get('hold_details'), job=(root, rec))
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']

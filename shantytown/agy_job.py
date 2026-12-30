@@ -228,6 +228,14 @@ def post_advisory(repo, pr, head, directory, *, run=subprocess.run):
     body='**agy advisory review** of `'+head+'`\n\n'+json.dumps(review,indent=2)+'\n\nAdvisory only; a non-author crew reviewer must validate findings and record the native review.'
     if re.search(r'\b[\w-]+\.(?:lan|svc)\b|/(?:home|srv/fleet)/|\baegis-[a-z0-9]+\b|\b192\.168\.\d+\.\d+',body):
         raise ValueError('advisory contains internal identifiers; no post')
+    from . import github_publication
+    def read(endpoint):
+        result = run(['gh', 'api', endpoint], capture_output=True, text=True, timeout=30, check=True)
+        return json.loads(result.stdout)
+    try:
+        body = github_publication.comment(read, repo, pr, body)
+    except github_publication.Refused as error:
+        raise ValueError(str(error)) from None
     private_write(path/'comment.md',body)
     return run(['gh','pr','comment',str(pr),'-R',repo,'--body-file',str(path/'comment.md')],
                capture_output=True,text=True,timeout=30,check=True).stdout.strip()

@@ -61,7 +61,7 @@ def prepare(api, repo, body, bead, candidate):
     return [snapshot(api, repo, d, bead, candidate) for d in declarations(body)]
 
 
-def retire(api, patch, repo, plan, successor, bead, candidate):
+def retire(api, patch, repo, plan, successor, bead, candidate, *, job=None):
     """Called only after the successor create response passed identity checks.
 
     GitHub has no conditional close. Recheck before and after, report a raced
@@ -78,9 +78,14 @@ def retire(api, patch, repo, plan, successor, bead, candidate):
             receipts.append({"number": old["number"], "action": "already-closed"})
             continue
         number = old["number"]
-        api(f"repos/{repo}/issues/{number}/comments", {
-            "body": f"{old['relation']} successor: {successor['html_url']}\n\n"
-                    f"Work item: {bead}. Predecessor head: {old['head']}. Branch retained."})
+        from . import github_publication
+        text = (f"{old['relation']} successor: {successor['html_url']}\n\n"
+                f"Work item: {bead}. Predecessor head: {old['head']}. Branch retained.")
+        try:
+            approved = github_publication.comment(api, repo, number, text, job=job)
+        except github_publication.Refused as error:
+            raise LineageError(str(error)) from None
+        api(f"repos/{repo}/issues/{number}/comments", {"body": approved})
         if snapshot(api, repo, old, bead, candidate) != old:
             raise LineageError("predecessor changed after pointer; reconcile before close")
         patch(f"repos/{repo}/pulls/{number}", {"state": "closed"})

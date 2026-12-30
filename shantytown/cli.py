@@ -4713,18 +4713,21 @@ def _spawn_inside(a, *, principal=None) -> str | None:
                                 pane_pid=reader)
 
 
-def _gh_json(*args):
+def _gh_json(*args, **kwargs):
     from .pr_drain_budget import active
     budget = active.get()
     if budget is not None and args[0] != "graphql":
         budget.debit(lambda: _gh_request("rate_limit"))
-    return _gh_request(*args)
+    return _gh_request(*args, **kwargs)
 
 
-def _gh_request(*args):
+def _gh_request(*args, payload=None):
     import subprocess
-    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=60)
+    options = {"input": json.dumps(payload)} if payload is not None else {}
+    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=60, **options)
     if r.returncode != 0:
+        if payload is not None:
+            raise RuntimeError("GitHub write failed")
         raise RuntimeError(f"gh api {args[0]} failed: {(r.stderr or '').strip()[:160]}")
     return json.loads(r.stdout)
 
@@ -5201,10 +5204,14 @@ def _spawn_review_only(a, job):
 
 def _spawn_direct_review_comment(root, rec, verdict, head, summary):
     body = _public_review_body(rec, verdict, head, summary)
+    from . import github_publication
+    approved = github_publication.comment(
+        _gh_json, rec["repo"], rec["pr"], body, forge=providers.for_record(rec).name,
+        job=(root, rec), head=head)
     reservation, prior = review_publication.claim(root, rec, head, verdict, body=body)
     if prior:
         return prior.get("url", ""), review_publication.replay_note(prior)
-    url, note = _spawn_post_review_comment(rec, verdict, head, body)
+    url, note = _spawn_post_review_comment(rec, verdict, head, approved)
     if url:
         review_publication.confirm(root, reservation, {"state": "posted", "url": url})
     return url, note
@@ -5450,6 +5457,10 @@ def _spawn_post_review_entry(a, name, sender):
             outcome, note = prior, review_publication.replay_note(prior)
         else:
             send = sender(rec)
+            from . import github_publication
+            body = github_publication.comment(
+                send, target["repo"], target["pr"], body, forge=target["forge"],
+                job=(a.root, rec), head=entry["head"])
             result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
             comment_id = int(result["id"])
             back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
@@ -5698,6 +5709,10 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, 
     try:
         body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
             rec, "request-changes", head, summary, receipt_only=comment_posted)
+        from . import github_publication
+        body = github_publication.approved(
+            gh, repo, "review.create", f"pulls/{pr}/reviews@{head}", body,
+            job=(root, rec), head=head, number=pr)
         reservation, prior = (review_publication.claim(
             root, rec, head, "request-changes", native=True) if root is not None else (None, None))
         back = None
@@ -7723,6 +7738,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if not a.verdict:
                 raise eph.Refused("--report needs --verdict")
             job = eph.read(a.root, me) or {}
+            if job and job.get("name") != me:
+                raise eph.Refused("report record names another job")
             if job.get("result") is not None:
                 report_unsaved = False
                 raise eph.Refused("this job already has a final result")
@@ -7804,7 +7821,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 job.get('job') != 'task' or not policy.task_publish_first)
             if recover_work:
                 recovery = {**job, "name": me}
-                if pushed := eph.push_stranded_work(recovery, gh=_gh_json):
+                if pushed := eph.push_stranded_work(recovery, gh=_gh_json, root=a.root):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
                 if recovery.get("publication", {}).get("pr"):
                     try:
@@ -7887,7 +7904,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 raise eph.Refused("supersession has no dry-run mutation")
             result = pr_triage.close_superseded(eph.read(a.root, inside), a.head,
-                        a.close_superseded, a.summary, gh=_gh_json, checkout=_spawn_checkout,
+                        a.close_superseded, a.summary, gh=_gh_json, checkout=_spawn_checkout, root=a.root,
                         forge_by_repo=policy.forge_by_repo)
             print(json.dumps(result))
             return OK
@@ -7921,6 +7938,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     or claimed and claimed != me):
                 raise eph.Refused("--publish requires this task job's own verified identity")
             rec = eph.read(a.root, me)
+            if rec and rec.get("name") != me:
+                raise eph.Refused("publication record names another job")
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
             from . import read_only_job
@@ -7929,7 +7948,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 from .task_checkpoint import publish
                 result = publish(rec, a.head, api=_publication_api(rec))
             else:
-                result = task_publication.publish(rec, a.head, gh=_publication_api(rec))
+                result = task_publication.publish(rec, a.head, gh=_publication_api(rec), root=a.root)
             title = getattr(a, "pr_title", None)
             body_file = getattr(a, "pr_body_file", None)
             if not result.get("pr"):
@@ -7964,7 +7983,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raw = sys.stdin.read(70000) if str(body_file) == "-" else body_file.read_text(encoding="utf-8")[:70000]
                     body = raw
                 try:
-                    result = update_metadata(rec, result, title, body, api=_publication_api(rec),
+                    result = update_metadata(rec, result, title, body, api=_publication_api(rec), root=a.root,
                                              scope_change=getattr(a, "pr_scope_change", False))
                 except eph.Refused as error:
                     # The push itself is published and verified; only metadata failed.
@@ -9241,7 +9260,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             check_launch()
             # Before the write: a refusal here must still find the record that
             # admission wrote, or nothing ends the launch and it keeps its slot.
-            if req.job == "review" and providers.for_record(rec).bound_review:
+            from . import github_publication
+            if req.job == "review" and (providers.for_record(rec).bound_review
+                                        or github_publication.installed()):
                 eph.bind_review_target(a.root, rec)
             eph.write(a.root, rec)
             expected_launch = None

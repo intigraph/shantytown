@@ -115,6 +115,13 @@ def ready(repo, pr, head, *, gh, verdict):
     return info, node, branch
 
 
+def _comment(gh, run, repo, pr, body, *, actor=None):
+    from . import github_publication
+    body = github_publication.comment(gh, repo, pr, body, claimed=actor)
+    return run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '--input', '-'],
+               input=json.dumps({'body': body}), capture_output=True, text=True, timeout=60)
+
+
 def approve(root, value, head, *, actor, role_of, gh, verdict,
             run=subprocess.run, dry_run=False, identity_mode="verified"):
     """The CLI resolves identity; this lane always requires a named manager."""
@@ -160,9 +167,8 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
         record('commenting')
         approval = ('approved (unverified caller identity)' if identity_mode == 'compat-unverified'
                     else 'approved')
-        comment = run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '-f',
-                       f'body=workflow change {approval} for the merge queue at {head}'],
-                      capture_output=True, text=True, timeout=60)
+        comment = _comment(gh, run, repo, pr, f'workflow change {approval} for the merge queue at {head}',
+                           actor=actor)
         if comment.returncode:
             raise eph.Refused('approval armed and recorded; public comment delivery unproved')
         record('commented')
@@ -199,8 +205,7 @@ def awaiting(root, repo, pr, head, *, gh, verdict, run=subprocess.run, dry_run=F
                     os.fsync(stream.fileno())
             # A lost comment reply must not produce another public comment.
             record('commenting')
-            result = run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '-f',
-                          'body=' + receipt], capture_output=True, text=True, timeout=60)
+            result = _comment(gh, run, repo, pr, receipt)
             if result.returncode:
                 raise eph.Refused('awaiting-approval comment delivery unproved; no retry')
             record('commented')

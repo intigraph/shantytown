@@ -177,3 +177,24 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     else:
         assert status == 1 and meta['verdict'] is None and meta['error']
         assert not (directory/'review.json').exists() and not posts
+
+
+def test_advisory_posts_only_approved_file(tmp_path, publication_tool):
+    head = "a" * 40
+    meta = dict(repo="example/repo", pr=1, head=head, verdict="APPROVE")
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    (tmp_path / "review.json").write_text(json.dumps(dict(verdict="APPROVE", summary="Test", findings=[])))
+
+    def run(args, **kwargs):
+        if args[1:3] == ["pr", "view"]:
+            return SimpleNamespace(stdout=json.dumps(dict(headRefOid=head, state="OPEN")))
+        if args[1] == "api":
+            return SimpleNamespace(stdout=json.dumps(dict(id=1, full_name="example/repo")))
+        assert args[1:3] == ["pr", "comment"] and args[-2] == "--body-file"
+        request, = publication_tool
+        assert request["operation"] == "comment.create" and request["target"] == "issues/1"
+        text = (tmp_path / "comment.md").read_text()
+        assert text.startswith(request["body"] + "\n\n") and text.endswith("agent `writer`")
+        return SimpleNamespace(stdout="posted")
+
+    assert agy_job.post_advisory("example/repo", 1, head, tmp_path, run=run) == "posted"

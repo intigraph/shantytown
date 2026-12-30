@@ -784,3 +784,76 @@ and natural events at both receivers with no missed or duplicate pages or
 false clears. Roll back by stopping the shadow owner and reverting producer
 hooks while retaining journal and cursors. Only owned configuration may
 retire the prior readers after approval.
+
+## GitHub publication with Yupana
+
+When the publishing process finds `yupana` on its trusted executable search
+path, it sends the final GitHub markdown to `yupana github-publication` on
+standard input. Install a version that supports that command before enabling
+the combined installation. Configure owned destinations in Yupana. Shantytown
+has no owner list or consent switch. An outside or unknown destination needs
+the operator's approval for that specific send. There is no manual approval
+channel in this adapter, so those sends stop.
+
+The request contains the canonical GitHub repository ID and name, operation,
+target, verified agent and body. Foreground commands require an attested actor.
+Job publications use the job ledger and review launch binding, including when
+a controller sends the text. The adapter checks that the returned markdown
+keeps the original content and ends with one author signature. Missing identity,
+command errors, timeouts and invalid responses prevent the write.
+
+This applies to PR creation and description edits, review verdicts, change
+requests, hold comments and their queued retries, predecessor and supersession
+comments, workflow notices, lifecycle markers and advisory reviews. Existing
+descriptions stay in place unless the publication already calls for an edit.
+The controller's separate verdict comment queue remains Forgejo-only.
+Standalone Shantytown and other forges keep their existing publication policy.
+External clients and direct shell commands do not pass through this adapter.
+
+### GitHub publication protocol
+
+The combined installation uses the Yupana repository pendant as the single
+source of publication rules. Configure whole owner names there using trusted
+operator settings. Matching ignores case and applies to every repository of
+each configured owner. Neither checkout origin nor account membership
+establishes ownership. A branch push grants no permission to publish text.
+
+The adapter passes one UTF-8 JSON object on stdin, at most 512 KiB. Its six
+fields are `repository_id` (positive integer), `repository` (canonical
+`Owner/repo`), `operation`, `target`, `agent` and `body` (strings). Keep the
+body off the command line and out of logs. Supply no policy, owner list or
+approval token. The sender checks the GitHub host and repository identity,
+rejects a changed slug and verifies the author against the authenticated
+session or the trusted job record. Review jobs also require a matching launch
+target. A queued send uses the original job name even under another controller.
+
+Only exit zero with a single JSON object containing just a string `body`
+permits a send. Yupana returns the final Markdown. Shantytown checks the
+original prose, including trailing spaces, and a blank line before exactly
+one final paragraph with the verified name substituted for `AGENT_ID`.
+
+```text
+-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `AGENT_ID`
+```
+
+Each retry requires a fresh decision and retains a matching terminal footer
+once. Only trailing CR and LF are ignored when checking the paragraph
+boundary. Refusals should exit nonzero without echoing content. Refer a
+refusal to the operator. Never retry an uncertain write automatically.
+
+### GitHub publication paths
+
+| Path | Where the check runs |
+| --- | --- |
+| PR creation and updates | `pr_preflight.run` checks the complete description with trailers and overlap advice. `task_checkpoint.update_metadata` and `finalize` check description edits and retain readback. Title-only patches need no footer. |
+| Holds and succession | `hold_comment.write` checks explanations, renewals and pending retries while preserving the first-line marker. `pr_lineage.retire` and `pr_triage.close_superseded` check the comment before closing. |
+| Lifecycle and workflow | `pr_binding` checks lifecycle comments and retains marker readback. `workflow_approval` checks approval and waiting receipts. |
+| Reviews | The direct verdict sender checks the public comment. Native change requests include their review marker. `agy_job` writes approved text to the advisory comment file. |
+| Issue creation | The dispatch and session retro skills require the Shantytown module in their Python environment for combined installations. They resolve an implicit repository before posting, use `issue.create` with target `issues` and send the checked body over stdin. A title-only request uses the title as its opening paragraph. |
+
+The adapter accepts `issue.edit` for a specific `issues/N` target. There is
+no built-in issue description editor, comment editor or inline reply sender.
+The legacy review prompt for jobs that post directly with `gh pr comment`
+bypasses this adapter. Review dismissal messages are separate from review
+bodies. Direct writers need their own enforcement before use. Leave human
+content and historical posts alone.

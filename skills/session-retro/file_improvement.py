@@ -56,6 +56,9 @@ def create_gh(title: str, body: str) -> str:
     # Public GitHub OR any GitHub-compatible forge via GH_HOST. Point RETRO_GH_REPO
     # at your repo; do not assume a particular host.
     repo = os.environ.get("RETRO_GH_REPO")
+    if shutil.which("yupana") and os.environ.get("GH_HOST", "github.com").lower() == "github.com":
+        from shantytown.github_publication import create_issue
+        return create_issue(repo, title, body)
     cmd = ["gh", "issue", "create", "--title", title, "--body", body or ""]
     if repo:
         cmd += ["--repo", repo]

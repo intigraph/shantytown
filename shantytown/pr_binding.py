@@ -275,6 +275,11 @@ class GitHubAdapter:
         return [row['body'] for row in rows]
 
     def comment(self,repo,number,text):
+        from . import github_publication
+        try:
+            text = github_publication.comment(self.api, repo, number, text)
+        except github_publication.Refused as error:
+            raise Refused(str(error)) from None
         self.api(f'repos/{repo}/issues/{number}/comments',{'body':text})
 
     def close(self,repo,number):
@@ -358,7 +363,7 @@ def create_bound(registry, repo, checkout, bead, author, board, read_bead, forge
             registry.save(data)
         try:
             result = pr_preflight.run(checkout, repo, base, bead, body, title, decisions,
-                                      create=True, draft=draft, dry_run=dry_run, api=forge.api)
+                                      create=True, draft=draft, dry_run=dry_run, api=forge.api, claimed=author)
         except Indeterminate:
             raise
         except Refused:
