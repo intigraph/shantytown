@@ -12053,6 +12053,10 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         to = eph.failure_recipient(to, cards, None) if to in paused else None
         if not to:
             to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    if ticket.get("startup_incident") and to:
+        admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if to == admin:
+            return  # The incident already owns the administrator wake.
     if to and to != "operator" and to not in paused:
         if not started and to in cfg.notice_bundle.agents:
             from . import notice_bundle
@@ -12072,7 +12076,9 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
 
 def _spawn_notify_dropped(a):
     """Tell each requester, once, why its ticket is gone and how to queue it again."""
-    from . import ephemeral as eph
+    from . import ephemeral as eph, startup_alert
+    if startup_alert.directory(a.root).exists():
+        startup_alert.flush(a.root, _spawn_result_route(a, _panes(a))[2])
     for ticket in eph.dropped(a.root, time.time()):
         hint = eph.requeue_hint(a.root, ticket)
         _spawn_queue_notice(a, ticket, f"dropped {ticket['id']}: {ticket['reason']}"
@@ -12165,28 +12171,28 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
 def _spawn_report_lost(a) -> list[str]:
     """Tell the item and the administrator, once, about each launch that left
     only a grant. Nothing else would: no ticket and no record name it."""
-    from . import ephemeral as eph
-    from .events import FilesEvents
+    from . import ephemeral as eph, lost_starts, startup_alert
     lines, panes = [], _panes(a)
     for lost in eph.lost_launches(a.root, time.time()):
         name, text = lost["name"], eph.lost_text(lost)
-        if (getattr(panes, "job_alive", panes.exists)(f"st-{name}")
-                or not eph.claim_lost_report(a.root, name)):
+        if getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
             continue
-        cfg, _err = config.load_or_default(Path(a.root))
-        admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
-        legs = []
-        if admin:
-            legs.append(lambda: FilesEvents(Path(a.root) / "events").persist(
-                to=admin, frm=name, reason="ephemeral-launch-lost", rose=True, item=lost["item"],
-                item_status=None, detail=text, key=f"ephemeral:{name}:lost"))
+        # A crash after claiming the item comment must not swallow the alert.
+        with eph.lock(a.root):
+            if (eph.ledger_dir(a.root) / name / "lost-reported").exists():
+                continue
+            rec = dict(lost, spawned_at=lost["at"], job=lost_starts._from_grant(lost)["job"])
+            if not startup_alert.stage(a.root, rec, "", time.time(), grant=True):
+                lines.append(f"{name}: startup incident NOT saved")
+                continue
+            if not eph.claim_lost_report(a.root, name):
+                continue
+        startup_alert.flush(a.root, _spawn_result_route(a, panes)[2])
         if lost["item"]:
-            legs.append(lambda: _spawn_item_comment(a)(lost["item"], text))
-        for leg in legs:
             try:
-                leg()
-            except Exception as error:  # noqa: BLE001 — --list shows it for a day
-                text += f" [one report leg failed: {type(error).__name__}]"
+                _spawn_item_comment(a)(lost["item"], text)
+            except Exception as error:
+                text += f" [item comment failed: {type(error).__name__}]"
         lines.append(text)
     return lines
 
@@ -12519,7 +12525,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             # would admit the ticket's requester, whoever wrote the ticket.
             with eph.lock(a.root):
                 if eph.owns_claim(a.root, ticket):
-                    print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time())}",
+                    print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time(), refused=True)}",
                           file=sys.stderr)
             _spawn_notify_dropped(a)
             continue
@@ -12583,7 +12589,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 why = "launch refused: " + (getattr(ns, "_ticket_refused", None)
                                             or f"spawn returned {out}")
                 why += drain_log.failure(ticket["id"], "ticket dropped")
-                print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time())}",
+                print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time(), refused=True)}",
                       file=sys.stderr)
         _spawn_notify_dropped(a)
         if out != OK:
@@ -12622,7 +12628,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
 
     if not dry_run:
         _policy, reap_cfg = _spawn_verdict_policy(a)
-        from . import notice_bundle
+        from . import notice_bundle, startup_alert
+        if startup_alert.directory(a.root).exists():
+            startup_alert.flush(a.root, _spawn_result_route(a, panes)[2])
         if notice_bundle.database(a.root).exists():
             notice_bundle.sweep(a.root, reap_cfg.notice_bundle, _spawn_result_route(a, panes))
         jobs = eph.live(a.root)
@@ -14212,6 +14220,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
         return True
 
     codex_observed = False
+    composer_observation = None
     screen = ""
     try:
         if harness_mod.name_for(card, root=a.root) == "codex":
@@ -14229,10 +14238,13 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 before = panes.capture(session, history=200, attrs=True,
                                        timeout=min(2, remaining))
                 state = input_state(before)
+                composer_observation = (before, state, look + 1)
+                composer_gate = "waiting"
                 from .codex_auth import signed_out
                 if signed_out(before):
                     # Without this the wait sees no composer for 60 s, and the
                     # next ticket meets the same menu. Name it, hold Codex.
+                    composer_gate = "signed-out"
                     _mark_codex_signed_out(a, job, session)
                     a._startup_failure = ("Codex is signed out on this host (sign-in "
                                           "screen, no composer); nothing typed")
@@ -14241,9 +14253,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                     from .triage import INPUT_QUEUED, _SGR
                     # This reaches the terminal job receipt. Describe only what
                     # the capture shows, never the input or a future enum value.
-                    if job is not None:
-                        from .launch_prompt import record_composer_refusal
-                        record_composer_refusal(a.root, job, before, state)
+                    composer_gate = "refused"
                     reason = "queued" if state == INPUT_QUEUED else "unknown"
                     if _SGR.search(before):
                         capture = "observed-attributes"
@@ -14256,6 +14266,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                         f" (state={reason} capture={capture} look={look + 1})")
                     return False
                 if state != INPUT_ABSENT and not _codex_submission_busy(before):
+                    composer_gate = "ready"
                     break
                 if look == 120:
                     a._startup_failure = "startup composer not ready after 60s; nothing typed"
@@ -14306,11 +14317,17 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
             record_unverified(a.root, card.name, panes, session,
                               text=attribute(prompt, "st startup"), error=e)
         a._startup_unverified = isinstance(e, PaneSubmissionUnverified)
-        a._startup_failure = f"startup delivery failed ({type(e).__name__}: {str(e)[:120]})"
+        # Capture and send exceptions can quote the pane or the entire prompt.
+        a._startup_failure = f"startup delivery failed ({type(e).__name__})"
         print(f"  ⚠ startup inbox delivery failed for {card.name} "
-              f"({type(e).__name__}: {str(e)[:100]}); {len(unread)} pointer(s) "
+              f"({type(e).__name__}); {len(unread)} pointer(s) "
               f"remain open.", file=sys.stderr)
         return
+    finally:
+        # Keep disk I/O out of the gap between checking the box and typing.
+        if job is not None and composer_observation is not None:
+            from .launch_prompt import record_composer
+            record_composer(a.root, job, *composer_observation, composer_gate)
     if not codex_observed and (marker not in screen or input_stranded(screen)
             or (anchor and job is None and session_anchor.BANNER not in screen)):
         a._startup_failure = ("startup marker never read back"

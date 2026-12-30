@@ -1095,3 +1095,18 @@ def test_a_torn_record_of_the_reads_is_named_and_repaired(root, exact_reads):
     assert result["unknown"] == ["item-reads"] and result["lost"][0]["state"] == "unknown"
     tend(root, NOW + 60)
     assert ls.evaluate(root, now=NOW + 60)["unknown"] == []
+
+
+def test_startup_incident_survives_recovery_but_no_longer_counts_as_lost(root):
+    from shantytown import startup_alert
+    from shantytown.events import FilesEvents
+
+    board(root, {"id": "it-1", "priority": None})
+    rec = job(root, spawned=NOW - 2 * HOUR, startup_incident=True, **ended("launcher died"))
+    assert startup_alert.stage(root, rec, "launcher died", NOW - HOUR, crashed=True)
+    assert lost(root) == ["it-1"]
+    job(root, name="eph-task-def456", spawned=NOW - 60)
+    startup_alert.flush(root, None)
+    assert lost(root) == []
+    incident, = FilesEvents(root / "events").pending("boss")
+    assert incident.frm == rec["name"] and "recovery" in incident.detail

@@ -371,6 +371,8 @@ class Reason(Enum):
     JOB_FAILED = "job-failed"               # terminal scheduled delivery failure
     DELIVERY_STALLED = "delivery-stalled"   # retained input has no delivery proof
     UNTRACKED_WORK = "untracked-work"       # a report is ACTING with an empty hook
+    STARTUP_FAILED = "ephemeral-startup-failed"
+    LAUNCH_LOST = "ephemeral-launch-lost"
     EPHEMERAL_RESULT = "ephemeral-result"   # an ephemeral job FINISHED (ephemeral.py)
     # NOTE: "i was busy" is deliberately NOT here. Capacity is a capacity problem
     # and must surface as one (absorb-rate), not be laundered as an escalation.
@@ -387,7 +389,8 @@ class Reason(Enum):
 # EPHEMERAL_RESULT is the same kind of thing (aegis-c01c.2): a finished job's
 # verdict, not a stopped crew member. Rendered as a stop it read "PRIORITIZE:
 # re-dispatch eph-review-* — STOPPED" to the administrator (measured 10/28).
-GOVERNANCE_REASONS = (Reason.UNTRACKED_WORK.value, Reason.JOB_FAILED.value,
+STARTUP_REASONS = (Reason.STARTUP_FAILED.value, Reason.LAUNCH_LOST.value)
+GOVERNANCE_REASONS = (*STARTUP_REASONS, Reason.UNTRACKED_WORK.value, Reason.JOB_FAILED.value,
                       Reason.DELIVERY_STALLED.value, Reason.EPHEMERAL_RESULT.value)
 
 

@@ -948,6 +948,16 @@ prompts without a clear frame boundary or a Codex prompt in a clipped search
 window give an unknown result. Automation must withhold typing, submission
 and clearing until the composer can be identified.
 
+For direct and queued Codex jobs, `startup_composer` summarizes the last
+pre-send capture. It records the gate (ready, refused, waiting or signed-out),
+one-based look, styling, busy and absent flags, captured rows and longest
+attribute-stripped row in characters. These describe the capture including
+history, not the pane size. After trimming blank padding, the conflict check
+scans rows from `window_start` (zero-based) up to `trimmed_rows` (exclusive).
+`clipped` means rows exceeded that 88-row window. Counts saturate at 65535.
+A ready gate alone does not prove submission. Startup delivery failures
+report the exception type and omit the message, which can quote pane text.
+
 When Codex refuses input before typing, the ephemeral job record can retain
 `startup_composer_refusal`. Its values are `prompt-style-absent` (even when
 other rows have styling), `conflicting-cues`, `clipped-view`, `queued` or

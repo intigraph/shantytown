@@ -1036,3 +1036,332 @@ def test_inbox_busy_deferral_with_saved_ceiling(tmp_path, monkeypatch, capsys, f
         assert 'graph: UNKNOWN (ValueError)' in result.err
     else:
         assert 'stopped-owner' not in result.err
+
+
+def pool_admin(root, monkeypatch, recipient='lead', *, pool=True):
+    panes, calls, _, reg, box = fixtures(root, monkeypatch, state=None)
+    config = '[ephemeral]\nmax_agents = 2\n' if pool else ''
+    config += '[escalation]\nhuman_proxy = "admin"\n'
+    if recipient:
+        config += f'[notice_bundle]\nagents = ["{recipient}"]\n'
+    monkeypatch.setattr(panes, 'live_agent_panes', lambda: {'lead': '%1'})
+    (root / 'shantytown.toml').write_text(config)
+    return panes, calls, reg.get('admin'), reg, box
+
+
+def test_dead_admin_preserves_private_mail_and_pages_backup_once_across_restart(tmp_path, monkeypatch):
+    from shantytown import inbox_recovery
+    panes, calls, card, reg, box = pool_admin(tmp_path, monkeypatch)
+    msg = box.deliver('admin', 'private original')
+    events = FilesEvents(tmp_path / 'events')
+
+    def sweep():
+        inbox_recovery.sweep([card], panes, FilesInbox(tmp_path / 'inbox'),
+                             root=tmp_path, reg=reg, log=pytest.fail)
+
+    sweep()
+    [original] = events.pending('admin')
+    [page] = events.drain('lead')
+    assert original.reason == page.reason == 'delivery-stalled'
+    assert page.frm == 'admin' and 'unconfirmed' in page.detail
+    assert 'private' not in page.detail and msg.id not in page.detail
+    assert 'st inbox' not in page.detail and 'unread=' not in page.detail
+    sweep()
+    assert events.pending('lead') == [] and box.unread('admin') == [msg]
+    assert events.pending('admin') == [original] and not keys(calls)
+    box.mark_read('admin', ids=[msg.id])
+    sweep()
+    assert not events.pending('lead')
+    box.deliver('admin', 'new outage')
+    sweep()
+    [again] = events.pending('lead')
+    assert again.id != page.id
+
+
+@pytest.mark.parametrize('recipient,pool', [(None, True), ('admin', True), ('worker', True),
+                                        ('missing', True), ('lead', False)])
+def test_no_authorized_pool_backup_keeps_original_without_self_wake(tmp_path, monkeypatch,
+                                                                   recipient, pool):
+    f = pool_admin(tmp_path, monkeypatch, recipient, pool=pool)
+    monkeypatch.setattr(f[0], 'exists', lambda _: True)
+    msg = f[-1].deliver('admin', 'private')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    events = FilesEvents(tmp_path / 'events')
+    assert len(events.pending('admin')) == 1
+    assert not events.pending('worker') and not events.pending('lead')
+    assert f[-1].unread('admin') == [msg] and not keys(f[1])
+
+
+def test_busy_admin_queue_unconfirmed_until_receipt(tmp_path, monkeypatch):
+    f = pool_admin(tmp_path, monkeypatch)
+    with delivery.Custody(tmp_path, 'admin') as c:
+        c.begin(BODY, 17.0)
+        c.finish('queued')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, QUEUED, 100)
+    assert not events.pending('lead')
+    observe(tmp_path, f, QUEUED, 100 + delivery.MAX_PENDING_SECONDS)
+    [page] = events.drain('lead')
+    assert BODY not in page.detail and records(tmp_path)[0]['state'] == 'queued'
+    [pointer] = f[-1].unread('admin')
+    observe(tmp_path, f, IDLE_QUEUE, 4000)
+    assert not events.pending('lead')
+    f[-1].mark_read('admin', ids=[pointer.id])
+    observe(tmp_path, f, READY, 4100)
+    assert records(tmp_path)[0]['state'] == 'acknowledged'
+    assert not list((tmp_path / 'delivery').glob('watch-*.json'))
+    assert not events.pending('lead')
+
+
+def test_confirmed_admin_delivery_never_escalates(tmp_path, monkeypatch):
+    f = pool_admin(tmp_path, monkeypatch)
+    with delivery.Custody(tmp_path, 'admin') as c:
+        c.begin(BODY, 17.0)
+        c.finish('delivered')
+    observe(tmp_path, f, READY, 10000)
+    assert not FilesEvents(tmp_path / 'events').pending('lead')
+
+
+def test_admin_unknown_read_and_late_backup_keep_same_incident(tmp_path, monkeypatch):
+    f = pool_admin(tmp_path, monkeypatch, recipient=None)
+    box = f[-1]
+    msg = box.deliver('admin', 'private')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    [original] = events.drain('admin')
+    assert not events.pending('lead')
+    with monkeypatch.context() as m:
+        def unavailable(_):
+            raise TimeoutError('private failure')
+
+        m.setattr(box, 'unread', unavailable)
+        (tmp_path / 'shantytown.toml').write_text(
+            '[ephemeral]\nmax_agents = 2\n[escalation]\nhuman_proxy = "admin"\n'
+            '[notice_bundle]\nagents = ["lead"]\n')
+        observe(tmp_path, f, BUSY, 110)
+        [page] = events.drain('lead')
+        assert 'private' not in page.detail and page.id != original.id
+    observe(tmp_path, f, IDLE_QUEUE, 120)
+    assert not events.pending('lead') and not events.pending('admin')
+    assert box.unread('admin') == [msg]
+
+
+def test_stranded_admin_and_backlog_share_one_backup_event(tmp_path, monkeypatch):
+    from shantytown.stop_event import discard_busy
+    f = pool_admin(tmp_path, monkeypatch)
+    f[-1].deliver('admin', 'private')
+    observe(tmp_path, f, JOINED, 100)
+    observe(tmp_path, f, JOINED, 100 + delivery.STRANDED_SECONDS)
+    observe(tmp_path, f, BUSY, 100 + delivery.MAX_PENDING_SECONDS)
+    events = FilesEvents(tmp_path / 'events')
+    assert any('idle composer' in e.detail for e in events.pending('admin'))
+    assert not discard_busy(events, 'lead', {'admin'})
+    [page] = events.pending('lead')
+    assert 'private' not in page.detail and not keys(f[1])
+
+
+def test_pool_notification_order_when_administrator_is_gate_proxy(tmp_path, monkeypatch):
+    from shantytown import config
+    from shantytown.protocols import Agent
+    f = pool_admin(tmp_path, monkeypatch, recipient=None)
+    panes, calls, _, reg, box = f
+    for name in ('product', 'ops', 'reserve'):
+        reg.set(Agent(name, role='lead', pane=name, reports_to='admin'))
+    path = tmp_path / 'shantytown.toml'
+    path.write_text(path.read_text() + '[notice_bundle]\n'
+                    'agents = ["admin", "product", "ops", "reserve"]\n')
+    live = {'admin', 'lead', 'product', 'ops', 'reserve'}
+    monkeypatch.setattr(panes, 'live_agent_panes', lambda: {p: p for p in live})
+    msg = box.deliver('admin', 'private original')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    [page] = events.pending('product')
+    assert 'private' not in page.detail and msg.id not in page.detail
+    live.remove('product')
+    observe(tmp_path, f, IDLE_QUEUE, 101)
+    assert not events.pending('product')
+    assert events.deliver_once(page, lambda: pytest.fail('stale recipient')) is False
+    live.add('product')
+    observe(tmp_path, f, IDLE_QUEUE, 102)
+    [moved] = events.drain('ops')
+    assert moved.id == page.id and moved.ts == page.ts
+    live.remove('ops')
+    observe(tmp_path, f, IDLE_QUEUE, 103)
+    assert not any(events.pending(name) for name in live - {'admin'})
+    assert len(events.pending('admin')) == 1 and not keys(calls)
+    assert box.unread('admin') == [msg]
+    assert config.load_or_default(tmp_path)[0].escalation_human_proxy == 'admin'
+
+
+def test_pool_backup_pending_through_outage_and_no_return_loop(tmp_path, monkeypatch):
+    from shantytown.protocols import Agent
+    f = pool_admin(tmp_path, monkeypatch, recipient=None)
+    panes, calls, _, reg, box = f
+    reg.set(Agent('other', role='lead', pane='other'))
+    path = tmp_path / 'shantytown.toml'
+    path.write_text(path.read_text() + '[notice_bundle]\n'
+                    'agents = ["missing", "lead", "lead", "other"]\n')
+    live = set()
+    monkeypatch.setattr(panes, 'live_agent_panes', lambda: {p: p for p in live})
+    msg = box.deliver('admin', 'private')
+    events = FilesEvents(tmp_path / 'events')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    assert not events.pending('lead') and not events.pending('other')
+    live.add('lead')
+    observe(tmp_path, f, BUSY, 101)
+    [page] = events.pending('lead')
+    live.clear()
+    observe(tmp_path, f, BUSY, 102)
+    assert events.pending('lead') == [page]
+    live.add('other')
+    observe(tmp_path, f, BUSY, 103)
+    live.clear()
+    live.add('lead')
+    observe(tmp_path, f, BUSY, 104)
+    assert not events.pending('lead')
+    [pending] = events.pending('other')
+    assert pending.id == page.id
+    assert box.unread('admin') == [msg] and not keys(calls)
+
+
+@pytest.mark.parametrize('invalid', ['ambiguous', 'retired', 'remote', 'shared', 'alias'])
+def test_pool_backup_rejects_unsafe_route(tmp_path, monkeypatch, invalid):
+    from shantytown.protocols import Agent
+    f = pool_admin(tmp_path, monkeypatch)
+    panes, calls, _, reg, box = f
+    if invalid == 'ambiguous':
+        reg.set(Agent('second', role='administrator', pane='second'))
+    elif invalid == 'shared':
+        reg.set(Agent('second', pane='lead'))
+    else:
+        reg.set(Agent('lead', role='lead', pane='lead', retired=invalid == 'retired',
+                      host='elsewhere' if invalid == 'remote' else None))
+    if invalid == 'alias':
+        monkeypatch.setattr(panes, 'live_agent_panes', lambda: {'admin': '%1', 'lead': '%1'})
+    msg = box.deliver('admin', 'private')
+    observe(tmp_path, f, IDLE_QUEUE, 100)
+    assert not FilesEvents(tmp_path / 'events').pending('lead')
+    assert box.unread('admin') == [msg] and not keys(calls)
+
+
+def test_live_agent_panes_excludes_dead_shell_and_ambiguous_sessions(monkeypatch):
+    result = SimpleNamespace(returncode=0, stdout=(
+        '%1\tone\t0\tcodex\n%2\ttwo\t1\tclaude\n%3\tthree\t0\tbash\n'
+        '%4\tmany\t0\tnode\n%5\tmany\t0\tclaude\n'))
+    monkeypatch.setattr(tmux.subprocess, 'run', lambda *a, **kw: result)
+    assert tmux.Tmux().live_agent_panes() == {
+        '%1': '%1', 'one': '%1', '%4': '%4', '%5': '%5'}
+    result.returncode = 1
+    assert tmux.Tmux().live_agent_panes() == {}
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_startup_without_inbox_pages_live_lead_after_restart(tmp_path, monkeypatch, interrupted):
+    from shantytown import cli, ephemeral as eph, inbox_recovery, notice_bundle, startup_alert
+    from test_startup_alert import states
+
+    panes, calls, card, reg, box = pool_admin(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, '_registry', lambda _: reg)
+    routes = cli._spawn_result_route(SimpleNamespace(root=tmp_path), panes)
+    ticket = dict(id='q-000000000001', job='task', item='it-1', administrator='admin')
+    with eph.lock(tmp_path):
+        eph.enqueue(tmp_path, ticket)
+        eph.drop(tmp_path, ticket['id'], 'nothing typed: private', 10, refused=True)
+
+    def crash(*_):
+        raise SystemExit
+
+    if interrupted:
+        with pytest.raises(SystemExit):
+            startup_alert.flush(tmp_path, crash)
+    else:
+        startup_alert.flush(tmp_path, routes[2])
+    assert not list(startup_alert.directory(tmp_path).glob('*.json'))
+    assert states(tmp_path) == ['UNKNOWN' if interrupted else 'pending']
+    assert not box.unread('admin') and not keys(calls)
+    events = FilesEvents(tmp_path / 'events')
+    incident, = events.pending('admin')
+    assert incident.reason == 'ephemeral-startup-failed'
+
+    def restart():
+        inbox_recovery.sweep([card], panes, FilesInbox(tmp_path / 'inbox'),
+                             root=tmp_path, reg=reg, log=pytest.fail)
+
+    restart()
+    page, = events.drain('lead')
+    assert page.reason == 'delivery-stalled' and page.frm == 'admin'
+    assert 'it-1' not in page.detail and 'private' not in page.detail
+    restart()
+    assert not events.pending('lead') and incident in events.pending('admin')
+    monkeypatch.setattr(notice_bundle.time, 'time', lambda: incident.ts + 180)
+    wakes = []
+    notice_bundle.sweep(tmp_path, notice_bundle.Policy(),
+                        (None, None, lambda to, text: wakes.append(to) or True))
+    assert wakes == ([] if interrupted else ['admin'])
+    assert states(tmp_path) == ['UNKNOWN' if interrupted else 'sent']
+    assert startup_alert.unresolved(tmp_path, 'admin') is interrupted
+    events.drain('admin')
+    assert not startup_alert.unresolved(tmp_path, 'admin')
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_launch_diagnostics_stay_out_of_administrator_status(tmp_path, monkeypatch, queued):
+    from contextlib import closing
+    from shantytown import ephemeral as eph, lost_starts, notice_bundle, startup_alert, stop_event
+    from test_ephemeral import _rec
+    from test_lost_starts import board, job
+
+    root = tmp_path
+    panes, _, card, reg, box = pool_admin(root, monkeypatch)
+    events = FilesEvents(root / "events")
+    now = delivery.time.time()
+    board(root, {"id": "it-1"}, {"id": "it-2"}, at=now)
+    sentinel = "fixture-only"
+    reason = f"malformed {sentinel}\nmore details"
+    wakes = []
+
+    def wake(to, text):
+        assert to == "admin"
+        wakes.append(text)
+        return None  # Unconfirmed delivery must produce a safe reminder.
+
+    if queued:
+        ticket = dict(id="q-000000000001", job="task", item="it-1", administrator="admin")
+        with eph.lock(root):
+            eph.enqueue(root, ticket)
+            eph.drop(root, ticket["id"], reason, now, refused=True)
+        startup_alert.flush(root, wake)
+        assert json.loads(eph.kept_path(root, ticket["id"]).read_text())["reason"] == reason
+    else:
+        rec = _rec(root, administrator="admin", spawned_by="admin", state=eph.LAUNCHING, now=now)
+        eph.finish(root, rec["name"], "failed", reason, "launch failed", now=now,
+                   persist_event=events.persist, comment=lambda *_: None,
+                   schedule_teardown=lambda _: None, wake=wake)
+        saved = eph.read(root, rec["name"])
+        assert reason in saved["result"]["summary"]
+        # Simulate teardown without starting a process or touching a checkout.
+        eph.write(root, dict(saved, state=eph.DONE))
+
+    pending = events.pending("admin")
+    stop = stop_event._compose_reason(pending, {}, now=now)
+    assert sentinel not in stop and "it-1" in stop
+    incident, = pending
+    assert incident.reason == "ephemeral-startup-failed"
+    assert len(wakes) == 1 and incident.detail in wakes[0] and sentinel not in wakes[0]
+    delivery.observe_administrator(root, reg, card, panes, box, down=True)
+    page, = events.pending("lead")
+    assert page.reason == "delivery-stalled" and sentinel not in page.detail
+    with closing(notice_bundle.connect(root)) as db:
+        _, reminders = notice_bundle.reminders(db, "admin", now + 180, turn=True)
+        reminder, = reminders.values()
+        assert incident.detail in reminder and sentinel not in reminder
+
+    row, = lost_starts.refresh(root, now=now)["lost"]
+    status, _ = lost_starts.at_stop(root, "admin", administrator=True, now=now)
+    assert "it-1  LOST START" in status and sentinel not in status
+    assert sentinel not in lost_starts.line(row, now)
+    job(root, item="it-2", name="eph-task-abc002", spawned=now + 1)
+    assert [r["item"] for r in lost_starts.evaluate(root, now=now + 2)["lost"]] == ["it-1"]
+    job(root, item="it-1", name="eph-task-abc001", spawned=now + 3)
+    assert not lost_starts.evaluate(root, now=now + 4)["lost"]
+    assert incident in events.pending("admin")

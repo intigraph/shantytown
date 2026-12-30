@@ -142,7 +142,7 @@ def test_overlapping_drains_recheck_changed_snapshot(tmp_path, monkeypatch):
 
     def overlap(root, cfg, now):
         line = snapshot(root, cfg, now)
-        readings.append(line)
+        readings.append(line.line)
         if len(readings) == 1:
             eph.drop(root, eph.tickets(root)[0]["id"], "removed", now)
             # Both drains must return before the older observation can commit.
@@ -177,3 +177,108 @@ def test_failed_refill_only_retries_while_latched(tmp_path):
     observe(tmp_path)
     fresh, = rows(tmp_path)
     assert fresh["state"] == "pending" and fresh["id"] != original["id"]
+
+
+def test_sent_warning_escalates_once_per_level(tmp_path):
+    _deployment(tmp_path, POOL.format(size=7) + BUNDLE)
+    for n in range(9):
+        _ticket(tmp_path, n)
+    seen = []
+
+    def deliver_once(expected):
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            list(workers.map(observe, [tmp_path] * 4))
+        before = len(seen)
+        notices.on_turn(tmp_path, "boss", lambda _, body: seen.append(body) or True)
+        assert len(seen) == before + 1
+        assert expected in seen[-1]
+        observe(tmp_path)
+        assert [r["state"] for r in rows(tmp_path)] == ["sent"] * len(seen)
+
+    deliver_once("7/7 slots")
+    for n in range(3):
+        _ticket(tmp_path, n, not_before=time.time() + 600)
+    deliver_once("6/7 slots")
+    for n in range(3, 9):
+        _ticket(tmp_path, n, not_before=time.time() + 600)
+    deliver_once("0/7 slots")
+    _ticket(tmp_path, 1)
+    observe(tmp_path)
+    _ticket(tmp_path, 1, not_before=time.time() + 600)
+    observe(tmp_path)
+    assert len(rows(tmp_path)) == 3
+
+
+def test_pending_escalation_tracks_current_need_and_preserves_unknown(tmp_path):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+
+    def worsen_during_send(*_):
+        _ticket(tmp_path, 1, not_before=time.time() + 600)
+        observe(tmp_path)
+        return None
+
+    notices.on_turn(tmp_path, "boss", worsen_during_send)
+    unknown, pending = rows(tmp_path)
+    assert unknown["state"] == "UNKNOWN" and unknown["batch"]
+    assert pending["state"] == "pending" and pending["urgent"] == 0
+    _ticket(tmp_path, 2, not_before=time.time() + 600)
+    observe(tmp_path)
+    original, updated = rows(tmp_path)
+    assert dict(original) == dict(unknown)
+    assert updated["id"] == pending["id"] and updated["created"] == pending["created"]
+    assert "0/2 slots" in updated["line"]
+
+    for n in (1, 2):
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+    observe(tmp_path)
+    assert [dict(r) for r in rows(tmp_path)] == [dict(unknown)]
+    _ticket(tmp_path, 1, not_before=time.time() + 600)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["UNKNOWN", "pending"]
+
+
+def test_legacy_sent_warning_escalates_for_priority_room_only(tmp_path):
+    _deployment(tmp_path, POOL.format(size=2) + "priority_slots = 1\n" + BUNDLE)
+    _live(tmp_path, 1, priority=2)
+    with closing(notices.connect(tmp_path)) as db, db:
+        db.execute("DROP TABLE refill")
+        db.execute("CREATE TABLE refill (recipient TEXT PRIMARY KEY, notice TEXT)")
+        db.execute("INSERT INTO refill VALUES ('boss', 'old')")
+        db.execute("""INSERT INTO notices (id,recipient,kind,line,state)
+                      VALUES ('old','boss','refill','arbitrary legacy text','sent')""")
+    observe(tmp_path)
+    assert notices.on_turn(tmp_path, "boss", lambda *_: True)
+    observe(tmp_path)
+    old, new = rows(tmp_path)
+    assert old["line"] == "arbitrary legacy text"
+    assert "0 general, 1 P0-only" in new["line"]
+    assert new["state"] == "sent" and new["urgent"] == 0
+
+
+def test_interrupted_refill_retains_receipt_and_allows_escalation(tmp_path):
+    _deployment(tmp_path, POOL.format(size=2) + BUNDLE)
+    for n in (1, 2):
+        _ticket(tmp_path, n)
+    observe(tmp_path)
+
+    def crash(*_):
+        raise SystemExit
+
+    with pytest.raises(SystemExit):
+        notices.on_turn(tmp_path, "boss", crash)
+    original, = rows(tmp_path)
+    assert original["state"] == "UNKNOWN"
+    observe(tmp_path)
+    notices.on_turn(tmp_path, "boss", lambda *_: pytest.fail("replayed interrupted warning"))
+    _ticket(tmp_path, 1, not_before=time.time() + 600)
+    observe(tmp_path)
+    retained, escalation = rows(tmp_path)
+    assert dict(retained) == dict(original)
+    assert escalation["state"] == "pending" and "1/2 slots" in escalation["line"]
+    _ticket(tmp_path, 1)
+    observe(tmp_path)
+    assert [dict(row) for row in rows(tmp_path)] == [dict(original)]
