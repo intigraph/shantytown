@@ -189,7 +189,7 @@ def _state(api, repo, number, *, forge="github"):
         return False, None
 
 
-def settle_new(api, repo, number, *, forge, because="", details=None):
+def settle_new(api, repo, number, *, forge, because="", details=None, job=None):
     """Label a pull request that st just opened as a draft, and leave it a draft.
 
     Never raises: the pull request exists, so its caller must keep the number
@@ -199,7 +199,7 @@ def settle_new(api, repo, number, *, forge, because="", details=None):
     try:
         from .hold_comment import explain, prepare
         interval = ensure(api, repo, number, forge=forge)
-        comment = explain(api, repo, number, prepare(details, interval), forge=forge)
+        comment = explain(api, repo, number, prepare(details, interval), forge=forge, job=job)
     except Exception as error:  # noqa: BLE001 - reported, and the draft stays
         why = _why(error)
     held, is_draft = _state(api, repo, number, forge=forge)
@@ -211,7 +211,7 @@ def settle_new(api, repo, number, *, forge, because="", details=None):
             **({"reason": why} if why else {})}
 
 
-def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_options):
+def hold_existing(api, repo, number, *, forge="github", details=None, job=None, **disarm_options):
     """Label an existing pull request and withdraw any merge already armed.
 
     An armed merge does not look at labels again, so the label alone does not
@@ -232,7 +232,7 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
                 held["disarm"] = f"auto-merge is {state}, not withdrawn"
         except Exception as error:
             held["disarm"] = "auto-merge withdrawal unverified: " + _why(error)
-    held.update(explain(api, repo, number, comment, forge=forge))
+    held.update(explain(api, repo, number, comment, forge=forge, job=job))
     held["set"], _ = _state(api, repo, number)
     if not held["set"]:
         held["reason"] = "the label is not on the final read-back"

@@ -130,11 +130,13 @@ def current(row, start):
     return row is not None and datetime.fromisoformat(row["created_at"]) >= start.replace(microsecond=0)
 
 
-def write(api, repo, number, body, *, forge, start, login, permissions=None):
+def write(api, repo, number, body, *, forge, start, login, permissions=None, job=None):
     from .pr_hold import labelled
     path = f"repos/{repo}/issues/{number}/comments"
+    from . import github_publication
+    approved = github_publication.comment(api, repo, number, body, forge=forge, job=job)
     try:
-        api(path, {"body": body})
+        api(path, {"body": approved})
     except Exception:  # A lost reply can still leave a readable comment.
         pass
     row = newest(api, path, login, forge, permissions)
@@ -157,13 +159,13 @@ def prepare(values, interval):
                         "through": through.isoformat()}}
 
 
-def explain(api, repo, number, comment, *, forge):
+def explain(api, repo, number, comment, *, forge, job=None):
     if "pending" not in comment:
         return comment
     rec = {"repo": repo, "forge": forge, "end_publication": {"pr": number}}
     try:
         evidence = {}
-        result = retry_one(api, rec, comment["pending"], evidence=evidence)
+        result = retry_one(api, rec, comment["pending"], evidence=evidence, job=job)
     except Exception:
         return comment
     if result == "verified":
@@ -205,7 +207,7 @@ def expired(rec, pending):
     return deadline.endswith("Z") and datetime.fromisoformat(deadline) <= now
 
 
-def retry_one(api, rec, pending, *, evidence=None):
+def retry_one(api, rec, pending, job=None, *, evidence=None):
     """Never replay a comment onto a replacement hold, even by the same login."""
     from .pr_hold import labelled
     from .review_hold import _own_login
@@ -238,7 +240,7 @@ def retry_one(api, rec, pending, *, evidence=None):
         if not matches(row, login, body):
             return "superseded"
     else:
-        write(api, repo, number, body, forge=forge, start=at, login=login, permissions=permissions)
+        write(api, repo, number, body, forge=forge, start=at, login=login, permissions=permissions, job=job)
     if evidence is not None and type(event["id"]) is int and event["id"] > 0:
         evidence.update(event=event["id"], actor=login)
     return "verified"
@@ -262,7 +264,7 @@ def retry(root, request):
                     result = "expired"
                 else:
                     with request(current) as api:
-                        result = retry_one(api, current, pending)
+                        result = retry_one(api, current, pending, (root, current))
                 with eph.lock(root):
                     current = eph.read(root, name)
                     state = current["end_publication"]["hold"]
