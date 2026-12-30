@@ -35,6 +35,7 @@ every chapter; this page routes by task.
 |---|---|
 | Send messages and dispatch items | [Routing](routing.md), [tour](tour.md) |
 | Run a short-lived agent for one job | [Ephemeral agents](ephemeral-agents.md) |
+| Measure review rounds and rework from a local snapshot | [Offline review outcomes](review-outcomes.md) |
 | Name the Quipu entities a job relied on in its report | [Entities used](design/entities-used.md) |
 | Give unattended jobs their own account on a Mac | [macOS protected job account](macos-job-account.md) |
 | Resolve pinned job definitions and plan the Quipu cutover | [Job definition registry](job-definition-registry.md) |
