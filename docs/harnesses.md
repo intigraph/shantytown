@@ -617,6 +617,27 @@ agent never needs to edit its own settings. Already-running sessions pick up the
 change on their next launch. `st agent stats <agent>` verifies recorded events;
 an emitted hook alone is not proof that a running session has fired it.
 
+### Plain prompt retrieval on AGY and OpenCode
+
+A configured `UserPromptSubmit` command can return JSON
+`hookSpecificOutput.additionalContext` or a plain retrieval result. For a
+nonblank prompt, the command must succeed. Its plain stdout must fit in
+64 KiB of UTF-8 (including all line-ending bytes) and start with a header like the following followed by a nonempty body.
+
+```text
+Search found 2 relevant files (2 direct) [injection_id: example-1]:
+
+=== Source Files ===
+```
+
+The parenthesized counts are optional. Keep diagnostics on stderr. AGY delivers
+the note on the first invocation. OpenCode delivers it on the next system
+transform for that session and discards pending notes on replacement or idle.
+OpenCode rejects invalid UTF-8 in plain retrievals. Truncated output could hide
+a refusal. When hook stdout exceeds 1 MiB, OpenCode rejects the prompt for
+UserPromptSubmit, denies the tool for PreToolUse, and requests continuation
+for Stop.
+
 ### Incident recall on the first task message
 
 Both harnesses emit `UserPromptSubmit` beside the existing session-start

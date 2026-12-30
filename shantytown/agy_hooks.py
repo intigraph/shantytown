@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from . import agy_stop
+from . import agy_stop, prompt_context
 from .hook_bundles import AGY_COMPLETION
 from .agy import canonical, private_write, projected_hooks, receipt_path, native_process, native_settings_path
 
@@ -105,10 +105,11 @@ def execute(command, payload, timeout, env):
     """Bound each native hook child and its descendants; never inherit a model ID."""
     import signal
     end = time.monotonic() + timeout
-    raw = json.dumps(payload)
+    # Text-mode pipes collapse CRLF before the prompt byte limit can see it.
+    raw = json.dumps(payload).encode()
     child = subprocess.Popen(['/bin/sh', '-c', command], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             env=env, start_new_session=True, text=True)
+                             env=env, start_new_session=True)
     try:
         stdout, stderr = child.communicate(raw, timeout=end - time.monotonic())
     except BaseException as exc:
@@ -128,7 +129,7 @@ def execute(command, payload, timeout, env):
         child.stderr.close()
     if len(stdout) > 1024 * 1024:
         raise ValueError('st agy hook output exceeds limit')
-    return child.returncode, stdout, stderr[:65536]
+    return child.returncode, stdout.decode(), stderr.decode()[:65536]
 
 
 class CompletionError(ValueError):
@@ -273,6 +274,11 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None):
             answer = {}
             if event == 'SessionStart' and stdout.strip():
                 notes.append(stdout.strip())
+            if (event == 'PreInvocation' and hook.get('type') == 'command'
+                    and payload['prompt'].strip() and code == 0
+                    and len(stdout.encode()) <= prompt_context.MAX_BYTES
+                    and '\x00' not in stdout and re.match(prompt_context.HEADER, stdout)):
+                notes.append(stdout.strip())
         if not isinstance(answer, dict):
             raise ValueError('st hook response must be an object')
         specific = answer.get('hookSpecificOutput', {})
@@ -287,7 +293,8 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None):
                           or stderr or 'st hook refused')
                 return {'decision': 'deny', 'reason': reason if isinstance(reason, str) else 'st hook refused'}
         if denied:
-            reasons.append(answer.get('reason') or stderr or 'st hook requests continuation')
+            diagnostic = '' if event == 'PreInvocation' else stderr
+            reasons.append(answer.get('reason') or diagnostic or 'st hook requests continuation')
         note = specific.get('additionalContext') or answer.get('systemMessage')
         if isinstance(note, str) and note:
             notes.append(note)
