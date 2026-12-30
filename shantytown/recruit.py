@@ -242,8 +242,9 @@ def _ready_failure(error: Exception) -> str:
     # Tracker errors can include item text. Inspect only the diagnostic header
     # and never copy the message or an adapter-defined class name into status.
     if isinstance(error, RuntimeError) and error.args and isinstance(error.args[0], str):
-        header = error.args[0][:256].partition("\n")[0]
-        if "[reason=proof_budget]" in header:
+        diagnostic = error.args[0][:256].removeprefix("br ready failed: ").removeprefix("sd: ")
+        header = diagnostic.partition("\n")[0].partition(":")[0]
+        if header in ("push read UNKNOWN [reason=proof_budget]", "[reason=proof_budget]"):
             return "proof_budget"
     return "unavailable"
 

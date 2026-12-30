@@ -247,6 +247,10 @@ def test_unknown_ready_read_recruits_nothing(tmp_path):
 
 @pytest.mark.parametrize("answer,category", [
     (RuntimeError("br ready failed: push read UNKNOWN [reason=proof_budget]: private"), "proof_budget"),
+    (RuntimeError("br ready failed: sd: push read UNKNOWN [reason=proof_budget]"), "proof_budget"),
+    (RuntimeError("br ready failed: push read UNKNOWN [reason=unavailable]: "
+                  "private [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("br ready failed: push read UNKNOWN: private [reason=proof_budget]"), "unavailable"),
     (RuntimeError("private [reason=proof_budget_extra]"), "unavailable"),
     (RuntimeError("board down\nprivate [reason=proof_budget]"), "unavailable"),
     (RuntimeError("x" * 300 + "[reason=proof_budget]"), "unavailable"),
