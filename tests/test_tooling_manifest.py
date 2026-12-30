@@ -1,6 +1,7 @@
 """Source agreement, not agreement between two equally stale projections."""
 import copy
 import json
+import subprocess
 import tomllib
 
 import pytest
@@ -581,7 +582,7 @@ def test_sprint_pages_shared_source_and_retirement(kit, monkeypatch, tmp_path, s
     assert document.read_bytes() == updated
 
 
-@pytest.mark.parametrize("changed", ["home", "workspace", "receipt", "directory", "parent"])
+@pytest.mark.parametrize("changed", ["home", "workspace", "receipt", "directory", "parent", "tracked"])
 def test_failed_job_retirement_refuses_ambiguous_ownership(codex_task, kit, tmp_path, changed):
     root, worker, home, source = codex_task
     _, ws, _, data, _ = kit
@@ -593,7 +594,10 @@ def test_failed_job_retirement_refuses_ambiguous_ownership(codex_task, kit, tmp_
     personal = tmp_path / "personal"
     personal.mkdir()
     (personal / "SKILL.md").write_text("Keep me")
-    if changed == "parent":
+    if changed == "tracked":
+        subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+        subprocess.run(["git", "add", "-f", str(agents)], cwd=ws, check=True)
+    elif changed == "parent":
         private.parent.rename(tmp_path / "moved")
         private.parent.symlink_to(tmp_path / "moved")
     elif changed == "receipt":
@@ -619,3 +623,24 @@ def test_failed_job_retirement_refuses_ambiguous_ownership(codex_task, kit, tmp_
         assert private.is_symlink()
     assert (personal / "SKILL.md").read_text() == "Keep me"
     assert (source / "SKILL.md").read_text() == "Reviewed instructions\n"
+
+
+def test_failed_job_retirement_leaves_other_skills_and_settings_untouched(codex_task, kit):
+    root, worker, home, source = codex_task
+    _, ws, _, data, _ = kit
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    P.provision(worker, root)
+    settings = home / "config.toml"
+    before = settings.read_bytes()
+    directories = [ws / ".agents/skills", ws / ".claude/skills", home / "skills"]
+    for directory in directories:
+        (directory / "personal").symlink_to(source)
+    data["skills"].pop("homelab-deploy")
+    for _ in range(2):
+        with pytest.raises(P.ProvisionError, match="JobSpec skills are not provisioned"):
+            P.provision(worker, root)
+        for directory in directories:
+            assert not (directory / "homelab-deploy").is_symlink()
+            assert (directory / "personal").readlink() == source
+            assert not (directory / "search").is_symlink()
+        assert settings.read_bytes() == before
