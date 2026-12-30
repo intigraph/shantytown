@@ -129,6 +129,8 @@ def _credential_failure(directory, model):
 def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=None):
     """One attempt, serialized per account; no retries or implicit model fallback."""
     from .agy import review_environment
+    from .agy_auth import staged_token
+    from .agy_headless import check_stream_throttle
     from .agy_usage import AgyUsageReader, weekly_refusal
     from .governor import DEFAULT_MAX_AGE_S
     if not isinstance(prompt,str) or len(prompt.encode())>2*1024*1024:
@@ -164,6 +166,10 @@ def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=No
             # Probe under the same credential snapshot as the subsequent job.
             def quota_run(argv,**kwargs):
                 return subprocess.run([binary,*argv[1:]],env=env,cwd=ws,**kwargs)
+            try:
+                snapshot = staged_token(home)
+            except ValueError:
+                return _credential_failure(result_dir, model)
             before=AgyUsageReader(limit_id=group,run=quota_run).read_all()
             if weekly_refusal(before, group, DEFAULT_MAX_AGE_S):
                 raise ValueError('agy quota is exhausted or unknown; no request sent')
@@ -171,6 +177,12 @@ def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=No
                   '--model',model,'--sandbox','--disable-slash-commands',
                   '--settings','{"useG1Credits":false}','--print-timeout',f'{timeout}s']
             message=json.dumps({'event':'user','message':{'content':RUBRIC+'\n\n'+prompt}})+'\n'
+            # A funded probe may have refreshed or replaced the account it checked.
+            try:
+                if staged_token(home) != snapshot:
+                    return _credential_failure(result_dir, model)
+            except ValueError:
+                return _credential_failure(result_dir, model)
             child=subprocess.Popen(argv,cwd=ws,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE,text=True,start_new_session=True)
             started=time.time()
@@ -202,6 +214,7 @@ def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=No
                   'usage_before':{k:r.__dict__ for k,r in before.items()},
                   'usage_after':{k:r.__dict__ for k,r in after.items()},'cost_usd':None}
             try:
+                check_stream_throttle(stderr.encode(), child.returncode)
                 if timed_out or child.returncode or any(ws.iterdir()):
                     raise ValueError('job timeout, process failure or workspace mutation')
                 review,result=parse_result(stdout,model)

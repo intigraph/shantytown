@@ -30,6 +30,14 @@ class StreamThrottled(ValueError):
                          "submission unknown, do not retry")
 
 
+def check_stream_throttle(stderr: bytes, returncode: int) -> None:
+    # Diagnostics may echo prompts or credentials. Recognize only a
+    # terminal status and never carry the child's text into the error.
+    terminal = stderr.rstrip().rpartition(b"\n")[2].strip()
+    if re.match(rb"(?:AGY_ERROR RESOURCE_EXHAUSTED|HTTP) 429\b", terminal):
+        raise StreamThrottled(returncode)
+
+
 def _binding(root, name):
     rec = eph.read(root, name)
     if (not eph.record_is_job(rec, "review") or rec["name"] != name
@@ -189,11 +197,7 @@ def run(root, name, *, binary, isolated=False, source_home=None):
             cwd=Path.cwd(), env=env,
             input=(json.dumps(message, ensure_ascii=False) + "\n").encode(),
             capture_output=True, timeout=min(840, deadline - time.time()))
-        # Diagnostics may echo prompts or credentials. Recognize only a
-        # terminal status and never carry the child's text into the error.
-        terminal = child.stderr.rstrip().rpartition(b"\n")[2].strip()
-        if re.match(rb"(?:AGY_ERROR RESOURCE_EXHAUSTED|HTTP) 429\b", terminal):
-            raise StreamThrottled(child.returncode)
+        check_stream_throttle(child.stderr, child.returncode)
         if child.returncode:
             raise ValueError("agy process failed")
         if denied.exists():

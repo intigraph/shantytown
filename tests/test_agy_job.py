@@ -124,17 +124,20 @@ def test_missing_auth_records_failure_without_launch(tmp_path, monkeypatch):
     assert list(directory.iterdir()) == [directory/'meta.json']
 
 
-@pytest.mark.parametrize('output', [
-    None,
-    stream(MODEL, response=None),
-    stream(MODEL, response={'private': 'fixture-secret'}),
-    stream(MODEL, response=False),
-    stream(MODEL, response='fixture-secret'),
-    'invalid-json fixture-secret',
-    stream(MODEL) + '\n' + stream(MODEL).splitlines()[-1],
-    stream(MODEL),
-], ids=['missing-auth', 'null', 'object', 'boolean', 'bad-review', 'bad-event', 'duplicate', 'valid'])
-def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
+@pytest.mark.parametrize('output, marker', [
+    (None, ''),
+    (stream(MODEL, response=None), ''),
+    (stream(MODEL, response={'private': 'fixture-secret'}), ''),
+    (stream(MODEL, response=False), ''),
+    (stream(MODEL, response='fixture-secret'), ''),
+    ('invalid-json fixture-secret', ''),
+    (stream(MODEL) + '\n' + stream(MODEL).splitlines()[-1], ''),
+    (stream(MODEL), ''),
+    (stream(MODEL), 'HTTP 429'),
+    (stream(MODEL), 'AGY_ERROR RESOURCE_EXHAUSTED 429'),
+], ids=['missing-auth', 'null', 'object', 'boolean', 'bad-review', 'bad-event', 'duplicate', 'valid',
+        'http-429', 'resource-429'])
+def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output, marker):
     from shantytown import agy_usage
 
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -148,6 +151,7 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     directory = tmp_path/'result'
     launches = []
     posts = []
+    inputs = []
 
     def view(args, **kwargs):
         assert output is not None
@@ -159,8 +163,12 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     def launch(args, **kwargs):
         assert output is not None and args[0] == '/fixture/agy'
         launches.append(Path(kwargs['env']['HOME']))
-        return SimpleNamespace(returncode=0, poll=lambda: 0,
-                               communicate=lambda *a, **kw: (output, 'fixture-secret'))
+
+        def communicate(message, **kwargs):
+            inputs.extend(message.splitlines())
+            return output, f'fixture-secret\n{marker}\n'
+
+        return SimpleNamespace(returncode=0, poll=lambda: 0, communicate=communicate)
 
     monkeypatch.setattr(agy_job.subprocess, 'check_output', view)
     monkeypatch.setattr(agy_job.subprocess, 'Popen', launch)
@@ -174,9 +182,11 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     captured = capsys.readouterr()
     assert 'fixture-secret' not in captured.out + captured.err + json.dumps(meta)
     assert str(tmp_path) not in captured.out + captured.err + json.dumps(meta)
-    assert len(launches) == int(output is not None)
+    assert len(launches) == len(inputs) == int(output is not None)
     assert all(not home.exists() for home in launches)
-    if output == stream(MODEL):
+    if marker:
+        assert '429' in meta.get('error', '')
+    if output == stream(MODEL) and not marker:
         assert status == 0 and meta['verdict'] == 'APPROVE'
         assert (directory/'review.json').is_file() and len(posts) == 1
     else:
@@ -238,3 +248,35 @@ def test_review_refuses_shared_scratch_directory(tmp_path, name):
     (home / name).symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(FileExistsError):
         review_environment(home, "/usr/bin:/bin")
+
+
+def test_funded_probe_replacing_staged_token_prevents_launch(tmp_path, monkeypatch):
+    from shantytown import agy_usage
+
+    auth = tmp_path / 'auth'
+    auth.write_text('fixture-only')
+    auth.chmod(0o600)
+    directory = tmp_path / 'result'
+    probes = []
+
+    def replace(args, *, env, **kwargs):
+        staged = Path(env['HOME']) / agy_job.TOKEN_PATH
+        assert staged.read_bytes() == auth.read_bytes()
+        replacement = staged.with_suffix('.new')
+        replacement.write_text('other-account')
+        replacement.chmod(0o600)
+        replacement.replace(staged)
+        probes.append(staged)
+
+    def funded(reader):
+        reader.run(['agy', '-p', '/usage'])
+        return weekly(reader)
+
+    monkeypatch.setattr(agy_job.shutil, 'which', lambda name: '/fixture/agy')
+    monkeypatch.setattr(agy_job.subprocess, 'run', replace)
+    monkeypatch.setattr(agy_usage.AgyUsageReader, 'read_all', funded)
+    monkeypatch.setattr(agy_job.subprocess, 'Popen', lambda *a, **kw: pytest.fail('model started'))
+    meta = agy_job.run_review('fixture', MODEL, directory, auth=auth, lock_root=tmp_path/'locks')
+    assert len(probes) == 1 and not probes[0].exists()
+    assert meta['verdict'] is None and 'credential' in meta['error']
+    assert not (directory / 'review.json').exists()
