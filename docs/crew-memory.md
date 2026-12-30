@@ -4,39 +4,22 @@ The shared `CLAUDE.md` / `AGENTS.md` rulebook is separate from an agent's privat
 workspace memory. Codex does not discover Claude's project `memory/MEMORY.md`
 through that rulebook link.
 
-The existing SessionStart anchor bridges that memory into Codex context. It
-resolves the runtime card's absolute workspace and effective harness, then reads
-only the corresponding project index. For the legacy unnamed lane the source is
-`~/.claude/projects/<encoded-workspace>/memory/MEMORY.md`. The workspace key uses
-Claude's non-alphanumeric-to-hyphen spelling. A selected named account uses only
-its existing account profile's `projects` directory; it never falls back to the
-legacy profile or searches sibling accounts. Credential files are not read or
-copied. Claude's own loading is unchanged.
+The SessionStart hook and the anchor delivered at launch never read or append
+Claude’s private project index. This applies to fresh jobs and resumed sessions
+regardless of native harness memory settings. If the tracker fails, the anchor
+still reports the failure and how to recover the plate. The stack primer and
+governed Quipu context remain available through their usual paths.
 
-This is a read-only bridge to the original file, not a second memory store or a
-copy in `AGENTS.md`. It does not import sessions, enumerate unrelated projects,
-or change the runtime card. The source path and loaded-text hash accompany the
-notes. Historical notes require current verification and confer no new authority.
-
-Startup output is bounded to 200 lines and 32 KiB of source text. A truncated
-index explicitly warns that later directives may be omitted and points to the
-original full index, which must be read before relying on the partial notes.
-Unsafe, changing, invalid or unreadable memory reports UNKNOWN. A missing index
-does not select another project's memory. The anchor still includes memory if a
-tracker read fails; unknown tracker state remains unknown.
-
-The existing emitted Codex SessionStart command exercises this path. Tests run
-that command against isolated cards, memory and a file-backed fixture tracker;
-they do not start or cycle a pane. A source test is not proof that an already
-running session has loaded the change. Normal source review, CI and managed
-arrival remain required before claiming installation.
+This change leaves existing files, session transcripts, history and recovery
+intact. A resumed transcript can still contain text delivered in an earlier
+session. Native memory controls and explicit synchronization are separate from
+the anchor. Disabling a native memory feature does not disable session recovery.
 
 ## File transport for synchronization
 
 The `shantytown.memory_files` library can snapshot a bounded, explicitly selected
 memory directory and stage its exact UTF-8 bytes into a fresh generation. It
-preserves the complete index and topic files; startup display limits do not
-truncate stored source. It rejects links, non-regular entries, traversal, invalid
+preserves the complete index and topic files. It rejects links, non-regular entries, traversal, invalid
 UTF-8 and exceeded limits. Secure descriptor operations are required; unsupported
 filesystems refuse rather than use a weaker path-based fallback.
 
@@ -78,7 +61,7 @@ and receipt readback. Timeout or partial coverage preserves the outbox for later
 readback and does not claim rollback. Export reads only the explicit owner graph
 and the current manifest's bounded revision links, not an unbounded history scan.
 Hashes, lengths, owner, paths, exact canonical request and revision IDs are
-validated before staging. Startup display limits never truncate stored bytes.
+validated before staging.
 
 `selected_owner` in the internal projection envelope records **local configured
 routing**, not a server-authenticated memory identity or a per-owner server ACL.
@@ -100,8 +83,8 @@ before attempting at most one commit. Unknown outcomes preserve the intent;
 there is no retry loop. A lost response can be reconciled on a later ordinary
 trigger without another commit. A locally accepted delivery makes no network
 request and does not rewrite the receipt or advance source-change freshness.
-Corrupt, partial, linked or mismatched records refuse. The configured lifecycle and native adapter below use these libraries;
-source support does not replace the installed startup bridge.
+Corrupt, partial, linked or mismatched records refuse. The configured lifecycle and native
+adapter below use these libraries independently of the startup anchor.
 
 The explicit memory CLI can inspect source metadata, read manifests, query
 attributed historical text or export a selected owner's bounded records.
@@ -224,8 +207,7 @@ Claude SessionStart and Stop carry a bounded hook for configured crew only.
 Other crew plans stay disabled, and a hook failure reports UNKNOWN while returning
 success to the harness's own Stop decision. No daemon, timer or parallel hook
 registry is created. Existing capture/stop hooks remain present. Codex's generated
-memory writeback remains unsupported, so its existing read-only bridge and
-ordinary launch are retained; OpenCode native writable memory remains unproven.
+memory writeback remains unsupported. OpenCode native writable memory remains unproven.
 No alternate native path is fabricated for either harness.
 
 The private liveness journal separates the last trigger/status, complete source

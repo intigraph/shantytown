@@ -168,8 +168,8 @@ jobs:
   # comparison downloaded nothing when these expired after 24 hours.
   order-whole:
     runs-on: ubuntu-22.04
-    # The serial run exhausted 20 minutes before producing comparison evidence.
-    timeout-minutes: 40
+    # The serial baseline ran out of time at 40 minutes before uploading results.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

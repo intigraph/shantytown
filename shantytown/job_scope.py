@@ -16,6 +16,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import select
 import signal
 import time
 from contextlib import contextmanager
@@ -192,6 +193,14 @@ def _pin(pid: int):
         return
     try:
         yield fd
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        # /proc can disappear between opening the pidfd and reading ancestry
+        # or identity. Only the pinned target's exit resolves that uncertainty.
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        events = poller.poll(0)
+        if not events or not (events[0][1] & select.POLLIN):
+            raise
     finally:
         os.close(fd)
 

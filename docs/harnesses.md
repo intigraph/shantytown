@@ -315,7 +315,7 @@ This declaration does not authenticate the agent or change signing policy.
 Existing sessions receive it on their next normal launch.
 
 [Ephemeral jobs](ephemeral-agents.md#the-session-process) ignore
-`SHANTY_REMOTE_CONTROL` for both Claude and Codex. Codex jobs skip the managed
+`SHANTY_REMOTE_CONTROL` for Claude, Codex and AGY. Codex jobs skip the managed
 package check and apply the job sandbox directly to the local process.
 
 For crew with `[env] SHANTY_REMOTE_CONTROL = "true"`, Codex first starts the
@@ -388,7 +388,7 @@ launch behavior; passing this check does not prove account access to a model.
 
 Unlike Claude's compatibility default, an absent `SHANTY_REMOTE_CONTROL` does not
 opt Codex into this new binary prerequisite. Set the deployment value explicitly to
-enable or disable both harnesses.
+enable or disable Remote Control for Claude, Codex and AGY.
 
 `--dangerously-bypass-hook-trust` is a **default** here, and it is the only `dangerously-` flag in
 this repo that is not opt-in per card. It does not widen what the model may do — that is
@@ -736,6 +736,14 @@ required. The normal harness-switch command preserves other harness profiles;
 reasoning effort. The browser option remains a Claude preference. Agy launches
 with its sandbox and `useG1Credits = false`; st never enables paid credit fallback.
 
+Remote Control is off by default for AGY. If your deployment already sets
+`SHANTY_REMOTE_CONTROL = "true"` under `[env]`, the next interactive AGY crew
+launch or resume opts in without any configuration change. `st` adds only
+`--remote-control` to that session. It never passes `--remote-agent`, adds
+credentials or starts a global daemon. AGY uses the same boolean parser as
+Codex. An invalid value refuses interactive crew launch. Bound jobs and
+headless reviews ignore the setting and stay local.
+
 The session settings pointer is `settings/agy/<role>/settings.json` (or an
 independent `agent-<name>` override). Those settings carry st's canonical hook
 commands. A separate sibling `launch-settings.json` contains only agy-native
@@ -751,10 +759,77 @@ A native SessionStart receipt binds the session, running process/start time,
 workspace, canonical and native settings hashes, and projected hook hash. A settings pointer alone is
 not evidence that agy loaded the hooks. `st ops doctor` reports projected hooks
 and native receipt separately. Missing, changed or stale proof stays UNKNOWN.
+For an idle Stop with `terminationReason` equal to `NO_TOOL_CALL`, hooks can
+request one continuation per conversation turn. Later Stop observers still
+run with `stop_hook_active=true`. A private marker in `.agy-stop` beside the
+settings file survives process restarts and SessionStart. PreInvocation zero
+with nonblank user input replaces it with a fresh turn token, even for repeated
+text. A delayed Stop cannot claim a successfully rotated token. If replacement
+fails, the adapter tries to remove the old token under the lock or mark it
+claimed. After removal, the next Stop can create a fresh token. After a lock
+or invalidation failure, the adapter retries once before running prompt hooks.
+
+If both attempts fail, stderr reports `Stop turn boundary unrecorded`. Prompt
+and Stop observers still run, but turn isolation is lost. Once access returns,
+a delayed Stop may continue the wrong turn or a prior claim may suppress its
+retry. Pause the conversation, let outstanding callbacks drain, restore access
+to the private marker directory, then submit a fresh nonblank prompt. Resume
+only after PreInvocation zero succeeds without that warning.
+
+The conversation owner must retire the marker when permanently discarding
+a conversation, after its callbacks have drained. Use the original canonical
+settings path and exact native conversation ID, even if no hook blocked.
+
+```sh
+python -m shantytown.agy_stop --settings "$settings" --retire "$conversation_id"
+```
+
+Repeating this command is safe for a discarded ID. Never retire a conversation
+that can resume. Neither idle Stop, process exit nor marker age proves completion.
+The adapter keeps all other markers and the shared lock directory intact.
+
 Agy remains worker-only until a normal installed blocking drain is qualified.
 Unmeasured tool identities are refused; readiness/paste auto-clear markers remain
 empty until a qualified TUI session establishes them. Fresh isolated TUI profiles
 can require interactive Terms/Data Use setup; st never accepts it automatically.
+
+AGY task jobs refuse `--read-only` at spawn and when composing a saved task.
+For profiled tasks the projected PreToolUse guard also rechecks the recorded
+mode on every translated action. A read-only record denies even reads through
+that guard. A server profile alone cannot constrain shell commands or file
+edits. Before enabling this mode, an installed AGY session must demonstrate
+that every native tool path runs a mandatory guard before any effect, including
+when the guard is missing or fails, and that only scoped reads and the bound
+report can pass. SessionStart proof and synthetic hook tests cannot establish
+that guarantee.
+
+A provider can register one matching completion hook through a hook bundle.
+Use this entry in the bundle's `hooks` array, replacing the example command
+with the provider's executable.
+
+```json
+{"event":"PostToolUse","harnesses":["agy"],"payload":"agy-completion-v1","command":"example-provider record"}
+```
+
+The provider receives JSON on stdin with `session_id`, `tool_use_id`, `cwd`,
+`tool_name`, `tool_input`, `tool_response.error` and `hook_event_name`.
+A nonblank trimmed error selects `PostToolUseFailure`, otherwise `PostToolUse`.
+Raw results, prompts and transcript paths are excluded. The provider must
+verify native support before writing, redact sensitive input and errors,
+and exit nonzero if it cannot confirm storage. After recording, exit zero
+and write one JSON receipt to stdout with exactly these fields.
+
+```json
+{"payload":"agy-completion-v1","source":"agy","session_id":"s1","tool_use_id":"c1","outcome":"success","recorded":true}
+```
+
+Echo both identifiers and use `failure` for a failed call. The bridge checks
+the receipt against the completion. Missing or conflicting identity, duplicate
+matching providers, unsupported payloads and invalid receipts fail without
+retry or disclosure of provider output. Hooks without a `payload` retain the
+ordinary hook input. The bridge does not inspect shell commands, so remove
+any legacy forwarding hooks when registering a provider. No provider is
+enabled by default.
 
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
 `agy -p /usage --output-format json` command and requires an exact group name.
@@ -876,6 +951,12 @@ full 80-row composer range above the eight-row footer search area. Competing
 prompts without a clear frame boundary or a Codex prompt in a clipped search
 window give an unknown result. Automation must withhold typing, submission
 and clearing until the composer can be identified.
+
+When Codex refuses input before typing, the ephemeral job record can retain
+`startup_composer_refusal`. Its values are `prompt-style-absent` (even when
+other rows have styling), `conflicting-cues`, `clipped-view`, `queued` or
+`unknown`. The field contains no terminal text. A busy timeout alone leaves
+it absent. The failure summary stays unchanged for existing counters.
 
 Codex live delivery uses Tab to queue during a turn, including when a tall
 composer hides `Working` but the current model footer still advertises

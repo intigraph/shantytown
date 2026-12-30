@@ -17,6 +17,8 @@ from pathlib import Path
 assert "--sandbox" in sys.argv and "--print=" in sys.argv
 assert "--dangerously-skip-permissions" not in sys.argv
 assert "SHANTY_AGENT" not in os.environ
+assert "SHANTY_REMOTE_CONTROL" not in os.environ
+assert not {"--remote-control", "--remote-agent", "remote-control"}.intersection(sys.argv)
 message = json.load(sys.stdin)
 assert message["event"] == "user"
 assert message["message"]["content"].endswith(brief)
@@ -150,8 +152,10 @@ def review(tmp_path, monkeypatch):
     return run, root, rec, reports
 
 
-def test_one_accepted_report(review):
+def test_one_accepted_report(review, monkeypatch):
     run, root, rec, reports = review
+    monkeypatch.setenv("SHANTY_REMOTE_CONTROL", "true")
+    (root / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "true"\n')
     receipt = run()
     assert receipt == eph.read(root, rec["name"])["result"]
     assert receipt["verdict"] == "request-changes"
