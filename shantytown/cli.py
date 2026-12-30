@@ -6495,6 +6495,10 @@ def _spawn_admits(a, cfg, admin, job="task", *, waiting=None):
     def admits(harness):
         probe = Agent(name=f"eph-{job}-pool", role="worker", roles=("worker", "first"),
                       harness=harness, host=cfg.host_name, reports_to=admin)
+        if harness == "agy" and job in ("task", "review"):
+            from .agy_usage import ephemeral_refusal
+            if ephemeral_refusal(a.root, cfg.ephemeral.model_by_harness.get("agy")):
+                return False
         context._routing_verdict = None
         if refusal := _spawn_governor_refusal(context, probe):
             from .fleet_governor import CapacityWait
@@ -6528,6 +6532,10 @@ def _spawn_governor_refusal(a, card) -> str:
         cfg, governors = _governors(a)
         from . import dream_admission
         rec = getattr(a, "_spawn_candidate_record", None)
+        if rec and rec.get("harness") == "agy" and rec.get("job") in ("task", "review"):
+            from .agy_usage import ephemeral_refusal
+            if why := ephemeral_refusal(a.root, rec.get("model")):
+                return why
         item = (getattr(a, "_bound_first", None) or getattr(a, "_spawn_item_snapshot", None)
                 if rec is not None else None)
         if rec is not None and item is None and getattr(a, "_claim_read", None):
@@ -9240,6 +9248,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rc = _launch_refused(a, f"controller launch recheck failed ({type(error).__name__})")
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
+                return rc
+        # Checkout and provisioning can outlast the quota window.
+        if rec["harness"] == "agy" and req.job in ("task", "review"):
+            from .agy_usage import ephemeral_refusal
+            why = ("agy launch model changed" if card.model != rec.get("model")
+                   else ephemeral_refusal(a.root, card.model))
+            if why:
+                rc = _launch_refused(a, why)
+                _spawn_end(a, rec["name"], "failed", why, "launch refused", detached=False)
                 return rc
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None

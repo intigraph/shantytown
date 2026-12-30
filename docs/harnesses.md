@@ -799,7 +799,16 @@ Only the successful zero-turn `usage` envelope is supported. The separate
 
 For weekly telemetry in a fleet with an active base governor, keep the
 existing harness cap (shown as 2) and add the source and group to that
-same table. Leave the harness without tiers to keep admission unchanged.
+same table. Leaving the harness without tiers keeps standing crew admission unchanged.
+
+Ephemeral AGY tasks and reviews also require an explicit model in
+`[ephemeral.model_by_harness]` and a matching `[governor.by_harness.agy]`
+source and group, even without tiers. For example, `gemini-3.8-flash-low`
+uses `Gemini Models` and `gemini-4-argon-high` uses `Gemini 4 Argon`.
+Spawn checks fresh quota before setup and again before launch. It requires
+an unexpired weekly bucket and available quota in every returned window.
+A base tier, a governor override or a reset time alone cannot admit the job.
+Paid credit fallback stays disabled.
 
 ```toml
 [governor.by_harness.agy]

@@ -67,3 +67,33 @@ class AgyUsageReader:
         from .governor import Reading
         return self.read_all().get(self.window, Reading(ok=False, source='agy_usage',
                                                        error='agy selected window absent', limit_id=self.limit_id))
+
+
+def ephemeral_refusal(root, model):
+    """A tierless telemetry policy still needs positive proof before spending."""
+    from . import config, governor
+    from .agy_job import model_group
+
+    try:
+        cfg = config.load(root)
+        if not model or model != cfg.ephemeral.model_by_harness.get('agy'):
+            return 'agy quota requires an explicit matching ephemeral model'
+        group = model_group(model)
+        # A base policy or a fleet verdict can describe another subscription.
+        policy = cfg.governor.by_harness.get('agy')
+        if not policy or policy.source != 'agy_usage' or policy.limit_id != group:
+            return 'agy quota requires explicit agy_usage for ' + group
+        readings = governor.reader_for(policy, now=time.time).read_all()
+        now = time.time()
+        if governor.SEVEN_DAY not in readings:
+            return 'agy weekly quota unknown for ' + group
+        for reading in readings.values():
+            if (reading.source != 'agy_usage' or reading.limit_id != group
+                    or reading.ok is not True or reading.lost(now, policy.max_age_seconds)
+                    or not reading.at <= now < reading.reset_at
+                    or not 0 <= reading.pct < 100):
+                return 'agy quota exhausted or unverified for ' + group
+    except Exception:
+        # Neither a provider diagnostic nor a config exception is safe to relay.
+        return 'agy model or quota could not be verified'
+    return ''

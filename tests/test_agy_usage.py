@@ -90,3 +90,52 @@ def test_unverified_weekly_usage_is_unknown(case):
 
     reading = agy_usage.AgyUsageReader(governor.SEVEN_DAY, ARGON, run=run, now=lambda: NOW).read()
     assert not reading.ok and reading.pct is None
+
+
+@pytest.mark.parametrize("case", [
+    "base only", "wrong group", "unknown model", "wrong source", "stale",
+    "future", "missing reset", "failed", "foreign reading", "short exhausted", "fresh",
+])
+def test_ephemeral_requires_own_group_without_inheriting_tiers(tmp_path, monkeypatch, case):
+    from dataclasses import replace
+
+    model = "gemini-4-argon-unknown" if case == "unknown model" else "gemini-4-argon-high"
+    group = GENERAL if case == "wrong group" else ARGON
+    source = "stub" if case == "wrong source" else "agy_usage"
+    policy = f"""
+[ephemeral.model_by_harness]
+agy = "{model}"
+[governor]
+source = "agy_usage"
+limit_id = "{ARGON}"
+[[governor.tier]]
+at = 10
+action = "drain"
+"""
+    if case != "base only":
+        policy += f"""
+[governor.by_harness.agy]
+source = "{source}"
+limit_id = "{group}"
+"""
+    (tmp_path / "shantytown.toml").write_text(policy)
+    monkeypatch.setattr(agy_usage.time, "time", lambda: NOW)
+    weekly = governor.Reading(source="agy_usage", limit_id=ARGON, at=NOW,
+                              reset_at=NOW + 600, pct=25)
+    changes = {"stale": dict(at=NOW - 1000), "future": dict(at=NOW + 1),
+               "missing reset": dict(reset_at=None), "failed": dict(ok=False),
+               "foreign reading": dict(limit_id=GENERAL)}
+    readings = {governor.SEVEN_DAY: replace(weekly, **changes.get(case, {}))}
+    if case == "short exhausted":
+        readings[governor.FIVE_HOUR] = replace(weekly, pct=100)
+    calls = []
+
+    def read_all(self):
+        calls.append(self.limit_id)
+        return readings
+
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "read_all", read_all)
+    refusal = agy_usage.ephemeral_refusal(tmp_path, model)
+    assert bool(refusal) == (case != "fresh")
+    assert calls == ([] if case in ("base only", "wrong group", "unknown model", "wrong source")
+                     else [ARGON])

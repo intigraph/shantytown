@@ -82,7 +82,7 @@ def parse_result(stdout, requested_model):
 
 
 def model_group(model):
-    if model.startswith('gemini-4-argon-'):
+    if re.fullmatch(r'gemini-4-argon-(low|medium|high)', model):
         return 'Gemini 4 Argon'
     if re.fullmatch(r'gemini-3\.[0-9]+-(flash|pro)-(low|medium|high)', model):
         return 'Gemini Models'
