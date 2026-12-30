@@ -187,7 +187,7 @@ def test_overlapping_drains_recheck_changed_snapshot(tmp_path, monkeypatch):
 
     def overlap(root, cfg, now):
         line = snapshot(root, cfg, now)
-        readings.append(line)
+        readings.append(line.line)
         if len(readings) == 1:
             eph.drop(root, eph.tickets(root)[0]["id"], "removed", now)
             # Both drains must return before the older observation can commit.
@@ -222,3 +222,87 @@ def test_failed_refill_only_retries_while_latched(tmp_path):
     observe(tmp_path)
     fresh, = rows(tmp_path)
     assert fresh["state"] == "pending" and fresh["id"] != original["id"]
+
+
+TRIAGE = '[roles.planner]\n[triage]\nrecipient_role = "planner"\n'
+BOTH = BUNDLE.replace('"boss"', '"boss", "intake"')
+
+
+def planner_pool(root, *, bundle=BOTH, extra=""):
+    _deployment(root, POOL.format(size=2) + extra + TRIAGE + bundle)
+    (root / "crew/intake.json").write_text(
+        '{"role":"lead","roles":["planner"],"reports_to":"boss"}')
+
+
+def test_planner_coalesces_retries_and_rearms_independently(tmp_path, monkeypatch):
+    planner_pool(tmp_path)
+    monkeypatch.setattr(notices, "read_item", lambda *a: pytest.fail("tracker read"))
+    monkeypatch.setattr(notices, "dispatch", lambda *a: pytest.fail("immediate wake"))
+    observe(tmp_path)
+    admin, planner = rows(tmp_path)
+    assert [admin["recipient"], planner["recipient"]] == ["boss", "intake"]
+    assert not planner["urgent"] and "Seeds hauls" in planner["line"]
+    assert "submit" in planner["line"] and "rank" in planner["line"]
+    assert notices.on_turn(tmp_path, "boss", lambda *_: True)
+    assert notices.on_turn(tmp_path, "intake", lambda *_: False) is False
+    for n in range(1, 5):
+        _ticket(tmp_path, n)
+        observe(tmp_path)
+    sent, pending = rows(tmp_path)
+    assert sent["state"] == "sent" and pending["state"] == "pending"
+    assert pending["id"] == planner["id"] and "short by 1" in pending["line"]
+    assert notices.on_turn(tmp_path, "intake", lambda *_: True)
+    observe(tmp_path)
+    assert len(rows(tmp_path)) == 2
+    _ticket(tmp_path, 5)
+    observe(tmp_path)
+    _ticket(tmp_path, 5, not_before=time.time() + 600)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["sent", "sent", "pending", "pending"]
+
+
+@pytest.mark.parametrize("case", ["unknown", "same", "disabled", "remote", "retired", "stopped"])
+def test_unavailable_planner_keeps_admin(tmp_path, case):
+    planner_pool(tmp_path, bundle=BUNDLE if case == "disabled" else BOTH)
+    card = tmp_path / "crew/intake.json"
+    if case in ("unknown", "same"):
+        card.unlink()
+        if case == "same":
+            (tmp_path / "crew/boss.json").write_text('{"role":"administrator","roles":["planner"]}')
+    elif case == "remote":
+        card.write_text('{"role":"planner","host":"elsewhere"}')
+    elif case == "retired":
+        card.write_text('{"role":"planner","retired":true}')
+    elif case == "stopped":
+        (tmp_path / "stopped").mkdir()
+        (tmp_path / "stopped/intake.json").write_text('{"at":1}')
+    observe(tmp_path)
+    admin, = rows(tmp_path)
+    assert admin["recipient"] == "boss"
+
+
+def test_reserved_opening_alone_does_not_request_more_general_work(tmp_path):
+    planner_pool(tmp_path, extra="priority_slots = 1\n")
+    for n in range(1, 4):
+        _ticket(tmp_path, n, priority=2)
+    observe(tmp_path)
+    admin, planner = rows(tmp_path)
+    assert "1 P0-only" in planner["line"] and "short by 1" in planner["line"]
+    _ticket(tmp_path, 4, priority=2)
+    observe(tmp_path)
+    remaining, = rows(tmp_path)
+    assert remaining["id"] == admin["id"] and "short by 0" in remaining["line"]
+
+
+def test_down_planner_does_not_duplicate_admin_wake(tmp_path):
+    from shantytown.files import FilesRegistry
+
+    planner_pool(tmp_path)
+    observe(tmp_path)
+    sent = []
+    routes = (FilesRegistry(tmp_path / "crew").get, lambda card: card.name == "boss",
+              lambda to, body: sent.append(to) or True)
+    notices.sweep(tmp_path, config.load(tmp_path).notice_bundle, routes)
+    assert sent == ["boss"]
+    assert [r["state"] for r in rows(tmp_path)] == ["sent", "pending"]
+    assert notices.on_turn(tmp_path, "intake", lambda *_: True)
