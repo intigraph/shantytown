@@ -10,6 +10,8 @@ import tempfile
 import tomllib
 from dataclasses import replace
 
+from .agy_read_profile import QUIPU_READ_TOOLS
+
 _FIELDS = {"mcp_servers", "skills", "claude_ai_connectors", "mcp_tools", "verdicts"}
 # Review and merge gates key on these exact names (approve/request-changes sign a
 # GateApproval, merged ends the queue), so those jobs may narrow but never rename.
@@ -611,9 +613,6 @@ def prune_skills(workspace, spec):
     for name in spec["skills"]:
         if not (ws / ".claude" / "skills" / name / "SKILL.md").is_file():
             raise ValueError("selected job skill is not provisioned: " + name)
-
-
-QUIPU_READ_TOOLS = {"quipu_query", "quipu_ask", "quipu_search", "quipu_graph_list"}
 
 
 def anonymous_read_servers(servers, spec):

@@ -909,7 +909,16 @@ message containing the response contract followed by the full startup brief.
 Only anonymous Quipu reads explicitly approved by the job and enabled on the
 server are supported. Between init and result, the offline fixture accepts only
 tool call steps. Each must match one PreToolUse and one PostToolUse in order,
-with the same call ID, server, tool and arguments. The post hook requires
+with the same workspace, MCP configuration, call ID, server, tool and arguments.
+Both isolated pane and headless hooks verify the pinned kit before dispatch
+and require a single nonblank conversation ID per private home. Each read
+must finish before the next starts. Overlapping reads invalidate the sequence,
+and a call ID cannot be reused. An isolated pane denies MCP calls when its
+launch policy is missing. Synthetic Bobbin and Yupana
+tests supply a separate review and active scope directly to the adapters.
+They require an exact fixture endpoint and scoped arguments. No launcher
+supplies that fixture policy or enables these services.
+The headless post hook requires
 nonblank MCP text and explicit `isError: false`. Any supplied hook status must
 be `SUCCESS`. A standalone result, denied attempt, missing or duplicate terminal
 event, or changed binding stops the review before reporting.
