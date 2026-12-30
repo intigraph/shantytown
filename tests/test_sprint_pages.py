@@ -101,3 +101,35 @@ def test_weekly_plan_accounts_for_idle_epics_and_lane_limits():
         "Search": "Omit on hold",
     }
     assert totals == {"Data": 2, "Web": 3}
+
+
+def test_private_plan_fits_startup_snapshot(monkeypatch):
+    from shantytown import job_context
+
+    skill = " ".join((SKILL / "SKILL.md").read_text().split())
+    assert "four-node cap" in skill and "at most three additional nodes" in skill
+    assert "do not launch" in skill and "stable item ID ascending" in skill
+    example = (SKILL / "planning.md").read_text()
+    public, private = example.split("## Private review exercise")
+    assert "both score +1 and proof-a wins by ID" in private
+    assert "Mark the packet UNKNOWN" in private
+    packet, = re.findall(r"```text\n(.*?)```", private, re.S)
+    item, *flags = packet.splitlines()
+    assert item == "--item proof-a"
+    nodes = re.findall(r"^--quipu-node (https://example\.invalid/\S+)$", packet, re.M)
+    assert len(flags) == len(set(nodes)) == job_context.MAX_NODES - 1
+    assert nodes == re.findall(r"^- `([^`]+)`", private, re.M)
+    for page in [public, *(p.read_text() for p in (SKILL / "assets").glob("*.html"))]:
+        assert "--quipu-node" not in page and "example.invalid" not in page
+
+    onto = "https://example.invalid/work/"
+    monkeypatch.setenv("SHANTY_ONTO_NS", onto)
+    monkeypatch.setenv("QUIPU_SERVER", "https://example.invalid")
+
+    def ask(server, name, params, task, timeout):
+        return {"rows": [], "truncated": False}
+
+    snapshot = job_context.collect(None, "proof-a", nodes, ask=ask)
+    assert [n["iri"] for n in snapshot["nodes"]] == [onto + "proof-a", *nodes]
+    overflow = job_context.collect(None, "proof-a", [*nodes, onto + "extra"], ask=ask)
+    assert overflow["state"] == "UNKNOWN" and not overflow["nodes"]

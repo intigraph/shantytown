@@ -38,3 +38,35 @@ The sprint owner reviewed the draft May 11 and retained the approval
 condition. Local Pages handoff for May 12 to the page editor includes
 `2030-05-13-plan.html`, its proposed index entry, review notes and the
 open decision. Publication remains pending.
+
+## Private review exercise
+
+Keep this synthetic worksheet separate from the page. At the May 10
+cutoff the private snapshot supplies these records for the Export proof
+packet (Release lead, 10/10 replays by May 14).
+
+- `https://example.invalid/plan/export` assigns the remaining replays to proof-a.
+- `https://example.invalid/orders/replay` is an active Directive naming proof-a.
+- `https://example.invalid/runs/baseline` records 8/10 for proof-a.
+
+Suppose proof-b could fill the same two-day Data slot at the same P0,
+deadline and roadmap milestone. Its verified plan lists routine coverage.
+With no directive link it scores 0, so proof-a (+1) wins. If both have
+verified directives, both score +1 and proof-a wins by ID. A second
+directive for proof-b adds nothing. Even a directive for Search cannot
+lift the sample hold.
+
+For proof-a, inspect these launch arguments offline. The item takes the
+fourth slot automatically.
+
+```text
+--item proof-a
+--quipu-node https://example.invalid/plan/export
+--quipu-node https://example.invalid/orders/replay
+--quipu-node https://example.invalid/runs/baseline
+```
+
+For Keyboard, the audit title alone gives no verified source IRI.
+Mark the packet UNKNOWN and ask the UI lead for the exact audit record
+and its link to the approved task. Reserve conditional stretch capacity
+only. No selection or launch until both approval and evidence arrive.

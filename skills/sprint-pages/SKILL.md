@@ -63,10 +63,46 @@ a current jobs list as a plan, even if every job has an owner. Use the
   still owed. Record holds, release conditions and decision owners.
   Reconcile the inventory to commitments, stretch and explicit omissions
   with reasons. Check dependencies against dates and available capacity.
+- [ ] Apply the directive weight below and check a private source packet
+  for every selection, including stretch and proof work.
 - [ ] Require sprint owner review before finalizing. Record date, decision,
   changes and unresolved issues. Prepare a dated Pages handoff with the
   reviewed snapshot, index entry, recipient and requested action. Follow
   the offline checks and separate publication rules below.
+
+### Rank eligible work
+
+Respect holds, approvals, dependencies and lane capacity first. Preserve
+declared priority, deadlines and roadmap order. Within the same lane,
+priority, urgency and roadmap outcome, compare work that fits the same
+slot. Give **+1** for a verified link to an active, applicable Directive
+and **0** otherwise. Count once per item, even with multiple directives.
+Higher weight goes first. Break equal scores by earlier due date, then
+stable item ID ascending. Record the comparison and reason privately.
+A mention, shared epic or suggested match earns no bonus. Mark uncertain
+links UNKNOWN and request verification from the owner before relying on them.
+
+### Prepare a private work packet
+
+For each selected item record its ID, owner, exit test and exact Quipu
+source IRIs. Require at least one verified source beyond the item itself.
+For each source, copy the absolute IRI from an authorized snapshot, record
+the snapshot date and cite the fact connecting it to this work. Include
+the governing Directive and its applicability evidence when weighted.
+Never construct an IRI from a label. Missing or conflicting required
+evidence means UNKNOWN. Return the packet to its owner for correction,
+keep it out of commitments and do not launch it.
+
+For a separately authorized `st agent spawn --job task` launch, repeat
+`--quipu-node` once per distinct source IRI. The automatic item counts
+toward the four-node cap, leaving at most three additional nodes. If more
+are required, stop and narrow or split the work with the owner. Never
+silently drop required evidence. Ask the worker to report the exact nodes
+received and flag missing or partial facts before relying on them.
+
+Keep packets, graph identifiers, private evidence and launch arguments
+out of public HTML, index entries and handoffs. Publish only cleared
+outcomes and rationale. Offline review stops at checking the packet.
 
 ## Build and check offline
 
