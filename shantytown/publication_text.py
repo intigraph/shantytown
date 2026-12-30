@@ -796,7 +796,7 @@ def _release_proofs(read, forge, repo):
     if not root or not Path(root).is_absolute() or not isinstance(repo, str):
         return {}
     proofs = {path: proof for (provider, target, path), proof
-              in policy().publication_release_pins.items()
+              in getattr(policy(), "publication_release_pins", {}).items()
               if provider == forge and target == repo}
     if proofs:
         from .config import config_path
