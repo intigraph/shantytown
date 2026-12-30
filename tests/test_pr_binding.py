@@ -297,3 +297,53 @@ def test_bound_creator_queue_uncertainty_and_deferred_are_draft_advice(tmp_path,
     assert result['number'] == 1 and len(calls) == 1 and calls[0]['draft']
     with r.locked() as data:
         assert not data['creates']
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_binding_notice_refusal_then_corrected_retry(setup, monkeypatch, lost):
+    import json
+    from shantytown import github_publication, pr_binding
+
+    registry, fake, item, read = setup
+    item["status"] = "deferred"
+    forge = pr_binding.GitHubAdapter()
+    forge.read, forge.comments, forge.draft = fake.read, fake.comments, fake.draft
+    journal = registry.root / "registry.json"
+    original = journal.read_bytes()
+    checks = []
+
+    def check(api, repo, number, text):
+        checks.append(text)
+        assert journal.read_bytes() == original
+        if len(checks) == 1:
+            raise github_publication.Refused("policy refused")
+        return text + "\n\napproved"
+
+    def post(path, body):
+        pending = json.loads(journal.read_text())["bindings"]["example/project#1"]["pending"]
+        assert pending["attempted"] == ["comment"]
+        assert path == "repos/example/project/issues/1/comments"
+        fake.comment("example/project", 1, body["body"])
+
+    monkeypatch.setattr(github_publication, "comment", check)
+    forge.api = post
+    with pytest.raises(Refused, match="policy refused"):
+        reconcile(registry, BOARD, read, forge)
+    assert fake.writes == []
+    assert journal.read_bytes() == original
+
+    restarted = Registry(registry.root, BOARD)
+    if lost:
+        fake.lose = "comment"
+        forge.comments = lambda *args: []
+        with pytest.raises(Indeterminate):
+            reconcile(restarted, BOARD, read, forge)
+        with pytest.raises(Indeterminate):
+            reconcile(Registry(registry.root, BOARD), BOARD, read, forge)
+        assert fake.writes == ["comment"]
+        forge.comments = fake.comments
+    assert len(reconcile(restarted, BOARD, read, forge)) == 1
+    assert reconcile(restarted, BOARD, read, forge) == []
+    assert checks == [checks[0], checks[0]]
+    assert fake.messages == [checks[0] + "\n\napproved"]
+    assert fake.writes == ["comment", "draft"]

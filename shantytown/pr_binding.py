@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -161,7 +162,9 @@ def reconcile(registry, board, read_bead, forge):
     """Re-read authoritative bead; incoming events only request this reconciliation.
 
     Forge adapter exposes read, comments, comment, draft, close. Reads normalize
-    exact head/body/state/draft. Writes are followed by independent reads. Unknown
+    exact head/body/state/draft. Adapters with publication checks provide
+    prepare_comment, returning a callable for the approved send.
+    Writes are followed by independent reads. Unknown
     responses leave a durable intent and raise Indeterminate; no in-call retry.
     """
     if board != registry.board: raise Refused('board identity mismatch')
@@ -190,31 +193,46 @@ def reconcile(registry, board, read_bead, forge):
             if digest in record['done']: continue
             pull = checked_pull(forge, record['repo'], record['number'],
                                 record['bead'], record['head'])
-            if not pending:
-                pending = {'digest': digest, 'state': state, 'reason': reason,
-                           'attempted': []}
-                record['pending'] = pending
-                registry.save(data)
-            elif 'attempted' not in pending:
+            if pending and 'attempted' not in pending:
                 # Legacy pending intents cannot establish which writes occurred.
                 # Positive reads may reconcile them; absence permits no replay.
                 pending['attempted'] = ['comment', 'close' if state == 'closed' else 'draft']
-                registry.save(data)
-            def attempt(action):
-                if action in pending['attempted']:
-                    raise Indeterminate('attempted lifecycle write needs positive reconciliation')
-                pending['attempted'].append(action)
                 registry.save(data)
             marker = f'<!-- {_LIFECYCLE_MARKER}:{digest} -->'
             # Private reason remains in the journal; do not publish arbitrary notes.
             text = f"Work item {record['bead']} is {state}.\n\n{marker}"
             try:
                 comments = forge.comments(record['repo'], record['number'])
-                if not isinstance(comments,list) or any(not isinstance(c,str) for c in comments):
+                if not isinstance(comments, list) or any(not isinstance(c, str) for c in comments):
                     raise Refused('comment coverage unknown')
-                if not any(marker in comment for comment in comments):
+            except Exception as error:
+                raise Indeterminate('comment inventory unverified') from error
+            send = None
+            if not any(marker in comment for comment in comments):
+                if pending and 'comment' in pending['attempted']:
+                    raise Indeterminate('attempted lifecycle write needs positive reconciliation')
+                # A policy refusal is conclusive. Only journal a send once its
+                # exact approved body is ready to leave the process.
+                args = record['repo'], record['number'], text
+                prepare = getattr(forge, 'prepare_comment', None)
+                send = prepare(*args) if prepare is not None else partial(forge.comment, *args)
+                if not callable(send):
+                    raise Refused('comment preparation failed')
+            if not pending:
+                pending = {'digest': digest, 'state': state, 'reason': reason,
+                           'attempted': []}
+                record['pending'] = pending
+                registry.save(data)
+
+            def attempt(action):
+                if action in pending['attempted']:
+                    raise Indeterminate('attempted lifecycle write needs positive reconciliation')
+                pending['attempted'].append(action)
+                registry.save(data)
+            try:
+                if send is not None:
                     attempt('comment')
-                    forge.comment(record['repo'],record['number'],text)
+                    send()
                     comments = forge.comments(record['repo'],record['number'])
                     if not isinstance(comments,list) or not any(
                             isinstance(c,str) and marker in c for c in comments):
@@ -275,12 +293,16 @@ class GitHubAdapter:
         return [row['body'] for row in rows]
 
     def comment(self,repo,number,text):
+        send = self.prepare_comment(repo, number, text)
+        send()
+
+    def prepare_comment(self, repo, number, text):
         from . import github_publication
         try:
             text = github_publication.comment(self.api, repo, number, text)
         except github_publication.Refused as error:
             raise Refused(str(error)) from None
-        self.api(f'repos/{repo}/issues/{number}/comments',{'body':text})
+        return partial(self.api, f'repos/{repo}/issues/{number}/comments', {'body': text})
 
     def close(self,repo,number):
         self.api(f'repos/{repo}/pulls/{number}',{'state':'closed'},'PATCH')
