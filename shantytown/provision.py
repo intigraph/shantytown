@@ -1424,6 +1424,68 @@ def _skill_ownership(card, link, projection, what):
     return owned, parent
 
 
+def _record_job_skills(card, root, ws, manifest):
+    # The workspace receipt alone cannot vouch for an external target once
+    # the last canonical source has disappeared from the manifest.
+    from . import ephemeral as eph
+    with eph.lock(root):
+        rec = eph.read(root, card.name)
+        if rec and rec.get("workspace") and Path(rec["workspace"]).resolve() == ws.resolve():
+            rec["skill_targets"] = {name: str(src) for name, src in manifest.sources(ws)}
+            eph.write(root, rec)
+
+
+def _verify_retired_link(base, link, expected):
+    parent = base
+    for part in link.parent.relative_to(base).parts:
+        parent /= part
+        if parent.is_symlink():
+            raise ProvisionError(f"retired skill parent is a symlink: {link.name}")
+    if os.readlink(link) != expected:
+        raise ProvisionError(f"retired skill link changed: {link.name}")
+
+
+def _revoke_job_skills(card, root, ws, missing):
+    """A rejected profile can lose access but must never install a partial kit."""
+    from . import ephemeral as eph
+    from .job_tools import settings_target
+
+    rec = eph.read(root, card.name)
+    if (not rec or not rec.get("workspace") or Path(rec["workspace"]).resolve() != ws.resolve()
+            or rec.get("harness") != card.harness):
+        raise ProvisionError("retired skill workspace does not match job")
+    targets = rec.get("skill_targets", {})
+    if not isinstance(targets, dict) or not missing.intersection(targets):
+        return
+    receipt = ws / tooling.RECEIPT
+    try:
+        if receipt.is_symlink() or json.loads(receipt.read_text()) != {"skills": targets}:
+            raise ProvisionError("retired skill receipt does not match job")
+        pending = []
+        for name in sorted(missing.intersection(targets)):
+            source = targets[name]
+            paths = [(ws, ws.joinpath(*runtime, name), source)
+                     for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME)]
+            if card.harness == "codex":
+                home = settings_target(root, card).parent
+                paths.append((Path(root), home / "skills" / name,
+                              str(ws.absolute().joinpath(*CODEX_SKILLS_RUNTIME, name))))
+            for base, link, expected in paths:
+                try:
+                    _verify_retired_link(base, link, expected)
+                except FileNotFoundError:
+                    continue
+                if base == ws and protected(card, link, projection=source):
+                    raise ProvisionError(f"repository-owned retired skill: {name}")
+                pending.append((base, link, expected))
+        # Validate both runtimes and the private home before the first unlink.
+        for base, link, expected in pending:
+            _verify_retired_link(base, link, expected)
+            link.unlink()
+    except (OSError, ValueError) as exc:
+        raise ProvisionError(f"cannot verify retired job skills: {exc}") from exc
+
+
 def _retired_checks(card: Agent, retired, previous, roots):
     """Check every retired skill link before any write: (link, owned, parent).
 
@@ -1530,6 +1592,10 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         # servers: the job MCP receipt keeps the two authorities apart.
         crew_kit = sorted(manifest.mcp) if manifest is not None else None
         if manifest is not None:
+            if profile is not None:
+                missing = set(profile["skills"]) - manifest.skills.keys()
+                if missing:
+                    _revoke_job_skills(card, root, ws, missing)
             manifest = filter_manifest(manifest, profile)
         if require_manifest and (manifest is None or not manifest.mcp):
             raise ProvisionError(
@@ -1665,6 +1731,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
 
         if card.harness == "codex" and manifest is not None:
             _codex_job_skills(card, root, manifest, repair=True)
+        if manifest is not None:
+            _record_job_skills(card, root, ws, manifest)
 
     # Codex does not read Claude Code's workspace consent file.  Its equivalent
     # self-healing channel is the config.toml selected by the card, so refresh

@@ -194,6 +194,12 @@ them without removing personal skills. Existing real directories under a
 declared runtime name are preserved with a refusal; reconcile them before
 launching. The receipt is bookkeeping, never the source of expected content.
 
+If a bound job still requests a retired skill, provisioning refuses the job.
+Before returning that error it removes matching workspace and private Codex
+links verified against the job record and workspace receipt. A changed target,
+aliased parent or missing ownership evidence requires manual reconciliation.
+The shared source and other workspaces are left intact.
+
 Instructions are projected verbatim into a marked `shantytown:tooling` block in
 both `CLAUDE.md` and `AGENTS.md`. Text outside that block survives. Either
 symlink orientation is supported; separate rulebooks can retain their own

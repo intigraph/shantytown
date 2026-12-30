@@ -425,18 +425,24 @@ def test_invalid_or_missing_host_root_refuses_before_projection(kit, monkeypatch
 
 @pytest.fixture
 def codex_task(kit, monkeypatch):
-    from shantytown import config, ephemeral, job_tools
-    from shantytown.harness import CodexHarness
-
-    root, ws, _, data, _ = kit
+    root, _, _, data, _ = kit
     source = root / "reviewed" / "deploy"
     source.mkdir(parents=True)
     (source / "SKILL.md").write_text("Reviewed instructions\n")
     data["skills"]["homelab-deploy"] = str(source)
+    worker, home = prepare_codex_task(kit, monkeypatch, ["homelab-deploy"])
+    return root, worker, home, source
+
+
+def prepare_codex_task(kit, monkeypatch, skills):
+    from shantytown import config, ephemeral, job_tools
+    from shantytown.harness import CodexHarness
+
+    root, ws, _, _, _ = kit
     worker = Agent(name="eph-task-a1b2c3", role="worker", workspace=str(ws), harness="codex")
     with (root / "shantytown.toml").open("a") as out:
         out.write('[ephemeral.jobs.task.by_harness.codex]\n'
-                  'mcp_servers = ["search"]\nskills = ["homelab-deploy"]\n')
+                  f'mcp_servers = ["search"]\nskills = {json.dumps(skills)}\n')
     spec = job_tools.bind(config.load(root).ephemeral, "task", "codex")
     ephemeral.write(root, dict(name=worker.name, job="task", harness="codex",
                                workspace=str(ws), state=ephemeral.LAUNCHING, jobspec=spec))
@@ -447,7 +453,7 @@ def codex_task(kit, monkeypatch):
     home = job_tools.settings_target(root, worker).parent
     assert not home.exists()
     job_tools.prepare_settings(root, worker, str(base))
-    return root, worker, home, source
+    return worker, home
 
 
 @LINUX_ONLY
@@ -524,3 +530,92 @@ def test_codex_task_repeated_projection_still_detects_kit_drift(codex_task, kit,
     server["disabled_tools"].remove(removed)
     path.write_text(json.dumps(actual))
     assert "mcp(Quipu drift)" in P.missing_kit(worker, root)
+
+
+@pytest.mark.parametrize("selected", [True, False], ids=["allowed", "excluded"])
+def test_sprint_pages_shared_source_and_retirement(kit, monkeypatch, tmp_path, selected):
+    root, ws, _, data, _ = kit
+    crew_ws = tmp_path / "standing"
+    crew_ws.mkdir()
+    crew = card(crew_ws)
+    name = "sprint-pages"
+    source = root / "reviewed" / "v1" / name
+    source.mkdir(parents=True)
+    document = source / "SKILL.md"
+    original = b"---\nname: sprint-pages\ndescription: Synthetic sprint notes\n---\n# Sprint one\n"
+    document.write_bytes(original)
+    data["skills"] = {name: str(source)}
+    job, home = prepare_codex_task(kit, monkeypatch, [name] if selected else [])
+
+    P.provision(crew, root)
+    P.provision(job, root)
+    crew_links = [crew_ws / directory / name for directory in (".agents/skills", ".claude/skills")]
+    job_links = [ws / directory / name for directory in (".agents/skills", ".claude/skills")]
+    job_links.append(home / "skills" / name)
+    allowed = crew_links + (job_links if selected else [])
+    for link in allowed:
+        assert link.is_symlink() and link.resolve() == source
+        assert (link / "SKILL.md").read_bytes() == original
+    if not selected:
+        assert all(not link.exists() and not link.is_symlink() for link in job_links)
+    for workspace, expected in ((crew_ws, data["skills"]), (ws, data["skills"] if selected else {})):
+        assert json.loads((workspace / T.RECEIPT).read_text())["skills"] == expected
+
+    # A manifest path pins a directory, so edits there reach both runtimes immediately.
+    updated = original.replace(b"Sprint one", b"Sprint two")
+    document.write_bytes(updated)
+    assert all((link / "SKILL.md").read_bytes() == updated for link in allowed)
+    assert P.missing_kit(crew, root) == []
+    assert P.missing_kit(job, root) == []
+
+    data["skills"] = {}
+    assert "skills(retired in Quipu)" in P.missing_kit(crew, root)
+    P.provision(crew, root)
+    assert all(not link.exists() and not link.is_symlink() for link in crew_links)
+    if selected:
+        # Refusal must still revoke access through every managed runtime.
+        assert "job tool profile unresolved" in P.missing_kit(job, root)
+        with pytest.raises(P.ProvisionError, match="JobSpec skills are not provisioned: sprint-pages"):
+            P.provision(job, root)
+        assert all(not link.is_symlink() for link in job_links)
+    assert document.read_bytes() == updated
+
+
+@pytest.mark.parametrize("changed", ["home", "workspace", "receipt", "directory", "parent"])
+def test_failed_job_retirement_refuses_ambiguous_ownership(codex_task, kit, tmp_path, changed):
+    root, worker, home, source = codex_task
+    _, ws, _, data, _ = kit
+    P.provision(worker, root)
+    name = "homelab-deploy"
+    private = home / "skills" / name
+    agents = ws / ".agents/skills" / name
+    claude = ws / ".claude/skills" / name
+    personal = tmp_path / "personal"
+    personal.mkdir()
+    (personal / "SKILL.md").write_text("Keep me")
+    if changed == "parent":
+        private.parent.rename(tmp_path / "moved")
+        private.parent.symlink_to(tmp_path / "moved")
+    elif changed == "receipt":
+        (ws / T.RECEIPT).write_text(json.dumps({"skills": {name: str(personal)}}))
+        for link in (agents, claude):
+            link.unlink()
+            link.symlink_to(personal)
+    elif changed == "directory":
+        private.unlink()
+        private.mkdir()
+        (private / "notes").write_text("Keep me")
+    else:
+        link = private if changed == "home" else agents
+        link.unlink()
+        link.symlink_to(personal)
+    data["skills"].pop(name)
+    with pytest.raises(P.ProvisionError, match="retired"):
+        P.provision(worker, root)
+    assert agents.is_symlink() and claude.is_symlink()
+    if changed == "directory":
+        assert (private / "notes").read_text() == "Keep me"
+    else:
+        assert private.is_symlink()
+    assert (personal / "SKILL.md").read_text() == "Keep me"
+    assert (source / "SKILL.md").read_text() == "Reviewed instructions\n"
