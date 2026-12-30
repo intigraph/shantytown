@@ -833,8 +833,14 @@ def _one_line(text: str) -> str:
 
 
 def line(row: dict, now: float) -> str:
-    """One line per lost start, with the one command that starts it again."""
+    """One line per lost start, with a recovery step."""
     reason = " ".join(row["reason"].split()).removeprefix("launch refused: ")
+    # A fresh spawn cannot prove which members the dropped ticket bound.
+    if reason.partition(";")[0] in ("queued bound haul membership changed",
+                                    "queued bound haul identity unproved"):
+        recovery = f"inspect Haul {row['item']} and queue ticket {row['source']} to verify membership"
+    else:
+        recovery = f"start again: {row['start']}"
     what = row["class"]
     if what == UNREVIEWED:
         what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
@@ -844,7 +850,7 @@ def line(row: dict, now: float) -> str:
         f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
         f"{reason[:140]}{'...' if len(reason) > 140 else ''}"
         + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
-        + f"  start again: {row['start']}")
+        + f"  {recovery}")
 
 
 def render(result: dict) -> list[str]:
