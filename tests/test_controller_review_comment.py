@@ -561,8 +561,9 @@ def test_archiving_a_record_drops_its_bound_target(tmp_path):
 def _beside_good_ones(root, entry, **extra):
     """A bad entry between two good ones, by the drain's own order."""
     good = [_job(root, name=name) for name in ("eph-review-aaaaaa", "eph-review-cccccc")]
-    for rec in good:
-        cli._spawn_queue_review_comment(root, rec["name"], "approve", HEAD, "1. sound")
+    # Keep both sends observable even when identical verdicts share a receipt.
+    for rec, verdict in zip(good, ("approve", "request-changes")):
+        cli._spawn_queue_review_comment(root, rec["name"], verdict, HEAD, "1. finding")
     bad = _job(root, name="eph-review-bbbbbb", **extra)
     eph.write(root, {**bad, "review_comment": entry})
     return [rec["name"] for rec in good], bad["name"]
