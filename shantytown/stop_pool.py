@@ -238,8 +238,14 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
                 recruits=bool(policy.recruit))
 
 
-def refill_line(root, cfg, now):
-    """None for a held pool, empty for replenished, otherwise one local advisory."""
+@dataclass(frozen=True)
+class Refill:
+    line: str = ""
+    short: int = 0
+
+
+def refill_line(root, cfg, now) -> Refill | None:
+    """None for a held pool. Reserved openings can outlast a buffer shortage."""
     state = eph.pool_state(root, strict=True)
     policy = eph.pooled(cfg.ephemeral, state)
     if policy.max_agents <= 0 or eph.pool_refusal(state) or launch_gate(root, cfg):
@@ -260,7 +266,10 @@ def refill_line(root, cfg, now):
     remaining = len(eligible) - len(plan)
     short = max(0, 3 - remaining)
     if not (general or reserve or short):
-        return ""
-    return (f"Refill job pool: {len(running)}/{policy.max_agents} slots used or planned, "
-            f"open after harness and task limits: {general} general, {reserve} P0-only. "
-            f"{remaining} locally eligible successors, short by {short} for a buffer of 3.")
+        return Refill()
+    return Refill(
+        f"Refill job pool: {len(running)}/{policy.max_agents} slots used or planned, "
+        f"open after harness and task limits: {general} general, {reserve} P0-only. "
+        f"{remaining} locally eligible successors, short by {short} for a buffer of 3.",
+        short,
+    )

@@ -797,6 +797,13 @@ single-item event cannot recruit the group.
 
 ### Read the refill request
 
+If you receive the [planner request](configuration.md),
+check existing tickets and active jobs before ranking ready work. Create
+and submit independent ready Seeds hauls to cover general openings and
+leave three eligible successors. Keep reserved slots for genuine P0 work
+and respect holds. The administrator receives a separate capacity alert
+when opted in, so coordinate before submitting the same work twice.
+
 The buffer target is three locally eligible **successors** after immediate
 starts. Each waiting haul counts once, regardless of member count. A planned
 start consumes one slot and leaves the buffer. The following cases use one
