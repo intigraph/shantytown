@@ -437,9 +437,13 @@ def _read_ended(root, path, *, repair=False):
 
 
 def _write_record(root, path, data):
+    _replace_record(root, path, data, _trusted_file)
+
+
+def _replace_record(root, path, data, check_existing):
     with _ledger_directory(root, path.parent, create=True) as directory:
         try:
-            _trusted_file(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+            check_existing(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
         except FileNotFoundError:
             pass
         tmp = f".{path.name}.{secrets.token_hex(8)}.tmp"
@@ -2744,7 +2748,9 @@ def requeue_hint(root, ticket: dict) -> str:
 
 def write_kept(path: Path, ticket: dict) -> None:
     """Replace under the ledger lock so a crash leaves either complete record."""
-    _write_record(path.parent, path, ticket)
+    # Queue and cancellation files can inherit a group-writable umask.
+    # Check ownership before replacing them with a private ledger record.
+    _replace_record(path.parent, path, ticket, _owned_file)
 
 
 def dropped(root, now: float, within: float = DROPPED_VISIBLE_S, *,
