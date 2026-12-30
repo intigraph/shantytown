@@ -790,6 +790,11 @@ queue the members separately. For unfinished work, let the job checkpoint
 with `st haul handoff` as described below. Verify release and readiness
 before selecting those members again.
 
+If the drain cannot read the queued haul’s item snapshot, it keeps the ticket
+and member reservations under the original queue expiry. After the hold, a
+later drain reads the haul again. A confirmed change of type, membership or
+member order still drops the ticket.
+
 Manual submission does not require `ready_hauls`. Automated Chaski intake
 requires `[ephemeral.pool] ready_hauls = true` and a grouped event with
 ordered member revisions. The drain rechecks grouped readiness. An ordinary
