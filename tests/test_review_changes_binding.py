@@ -580,3 +580,48 @@ def test_request_changes_reports_unsupported_forge_without_contact():
         dict(JOB, forge="unknown"), HEAD, "changes", gh=unexpected, run=unexpected)
     assert notes == []
     assert "unsupported forge" in problem
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_native_replay_still_disarms_without_reposting(tmp_path, timeout):
+    from shantytown import review_scope as scope
+    f = ReviewForge()
+    if timeout:
+        f.post_reply = "timeout"
+    summary = f"REQUEST CHANGES\n{scope.IN}\n1. Fix save | loss\n{scope.OUT}\nPrivate note"
+    for _ in range(2):
+        f.node["autoMergeRequest"] = {"enabledAt": "rearmed"}
+        notes, problem = cli._spawn_request_changes(
+            dict(JOB, review_scope="save"), HEAD, summary, root=tmp_path,
+            gh=f.gh, run=f.run, comment_posted=True)
+        assert bool(problem) == timeout
+        assert f.node["autoMergeRequest"] is None
+    assert len(f.posted) == 1
+    assert f.posted[0]["body"] == (
+        f"{cli._CHANGES_REVIEW_MARK}\nREQUEST CHANGES at head {HEAD}\n\nIndependent review by st.\n")
+    if timeout:
+        assert "UNKNOWN" in problem
+    else:
+        assert any("review" in note and "read back" in note for note in notes)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_direct_comment_reuses_only_current_verdict_evidence(tmp_path, monkeypatch, timeout):
+    calls = []
+
+    def post(job, verdict, head, summary):
+        calls.append((head, verdict))
+        return ("", "timeout") if timeout else ("https://example.test/comment", "posted")
+
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", post)
+    def send(head, verdict):
+        return cli._spawn_direct_review_comment(tmp_path, JOB, verdict, head, "report")
+
+    url, _ = send(HEAD, "approve")
+    replay, note = send(HEAD, "approve")
+    assert replay == url and ("UNKNOWN" if timeout else "already posted") in note
+    send(HEAD, "request-changes")
+    send(HEAD, "approve")
+    send(OLD, "approve")
+    assert calls == [(HEAD, "approve"), (HEAD, "request-changes"),
+                     (HEAD, "approve"), (OLD, "approve")]
