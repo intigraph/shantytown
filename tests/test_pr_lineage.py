@@ -122,3 +122,21 @@ def test_close_lost_response_preserves_created_identity(candidate):
               create=True, api=forge, patch_api=patch)
     assert forge.rows[0]["state"] == "closed"
     assert len(forge.events) == 3
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_predecessor_comment_checked_before_close(candidate, publication_tool, monkeypatch, refuse):
+    from shantytown import actor_identity
+    forge = LineageForge()
+    if refuse:
+        actors = iter(["writer", None])
+        monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: next(actors))
+        with pytest.raises(p.Indeterminate, match="successor #99 exists"):
+            publish(forge)
+        assert len(forge.events) == 1 and forge.rows[0]["state"] == "open"
+    else:
+        publish(forge)
+        assert [r["operation"] for r in publication_tool] == ["pull.create", "comment.create"]
+        assert publication_tool[-1]["target"] == "issues/1"
+        assert forge.events[1][1]["body"].endswith("agent `writer`")
+        assert forge.rows[0]["state"] == "closed"

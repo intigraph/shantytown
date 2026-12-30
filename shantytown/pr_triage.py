@@ -193,8 +193,8 @@ def _supersession_api(rec, checkout, forge_by_repo, gh):
     if rec.get('forge', forge) != forge or forge_by_repo.get(repo, forge) != forge:
         raise eph.Refused('supersession forge disagrees with repository origin')
     # A process-wide GH_HOST must not redirect a github.com lease.
-    def github(path, *args):
-        return gh(path, *args, '--hostname', 'github.com')
+    def github(path, *args, **kwargs):
+        return gh(path, *args, '--hostname', 'github.com', **kwargs)
 
     api = forge_lifecycle.api(dict(rec, forge=forge), github)
     if providers.provider_for(forge).job_token and origin[0].lower() not in api.origin_hosts:
@@ -235,7 +235,7 @@ def _contains_head(api, forge, repo, head, merged):
     return False
 
 
-def close_superseded(rec, head, replacement, summary, *, gh, checkout, forge_by_repo):
+def close_superseded(rec, head, replacement, summary, *, gh, checkout, forge_by_repo, root=None):
     """Close only a live attended PR-triage job's own exact head, with forge
     proof that a merged replacement contains it. No retry after a write.
     """
@@ -280,6 +280,8 @@ def close_superseded(rec, head, replacement, summary, *, gh, checkout, forge_by_
         raise eph.Refused('supersession proof UNKNOWN; no mutation attempted') from exc
 
     reason = f'Superseded by #{replacement}: {summary.strip()}'
+    from . import github_publication
+    reason = github_publication.comment(api, repo, pr, reason, forge=forge, job=(root, rec))
     comments = f'repos/{repo}/issues/{pr}/comments'
     try:
         providers.provider_for(forge).close_superseded(api, comments, path, reason)
