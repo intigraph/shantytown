@@ -125,13 +125,5 @@ def test_opencode_consumes_context_only_in_originating_session(opencode_systems)
     assert unrelated == ["baseline"]
 
 
-class StalePromptContext(AssertionError):
-    pass
-
-
-@pytest.mark.xfail(strict=True, raises=StalePromptContext,
-                   reason="OpenCode retains earlier prompt notes in the session context map")
 def test_opencode_next_prompt_excludes_stale_context(opencode_systems):
-    if opencode_systems[2] == ["baseline", MARKER]:
-        raise StalePromptContext(opencode_systems[2])
     assert opencode_systems[2] == ["baseline"]
