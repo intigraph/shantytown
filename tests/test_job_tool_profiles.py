@@ -1354,19 +1354,10 @@ class AmbientOpenCodeState(AssertionError):
 
 
 @pytest.fixture
-def opencode_launches(tmp_path, monkeypatch):
-    """Probe the adapter boundary without installing or invoking a provider."""
-    from dataclasses import replace
+def opencode_probe(tmp_path):
     import subprocess
 
     from shantytown.opencode import bridge_options
-
-    record_a, a, base, workspace = _opencode_job(tmp_path, monkeypatch)
-    other = tmp_path / "second workspace"
-    other.mkdir()
-    (other / ".mcp.json").write_bytes((workspace / ".mcp.json").read_bytes())
-    b = replace(a, name="eph-task-d4e5f6", workspace=str(other))
-    eph.write(tmp_path, dict(record_a, name=b.name, workspace=b.workspace))
 
     # Only env and our recording stub are on PATH. Even an installed OpenCode
     # must never see these settings or interpret a plugin.
@@ -1377,7 +1368,7 @@ def opencode_launches(tmp_path, monkeypatch):
     stub.write_text(r"""#!/bin/sh
 # Read only the synthetic paths passed by the test.
 for path in "$HOME/.config/opencode/AGENTS.md" "$XDG_CONFIG_HOME/opencode/opencode.json" \
-            "$XDG_DATA_HOME/opencode/prior-memory" "$XDG_STATE_HOME/opencode/prior-memory" \
+            "$XDG_DATA_HOME/opencode/${PROBE_SESSION:-prior-memory}" "$XDG_STATE_HOME/opencode/prior-memory" \
             "$XDG_CACHE_HOME/opencode/prior-memory"; do
     case "$path" in
         "$PROBE_ROOT"/*) if [ -f "$path" ]; then
@@ -1388,9 +1379,49 @@ for path in "$HOME/.config/opencode/AGENTS.md" "$XDG_CONFIG_HOME/opencode/openco
     printf '\0'
 done
 printf '%s\0' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
-printf '%s\0' "$SHANTY_AGENT" "$OPENCODE_CONFIG" "$OPENCODE_CONFIG_CONTENT" "$@"
+printf '%s\0' "$SHANTY_AGENT" "$OPENCODE_CONFIG" "$OPENCODE_CONFIG_CONTENT"
+printf '%s\0' "$OPENCODE_CONFIG_DIR" "$OPENCODE_TEST_HOME" "$OPENCODE_PERMISSION" "$OPENCODE_DISABLE_PROJECT_CONFIG" "$@"
 """)
     stub.chmod(0o700)
+
+    def launch(root, card, base, inherited):
+        target = jobs.prepare_settings(root, card, str(base))
+        command = get_harness("opencode").launch(card, target, root=root)
+        env = dict(inherited, PATH=str(bin_dir), PROBE_ROOT=str(tmp_path))
+        raw = subprocess.check_output(["/bin/sh", "-c", command], env=env, timeout=5)
+        fields = raw.decode().split("\0")[:-1]
+        keys = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+        paths = dict(zip(keys, fields[5:10], strict=True))
+        agent, selected, content, config_dir, test_home, permission, disabled, *args = fields[10:]
+        assert agent == card.name
+        assert (config_dir, test_home, permission, disabled) == ("", "", "", "1")
+        assert not {"--continue", "-c", "--session", "-s"}.intersection(args)
+        home = root / f"settings/opencode/job-{card.name}/home"
+        assert Path(paths["HOME"]) == home
+        for directory in map(Path, paths.values()):
+            assert directory.resolve().is_relative_to(home)
+            assert directory.stat().st_mode & 0o077 == 0
+        assert Path(selected) == home.parent / "opencode.json"
+        settings = Path(selected).read_text()
+        assert bridge_options(settings)["hooks"]["PreToolUse"]
+        observed = dict(zip(keys, fields[:5], strict=True), OPENCODE_CONFIG_CONTENT=content)
+        return paths, Path(selected), observed
+
+    return launch
+
+
+@pytest.fixture
+def opencode_launches(tmp_path, monkeypatch, opencode_probe):
+    """Probe the adapter boundary without installing or invoking a provider."""
+    from dataclasses import replace
+
+    record_a, a, base, workspace = _opencode_job(tmp_path, monkeypatch)
+    other = tmp_path / "second workspace"
+    other.mkdir()
+    (other / ".mcp.json").write_bytes((workspace / ".mcp.json").read_bytes())
+    b = replace(a, name="eph-task-d4e5f6", workspace=str(other))
+    eph.write(tmp_path, dict(record_a, name=b.name, workspace=b.workspace))
+
     ambient = {"HOME": tmp_path / "home", "XDG_CONFIG_HOME": tmp_path / "xdg",
                "XDG_DATA_HOME": tmp_path / "data", "XDG_STATE_HOME": tmp_path / "state",
                "XDG_CACHE_HOME": tmp_path / "cache"}
@@ -1408,24 +1439,11 @@ printf '%s\0' "$SHANTY_AGENT" "$OPENCODE_CONFIG" "$OPENCODE_CONFIG_CONTENT" "$@"
         source.parent.mkdir(parents=True)
         source.write_text("prior-job-only")
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", hostile)
-    env = dict(ambient, PATH=str(bin_dir), PROBE_ROOT=str(tmp_path), OPENCODE_CONFIG_CONTENT=hostile)
+    env = dict(ambient, OPENCODE_CONFIG_CONTENT=hostile)
     launches = []
     for card in (a, b, a):
-        target = jobs.prepare_settings(tmp_path, card, str(base))
-        command = get_harness("opencode").launch(card, target, root=tmp_path)
-        raw = subprocess.check_output(["/bin/sh", "-c", command], env=env, timeout=5)
-        fields = raw.decode().split("\0")[:-1]
-        agent, selected, content, *args = fields[10:]
-        home = tmp_path / f"settings/opencode/job-{agent}/home"
-        assert Path(fields[5]) == home
-        for directory in map(Path, fields[5:10]):
-            assert directory.resolve().is_relative_to(home)
-            assert directory.stat().st_mode & 0o077 == 0
-        assert agent == card.name
-        assert Path(selected) == tmp_path / f"settings/opencode/job-{agent}/opencode.json"
-        assert bridge_options(Path(selected).read_text())["hooks"]["PreToolUse"]
-        assert not {"--continue", "-c", "--session", "-s"}.intersection(args)
-        launches.append(dict(zip(ambient, fields[:5], strict=True), OPENCODE_CONFIG_CONTENT=content))
+        _, _, observed = opencode_probe(tmp_path, card, base, env)
+        launches.append(observed)
     return launches
 
 
@@ -1441,6 +1459,48 @@ def test_opencode_job_excludes_ambient_state(opencode_launches, key):
             exposed.append(phase)
     if exposed:
         raise AmbientOpenCodeState(key, exposed)
+
+
+def test_opencode_same_worker_and_session_resume_in_their_own_root(tmp_path, monkeypatch, opencode_probe):
+    roots = (tmp_path / "first", tmp_path / "second")
+    workers = {}
+    for root in roots:
+        root.mkdir(mode=0o700)
+        _, card, base, _ = _opencode_job(root, monkeypatch)
+        workers[root] = card, base
+    a, b = roots
+    assert workers[a][0].name == workers[b][0].name
+
+    # Pass the previous launch's real private paths into the next launch,
+    # including on resume. The session filename alone cannot distinguish them.
+    inherited = {"PROBE_SESSION": "same-session"}
+    for resume, root in ((False, a), (False, b), (True, a), (True, b)):
+        card, base = workers[root]
+        with monkeypatch.context() as parent:
+            for key, value in inherited.items():
+                parent.setenv(key, value)
+            paths, selected, observed = opencode_probe(root, card, base, inherited)
+        settings = json.loads(selected.read_text())
+        assert "instructions" not in settings
+        assert settings["permission"] == {"*": "allow"}
+        assert settings["mcp"] == {
+            "bobbin": {"type": "remote", "url": "http://bobbin.invalid/mcp", "enabled": True}}
+        assert observed["OPENCODE_CONFIG_CONTENT"] == ""
+        files = {"HOME": ".config/opencode/AGENTS.md", "XDG_CONFIG_HOME": "opencode/opencode.json",
+                 "XDG_DATA_HOME": "opencode/same-session", "XDG_STATE_HOME": "opencode/prior-memory",
+                 "XDG_CACHE_HOME": "opencode/prior-memory"}
+        for key, relative in files.items():
+            marker = json.dumps({"canary": f"{root.name}-{key}"})
+            path = Path(paths[key]) / relative
+            if resume:
+                assert observed[key] == marker
+            else:
+                assert observed[key] == ""
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(marker)
+        inherited.update(paths, OPENCODE_CONFIG=str(selected), OPENCODE_CONFIG_DIR=str(selected.parent),
+                         OPENCODE_CONFIG_CONTENT=json.dumps({"instructions": [root.name]}),
+                         OPENCODE_TEST_HOME=paths["HOME"], OPENCODE_PERMISSION='{"*":"deny"}')
 
 
 @pytest.mark.parametrize("field", ["instructions", "extra_plugin", "wrong_bridge"])
