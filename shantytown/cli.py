@@ -9319,10 +9319,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                            'launch refused', detached=False)
                 return rc
         # Checkout and provisioning can outlast the quota window.
+        recheck_quota = None
         if rec["harness"] == "agy" and req.job in ("task", "review"):
-            from .agy_usage import ephemeral_refusal
-            why = ("agy launch model changed" if card.model != rec.get("model")
-                   else ephemeral_refusal(a.root, card.model))
+            from .agy_usage import probe_quota
+            if card.model != rec.get("model"):
+                raise eph.refused("agy launch model changed")
+            why, recheck_quota = probe_quota(a.root, card.model)
             if why:
                 raise eph.refused(why)
         a._job_memory = req.memory_fields()
@@ -9331,7 +9333,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # outcome; a ticket the drain launched keeps its "refused:" line.
         a._admission_requeues = ticket is None and "terminal_scope" not in rec
         try:
-            rc = _launch(a, card, panes, _runtime(a, panes))
+            runtime = _runtime(a, panes)
+            if recheck_quota and (why := recheck_quota()):
+                raise eph.refused(why)
+            rc = _launch(a, card, panes, runtime)
         finally:
             a._bound_launch = None
             a._job_memory = None

@@ -183,6 +183,8 @@ def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=No
                     return _credential_failure(result_dir, model)
             except ValueError:
                 return _credential_failure(result_dir, model)
+            if why := weekly_refusal(before, group, DEFAULT_MAX_AGE_S):
+                raise ValueError(why)
             child=subprocess.Popen(argv,cwd=ws,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE,text=True,start_new_session=True)
             started=time.time()

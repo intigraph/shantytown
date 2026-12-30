@@ -205,11 +205,13 @@ def run(root, name, *, binary, isolated=False, source_home=None):
         denied = _guard(Path(tmp), spec["mcp_tools"])
         env = review_environment(Path(tmp), "/usr/bin:/bin")
         if isolated:
-            require_quota(root, model, argv[0], env)
+            recheck = require_quota(root, model, argv[0], env)
             if source_home is not None:
                 agy_auth.revalidate(root, card, "print", tmp, snapshot)
             if _binding(root, name) != binding:
                 raise ValueError("review binding changed during quota probe")
+            if why := recheck():
+                raise ValueError(why)
         child = subprocess.run(
             argv,
             cwd=Path.cwd(), env=env,

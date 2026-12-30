@@ -81,8 +81,10 @@ def require_quota(root, model, binary, env):
         return subprocess.run([binary, *argv[1:]], env=env, cwd=env["HOME"],
                               stdin=subprocess.DEVNULL, **kwargs)
 
-    if why := agy_usage.ephemeral_refusal(root, model, run=probe):
+    why, recheck = agy_usage.probe_quota(root, model, run=probe)
+    if why:
         raise ValueError(why)
+    return recheck
 
 
 def worker_identity(record, card):
@@ -151,7 +153,7 @@ def interactive(root, card, *, binary, source_home=None):
     with home as tmp:
         env = agy.review_environment(Path(tmp), "/usr/bin:/bin")
         snapshot = agy_auth.staged_token(tmp) if source_home is not None else None
-        require_quota(root, card.model, argv[0], env)
+        recheck = require_quota(root, card.model, argv[0], env)
         if snapshot is not None:
             agy_auth.revalidate(root, card, "pane", tmp, snapshot)
         env.update(task_attribution.environment(card, root))
@@ -164,4 +166,6 @@ def interactive(root, card, *, binary, source_home=None):
         if _pane_binding(root, card) != binding:
             raise ValueError("agy job binding changed during qualification")
         _native_settings(settings)
+        if why := recheck():
+            raise ValueError(why)
         yield argv, Path(record["workspace"]), env
