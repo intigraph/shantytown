@@ -10,6 +10,37 @@ from shantytown import agy_headless, cli, config, ephemeral as eph, job_tools
 from shantytown.tmux import NullPanes
 
 
+PARSER = r'''
+import os, sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"] or sys.argv[-1] == "--st-unknown-isolation-control":
+    assert not (Path.home() / ".gemini").exists()
+if sys.argv[1:] == ["--version"]:
+    print("1.6.3" if case == "old" else "1.6.4")
+    sys.exit()
+if sys.argv[-1] == "--st-unknown-isolation-control":
+    assert not sys.stdin.read() and Path.home() == Path.cwd()
+    assert "SHANTY_AGENT" not in os.environ
+    if case == "ignored":
+        sys.exit()
+    unknown = [arg[1:] for arg in sys.argv[1:] if arg == case or arg.startswith("--st-unknown")]
+    if case == "last":
+        unknown = unknown[-1:]
+    if case == "reverse":
+        unknown.reverse()
+    if case == "extra":
+        unknown.append("-future")
+    if case == "stdout":
+        print("warning")
+    print("flags provided but not defined:", *unknown, file=sys.stderr)
+    if case != "missing-help":
+        print("Usage of agy:\n  --sandbox  Enable sandbox", file=sys.stderr)
+    if case == "drift" and "--sandbox" in sys.argv:
+        print("extra diagnostic", file=sys.stderr)
+    sys.exit(1 if case == "wrong-exit" else 2)
+assert sys.argv.count("--disable-memory") == sys.argv.count("--no-server") == 1
+'''
+
 FAKE = r'''
 import json, os, shlex, subprocess, sys
 from pathlib import Path
@@ -19,10 +50,37 @@ assert "--dangerously-skip-permissions" not in sys.argv
 assert "SHANTY_AGENT" not in os.environ
 assert "SHANTY_REMOTE_CONTROL" not in os.environ
 assert not {"--remote-control", "--remote-agent", "remote-control"}.intersection(sys.argv)
+token = Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token"
+if authenticated:
+    assert token.read_bytes() == b"fixture-only"
+    assert not (token.parent / "memory").exists()
+    assert not (Path.home() / ".gemini/settings.json").exists()
+    assert "fixture-only" not in repr((sys.argv, dict(os.environ)))
+    print(token.read_text(), file=sys.stderr)
+    Path("print-home").write_text(str(Path.home()))
+    if case in ("rotate", "rotate-echo"):
+        token.write_text("rotated")
+else:
+    assert not token.exists()
+for key in ("TMPDIR", "XDG_RUNTIME_DIR"):
+    directory = Path(os.environ[key])
+    assert directory.parent == Path.home()
+    assert directory.stat().st_mode & 0o777 == 0o700
+assert Path("AGENTS.md").read_text() == "durable instructions"
 message = json.load(sys.stdin)
 assert message["event"] == "user"
 assert message["message"]["content"].endswith(brief)
 assert str(Path.cwd()) == workspace
+with Path("inputs").open("a") as log:
+    print(message["event"], file=log)
+if case == "quota":
+    sys.exit("AGY_ERROR RESOURCE_EXHAUSTED 429")
+if case == "http":
+    sys.exit("private detail\nHTTP 429 Too Many Requests: Bearer sentinel")
+if case == "http-success":
+    print("HTTP 429 Too Many Requests", file=sys.stderr)
+if case == "unrelated":
+    sys.exit("AGY_ERROR RESOURCE_EXHAUSTED 4290")
 if case == "signed-out":
     sys.exit("Sign in required")
 hook = json.loads((Path.home()/".gemini/config/hooks.json").read_text())
@@ -88,6 +146,10 @@ if case == "malformed":
 if case in target:
     target[case] = {"pr": 2, "head": "b"*40, "repo": "other/repo", "name": "eph-review-abcdef"}[case]
 value = dict(target, verdict="request-changes", summary="修正\nline two")
+if case == "rotate-echo":
+    value["summary"] = token.read_text()
+if case == "echo":
+    value["summary"] = "error: fixture-only"
 if case == "verdict":
     value["verdict"] = "merged"
 response = json.dumps(value)
@@ -111,6 +173,7 @@ def review(tmp_path, monkeypatch):
     workspace = tmp_path / "review"
     (workspace / ".agents").mkdir(parents=True)
     monkeypatch.chdir(workspace)
+    Path("AGENTS.md").write_text("durable instructions")
     profile = {"mcp_servers": ["facts"], "mcp_tools": {"facts": ["quipu_search"]},
                "verdicts": ["request-changes", "blocked"]}
     policy = config.Ephemeral(jobs=job_tools.validate_specs({"review": profile}, eph.JOBS))
@@ -142,12 +205,12 @@ def review(tmp_path, monkeypatch):
     brief = cli._spawn_job_prompt(rec)
     assert rec["item_context"] in brief
 
-    def run(case="success"):
+    def run(case="success", *, isolated=False, source_home=None):
         binary = tmp_path / "agy"
         target = {key: rec[key] for key in ("name", "repo", "forge", "pr", "head")}
-        binary.write_text(f"#!{sys.executable}\n{case=}\n{target=}\n{brief=}\nworkspace={str(workspace)!r}\n" + FAKE)
+        binary.write_text(f"#!{sys.executable}\n{case=}\nauthenticated={source_home is not None}\n{target=}\n{brief=}\nworkspace={str(workspace)!r}\n" + (PARSER if isolated else "") + FAKE)
         binary.chmod(0o700)
-        return agy_headless.run(root, rec["name"], binary=binary)
+        return agy_headless.run(root, rec["name"], binary=binary, isolated=isolated, source_home=source_home)
 
     return run, root, rec, reports
 
@@ -163,6 +226,30 @@ def test_one_accepted_report(review, monkeypatch):
     with pytest.raises(ValueError, match="live agy"):
         run()
     assert len(reports) == 1
+    assert Path("inputs").read_text().splitlines() == ["user"]
+
+
+@pytest.mark.parametrize("case", ["quota", "http", "http-success"])
+@pytest.mark.parametrize("isolated", [False, True])
+def test_throttled_after_input_never_replays_or_reports(review, case, isolated, source_home, monkeypatch):
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    run, root, rec, reports = review
+    with pytest.raises(agy_headless.StreamThrottled) as error:
+        run(case, isolated=isolated, source_home=source_home if isolated else None)
+    if isolated:
+        assert not Path(Path("print-home").read_text()).exists()
+    code = 0 if case == "http-success" else 1
+    assert str(error.value) == (
+        f"agy stream throttled after input (HTTP 429, exit {code}): submission unknown, do not retry")
+    assert Path("inputs").read_text().splitlines() == ["user"]
+    assert reports == [] and eph.read(root, rec["name"])["result"] is None
+
+
+def test_unrelated_exit_is_not_throttling(review):
+    run, _, _, reports = review
+    with pytest.raises(ValueError, match="^agy process failed$"):
+        run("unrelated")
+    assert reports == []
 
 
 @pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
@@ -230,6 +317,274 @@ def test_moved_binding_before_report(review, monkeypatch):
     with pytest.raises(ValueError, match="binding changed"):
         run()
     assert not reports
+
+
+def test_isolated_print_preserves_guard_stream_and_receipt(review, monkeypatch):
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    run, root, rec, reports = review
+    with pytest.raises(ValueError, match="forbidden tool"):
+        run("shell", isolated=True)
+    assert reports == []
+    assert run(isolated=True) == eph.read(root, rec["name"])["result"]
+    assert len(reports) == 1
+
+
+@pytest.mark.parametrize("case", [
+    "--disable-memory", "--no-server", "--sandbox", "--input-format", "old", "ignored",
+    "last", "reverse", "extra", "stdout", "missing-help", "drift", "wrong-exit",
+])
+def test_isolation_refuses_without_parser_proof(review, case):
+    run, _, _, reports = review
+    with pytest.raises(ValueError, match="unsupported"):
+        run(case, isolated=True)
+    assert not reports
+
+
+@pytest.mark.parametrize("mode", [None, "false", 1])
+def test_unknown_isolation_never_defaults(review, mode):
+    run, _, _, reports = review
+    with pytest.raises(ValueError, match="unknown agy isolation"):
+        run(isolated=mode)
+    assert not reports
+
+
+@pytest.fixture
+def pane(review, tmp_path):
+    from shantytown.harness import get
+    from shantytown.protocols import Agent
+
+    _, root, rec, _ = review
+    card = Agent(rec["name"], **eph.card_for(rec, unattended=False))
+    program = get("agy")
+    settings = root / "settings" / program.settings_name(card.role)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(program.render(program.settings(card.role, root)))
+    settings = Path(job_tools.prepare_settings(root, card, str(settings)))
+    binary = tmp_path / "agy"
+    binary.write_text(f"#!{sys.executable}\ncase='success'\n" + PARSER)
+    binary.chmod(0o700)
+    return root, card, binary, settings
+
+
+def test_isolated_pane_uses_private_state_and_durable_hooks(pane, monkeypatch):
+    from shantytown import agy, agy_isolation, checkpoint_capture
+
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+
+    root, card, binary, settings = pane
+
+    def capture(store, agent, item):
+        assert (store, agent, item) == (root, card.name, "it-1")
+        return {"SHANTY_CAPTURE_LEVEL": "fixture", "SHANTY_CAPTURE_DESTINATION": "spool"}
+
+    monkeypatch.setattr(checkpoint_capture, "environment", capture)
+    monkeypatch.setenv("AGY_SERVER", "shared")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "inherited")
+    hooks = Path(card.workspace) / ".agents/hooks.json"
+    before = hooks.read_bytes(), settings.read_bytes()
+    assert b"shantytown.stats capture" in before[1]
+    with agy_isolation.interactive(root, card, binary=binary) as (argv, cwd, env):
+        assert argv == [str(binary), "--disable-memory", "--no-server", "--sandbox",
+                        "--model", "test", "--settings", str(agy.native_settings_path(settings))]
+        assert str(cwd) == card.workspace
+        assert "AGY_SERVER" not in env and "XDG_CONFIG_HOME" not in env
+        assert env["SHANTY_AGENT"] == card.name and env["SHANTY_CAPTURE_LEVEL"] == "fixture"
+        assert env["SHANTY_AGY_RECEIPT"] == str(agy.receipt_path(root, card.name))
+        home = Path(env["HOME"])
+        assert home.stat().st_mode & 0o777 == 0o700
+        for key in ("TMPDIR", "XDG_RUNTIME_DIR"):
+            directory = Path(env[key])
+            assert directory.parent == home and directory.stat().st_mode & 0o777 == 0o700
+        (home / "memory").write_text("canary")
+        with agy_isolation.interactive(root, card, binary=binary) as (_, _, other):
+            assert home != Path(other["HOME"])
+            assert not (Path(other["HOME"]) / "memory").exists()
+    assert not home.exists()
+    assert (hooks.read_bytes(), settings.read_bytes()) == before
+
+
+@pytest.mark.parametrize("arg", ["--remote-agent", "--remote-control", "--resume=old",
+                                 "--server=shared", "--disable-memory=false", "--no-server=false",
+                                 "--settings", "--future"])
+def test_pane_rejects_overrides(pane, arg):
+    from dataclasses import replace
+    from shantytown import agy_isolation
+
+    root, card, binary, _ = pane
+    override = replace(card, harness_options={"agy": {arg: True}})
+    with pytest.raises(ValueError, match="without overrides"):
+        with agy_isolation.interactive(root, override, binary=binary):
+            pytest.fail("accepted conflicting arguments")
+
+
+def test_pane_rejects_foreign_native_settings(pane):
+    from shantytown import agy, agy_isolation
+
+    root, card, binary, settings = pane
+    agy.native_settings_path(settings).write_text('{"remoteAgent":"shared"}')
+    with pytest.raises(ValueError, match="unexpected agy launch settings"):
+        with agy_isolation.interactive(root, card, binary=binary):
+            pytest.fail("accepted foreign settings")
+
+
+def test_pane_rejects_replaced_kit(pane):
+    from shantytown import agy_isolation
+
+    root, card, binary, _ = pane
+    (Path(card.workspace) / ".agents/hooks.json").write_text("{}")
+    with pytest.raises(ValueError, match="changed provisioned"):
+        with agy_isolation.interactive(root, card, binary=binary):
+            pytest.fail("accepted replaced hooks")
+
+
+def test_pane_executes_job_gate(pane, source_home, caplog, capsys, monkeypatch):
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    import shlex
+    import subprocess
+    from shantytown import agy_isolation
+
+    root, card, binary, settings = pane
+    from shantytown.agy_job import TOKEN_PATH
+
+    with binary.open("a") as script:
+        script.write(f"""
+token = Path.home() / {TOKEN_PATH!r}
+assert token.read_bytes() == b"fixture-only"
+assert not (token.parent / "memory").exists()
+assert not (Path.home() / ".gemini/settings.json").exists()
+assert os.environ["SHANTY_AGENT"] == {card.name!r}
+token.write_text("rotated")
+""")
+    with agy_isolation.interactive(root, card, binary=binary, source_home=source_home) as (argv, ws, env):
+        subprocess.run(argv, cwd=ws, env=env, check=True, timeout=10)
+        home = Path(env["HOME"])
+        assert (home / TOKEN_PATH).read_text() == "rotated"
+        assert env["BOBBIN_ROLE"] == "worker"
+        assert env["ST_ROLES"] == "worker,first"
+        assert env["ST_REPORTS_TO"] == "boss"
+        hooks = json.loads((ws / ".agents/hooks.json").read_text())
+        command = shlex.split(hooks["shantytown"]["PreToolUse"][0]["hooks"][0]["command"])
+        assert command[command.index("--settings") + 1] == str(settings)
+        for method, expected in (("quipu_search", "allow"), ("quipu_write", "deny")):
+            args = dict(ServerName="facts", ToolName=method, Arguments={})
+            call = dict(name="call_mcp_tool", args=args)
+            payload = dict(workspacePaths=[str(ws)], conversationId="fixture", toolCall=call)
+            out = subprocess.check_output(command, cwd=ws, env=env, input=json.dumps(payload),
+                                          text=True, timeout=15)
+            assert json.loads(out)["decision"] == expected
+            assert "fixture-only" not in out
+    assert not home.exists()
+    assert "fixture-only" not in repr((argv, env, capsys.readouterr(), caplog.text))
+
+
+@pytest.mark.parametrize("change", [
+    {"role": "administrator"}, {"roles": ("worker", "administrator")},
+    {"reports_to": "other"}, {"domain": "other"}, {"host": "other"},
+])
+def test_pane_refuses_identity_drift(pane, change):
+    from dataclasses import replace
+    from shantytown import agy_isolation
+
+    root, card, binary, _ = pane
+    with pytest.raises(ValueError, match="job identity"):
+        with agy_isolation.interactive(root, replace(card, **change), binary=binary):
+            pytest.fail("accepted substituted identity")
+
+
+@pytest.mark.parametrize("change", ["standing", "missing", "remove_gate", "extra_hook", "profile"])
+def test_pane_refuses_policy_drift(pane, change):
+    from shantytown import agy, agy_isolation
+    from shantytown.harness import get
+
+    root, card, binary, settings = pane
+    rec = eph.read(root, card.name)
+    if change == "standing":
+        program = get("agy")
+        agent = root / "settings" / program.agent_settings_name(card.name)
+        agent.parent.mkdir(parents=True)
+        agent.write_text(program.render(program.settings(card.role, root)))
+        body = agy.project_hooks(card.workspace, agent)
+        rec["kit_files_sha256"][".agents/hooks.json"] = hashlib.sha256(body.encode()).hexdigest()
+        eph.write(root, rec)
+    elif change == "missing":
+        settings.unlink()
+    elif change == "profile":
+        rec["jobspec"]["resolved"]["mcp_tools"]["facts"].append("quipu_write")
+        eph.write(root, rec)
+    else:
+        data = json.loads(settings.read_bytes())
+        gates = data["hooks"]["PreToolUse"]
+        if change == "remove_gate":
+            gates.pop()
+        else:
+            gates.append(gates[-1])
+        settings.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
+    with pytest.raises(ValueError, match="projected agy hooks|job settings|profile hash"):
+        with agy_isolation.interactive(root, card, binary=binary):
+            pytest.fail("accepted substituted policy")
+
+
+@pytest.mark.parametrize("drift", ["job", "settings", "native"])
+def test_pane_rechecks_after_parser_probe(pane, monkeypatch, drift):
+    from shantytown import agy, agy_isolation
+
+    root, card, binary, settings = pane
+    probe = agy_isolation.candidate_argv
+
+    def change_after_probe(*args, **kwargs):
+        argv = probe(*args, **kwargs)
+        if drift == "job":
+            record = eph.read(root, card.name)
+            record["item"] = "other"
+            eph.write(root, record)
+        elif drift == "settings":
+            settings.write_text('{"hooks":{}}')
+        else:
+            agy.native_settings_path(settings).write_text("{}")
+        return argv
+
+    monkeypatch.setattr(agy_isolation, "candidate_argv", change_after_probe)
+    with pytest.raises(ValueError, match="binding changed|job settings|launch settings"):
+        with agy_isolation.interactive(root, card, binary=binary):
+            pytest.fail("accepted drift during qualification")
+
+
+@pytest.fixture
+def source_home(tmp_path, monkeypatch):
+    from shantytown.agy_job import TOKEN_PATH
+
+    monkeypatch.setattr(agy_headless.job_launch, "local_job", lambda: None)
+    source = tmp_path / "source"
+    token = source / TOKEN_PATH
+    token.parent.mkdir(parents=True)
+    token.write_bytes(b"fixture-only")
+    token.chmod(0o600)
+    (token.parent / "memory").touch()
+    (source / ".gemini/settings.json").touch()
+    yield source
+    assert token.read_bytes() == b"fixture-only"
+
+
+@pytest.mark.parametrize("case", ["success", "write", "echo", "rotate", "rotate-echo"])
+def test_isolated_print_token(review, source_home, caplog, capsys, case, monkeypatch):
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    run, root, rec, reports = review
+    if case == "success":
+        receipt = run(isolated=True, source_home=source_home)
+        assert receipt["verdict"] == "request-changes"
+        assert len(reports) == 1
+    else:
+        reason = "forbidden tool attempt" if case == "write" else "unsafe review summary"
+        with pytest.raises(ValueError, match=reason):
+            run(case, isolated=True, source_home=source_home)
+        assert not reports
+    assert not Path(Path("print-home").read_text()).exists()
+    assert "fixture-only" not in repr((capsys.readouterr(), caplog.text, reports, eph.read(root, rec["name"])))
+
+
+def test_token_requires_isolated_print(review, source_home):
+    with pytest.raises(ValueError, match="unknown agy isolation"):
+        review[0](source_home=source_home)
 
 
 @pytest.mark.parametrize("case", ["disabled", "different-read", "writer", "empty", "other-harness"])
