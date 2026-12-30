@@ -88,11 +88,11 @@ def ephemeral_refusal(root, model, *, run=None):
         reader = (governor.reader_for(policy, now=time.time) if run is None else
                   AgyUsageReader(policy.window, group, run=run, now=time.time))
         readings = reader.read_all()
-        if run is not None:
-            current = config.load(root)
-            if (current.ephemeral.model_by_harness.get('agy') != model
-                    or current.governor.by_harness.get('agy') != policy):
-                return 'agy quota policy changed during probe'
+        # A funded response can belong to a model or policy retired during /usage.
+        current = config.load(root)
+        if (current.ephemeral.model_by_harness.get('agy') != model
+                or current.governor.by_harness.get('agy') != policy):
+            return 'agy quota policy changed during probe'
         # Only a quota snapshot can recover on retry. Model and policy
         # mismatches above remain permanent, even with a governor override.
         why = weekly_refusal(readings, group, policy.max_age_seconds)

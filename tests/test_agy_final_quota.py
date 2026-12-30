@@ -97,7 +97,7 @@ def test_final_quota(configured, review, source_home, tmp_path, monkeypatch, rou
 
 
 @pytest.mark.parametrize("job", ["task", "review"])
-@pytest.mark.parametrize("quota", ["missing", "expired", "fresh"])
+@pytest.mark.parametrize("quota", ["missing", "expired", "policy-removed", "model-switched", "fresh"])
 def test_spawn_final_read(store, monkeypatch, job, quota):
     from shantytown import cli, governor
     from test_ephemeral import _agy_quota, _st
@@ -113,6 +113,12 @@ def test_spawn_final_read(store, monkeypatch, job, quota):
 
     def read(reader):
         calls.append(reader.limit_id)
+        if len(calls) == 2:
+            path = root / "shantytown.toml"
+            if quota == "policy-removed":
+                path.write_text(path.read_text().partition("[governor.by_harness.agy]")[0])
+            elif quota == "model-switched":
+                path.write_text(path.read_text().replace(MODEL, "gemini-4-argon-high"))
         return readings.pop(0)
 
     monkeypatch.setattr(agy_usage.AgyUsageReader, "read_all", read)
