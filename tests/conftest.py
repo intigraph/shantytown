@@ -909,7 +909,7 @@ def publication_tool(monkeypatch):
         assert set(doc) == {"repository_id", "repository", "operation", "target", "agent", "body"}
         requests.append(doc)
         footer = "-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `" + doc["agent"] + "`"
-        body = doc["body"].rstrip().removesuffix(footer).rstrip() + "\n\n" + footer
+        body = doc["body"].rstrip("\r\n").removesuffix("\n\n" + footer).rstrip("\r\n") + "\n\n" + footer
         return SimpleNamespace(returncode=0, stdout=json.dumps({"body": body}).encode())
 
     monkeypatch.setattr(publication.shutil, "which", lambda name: "/tools/" + name)

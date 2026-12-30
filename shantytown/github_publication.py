@@ -50,7 +50,7 @@ def checked_publication(
             or repo.split("/")[1] in (".", "..")):
         raise Refused("unverified GitHub repository")
     if (type(author) is not str or type(bound_name) is not str
-            or author != bound_name or not re.fullmatch(r"[A-Za-z0-9_-]+", author)):
+            or author != bound_name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", author)):
         raise Refused("unverified agent identity")
     if (type(body) is not str or any(type(value) is not str or not value.strip()
                                      or not value.isprintable() or value != value.strip()
@@ -77,7 +77,8 @@ def installed():
 
 def without_footer(body, author):
     """Only strip the same job's terminal signature before composing new trailers."""
-    return body.rstrip().removesuffix(f"{_MARKER}`{author}`").rstrip()
+    # Spaces can be a Markdown hard break. An inline marker is never a footer.
+    return body.rstrip("\r\n").removesuffix(f"\n\n{_MARKER}`{author}`").rstrip("\r\n")
 
 
 def _identity(job, repo, number, head, claimed):
@@ -90,6 +91,8 @@ def _identity(job, repo, number, head, claimed):
     if root is None or not eph.record_is_job(rec, "task", "triage", "review"):
         raise Refused("missing publication job")
     name = rec["name"]
+    if claimed is not None and claimed != name:
+        raise Refused("publication author mismatch")
     saved = eph._read_record(root, eph._path(root, name), trusted=True)
     if (saved.get("repo") != repo or not providers.for_record(saved).github_publication
             or any(saved.get(k) != rec.get(k) for k in ("job", "repo", "item", "spawned_at"))
@@ -118,8 +121,12 @@ def approved(api, repo, operation, target, body, *, forge="github", job=None,
         if not os.path.isabs(tool) or os.environ.get("GH_HOST", "github.com").lower() != "github.com":
             raise Refused("unverified executable or GitHub host")
         author, bound = _identity(job, repo, number, head, claimed)
-        if operation != "pull.create" and (type(number) is not int or number <= 0):
+        if operation not in ("pull.create", "issue.create") and (type(number) is not int or number <= 0):
             raise Refused("invalid target")
+        if operation == "issue.create" and (number is not None or target != "issues"):
+            raise Refused("invalid creation target")
+        if operation == "issue.edit" and target != f"issues/{number}":
+            raise Refused("invalid edit target")
         resolved = api(f"repos/{repo}") if repository_id is None else {
             "id": repository_id, "full_name": repo}
 
@@ -138,7 +145,7 @@ def approved(api, repo, operation, target, body, *, forge="github", job=None,
             # Verify the wire contract without choosing owners or rendering a post.
             text = without_footer(body, author)
             return (bool(text) and result.count(_MARKER) == 1 and len(result) <= 65536
-                    and result.rstrip("\n") == f"{text}\n\n{_MARKER}`{author}`")
+                    and result.rstrip("\r\n") == f"{text}\n\n{_MARKER}`{author}`")
 
         result = None
         checked_publication(repo=repo, resolved=resolved, operation=operation, target=target,

@@ -145,3 +145,42 @@ def test_command_cannot_change_prose_or_author(monkeypatch, publication_tool):
         with pytest.raises(Refused):
             publication.comment(lambda path: dict(id=1, full_name="example/project"),
                                 "example/project", 1, "private")
+
+
+@pytest.mark.parametrize("ending", ["  ", "\t", "  \r\n", "  \n\n"])
+@pytest.mark.parametrize("operation,number,target", [
+    ("issue.create", None, "issues"), ("issue.edit", 9, "issues/9"),
+    ("comment.create", 9, "issues/9"),
+])
+def test_markdown_and_exact_retry(publication_tool, ending, operation, number, target):
+    from shantytown import github_publication as publication
+    api = Mock(return_value={"id": 1, "full_name": "example/project"})
+    original = "line" + ending
+    expected = original.rstrip("\r\n") + "\n\n" + FOOTER
+    for text in (original, expected):
+        assert publication.approved(api, "example/project", operation, target, text,
+                                    number=number) == expected
+    assert [request["body"] for request in publication_tool] == [original, expected]
+
+
+@pytest.mark.parametrize("text", ["line", "line ", "line   ", "line  \nextra"])
+def test_changed_markdown_refused(monkeypatch, publication_tool, text):
+    import json
+    from shantytown import github_publication as publication
+    reply = Mock(returncode=0, stdout=json.dumps({"body": text + "\n\n" + FOOTER}).encode())
+    monkeypatch.setattr(publication.subprocess, "run", Mock(return_value=reply))
+    with pytest.raises(Refused):
+        publication.comment(Mock(return_value=dict(id=1, full_name="example/project")),
+                            "example/project", 1, "line  ")
+
+
+@pytest.mark.parametrize("operation,number,target", [
+    ("issue.create", 7, "issues"), ("issue.create", None, "issues/7"),
+    ("issue.edit", None, "issues"), ("issue.edit", 7, "issues/8"),
+])
+def test_issue_target_must_match_operation(publication_tool, operation, number, target):
+    from shantytown import github_publication as publication
+    with pytest.raises(Refused):
+        publication.approved(Mock(return_value=dict(id=1, full_name="example/project")),
+                             "example/project", operation, target, "line", number=number)
+    assert not publication_tool
