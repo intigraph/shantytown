@@ -177,3 +177,63 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     else:
         assert status == 1 and meta['verdict'] is None and meta['error']
         assert not (directory/'review.json').exists() and not posts
+
+
+@pytest.mark.parametrize("remaining", [0, None, 0.5])
+def test_private_provider_checks_selected_quota_before_each_review(tmp_path, monkeypatch, remaining):
+    import sys
+
+    shared = tmp_path / "shared"
+    token = shared / agy_job.TOKEN_PATH
+    token.parent.mkdir(parents=True)
+    token.write_text("fixture")
+    token.chmod(0o600)
+    (token.parent / "memory").write_text("shared")
+    monkeypatch.setenv("HOME", str(shared))
+    model = "gemini-4-argon-high"
+    log = tmp_path / "calls"
+    binary = tmp_path / "agy"
+    binary.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+token = Path.home() / {agy_job.TOKEN_PATH!r}
+assert token.read_text() == 'fixture'
+assert token.stat().st_mode & 0o777 == 0o600
+memory = token.parent / 'memory'
+with open({str(log)!r}, 'a') as out:
+    print(Path.home(), 'quota' if '/usage' in sys.argv else 'request', file=out)
+if '/usage' in sys.argv:
+    def group(name, fraction):
+        return dict(name=name, buckets=[dict(window='5h', remaining_fraction=fraction,
+                                              reset_time='2099-01-01T00:00:00Z')])
+    groups = [group('Gemini Models', 1), group('Gemini 4 Argon', {remaining!r})]
+    print(json.dumps(dict(status='SUCCESS', num_turns=0,
+                          command=dict(name='usage', data=dict(groups=groups)))))
+else:
+    assert not memory.exists()
+    memory.write_text('private')
+    print({stream(model)!r})
+""")
+    binary.chmod(0o700)
+    monkeypatch.setattr(agy_job.shutil, "which", lambda name: str(binary))
+    homes = []
+    for attempt in range(2):
+        def review():
+            return agy_job.run_review("fixture", model, tmp_path / str(attempt),
+                                      lock_root=tmp_path / "locks")
+
+        if remaining:
+            assert review()["verdict"] == "APPROVE"
+            expected = ["quota", "request", "quota"]
+        else:
+            with pytest.raises(ValueError, match="exhausted or unknown"):
+                review()
+            expected = ["quota"]
+        calls = [line.rsplit(" ", 1) for line in log.read_text().splitlines()]
+        assert [action for _, action in calls] == expected
+        home = Path(calls[0][0])
+        assert all(Path(path) == home for path, _ in calls)
+        assert home not in homes and not home.exists()
+        homes.append(home)
+        log.unlink()
+    assert (token.parent / "memory").read_text() == "shared"

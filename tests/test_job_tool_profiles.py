@@ -1233,3 +1233,27 @@ def test_runtime_deny_checked_before_kit_publication(tmp_path, monkeypatch, prio
             assert kit.read_bytes() == b'{"mcpServers": {}}\n'
         else:
             assert not kit.exists()
+
+
+def test_agy_projected_mcp_gate_runs_with_a_fresh_home(tmp_path):
+    import shlex
+    import subprocess
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "agy", profile(mcp_tools={"bobbin": ["search"]}))
+    jobs.prepare_settings(tmp_path, card, "unused", source='{"hooks":{}}')
+    kit = ws / ".agents"
+    (kit / "mcp_config.json").write_text(json.dumps({"mcpServers": {"bobbin": {
+        "serverUrl": "https://example.invalid/mcp"}}}))
+    hooks = json.loads((kit / "hooks.json").read_text())
+    command = hooks["shantytown"]["PreToolUse"][0]["hooks"][0]["command"]
+    # In-process dispatch can mask a dependency on the parent's module search path.
+    home = tmp_path / "private"
+    home.mkdir(mode=0o700)
+    for method, expected in (("search", "allow"), ("write", "deny")):
+        result = subprocess.run(shlex.split(command), cwd=ws, check=True, timeout=15,
+                                env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+                                input=json.dumps(_agy_call(ws, "bobbin", method)),
+                                text=True, capture_output=True)
+        assert json.loads(result.stdout)["decision"] == expected
