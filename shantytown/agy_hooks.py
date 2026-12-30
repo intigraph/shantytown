@@ -105,10 +105,11 @@ def execute(command, payload, timeout, env):
     """Bound each native hook child and its descendants; never inherit a model ID."""
     import signal
     end = time.monotonic() + timeout
-    raw = json.dumps(payload)
+    # Text-mode pipes collapse CRLF before the prompt byte limit can see it.
+    raw = json.dumps(payload).encode()
     child = subprocess.Popen(['/bin/sh', '-c', command], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             env=env, start_new_session=True, text=True)
+                             env=env, start_new_session=True)
     try:
         stdout, stderr = child.communicate(raw, timeout=end - time.monotonic())
     except BaseException as exc:
@@ -128,7 +129,7 @@ def execute(command, payload, timeout, env):
         child.stderr.close()
     if len(stdout) > 1024 * 1024:
         raise ValueError('st agy hook output exceeds limit')
-    return child.returncode, stdout, stderr[:65536]
+    return child.returncode, stdout.decode(), stderr.decode()[:65536]
 
 
 class CompletionError(ValueError):

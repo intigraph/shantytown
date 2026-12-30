@@ -80,15 +80,17 @@ export default async ({ client, directory }, options = {}) => {
         if (hook.type !== "command") throw new Error("unsupported hook handler");
         const result = await run(hook.command, payload, hook.timeout);
         // Overflow can kill the child before it returns a refusal code.
-        if (result.stdout === null && event === "Stop") {
-          reasons.push("Stop hook output exceeded 1 MiB");
+        if (result.stdout === null) {
+          const reason = event + " hook output exceeded 1 MiB";
+          if (event === "PreToolUse") throw new Error(reason);
+          if (event === "Stop" || event === "UserPromptSubmit") reasons.push(reason);
           continue;
         }
         let answer;
-        try {answer=JSON.parse(result.stdout?.toString() || "");} catch {
+        try {answer=JSON.parse(result.stdout.toString() || "");} catch {
           answer = {};
           if (event === "UserPromptSubmit" && result.code === 0 && extra.prompt.trim() &&
-              result.stdout && result.stdout.length <= __MAX_BYTES__) {
+              result.stdout.length <= __MAX_BYTES__) {
             let text;
             try {text = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(result.stdout);}
             catch {continue;}
