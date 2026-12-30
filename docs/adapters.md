@@ -566,8 +566,8 @@ whole-projection proof succeeds. On older boards, an HTTP 400 naming the exact
 unknown `#seeds-ephemeral` sibling on its first change page triggers a full
 uncached read within the existing retry budget. Recovery requires a complete
 JSON body matching a single valid `Content-Length` of at most 4,096 bytes.
-Malformed headers, any `Transfer-Encoding` (including valid chunked framing)
-or any `Content-Encoding` prevent recovery. Owner and deferred projections
+Folded or malformed headers, any `Transfer-Encoding` (including valid chunked
+framing) or any `Content-Encoding` prevent recovery. Owner and deferred projections
 then require the same store and log epoch and an unchanged global watermark
 across that fresh read. The reader never creates the graph.
 

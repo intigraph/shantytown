@@ -333,7 +333,13 @@ def _missing_sibling(error, graph):
         # HTTPResponse can silently consume malformed chunk delimiters.
         # Only a single fixed length lets us check for a short read here.
         lengths = []
-        for name, value in (error.headers or {}).items():
+        headers = error.headers or {}
+        # HTTPMessage can fold a second framing field into an unrelated
+        # value without recording a defect. Inspect values before unfolding.
+        fields = headers.raw_items() if hasattr(headers, "raw_items") else headers.items()
+        for name, value in fields:
+            if "\r" in value or "\n" in value:
+                return False
             if name.lower() in ("transfer-encoding", "content-encoding"):
                 return False
             if name.lower() == "content-length":
