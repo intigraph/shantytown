@@ -6218,3 +6218,18 @@ status notes under the second heading on unnumbered lines starting with words.
 They stay in the report and are never filed. Only blockers go into the repair
 prompt. Reviewers open no items. A format refusal saves nothing. Correct the
 errors and send the report again. Older jobs retain their original report format.
+
+Only the two explicit low-risk tags opt in to filing. Direct reviews keep
+follow-ups in the private report for manual handling.
+
+After a verified isolated review, the controller files each distinct tagged
+finding as an independent, unassigned Seeds task in Later. It records the
+source item, repository, PR and reviewed head in the description. Another
+review of the same finding on that PR reuses the original filing even if
+the head or line number changed. Filing has no effect on landing.
+
+If a write or its readback is uncertain, inspect pending rows in the private
+`review-followups.sqlite3` under the state root. Check the saved item ID or
+search Seeds for the title marker and compare the full description before
+acting. A created task may still need its Later lane. Replay checks for
+delivery without repeating the create or lane change.

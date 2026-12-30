@@ -801,3 +801,29 @@ def test_scoped_approval_receipt_and_uncertain_blockers():
     assert broken in cli._public_review_body(rec, "request-changes", HEAD, broken)
     legacy = f"REQUEST CHANGES\n{scope.IN}\n1. Save | loss\n{scope.OUT}\nCheck files"
     assert legacy in cli._public_review_body({}, "request-changes", HEAD, legacy)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_optional_filing_after_landing_is_private(tmp_path, monkeypatch, quiet_items, verified):
+    from shantytown import job_launch, job_review, review_scope as scope
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    reap.rec.update(review_scope="Save edits", head=HEAD)
+    eph.write(tmp_path, reap.rec)
+    reap.result["summary"] = (f"APPROVE\n{scope.IN}\n{scope.OUT}\n"
+                              "1. [P3 low-risk] Private finding | Cosmetic. Check label.")
+    spec = dict(uid=1, principal=reap.rec["name"], request=reap.rec, review=reap.rec)
+    monkeypatch.setattr(job_launch, "load", lambda name: (spec, "s"))
+    monkeypatch.setattr(job_review, "confirmed", lambda *a: verified)
+
+    def unavailable(_):
+        reap.order.append("filing")
+        raise PermissionError
+    monkeypatch.setattr(cli, "_tracker", unavailable)
+    ending = reap.run()
+    if verified:
+        assert reap.order[-2:] == ["_spawn_auto_merge", "filing"]
+        assert "Private finding" not in reap.forge.body
+        assert ending[2] == "approve" and "Private finding" in ending[3]
+        assert "auto-merge armed" in ending[3]
+    else:
+        assert ending[2] == "blocked" and not reap.order
