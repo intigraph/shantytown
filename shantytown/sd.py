@@ -948,7 +948,7 @@ class SdTracker(BrTracker):
         rows = json.loads(result.stdout)
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise ValueError("malformed grouped ready answer")
-        return self.directive_rows(rows)
+        return rows
 
     def haul(self, verb, item_id, *args):
         result = self._bd("haul", verb, item_id, *args, "--json")

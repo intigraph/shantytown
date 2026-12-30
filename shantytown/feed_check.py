@@ -997,15 +997,8 @@ class TrackerAdapter:
         return Answer.complete_read(value, how=f"{self.kind} ready --limit 0")
 
     def recruitment_ready(self) -> Answer[list[dict]]:
-        """Complete ready snapshot with the plate reader's directive evidence."""
-        rows = self.ready().exact()
-        annotate = getattr(self.tracker, "directive_rows", None)
-        if callable(annotate):
-            rows = annotate(rows)
-        else:
-            from .directive_rank import annotate
-            rows = annotate(rows, None)
-        return Answer.complete_read(rows, how="directive-annotated ready snapshot")
+        """Ranking reads direct evidence only after checking eligibility."""
+        return self.ready()
 
     def active(self) -> Answer[list[dict]]:
         if self.tracker is not None:

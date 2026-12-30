@@ -162,3 +162,81 @@ def test_lead_comment_failure_is_unknown(monkeypatch):
         raise TimeoutError()
     result = context.lead_comments(SimpleNamespace(prove_store=fail), "item-1", ["lead"])
     assert result == {"state": "UNKNOWN", "rows": [], "reason": "TimeoutError"}
+
+
+def test_directive_and_episode_displace_generic_refs_in_rendered_context(configured):
+    ns = "https://w3id.org/intigraph/quechua/ns#"
+    explicit = "urn:example:PR%2F7#Case"
+    reads = []
+
+    def ask(server, name, params, task, timeout):
+        entity = params["entity"]
+        assert params["limit"] == context.MAX_FACTS
+        if name == "references_to":
+            assert entity == ONTO + "item-1"
+            return answer([{"s": ONTO + "a", "p": ONTO + "reference"},
+                           {"s": ONTO + "b", "p": ONTO + "reference"},
+                           {"s": explicit, "p": ns + "trackedBy"},
+                           {"s": ONTO + "fake", "p": "https://other.invalid/trackedBy"},
+                           {"s": ONTO + "literal", "p": ONTO + "trackedBy"},
+                           {"s": ONTO + "episode", "p": ns + "aboutWorkItem"},
+                           {"s": ONTO + "rule", "p": ns + "trackedBy"},
+                           {"s": ONTO + "rule", "p": ONTO + "trackedBy"}])
+        reads.append(entity)
+        if entity == ONTO + "literal":
+            return answer([{"p": RDF, "o": {"value": ns + "Directive", "datatype": "urn:text"}}])
+        return answer([{"p": RDF, "o": ns + "Directive" if entity != ONTO + "episode" else ns + "Episode"}])
+
+    result = context.collect(None, "item-1", [explicit, explicit, ONTO + "item-1"], ask=ask)
+    staged = json.loads(context.render(result).splitlines()[-1])
+    assert [n["iri"] for n in staged["nodes"]] == [
+        ONTO + "item-1", explicit, ONTO + "rule", ONTO + "episode"]
+    assert len(reads) == len(set(reads)) == 5
+    assert "named-graph coverage UNKNOWN" in staged["scope"]
+    assert staged["state"] == "PARTIAL" and "node bound" in str(staged["warnings"])
+
+
+def test_failed_probe_keeps_explicit_and_direct_provenance(configured):
+    def ask(server, name, params, task, timeout):
+        if name == "references_to":
+            return answer([{"s": "urn:generic", "p": ONTO + "about"},
+                           {"s": "urn:unread", "p": ONTO + "trackedBy"}])
+        if params["entity"] == "urn:unread":
+            raise OSError("private")
+        return answer([{"p": "http://www.w3.org/ns/prov#wasGeneratedBy", "o": "urn:episode"}])
+
+    snapshot = context.collect(None, "item-1", ["urn:explicit"], ask=ask)
+    assert [n["iri"] for n in snapshot["nodes"]] == [
+        ONTO + "item-1", "urn:explicit", "urn:episode", "urn:generic"]
+    assert "UNKNOWN" in str(snapshot["warnings"]) and "private" not in context.render(snapshot)
+
+
+def test_explicit_nodes_survive_reference_outage_and_fill_bound(configured):
+    def ask(server, name, params, task, timeout):
+        if name == "references_to":
+            raise TimeoutError
+        return answer([])
+
+    nodes = ["urn:a", "urn:b", "urn:c"]
+    result = context.collect(None, "item-1", nodes, ask=ask)
+    assert [n["iri"] for n in result["nodes"]] == [ONTO + "item-1", *nodes]
+    assert result["state"] == "UNKNOWN" and "references UNKNOWN" in str(result["warnings"])
+    assert not context.collect(None, "item-1", nodes + ["urn:d"], ask=ask)["nodes"]
+
+
+def test_verbose_item_cannot_evict_exact_iris_from_prompt(configured):
+    def ask(server, name, params, task, timeout):
+        if name == "references_to":
+            return answer([{"s": "urn:rule", "p": ONTO + "trackedBy"}])
+        if params["entity"] == "urn:rule":
+            return answer([{"p": RDF, "o": ONTO + "Directive"}])
+        return answer([{"p": ONTO + "text", "o": str(i) + "x" * 399}
+                       for i in range(context.MAX_FACTS)])
+
+    snapshot = context.collect(None, "item-1", ["urn:explicit"], ask=ask)
+    body = context.render(snapshot).splitlines()[-1]
+    assert len(body) <= 6000
+    nodes = json.loads(body)["nodes"]
+    assert [n["iri"] for n in nodes] == [ONTO + "item-1", "urn:explicit", "urn:rule"]
+    assert nodes[0]["facts_omitted"] and nodes[1]["facts_omitted"]
+    assert nodes[2]["facts"][0]["value"] == ONTO + "Directive"

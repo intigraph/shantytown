@@ -22,6 +22,61 @@ QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 
+# Never sample a prefix of a large snapshot. That would favour whichever
+# candidates the tracker happened to return first.
+MAX_CANDIDATES = 512
+
+
+def recruitment_links(tracker, ids, *, root=None):
+    """Direct typed evidence only. A plate link can also mean label or ancestry."""
+    from .operator_capture import SOURCE_KIND
+    from .quipu import resolve_onto
+    from .seeds_plate import _iri, root_context_query
+
+    try:
+        ids = sorted(set(ids))
+        if not ids:
+            return frozenset()
+        if len(ids) > MAX_CANDIDATES or any(len(i) > 128 or not ID.fullmatch(i) for i in ids):
+            return None
+        onto = resolve_onto(root=root)
+        namespaces = tuple(dict.fromkeys((QUECHUA, onto, *operator_policy.current(root).vocabulary_aliases)))
+        targets = {prefix + ident: ident for ident in ids
+                   for prefix in (onto, "https://seeds.local/item/")}
+        types = " ".join(_iri(ns + "Directive") for ns in namespaces)
+        edges = " ".join(_iri(ns + "trackedBy") for ns in namespaces)
+        values = " ".join(map(_iri, targets))
+        # Bind targets inside each branch so neither scans all directives.
+        # The capture writer links only ontology item IRIs.
+        captured = " ".join(_iri(onto + ident) for ident in ids)
+        kind = _iri(onto + "sourceKind")
+        query = f"""SELECT DISTINCT ?target WHERE {{
+            {{
+                VALUES ?target {{ {values} }} VALUES ?edge {{ {edges} }}
+                VALUES ?type {{ {types} }}
+                ?directive ?edge ?target ; a ?type .
+            }} UNION {{
+                VALUES ?target {{ {captured} }}
+                ?directive <{QUECHUA}aboutWorkItem> ?target ;
+                    a <{QUECHUA}Directive>, {_iri(onto + "OperatorMessage")} ;
+                    {kind} "{SOURCE_KIND}" .
+                FILTER NOT EXISTS {{ ?directive {kind} ?other . FILTER(?other != "{SOURCE_KIND}") }}
+            }}
+            FILTER(isIRI(?directive))
+        }} LIMIT {len(targets) + 1}"""
+        result = root_context_query(tracker.prove_store(), query, LINKS_TIMEOUT)
+        rows = result["rows"]
+        if (result.get("error") or result.get("stale") or result.get("partial") or result.get("has_more")
+                or result.get("truncated") is not False or not isinstance(rows, list)
+                or type(result.get("count")) is not int or result["count"] != len(rows)
+                or len(rows) > len(targets)):
+            return None
+        return frozenset(targets[row["target"]] for row in rows)
+    except Exception:
+        # A failed optional read cannot turn a complete ready list into a hold.
+        return None
+
+
 class Links(dict):
     def __init__(self):
         super().__init__()
