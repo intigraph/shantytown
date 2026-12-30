@@ -6,12 +6,13 @@ work, while every one of those stayed green. Here `--stop` ends a real ledger jo
 real kick starts the drain, and the drain reads RDF written by the capture writer.
 Only the agent launch, the ready list and the graph transport are synthetic.
 """
+import time
 from types import SimpleNamespace
 
 import pytest
 from rdflib import Graph, Namespace, URIRef
 
-from shantytown import cli, ephemeral as eph, feed_check, operator_capture, seeds_plate, work_item
+from shantytown import cli, ephemeral as eph, feed_check, operator_capture, recruit, seeds_plate, work_item
 
 from test_ephemeral import _st, store  # noqa: F401
 from test_recruit import row
@@ -156,6 +157,34 @@ def test_a_replay_with_room_left_does_not_recruit_the_same_item_twice(pool):
     assert len(pool.reads) == reads + 1
     assert items(pool) == ["task.1", "urgent"]
     assert len(pool.launched) == 3 and not eph.tickets(pool.root)
+
+
+def test_release_honours_a_ticket_queued_after_ranking(pool, monkeypatch):
+    # Leave another ordinary slot after the competing ticket. A capacity check
+    # alone would let the stale first pick win it instead of the next item.
+    toml = pool.root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace("max_agents = 2", "max_agents = 3"))
+    rank = recruit.rank
+    competing = []
+
+    def race(*args, **kwargs):
+        picks = rank(*args, **kwargs)
+        if not competing:
+            assert [p["item"] for p in picks] == ["task.1", "ordinary"]
+            ticket = eph.ticket_for(eph.Request("task", "task.1", repo="o/n"),
+                                    harness="claude", priority=2, requester="boss", now=time.time())
+            with eph.lock(pool.root):
+                eph.enqueue(pool.root, ticket)
+            competing.append(ticket["id"])
+        return picks
+
+    monkeypatch.setattr(recruit, "rank", race)
+    release(pool, "running")
+    assert [item for item, _ in pool.comments] == ["ordinary"]
+    assert items(pool) == ["ordinary", "task.1", "urgent"]
+    job, = [r for r in eph.live(pool.root) if r["item"] == "task.1"]
+    assert [job["ticket"]] == competing
+    assert len(pool.launched) == 4 and not eph.tickets(pool.root)
 
 
 def test_a_queued_p0_takes_the_reserve_past_older_ordinary_work(pool):
