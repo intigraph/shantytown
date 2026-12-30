@@ -57,6 +57,33 @@ or report follows from seeing this dialog. Earlier AGY 1.4.12 bridge evidence
 does not qualify 1.6.4 startup. Record the blocked state and require a separate
 authorized observation of startup and the native receipt before claiming success.
 
+## Stop feedback alongside session capture
+
+Keep the deployment's `SHANTY_STOP_CAPTURE` command independent of a feedback
+bundle. Register feedback as its own `Stop` command. Both can ask for work with
+`{"decision":"block","reason":"…"}`. Give each a nonempty reason and guard
+each request independently with `stop_hook_active` and a durable marker if
+it should run only once per session. A denied tool need not produce a result.
+Neither command should depend on seeing a subsequent `PostToolUse`.
+
+| Adapter | Handling of two requests |
+| --- | --- |
+| Claude Code and Codex | st emits both commands. The native harness controls scheduling and delivery. Avoid ordering dependencies. On a host that stops at the first block, use one blocking requester and a passive observer only if observer delivery is assured. |
+| AGY | The bridge joins both reasons in one eligible continuation. Replayed Stops still run observers with the active flag set. A new user turn resets the guard. |
+| OpenCode | After a chat message, session idle dispatches Stop. With a known model the bridge sends one prompt with both reasons. Nested idle during that prompt runs observers with the active flag set. Later idle events can request again once the prompt returns. |
+
+Within one rendered settings file, matching Stop declarations with the same
+matcher and equivalent command share one entry. The built-in entry wins,
+then the first registered entry in registry traversal order. Each delivered
+Stop can invoke capture again. Invocation and a new capture request are
+separate events.
+
+`st ops hooks check` reports a missing registered command or an unsupported
+event. Without a delivered Stop there is no feedback or capture through that
+event. `tests/test_stop_composition.py` checks rendered settings, simulates
+native responses and exercises both bridges with synthetic commands. It
+cannot certify live delivery or tool permissions.
+
 ## Evidence needed for a live claim
 
 1. **Startup.** Record provider version, workspace, session, running process
