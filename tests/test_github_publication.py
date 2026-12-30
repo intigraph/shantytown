@@ -243,3 +243,14 @@ def test_queued_author_independent_of_controller(tmp_path, monkeypatch, publicat
     with pytest.raises(Refused):
         publication.comment(api, rec["repo"], 7, "line", job=(tmp_path, rec))
     assert not publication_tool
+
+
+@pytest.mark.parametrize("separator", ["", "\n", "\n\n\n"])
+def test_invalid_footer_separator_refused(monkeypatch, publication_tool, separator):
+    import json
+    from shantytown import github_publication as publication
+    output = json.dumps({"body": "line  " + separator + FOOTER}).encode()
+    monkeypatch.setattr(publication.subprocess, "run", Mock(return_value=Mock(returncode=0, stdout=output)))
+    with pytest.raises(Refused):
+        publication.comment(Mock(return_value=dict(id=1, full_name="example/project")),
+                            "example/project", 1, "line  ")

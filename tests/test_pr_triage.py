@@ -975,10 +975,13 @@ def test_second_page_verdict_controls_triage(store, tmp_path, monkeypatch, withd
 
 
 @pytest.mark.parametrize('kind', ['forgejo', 'github'])
-@pytest.mark.parametrize('fault', [None, 'unmerged', 'missing-sha', 'uncontained', 'hold',
+@pytest.mark.parametrize('fault', [None, 'signed', 'unmerged', 'missing-sha', 'uncontained', 'hold',
                                    'moved', 'config', 'identity', 'base', 'unknown',
                                    'retarget', 'job', 'no-origin', 'missing-labels'])
-def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
+def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault, request):
+    signed = request.getfixturevalue("publication_tool") if fault == "signed" else None
+    if signed is not None:
+        fault = None
     import subprocess
     from shantytown import pr_preflight
 
@@ -996,7 +999,9 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
         config.write(f'[ephemeral.forge_by_repo]\n"o/n" = "{configured}"\n')
     panes.verified_actor = 'eph-triage-abc123'
     monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **kw: panes.verified_actor)
-    rec = dict(job='triage', state=eph.LIVE, repo='o/n', pr=7, head=HEAD, forge=kind)
+    rec = dict(name=panes.verified_actor, job='triage', state=eph.LIVE, repo='o/n', pr=7, head=HEAD, forge=kind)
+    if fault is None:
+        eph.write(root, rec)
     if fault == 'job':
         rec['forge'] = 'github' if kind == FORGEJO else 'forgejo'
     monkeypatch.setattr(eph, 'read', lambda *a: rec)
@@ -1059,6 +1064,13 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
         assert writes == []
     else:
         assert result == cli.OK
-        assert writes == [('repos/o/n/issues/7/comments', 'POST', {'body': 'Superseded by #8: covered'}),
+        body = 'Superseded by #8: covered'
+        if signed is not None and kind == GITHUB:
+            publication, = signed
+            assert publication['agent'] == rec['name'] and publication['body'] == body
+            body += '\n\n-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `eph-triage-abc123`'
+        elif signed is not None:
+            assert signed == []
+        assert writes == [('repos/o/n/issues/7/comments', 'POST', {'body': body}),
                           ('repos/o/n/pulls/7', 'PATCH', {'state': 'closed'})]
         assert reads.count('repos/o/n/pulls/7') == 3
