@@ -22,6 +22,14 @@ message = json.load(sys.stdin)
 assert message["event"] == "user"
 assert message["message"]["content"].endswith(brief)
 assert str(Path.cwd()) == workspace
+with Path("inputs").open("a") as log:
+    print(message["event"], file=log)
+if case == "quota":
+    sys.exit("AGY_ERROR RESOURCE_EXHAUSTED 429")
+if case == "http":
+    sys.exit("private detail\nHTTP 429 Too Many Requests: Bearer sentinel")
+if case == "unrelated":
+    sys.exit("AGY_ERROR RESOURCE_EXHAUSTED 4290")
 if case == "signed-out":
     sys.exit("Sign in required")
 hook = json.loads((Path.home()/".gemini/config/hooks.json").read_text())
@@ -125,6 +133,25 @@ def test_one_accepted_report(review, monkeypatch):
     with pytest.raises(ValueError, match="live agy"):
         run()
     assert len(reports) == 1
+    assert Path("inputs").read_text().splitlines() == ["user"]
+
+
+@pytest.mark.parametrize("case", ["quota", "http"])
+def test_throttled_after_input_never_replays_or_reports(review, case):
+    run, root, rec, reports = review
+    with pytest.raises(agy_headless.StreamThrottled) as error:
+        run(case)
+    assert str(error.value) == (
+        "agy stream throttled after input (HTTP 429, exit 1): submission unknown, do not retry")
+    assert Path("inputs").read_text().splitlines() == ["user"]
+    assert reports == [] and eph.read(root, rec["name"])["result"] is None
+
+
+def test_unrelated_exit_is_not_throttling(review):
+    run, _, _, reports = review
+    with pytest.raises(ValueError, match="^agy process failed$"):
+        run("unrelated")
+    assert reports == []
 
 
 @pytest.mark.parametrize("case", ["name", "repo", "pr", "head", "model", "write", "shell", "outside",
