@@ -37,6 +37,7 @@
 - [Workflows & events](workflows.md)
 - [Roles](roles.md)
 - [Harnesses](harnesses.md)
+  - [Harness qualification checklist](harness-qualification.md)
   - [Worker hook contracts and receipts](hook-parity.md)
   - [Remote control for standing agents](remote-control-harnesses.md)
   - [Phone access to crew conversations](android-crew-sessions.md)

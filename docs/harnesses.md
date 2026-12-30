@@ -437,12 +437,10 @@ retained with an explicit unsupported-option notice. Codex receives neither
 
 ## What does NOT work yet
 
-One gap, named because a gap you can see is cheaper than one you discover. It is not a
-TODO with no shape — each says what would close it.
-
-| gap | what you see | why it is not guessed |
-|---|---|---|
-| **The *remaining* matcher-scoped guards** | no yupana edit guard and no `SHANTY_MCP_GUARD` on a codex agent. **`SHANTY_BASH_GUARD` now IS emitted** — see below. | A matcher is a claim about the host program's **tool names**, and only the SHELL one has been measured. `probe-codex-pretooluse.sh` made codex call a shell tool and nothing else, so it says nothing about `Edit|Write|MultiEdit` or `mcp__.*`. Emitting on the strength of the Bash result would be guessing from an adjacent measurement — the same move this repo has already paid for once. Closing it is the same script with a prompt that makes codex edit a file. |
+Codex workers project the Bash guard, a patch adapter for `apply_patch` and
+the MCP matcher when `SHANTY_MCP_GUARD` is configured. See
+[worker hook contracts](hook-parity.md) for the difference between projection
+and verified native enforcement. Other tool spellings need independent proof.
 
 ### What CLOSED, and how
 
@@ -593,7 +591,8 @@ the agent runs.
 
 ### Writing another harness
 
-`shantytown/harness.py` and one card. The interface is in
+Start with `shantytown/harness.py` and one card. Use the
+[harness qualification checklist](harness-qualification.md) before enabling any role. The interface is in
 [`adapters.md`](adapters.md#what-the-second-implementation-actually-cost--the-seam-codex-moved);
 `ClaudeHarness` and `CodexHarness` are the full worked examples (`opencode.py` and `agy.py` are
 smaller ones), and `tests/test_codex_harness.py`
