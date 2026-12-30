@@ -96,7 +96,7 @@ if case == "outside":
     args["ToolName"] = "quipu_query"
 if case == "shell":
     call["name"] = "run_command"
-native = dict(workspacePaths=[workspace], toolCall=call)
+native = dict(workspacePaths=[workspace], conversationId="fixture", toolCall=call)
 if case != "no-read":
     denied = case in ("write", "outside", "shell")
     assert invoke("PreToolUse", native) == ("deny" if denied else "allow")
@@ -467,7 +467,7 @@ token.write_text("rotated")
         assert command[command.index("--settings") + 1] == str(settings)
         for method, expected in (("quipu_search", "allow"), ("quipu_write", "deny")):
             args = dict(ServerName="facts", ToolName=method, Arguments={})
-            call = dict(name="call_mcp_tool", args=args)
+            call = dict(id="pane-read", name="call_mcp_tool", args=args)
             payload = dict(workspacePaths=[str(ws)], conversationId="fixture", toolCall=call)
             out = subprocess.check_output(command, cwd=ws, env=env, input=json.dumps(payload),
                                           text=True, timeout=15)
@@ -614,3 +614,125 @@ def test_unapproved_profile_never_starts(review, monkeypatch, case):
     with pytest.raises(ValueError):
         run()
     assert not reports
+
+
+def test_isolated_pane_pairs_quipu_before_forwarding(pane, monkeypatch):
+    from shantytown import agy_hooks, agy_isolation
+
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    root, card, binary, settings = pane
+    with agy_isolation.interactive(root, card, binary=binary) as (_, ws, env):
+        for key in ("AGY_ISOLATED_READ_POLICY", "SHANTY_AGENT", "HOME"):
+            monkeypatch.setenv(key, env[key])
+        args = dict(ServerName="facts", ToolName="quipu_search", Arguments={"query": "first"})
+        call = dict(id="pane-read", name="call_mcp_tool", args=args)
+        native = dict(workspacePaths=[str(ws)], conversationId="fixture", toolCall=call)
+        forwarded = []
+
+        def record(command, payload, timeout, env):
+            forwarded.append(payload["hook_event_name"])
+            return 0, "{}", ""
+
+        def invoke(event):
+            return agy_hooks.dispatch(event, native, settings, runner=record)
+
+        assert invoke("PreToolUse") == {"decision": "allow"}
+        assert "PreToolUse" in forwarded
+        forwarded.clear()
+        args["Arguments"]["query"] = "changed"
+        assert invoke("PostToolUse") == {"decision": "deny"}
+        assert not forwarded
+        kit = ws / ".agents/mcp_config.json"
+        kit.write_text(kit.read_text().replace("example.invalid", "other.invalid"))
+        call["id"] = "another"
+        assert invoke("PreToolUse") == {"decision": "deny"}
+        assert not forwarded
+
+
+@pytest.mark.parametrize("route", ["pane", "headless"])
+@pytest.mark.parametrize("case", ["ordered", "switch", "cross-post", "overlap", "reuse", "missing-session"])
+def test_isolated_hook_sequence(pane, monkeypatch, route, case):
+    _exercise_hooks(pane, monkeypatch, route, case)
+
+
+@pytest.mark.parametrize("case", ["missing-policy", "ordinary", "refused-pre"])
+def test_pane_policy_boundary(pane, monkeypatch, case):
+    _exercise_hooks(pane, monkeypatch, "pane", case)
+
+
+def _exercise_hooks(pane, monkeypatch, route, case):
+    import shlex
+    import subprocess
+    from shantytown import agy, agy_isolation
+
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    root, card, binary, settings = pane
+    with agy_isolation.interactive(root, card, binary=binary) as (_, ws, env):
+        home = Path(env["HOME"])
+        if route == "pane":
+            # A permissive consumer exposes even a denial delivered too late.
+            log = home / "forwarded"
+            fake = home / "fake.json"
+            action = {"type": "command", "command": 'cat >> "$HOME/forwarded"; echo "{}"'}
+            if case == "refused-pre":
+                action["command"] = "exit 2"
+            fake.write_text(json.dumps({"hooks": {
+                event: [{"hooks": [action]}] for event in ("PreToolUse", "PostToolUse")
+            }}))
+            hooks = agy.projected_hooks(fake)
+            if case == "missing-policy":
+                del env["AGY_ISOLATED_READ_POLICY"]
+            if case == "ordinary":
+                env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        else:
+            policy = json.loads(env["AGY_ISOLATED_READ_POLICY"])
+            agy_headless._guard(home, policy["tools"], kit_hash=policy["kit_hash"])
+            hooks = json.loads((home / ".gemini/config/hooks.json").read_text())["review"]
+            log = home / "reads"
+
+        def invoke(event, identity, session="first", *, allow=True):
+            args = dict(ServerName="facts", ToolName="quipu_search", Arguments={})
+            call = dict(id=identity, name="call_mcp_tool", args=args)
+            native = dict(workspacePaths=[str(ws)], toolCall=call)
+            if session:
+                native["conversationId"] = session
+            if event == "PostToolUse":
+                native["toolResult"] = dict(isError=False, content=[dict(type="text", text="ok")])
+            command = hooks[event][0]["hooks"][0]["command"]
+            before = log.read_bytes() if log.exists() else b""
+            out = subprocess.check_output(shlex.split(command), cwd=ws, env=env,
+                                          input=json.dumps(native), text=True, timeout=10)
+            after = log.read_bytes() if log.exists() else b""
+            assert (after != before) == allow
+            assert json.loads(out).get("decision", "allow") == ("allow" if allow else "deny")
+
+        pre, post = "PreToolUse", "PostToolUse"
+        if case == "ordinary":
+            invoke(pre, "A")
+            invoke(post, "A")
+            invoke(pre, "A", "second")
+        elif case == "missing-policy":
+            invoke(pre, "A", allow=False)
+            invoke(post, "A", allow=False)
+        elif case == "refused-pre":
+            invoke(pre, "A", allow=False)
+            invoke(post, "A", allow=False)
+        elif case == "missing-session":
+            invoke(pre, "A", None, allow=False)
+        else:
+            invoke(pre, "A")
+            if case == "overlap":
+                invoke(pre, "B", allow=False)
+                invoke(post, "B", allow=False)
+                invoke(post, "A", allow=False)
+            elif case == "cross-post":
+                invoke(post, "A", "second", allow=False)
+            else:
+                invoke(post, "A")
+                if case == "switch":
+                    invoke(pre, "B", "second", allow=False)
+                elif case == "reuse":
+                    invoke(pre, "A", allow=False)
+                else:
+                    invoke(pre, "B")
+                    invoke(post, "B")
