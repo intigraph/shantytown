@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
-from . import ephemeral as eph, pr_auto_merge as auto, pr_events, queue_jump
+from . import ephemeral as eph, github_publication, pr_auto_merge as auto, pr_events, queue_jump
 from .actor_identity import IdentityError
 from .recruiter import check_checks
 
@@ -115,9 +115,7 @@ def ready(repo, pr, head, *, gh, verdict):
     return info, node, branch
 
 
-def _comment(gh, run, repo, pr, body, *, actor=None):
-    from . import github_publication
-    body = github_publication.comment(gh, repo, pr, body, claimed=actor)
+def _send_comment(run, repo, pr, body):
     return run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '--input', '-'],
                input=json.dumps({'body': body}), capture_output=True, text=True, timeout=60)
 
@@ -154,6 +152,11 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
             return state, receipt
         if any(r['outcome'] == 'commenting' for r in prior):
             raise eph.Refused('approval armed; previous public comment delivery unproved; no retry')
+        # A refused notice must leave admission untouched and safe to retry.
+        approval = ('approved (unverified caller identity)' if identity_mode == 'compat-unverified'
+                    else 'approved')
+        body = github_publication.comment(
+            gh, repo, pr, f'workflow change {approval} for the merge queue at {head}', claimed=actor)
         if not prior:
             # Persist intent before the effect; an uncertain reply never grants a retry.
             record('approving')
@@ -165,10 +168,7 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
                      repo=repo, pr=pr, head=head, job='auto-merge', item=None)
         pr_events.settle(root, event, 'admitted', time.time(), receipt)
         record('commenting')
-        approval = ('approved (unverified caller identity)' if identity_mode == 'compat-unverified'
-                    else 'approved')
-        comment = _comment(gh, run, repo, pr, f'workflow change {approval} for the merge queue at {head}',
-                           actor=actor)
+        comment = _send_comment(run, repo, pr, body)
         if comment.returncode:
             raise eph.Refused('approval armed and recorded; public comment delivery unproved')
         record('commented')
@@ -203,9 +203,10 @@ def awaiting(root, repo, pr, head, *, gh, verdict, run=subprocess.run, dry_run=F
                         classification='workflow-change', at=time.time(), outcome=outcome)) + '\n')
                     stream.flush()
                     os.fsync(stream.fileno())
+            body = github_publication.comment(gh, repo, pr, receipt)
             # A lost comment reply must not produce another public comment.
             record('commenting')
-            result = _comment(gh, run, repo, pr, receipt)
+            result = _send_comment(run, repo, pr, body)
             if result.returncode:
                 raise eph.Refused('awaiting-approval comment delivery unproved; no retry')
             record('commented')

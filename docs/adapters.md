@@ -847,7 +847,7 @@ refusal to the operator. Never retry an uncertain write automatically.
 | --- | --- |
 | PR creation and updates | `pr_preflight.run` checks the complete description with trailers and overlap advice. `task_checkpoint.update_metadata` and `finalize` check description edits and retain readback. Title-only patches need no footer. |
 | Holds and succession | `hold_comment.write` checks explanations, renewals and pending retries while preserving the first-line marker. `pr_lineage.retire` and `pr_triage.close_superseded` check the comment before closing. |
-| Lifecycle and workflow | `pr_binding` checks lifecycle comments and retains marker readback. `workflow_approval` checks approval and waiting receipts. |
+| Lifecycle and workflow | `pr_binding` checks lifecycle comments and retains marker readback. `workflow_approval` checks the approval notice before arming auto-merge and both notices before recording a send attempt. A refused check leaves the notice retryable. |
 | Reviews | The direct verdict sender checks the public comment. Native change requests include their review marker. `agy_job` writes approved text to the advisory comment file. |
 | Issue creation | The dispatch and session retro skills require the Shantytown module in their Python environment for combined installations. They resolve an implicit repository before posting, use `issue.create` with target `issues` and send the checked body over stdin. A title-only request uses the title as its opening paragraph. |
 

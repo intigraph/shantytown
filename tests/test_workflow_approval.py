@@ -252,13 +252,44 @@ def test_cli_failed_auth_never_falls_back(store, monkeypatch):
                      'o/n#7', '--head', HEAD]) == cli.REFUSED
 
 
-def test_workflow_publication_matches_attested_author(publication_tool):
+@pytest.mark.parametrize('approval', [True, False], ids=['approve', 'awaiting'])
+@pytest.mark.parametrize('fault', ['denied', 'missing', 'mismatch', 'timeout'])
+def test_publication_refusal_leaves_workflow_retryable(
+        tmp_path, monkeypatch, publication_tool, approval, fault):
+    from shantytown import actor_identity, github_publication
+
     f = WorkflowForge()
-    def gh(path):
-        assert path == 'repos/o/n'
-        return dict(id=1, full_name='o/n')
-    with pytest.raises(eph.Refused):
-        workflow._comment(gh, f.run, 'o/n', 7, 'receipt', actor='different')
-    assert not f.comments
-    workflow._comment(gh, f.run, 'o/n', 7, 'receipt', actor='writer')
-    assert f.comments[0].startswith('receipt\n\n') and f.comments[0].endswith('`writer`')
+    f.settings.update(id=1, full_name='o/n')
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', lambda: 'manager')
+    monkeypatch.setenv('SHANTY_AGENT', 'manager')
+
+    def attempt():
+        if approval:
+            return f.approve(tmp_path)
+        return workflow.auto.arm('o/n', 7, HEAD, root=tmp_path, gh=f.gh, run=f.run, verdict=f.proof)
+
+    def refuse(*args, **kwargs):
+        if fault == 'timeout':
+            raise TimeoutError
+        return CompletedProcess(args, 1, b'', b'')
+
+    with monkeypatch.context() as patch:
+        if fault in ('missing', 'mismatch'):
+            patch.setattr(actor_identity, 'authenticated_actor',
+                          lambda: None if fault == 'missing' else 'different')
+        else:
+            patch.setattr(github_publication.subprocess, 'run', refuse)
+        with pytest.raises(github_publication.Refused):
+            attempt()
+    assert not f.calls and not f.comments
+    ledger = eph.ledger_dir(tmp_path)
+    for name in ('workflow-approvals', 'workflow-awaiting', 'pr-events'):
+        assert not (ledger / f'{name}.jsonl').exists()
+
+    expected = 'enqueued' if approval else 'awaiting-lead-approval'
+    assert attempt()[0] == attempt()[0] == expected
+    assert len(f.calls) == int(approval)
+    assert len(publication_tool) == len(f.comments) == 1
+    request = publication_tool[0]
+    assert request['agent'] == 'manager' and request['target'] == 'issues/7'
+    assert f.comments == [f"{request['body']}\n\n{github_publication._MARKER}`manager`"]
