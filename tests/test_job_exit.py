@@ -98,17 +98,30 @@ def test_retained_dead_job_teardown_never_signals_a_reused_pid(monkeypatch, name
 
 
 @pytest.mark.parametrize('name,retain', [('st-eph-task-abcdef', True), ('st-eph-task-raptor', True),
-                                        ('st-eph-task-raptor-2', True), ('crew-worker', False)])
+                                        ('st-eph-task-raptor-2', True), ('st-eph-review-abcdef', True),
+                                        ('st-worker', False), ('crew-worker', False)])
 def test_only_new_ephemeral_sessions_retain_native_death(tmp_path, monkeypatch, name, retain):
     from shantytown import panemem, tmux_scope
     calls = []
-    monkeypatch.setattr(tmux.subprocess, 'run', lambda argv, **kw: calls.append(argv))
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return tmux.subprocess.CompletedProcess(argv, 1, stdout="")
+
+    monkeypatch.setattr(tmux.subprocess, 'run', run)
     monkeypatch.setattr(tmux_scope, 'launch_argv', lambda argv: argv)
     monkeypatch.setattr(panemem, 'launch_env', lambda: {})
     panes = tmux.Tmux()
     monkeypatch.setattr(panes, 'exists', lambda name: False)
     monkeypatch.setattr(panes, '_bound_memory', lambda name: None)
     panes.new_session(name, str(tmp_path))
+    launch = next(argv for argv in calls if 'new-session' in argv)
+    assert launch[launch.index('-c') + 1] == str(tmp_path.resolve())
+    assert any('default-size' in argv for argv in calls) is retain
+    if retain:
+        assert launch[launch.index('-x'):launch.index('-x') + 4] == ['-x', '160', '-y', '88']
+    else:
+        assert '-x' not in launch and '-y' not in launch
     assert any('remain-on-exit' in argv for argv in calls) is retain
 
 
