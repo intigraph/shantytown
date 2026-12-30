@@ -7821,7 +7821,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 job.get('job') != 'task' or not policy.task_publish_first)
             if recover_work:
                 recovery = {**job, "name": me}
-                if pushed := eph.push_stranded_work(recovery, gh=_gh_json):
+                if pushed := eph.push_stranded_work(recovery, gh=_gh_json, root=a.root):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
                 if recovery.get("publication", {}).get("pr"):
                     try:

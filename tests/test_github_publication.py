@@ -128,3 +128,20 @@ def test_lifecycle_marker_uses_resolved_repository(publication_tool):
     forge.comment("example/project", 7, text)
     assert publication_tool[0]["repository"] == "Example/Project"
     forge.api.assert_called_with("repos/example/project/issues/7/comments", {"body": text + "\n\n" + FOOTER})
+
+
+def test_combined_install_detected_without_a_switch(monkeypatch):
+    from shantytown import github_publication as publication
+    monkeypatch.setattr(publication.shutil, "which", lambda name: "/tools/" + name)
+    assert publication.installed() == "/tools/yupana"
+
+
+def test_command_cannot_change_prose_or_author(monkeypatch, publication_tool):
+    import json
+    from shantytown import github_publication as publication
+    for forged in ("changed\n\n" + FOOTER, "private\n\n" + FOOTER.replace("writer", "other")):
+        reply = Mock(returncode=0, stdout=json.dumps({"body": forged}).encode())
+        monkeypatch.setattr(publication.subprocess, "run", Mock(return_value=reply))
+        with pytest.raises(Refused):
+            publication.comment(lambda path: dict(id=1, full_name="example/project"),
+                                "example/project", 1, "private")

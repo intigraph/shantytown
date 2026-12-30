@@ -7,7 +7,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
-from . import ephemeral as eph
+from . import ephemeral as eph, publication_providers as providers
 
 
 class Refused(eph.Refused):
@@ -91,14 +91,14 @@ def _identity(job, repo, number, head, claimed):
         raise Refused("missing publication job")
     name = rec["name"]
     saved = eph._read_record(root, eph._path(root, name), trusted=True)
-    if (saved.get("repo") != repo or saved.get("forge", "github") != "github"
+    if (saved.get("repo") != repo or not providers.for_record(saved).github_publication
             or any(saved.get(k) != rec.get(k) for k in ("job", "repo", "item", "spawned_at"))
             or saved.get("pr") is not None and (type(saved["pr"]) is not int or saved["pr"] != number)):
         raise Refused("publication job mismatch")
     if rec["job"] == "review":
         target = eph.review_target(root, name)
-        if (target["forge"], target["repo"], target["pr"], target["head"]) != (
-                "github", repo, number, head):
+        if (not providers.for_record(target).github_publication
+                or (target["repo"], target["pr"], target["head"]) != (repo, number, head)):
             raise Refused("review binding mismatch")
     return name, saved["name"]
 
@@ -112,7 +112,7 @@ def _response(pairs):
 def approved(api, repo, operation, target, body, *, forge="github", job=None,
              number=None, head=None, repository_id=None, claimed=None):
     """Run once for this send, after existing guards and all generated trailers."""
-    if forge != "github" or not (tool := installed()):
+    if not providers.provider_for(forge).github_publication or not (tool := installed()):
         return body
     try:
         if not os.path.isabs(tool) or os.environ.get("GH_HOST", "github.com").lower() != "github.com":

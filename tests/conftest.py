@@ -892,7 +892,8 @@ def _neutral_operator_policy(monkeypatch):
 def isolated_github_publication(monkeypatch):
     """A developer's installed policy executable must never receive fixture text."""
     from shantytown import github_publication
-    monkeypatch.setattr(github_publication, "installed", lambda: None)
+    from types import SimpleNamespace
+    monkeypatch.setattr(github_publication, "shutil", SimpleNamespace(which=lambda name: None))
 
 
 @pytest.fixture
@@ -911,7 +912,8 @@ def publication_tool(monkeypatch):
         body = doc["body"].rstrip().removesuffix(footer).rstrip() + "\n\n" + footer
         return SimpleNamespace(returncode=0, stdout=json.dumps({"body": body}).encode())
 
-    monkeypatch.setattr(publication, "installed", lambda: "/tools/yupana")
+    monkeypatch.setattr(publication.shutil, "which", lambda name: "/tools/" + name)
+    monkeypatch.delenv("GH_HOST", raising=False)
     monkeypatch.setattr(publication, "subprocess", SimpleNamespace(run=run, PIPE=-1, DEVNULL=-3))
     monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: "writer")
     return requests

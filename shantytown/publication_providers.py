@@ -28,6 +28,7 @@ class PublicationProvider(Protocol):
     comment_approvals: bool
     compare_merge_base: bool
     dismissed_flag: bool
+    github_publication: bool
     green_landing: bool
     inline_protection: bool
     job_token: bool
@@ -94,6 +95,7 @@ class GitHub:
     comment_approvals = True
     compare_merge_base = True
     dismissed_flag = False
+    github_publication = True
     green_landing = False
     inline_protection = False
     job_token = False
@@ -219,6 +221,7 @@ class Forgejo:
     comment_approvals = False
     compare_merge_base = False
     dismissed_flag = True
+    github_publication = False
     green_landing = True
     inline_protection = True
     job_token = True

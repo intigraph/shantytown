@@ -1424,7 +1424,7 @@ def test_queued_hold_uses_job_and_keeps_marker(tmp_path, held, publication_tool,
         assert not hold_comment.retry(tmp_path, lambda _: nullcontext(fake))
     row, = fake.comments
     assert row["body"].splitlines()[0] == pending["body"]
-    if rec["forge"] == "github":
+    if rec["forge"] == GITHUB:
         request, = publication_tool
         assert request["agent"] == rec["name"] and row["body"].endswith("`eph-task-abc123`")
     else:
