@@ -1259,8 +1259,10 @@ def _crew_account_governor(a):
     return CANNOT_TELL if fleet.errors else OK
 
 
-def _fleet_balance(a):
+def _fleet_balance(a, harnesses=None):
     """The balance verdict for tend, or None when it cannot be established.
+
+    `harnesses` limits the comparison to the lanes that serve them.
 
     FAIL-OPEN BY CONSTRUCTION. Every caller treats None as "no preference", so a
     governor that cannot be built, a single-lane fleet and a transport failure all
@@ -1282,7 +1284,11 @@ def _fleet_balance(a):
                                      hosts=[host]), {}, a.root)
         if fleet is None or len(fleet.governors) <= 1:
             return None
-        return fleet.balance()
+        lanes = None
+        if harnesses is not None:
+            lanes = ({fleet.lane(h) for h in harnesses}
+                     | {name for name, account in _cfg.accounts.items() if account.harness in harnesses})
+        return fleet.balance(lanes=lanes)
     except Exception:                      # noqa: BLE001 — never break the sweep
         return None
 
@@ -6533,8 +6539,13 @@ def _spawn_start_census(a, req, cfg):
 
 
 def _spawn_balance(a, cfg):
-    """An unpinned spawn can consume only its harness's default account."""
-    balance = _fleet_balance(a)
+    """An unpinned spawn can consume only its harness's default account.
+
+    Compare only the lanes such a job can run on. A governed lane that publishes
+    no weekly usage made every verdict UNRATED, so jobs kept going to the lane
+    far ahead of its weekly pace while the other had most of its week left."""
+    from . import ephemeral as eph
+    balance = _fleet_balance(a, harnesses=eph.BALANCE_HARNESSES)
     if balance is None or not balance.actionable:
         return balance
     account = cfg.accounts.get(balance.prefer)

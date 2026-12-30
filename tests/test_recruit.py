@@ -97,7 +97,7 @@ def test_named_account_preference_only_routes_default_accounts(monkeypatch):
 
     account = SimpleNamespace(harness="claude", default=True)
     cfg = SimpleNamespace(accounts={"standard": account})
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "standard"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "standard"))
     assert cli._spawn_balance(None, cfg).prefer == "claude"
     account.default = False
     assert cli._spawn_balance(None, cfg) is None
@@ -135,7 +135,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     root, _, launched = store
     config = root / "shantytown.toml"
     config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2"))
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.REFRESH))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.REFRESH))
     for item in ("it-1", "it-2"):
         assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
     assert [card.harness for card in launched] == ["codex", "claude"]
@@ -145,7 +145,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
 def test_spawn_balance(store, monkeypatch, refused, override, expected):
     root, _, _ = store
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "base"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "base"))
     monkeypatch.setattr(cli, "_spawn_governor_refusal",
                         lambda a, card: "held" if card.harness == refused else "")
     args = ["--harness", override] if override else []
@@ -926,7 +926,7 @@ def priority_lanes(monkeypatch, floors):
     monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
     monkeypatch.setattr(cli, "_governors", lambda a: (cli.config.load(a.root), {"base": object()}))
     monkeypatch.setattr(cli, "_governor_for", lane)
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "codex"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "codex"))
     monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
 
 
