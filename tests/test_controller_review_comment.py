@@ -773,6 +773,7 @@ def test_optional_filing_after_landing_is_private(tmp_path, monkeypatch, quiet_i
     from shantytown import job_launch, job_review, review_scope as scope
     reap = Reap(tmp_path, monkeypatch, "approve")
     reap.rec.update(review_scope="Save edits", head=HEAD)
+    eph.write(tmp_path, reap.rec)
     reap.result["summary"] = (f"APPROVE\n{scope.IN}\n{scope.OUT}\n"
                               "1. [P3 low-risk] Private finding | Cosmetic. Check label.")
     spec = dict(uid=1, principal=reap.rec["name"], request=reap.rec, review=reap.rec)
