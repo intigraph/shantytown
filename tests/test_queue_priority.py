@@ -725,3 +725,24 @@ def test_retry_relaunch_uses_the_item_or_first_member_read_time(bound):
     ticket = cli._spawn_relaunch_ticket(args, {"harness": "codex", "attempt": 2}, req, "boss", None)
     assert ticket["priority"] == (1 if bound else 2)
     assert ticket["item_priority_at"] == NOW
+
+
+def test_dream_drain_passes_over_raised_routine_item_for_eligible_job(board):
+    root = board.root
+    with (root / "shantytown.toml").open("a") as config:
+        config.write("""
+[dream.sprint]
+enabled = true
+drain_pct = { codex = 80 }
+priority_max = 1
+""")
+    board.put("routine", 2)
+    board.put("urgent", 1)
+    assert _st(root, *TASK, "routine", "--harness", "codex", "--priority", "0", *WHY) == cli.OK
+    assert _st(root, *TASK, "urgent", "--harness", "codex") == cli.OK
+    assert _order(root) == [("routine", 0), ("urgent", 1)]
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    _stop_running(root)
+    assert _st(root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == ["urgent"]
+    assert _order(root) == [("routine", 0)]
