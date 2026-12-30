@@ -2,7 +2,43 @@
 
 SOURCE = r'''
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { hostname } from "node:os";
+
+// Only the isolated launch supplies a job config and its matching private home.
+// Never use an ambient XDG directory as a completion store.
+function claimCompletion(key, completed) {
+  const {SHANTY_ROOT:root, SHANTY_AGENT:agent, OPENCODE_CONFIG:config,
+         HOME:home, XDG_STATE_HOME:state} = process.env;
+  if (!root || !agent || agent.includes("/") ||
+      config !== join(root, "settings", "opencode", "job-" + agent, "opencode.json")) {
+    if (completed.has(key)) return false;
+    completed.add(key);
+    return true;
+  }
+  if (home !== join(dirname(config), "home") || state !== join(home, ".state") ||
+      realpathSync(state) !== state || process.env.OPENCODE_DISABLE_PROJECT_CONFIG !== "1") {
+    throw new Error("OpenCode completion state does not match job");
+  }
+  for (const path of [home, state]) {
+    const info = lstatSync(path);
+    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) {
+      throw new Error("OpenCode completion state must be private");
+    }
+  }
+  // Exclusive creation arbitrates overlapping bridges. A crash after this point
+  // can lose delivery, but replay cannot repeat an already committed effect.
+  const marker = join(state, "completion-" + createHash("sha256").update(key).digest("hex"));
+  try {
+    closeSync(openSync(marker, "wx", 0o600));
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+}
 
 export default async ({ client, directory }, options = {}) => {
   const hooks = options.hooks || {};
@@ -116,8 +152,7 @@ export default async ({ client, directory }, options = {}) => {
       if (hasID(input.sessionID) && hasID(input.callID)) {
         // Claim before awaiting any observer. A lost reply may follow a committed effect.
         const key = JSON.stringify([input.sessionID, input.callID]);
-        if (completed.has(key)) return;
-        completed.add(key);
+        if (!claimCompletion(key, completed)) return;
       }
       const reasons = await dispatch("PostToolUse", input.sessionID, input.tool, input.args,
                                      {...identity(input), tool_response:output});

@@ -1,10 +1,5 @@
 """Completion identity across isolated OpenCode launches, offline.
 
-One bridge claims each session and call in memory. A relaunched job gets its own
-private state back but a new bridge, so that claim is gone and a replay reaches
-the receiver again. These cases record that limit beside the cases that hold; a
-durable claim must change the resumed rows here on purpose.
-
 The host and the receiver are both synthetic. Nothing here shows which call IDs
 or replays a native resume sends.
 """
@@ -16,6 +11,7 @@ import sqlite3
 import subprocess
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -128,12 +124,10 @@ def fleet(tmp_path, monkeypatch):
                  id="one-bridge-separates-sessions"),
     pytest.param([("A", "pre:s:c"), ("A", "ok:s:c")], ["A:s:c"],
                  [("A:s:c", "paired", "success")], id="resume-completes-an-open-call-once"),
-    # LIMIT: the claim died with the first bridge, so dp and events count twice.
-    pytest.param([("A", "pre:s:c ok:s:c"), ("A", "ok:s:c ok:s:c")], ["A:s:c", "A:s:c"],
-                 [("A:s:c", "paired", "success")], id="resume-replay-is-delivered-once-more"),
-    # LIMIT: dp gets both answers; the outcome row keeps the first end.
-    pytest.param([("A", "pre:s:c error:s:c"), ("A", "ok:s:c")], ["A:s:c", "A:s:c"],
-                 [("A:s:c", "paired", "failed")], id="resume-replay-can-contradict-the-first-end"),
+    pytest.param([("A", "pre:s:c ok:s:c"), ("A", "ok:s:c ok:s:c")], ["A:s:c"],
+                 [("A:s:c", "paired", "success")], id="resume-replay-is-dropped"),
+    pytest.param([("A", "pre:s:c error:s:c"), ("A", "ok:s:c")], ["A:s:c"],
+                 [("A:s:c", "paired", "failed")], id="resume-keeps-first-end-on-contradiction"),
     pytest.param([("A", "pre:s:c ok:s:c"), ("B", "pre:t:c ok:t:c")], ["A:s:c", "B:t:c"],
                  [("A:s:c", "paired", "success"), ("B:t:c", "paired", "success")],
                  id="separate-job-and-session"),
@@ -151,22 +145,39 @@ def test_completion_identity_across_launches(fleet, launches, effects, outcomes)
         str(fleet.root / f"settings/opencode/job-{fleet.cards[job].name}/home") for job, _ in launches]
 
 
-def test_lost_receipt_is_not_retried_until_a_resume_repeats_the_effect(fleet):
+def test_lost_receipt_is_not_retried_on_resume(fleet):
     (fleet.shared / "lose-ack").touch()
     fleet.launch("A", "pre:s:c ok:s:c ok:s:c")
     assert not (fleet.shared / "lose-ack").exists()
     assert fleet.effects() == ["A:s:c"]
     fleet.launch("A", "ok:s:c")
-    assert fleet.effects() == ["A:s:c", "A:s:c"]
+    assert fleet.effects() == ["A:s:c"]
 
 
-def test_receiver_needs_more_than_the_ids_to_tell_a_replay_from_another_job(fleet):
+def test_same_ids_are_independent_across_jobs(fleet):
     for job in ("A", "A", "B"):
         fleet.launch(job, "ok:s:c")
-    first, replay, other = journal(fleet.shared, "dp")
-    # A replay carries no attempt or bridge marker.
-    assert replay == first
-    # Another job with the same IDs differs by its workspace alone.
-    assert first.keys() == other.keys()
-    assert {key for key in first if first[key] != other[key]} == {"cwd"}
-    assert fleet.effects() == ["A:s:c", "A:s:c", "B:s:c"]
+    assert fleet.effects() == ["A:s:c", "B:s:c"]
+    assert fleet.stats() == (2, [("A:s:c", "unpaired", "success"),
+                                 ("B:s:c", "unpaired", "success")])
+
+
+def test_claim_retains_no_payload_or_raw_ids(fleet):
+    fleet.launch("A", "private-output:private-session:private-call")
+    state = Path(fleet.homes()[0]) / ".state"
+    marker, = state.iterdir()
+    assert "private" not in marker.name
+    assert marker.read_bytes() == b""
+    assert marker.stat().st_mode & 0o077 == 0
+
+
+def test_bridge_refuses_redirected_state_before_dispatch(fleet, capfd):
+    fleet.launch("B", "pre:s:c")
+    other = Path(fleet.homes()[0]) / ".state"
+    host = fleet.root / "host.mjs"
+    host.write_text(f"process.env.XDG_STATE_HOME = {json.dumps(str(other))};\n" + HOST)
+    with pytest.raises(subprocess.CalledProcessError):
+        fleet.launch("A", "ok:s:c")
+    assert "completion state does not match job" in capfd.readouterr().err
+    assert not list(other.iterdir())
+    assert fleet.effects() == []
