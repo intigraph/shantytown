@@ -63,7 +63,7 @@ export default async ({ client, directory }, options = {}) => {
                                       chunks.push(b);});
       child.stderr.on("data", (b) => {if(stderr.length<65536)stderr += b.toString();});
       child.on("close", (code) => {clearTimeout(timer);resolve({
-        code, stdout:size > 1048576 ? "" : Buffer.concat(chunks).toString(), stderr
+        code, stdout:size > 1048576 ? null : Buffer.concat(chunks), stderr
       });});
       child.stdin.on("error", () => {});
       child.stdin.end(JSON.stringify(payload));
@@ -79,12 +79,21 @@ export default async ({ client, directory }, options = {}) => {
       for (const hook of group.hooks || []) {
         if (hook.type !== "command") throw new Error("unsupported hook handler");
         const result = await run(hook.command, payload, hook.timeout);
+        // Overflow can kill the child before it returns a refusal code.
+        if (result.stdout === null && event === "Stop") {
+          reasons.push("Stop hook output exceeded 1 MiB");
+          continue;
+        }
         let answer;
-        try {answer=JSON.parse(result.stdout);} catch {
+        try {answer=JSON.parse(result.stdout?.toString() || "");} catch {
           answer = {};
           if (event === "UserPromptSubmit" && result.code === 0 && extra.prompt.trim() &&
-              Buffer.byteLength(result.stdout) <= __MAX_BYTES__ && !/[\0\uFFFD]/.test(result.stdout) &&
-              retrieval.test(result.stdout)) notes.push(result.stdout.trim());
+              result.stdout && result.stdout.length <= __MAX_BYTES__) {
+            let text;
+            try {text = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(result.stdout);}
+            catch {continue;}
+            if (!text.includes("\0") && retrieval.test(text)) notes.push(text.trim());
+          }
         }
         const denied = result.code === 2 || answer.decision === "block" ||
           answer.hookSpecificOutput?.permissionDecision === "deny";

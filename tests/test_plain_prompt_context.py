@@ -25,6 +25,10 @@ print('private diagnostic', file=sys.stderr)
 prompt = p.get('prompt')
 if prompt == 'oversize':
     print(note + 'é' * 33000)
+elif prompt == 'literal':
+    print(note + '�')
+elif prompt == 'invalid':
+    sys.stdout.buffer.write(note.encode() + bytes([255]))
 elif prompt == 'broken':
     print('  {{"hookSpecificOutput":' + note)
 elif prompt == 'diagnostic':
@@ -59,6 +63,7 @@ def test_agy_plain_prompt(tmp_path, monkeypatch):
         return [step["systemMessage"]["systemMessage"] for step in result.get("injectSteps", [])]
 
     assert invoke("search") == [NOTE.strip()]
+    assert invoke("literal") == [NOTE + "�"]
     assert invoke("search", 1) == []
     for prompt in ("oversize", "broken", "diagnostic", "error", ""):
         assert invoke(prompt) == []
@@ -93,10 +98,12 @@ await send('search');
 assert.deepEqual(await notes('b'), []);
 assert.deepEqual(await notes(), [readFileSync('note.txt','utf8')]);
 assert.deepEqual(await notes(), []);
+await send('literal');
+assert.deepEqual(await notes(), [readFileSync('note.txt','utf8') + '\\n�']);
 await send('search');
 await send('json');
 assert.deepEqual(await notes(), ['structured']);
-for (const text of ['oversize','broken','diagnostic','error','']) {
+for (const text of ['oversize','invalid','broken','diagnostic','error','']) {
   await send(text);
   assert.deepEqual(await notes(), []);
 }
@@ -109,5 +116,30 @@ await h['tool.execute.after']({sessionID:'a',tool:'read',args:{}},{});
 await h.event({event:{type:'session.idle',properties:{sessionID:'a'}}});
 assert.deepEqual(calls, [[{type:'text',text:'finish'}]]);
 assert.deepEqual(await notes(), []);
+""")
+    subprocess.run(["node", "runner.mjs"], cwd=tmp_path, check=True, timeout=30)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node")
+def test_opencode_oversized_stop(tmp_path):
+    (tmp_path / "bridge.mjs").write_text(SOURCE)
+    (tmp_path / "stop.py").write_text("""
+import time
+print('{"decision":"block","reason":"finish"}', flush=True)
+time.sleep(0.05)
+print(' ' * 1048577)
+""")
+    (tmp_path / "runner.mjs").write_text("""
+import assert from 'node:assert/strict';
+import plugin from './bridge.mjs';
+const calls = [];
+const client = {session:{prompt:async request => calls.push(request.body.parts)}};
+const hooks = {Stop:[{hooks:[{type:'command',command:'python3 stop.py'}]}]};
+const h = await plugin({client,directory:process.cwd()}, {hooks});
+const sessionID = 'a';
+await h['chat.message']({sessionID,model:{providerID:'local',modelID:'test'}},
+                        {parts:[{type:'text',text:'search'}]});
+await h.event({event:{type:'session.idle',properties:{sessionID}}});
+assert.deepEqual(calls, [[{type:'text',text:'Stop hook output exceeded 1 MiB'}]]);
 """)
     subprocess.run(["node", "runner.mjs"], cwd=tmp_path, check=True, timeout=30)

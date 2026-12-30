@@ -634,6 +634,9 @@ Search found 2 relevant files (2 direct) [injection_id: example-1]:
 The parenthesized counts are optional. Keep diagnostics on stderr. AGY delivers
 the note on the first invocation. OpenCode delivers it on the next system
 transform for that session and discards pending notes on replacement or idle.
+OpenCode rejects invalid UTF-8 in plain retrievals. If a Stop hook exceeds
+1 MiB of stdout, OpenCode requests continuation because the truncated output
+could hide a refusal.
 
 ### Incident recall on the first task message
 
