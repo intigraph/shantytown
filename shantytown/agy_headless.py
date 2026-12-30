@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -16,7 +17,17 @@ import tempfile
 import time
 from types import SimpleNamespace
 
+from .agy import review_environment
 from . import cli, config, ephemeral as eph, job_launch, job_tools, publication_providers
+
+
+class StreamThrottled(ValueError):
+    """Input was offered to the child. Provider acceptance is unknown."""
+
+    def __init__(self, returncode):
+        self.returncode = returncode
+        super().__init__(f"agy stream throttled after input (HTTP 429, exit {returncode}): "
+                         "submission unknown, do not retry")
 
 
 def _binding(root, name):
@@ -126,7 +137,7 @@ def _terminal(raw, model, target, spec, reads):
     return verdict, summary
 
 
-def run(root, name, *, binary):
+def run(root, name, *, binary, isolated=False, source_home=None):
     """Run once from the job workspace. Never retry an uncertain report."""
     root = Path(root).resolve()
     binding = _binding(root, name)
@@ -139,22 +150,54 @@ def run(root, name, *, binary):
                 + json.dumps(dict(target, verdict=choices,
                                   summary="nonempty review")) + "\n\n")
     message = {"event": "user", "message": {"content": contract + brief}}
-    with tempfile.TemporaryDirectory(prefix="agy-review-") as tmp:
+    if isolated is True:
+        from .agy_isolation import candidate_argv, require_quota
+        argv = candidate_argv(binary, model)
+    elif isolated is False and source_home is None:
+        argv = [binary, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
+                "--model", model, "--sandbox", "--disable-slash-commands",
+                "--settings", '{"useG1Credits":false}']
+    else:
+        raise ValueError("unknown agy isolation mode")
+    if source_home is None:
+        home = tempfile.TemporaryDirectory(prefix="agy-review-")
+    else:
+        from . import agy_auth
+        from .protocols import Agent
+
+        if _binding(root, name) != binding:
+            raise ValueError("review binding changed during qualification")
+        card = Agent(name, **eph.card_for(eph.read(root, name), unattended=False))
+        home = agy_auth.isolated_home(root, card, mode="print", source_home=source_home)
+    with home as tmp:
+        if source_home is not None:
+            if _binding(root, name) != binding:
+                raise ValueError("review binding changed during staging")
+            # A child can rotate the staged file before returning its summary.
+            secret = (tmp / agy_auth.TOKEN_PATH).read_bytes().strip()
+
         denied = _guard(Path(tmp), spec["mcp_tools"])
+        if isolated:
+            require_quota(root, model)
         child = subprocess.run(
-            [binary, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
-             "--model", model, "--sandbox", "--disable-slash-commands",
-             "--settings", '{"useG1Credits":false}'],
-            cwd=Path.cwd(), env={"HOME": tmp, "PATH": "/usr/bin:/bin"},
+            argv,
+            cwd=Path.cwd(), env=review_environment(Path(tmp), "/usr/bin:/bin"),
             input=(json.dumps(message, ensure_ascii=False) + "\n").encode(),
             capture_output=True, timeout=min(840, deadline - time.time()))
         if child.returncode:
+            # Diagnostics may echo prompts or credentials. Recognize only a
+            # terminal status and never carry the child's text into the error.
+            terminal = child.stderr.rstrip().rpartition(b"\n")[2].strip()
+            if re.match(rb"(?:AGY_ERROR RESOURCE_EXHAUSTED|HTTP) 429\b", terminal):
+                raise StreamThrottled(child.returncode)
             raise ValueError("agy process failed")
         if denied.exists():
             raise ValueError("forbidden tool attempt")
         log = Path(tmp) / "reads"
         reads = log.stat().st_size if log.exists() else 0
         verdict, summary = _terminal(child.stdout, model, target, spec, reads)
+        if source_home is not None and secret in summary.encode():
+            raise ValueError("unsafe review summary")
     if _binding(root, name) != binding:
         raise ValueError("review binding changed during execution")
     status = cli.main(["--root", str(root), "agent", "spawn", "--report",
