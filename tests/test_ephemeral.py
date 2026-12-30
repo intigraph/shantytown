@@ -7774,7 +7774,7 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
 
 
-def _haul_forge(monkeypatch, name, fails=False):
+def _haul_forge(monkeypatch, name, fails=False, host="example.org"):
     """A forge that opens pull request 7 from the job branch and reads it back."""
     from shantytown import forge_lifecycle, pr_preflight
     created = []
@@ -7784,7 +7784,7 @@ def _haul_forge(monkeypatch, name, fails=False):
                                              head=pr_preflight.git(ws, "rev-parse", "HEAD")))
         if fails:
             raise RuntimeError("forge down")
-        return dict(number=7, created="https://example.org/o/n/pull/7")
+        return dict(number=7, created=f"https://{host}/o/n/pull/7")
 
     def request(path, *args, **kwargs):
         if path != "repos/o/n/pulls/7":
@@ -7864,7 +7864,7 @@ def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject
         assert any(head in body for key, body in comments if key == "it-b")
 
 
-def _yielded_haul(bound_store, monkeypatch, *, subject=None, create_fails=False, comment_fails=()):
+def _yielded_haul(bound_store, monkeypatch, *, subject=None, create_fails=False, comment_fails=(), host="example.org"):
     """Finish it-a of three members and yield, with a forge that can open a PR."""
     from dataclasses import replace
     from shantytown import pr_preflight
@@ -7877,7 +7877,7 @@ def _yielded_haul(bound_store, monkeypatch, *, subject=None, create_fails=False,
         _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--amend", "--allow-empty",
              "-m", subject, cwd=ws)
         head = pr_preflight.git(ws, "rev-parse", "HEAD")
-    created = _haul_forge(monkeypatch, name, create_fails)
+    created = _haul_forge(monkeypatch, name, create_fails, host)
 
     def comment(key, body):
         if key in comment_fails:
@@ -7969,17 +7969,17 @@ def test_bound_haul_yield_is_not_a_failure(bound_store, monkeypatch):
     ("other-head", "ownership unconfirmed"),
 ])
 def test_queue_refuses_merged_haul_link(bound_store, monkeypatch, capsys, case, expected):
-    run = _yielded_haul(bound_store, monkeypatch)
+    run = _yielded_haul(bound_store, monkeypatch, host="github.com")
     root, panes, launched, tracker = bound_store
     panes.verified_actor = "boss"
     eph.teardown(root, run.name, kill_session=lambda _: None)
     launched.clear()
     item = "it-a" if case == "finished" else "it-b"
-    body = "Bound haul pull request: https://example.org/o/n/pull/7" if case == "finished" else _posted(run)
+    body = "Bound haul pull request: https://github.com/o/n/pull/7" if case == "finished" else _posted(run)
     if case == "edited":
         body += " private-note"
     _member_comments(tracker, monkeypatch, {item: [(run.name, body)]})
-    _git("remote", "set-url", "origin", "https://example.org/o/n.git", cwd=root.parent / "fixture-src")
+    _git("remote", "set-url", "origin", "https://github.com/o/n.git", cwd=root.parent / "fixture-src")
     repo = dict(full_name="o/n")
     info = dict(number=7, state="closed", merged=True, base=dict(repo=repo),
                 body=run.created[0].body, head=dict(repo=repo, ref="wt/" + run.name,
