@@ -37,7 +37,7 @@ EDITED = ORIGINAL["beta"].replace(b"Approved", b"Unreviewed")
 class World:
     """One provisioned workspace, its approvals, and bytes approved beforehand."""
 
-    def __init__(self, kind, kit, monkeypatch, copies=False):
+    def __init__(self, kind, kit, monkeypatch, copies=False, *, harness="codex"):
         self.kind, self.monkeypatch = kind, monkeypatch
         self.root, self.ws, _, self.data, _ = kit
         self.upstream = self.root / "reviewed"
@@ -63,7 +63,7 @@ class World:
             self.card, home = base.prepare_codex_task(kit, monkeypatch, list(ORIGINAL))
             homes.append(home / "skills")
         else:
-            self.card = base.card(self.ws)
+            self.card = base.card(self.ws, harness)
         self.homes = homes
         P.provision(self.card, self.root)
         assert self.served("alpha") == [ORIGINAL["alpha"]] * len(homes)
@@ -179,6 +179,43 @@ def test_provision_alone(kit, monkeypatch, kind, by, how, error, alpha, events):
     assert world.served("alpha") == [ORIGINAL["alpha"] if alpha == "served" else "gone"] * count
     # Beta's links always follow the changed source, never the approved bytes.
     assert world.served("beta") == [EDITED if how == "edited" else "unreadable"] * count
+
+
+@pytest.mark.parametrize("harness", ["opencode", "claude"])
+@pytest.mark.parametrize("by", ["name", pytest.param("pin", marks=CANDIDATES)])
+def test_crew_card_with_missing_beta(kit, monkeypatch, harness, by):
+    root, _, _, data, _ = kit
+    data["mcpServers"] = {}
+    if harness == "opencode":
+        config = root / "settings/opencode/agent-worker/opencode.json"
+        config.parent.mkdir(parents=True)
+        config.write_text("{}")
+    world = World("crew", kit, monkeypatch, harness=harness)
+    target = world.document("alpha").parent
+    for home in world.homes:
+        assert (home / "alpha").readlink() == target
+        (home / "personal").symlink_to(target)
+
+    world.withdraw(by)
+    if by == "pin":
+        with pytest.raises(ValueError, match="one exact approved"):
+            world.verify("alpha")
+    world.damage("missing")
+    seen = world.trace()
+    with pytest.raises(P.ProvisionError) as refusal:
+        P.provision(world.card, root)
+    assert str(refusal.value) == MISSING
+    for home in world.homes:
+        assert (home / "personal").readlink() == target
+        assert (home / "beta").readlink() == world.document("beta").parent
+
+    if by == "name":
+        assert seen == ["unlink alpha", "check beta source"]
+        assert world.served("alpha") == ["gone", "gone"]
+    else:
+        assert seen == ["check beta source"]
+        assert world.served("alpha") == [ORIGINAL["alpha"]] * 2
+        pytest.xfail("Known gap: withdrawing only the pin leaves both crew links readable")
 
 
 @CANDIDATES
