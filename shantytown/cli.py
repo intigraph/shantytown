@@ -8790,10 +8790,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                recruiter_scope=recruiter_scope, ticket=ticket,
                                pressure="" if host_exempt else pressure.refusal,
                                ahead=ahead, priority=a._launch_place["priority"],
-                               item_priority=a._launch_place.get("item_priority"),
+                               item_priority=a._launch_place.get("item_priority", _spawn_item_level(a, req.item)),
                                reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
-                if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
+                if ticket is not None and (isinstance(over, eph.TicketWait) or auto):
                     # The free lane may exclude this priority but admit the
                     # next ticket. The drain skips this claim for this pass.
                     eph.give_back(a.root, ticket, not_before=getattr(over, "not_before", None))

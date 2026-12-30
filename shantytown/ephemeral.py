@@ -107,7 +107,11 @@ class OverCap(Refused):
     queued ticket (aegis-cui); every other refusal still refuses."""
 
 
-class LaneWait(OverCap):
+class TicketWait(OverCap):
+    """Keep this ticket queued while trying others on the same harness."""
+
+
+class LaneWait(TicketWait):
     """Refused only because the repo's merge lane is busy: held by a live merge
     job, or spacing merges apart (aegis-1jtb). Like OverCap it QUEUES rather
     than refuses: a ticket refused for a busy lane used to be dropped as failed,
@@ -2142,7 +2146,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         # A slot reservation or a queue raise cannot promote the item itself.
         level = priority if item_priority is None else item_priority
         if type(level) is not int or not 0 <= level <= maximum:
-            raise OverCap(f"{harness} dream drain: only items through P{maximum} may start")
+            # A raised routine ticket may sort ahead of an eligible item.
+            wait = TicketWait if type(priority) is int and priority <= maximum else OverCap
+            raise wait(f"{harness} dream drain: only items through P{maximum} may start")
     # Disk below its floor QUEUES (aegis-xa6w): the work is fine, the host just
     # has nowhere to put its worktree yet. OverCap is the queueing refusal.
     from . import disk
