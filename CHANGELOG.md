@@ -51,6 +51,29 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.70.0](https://github.com/intigraph/shantytown/compare/v0.69.0...v0.70.0) (2026-12-30)
+
+
+### Features
+
+* **opencode:** guard remote launch requests and isolate hook credentials ([#1847](https://github.com/intigraph/shantytown/issues/1847)) ([d3c351f](https://github.com/intigraph/shantytown/commit/d3c351ffd2368d3eb67d25e233dda46693242854))
+
+
+### Bug Fixes
+
+* **harness:** disable Claude and Codex auto-memory on managed launches ([#1837](https://github.com/intigraph/shantytown/issues/1837)) ([c1e2a98](https://github.com/intigraph/shantytown/commit/c1e2a98fd9c254d510e0b57eb424e2e5df478c0b))
+* **hooks:** deliver bounded plain prompt retrievals on AGY and OpenCode ([#1866](https://github.com/intigraph/shantytown/issues/1866)) ([b41eb5c](https://github.com/intigraph/shantytown/commit/b41eb5c2f950bcd7ddeb2b6a2d388716e5ae73ba))
+* **hooks:** render overlapping Stop capture declarations once ([#1865](https://github.com/intigraph/shantytown/issues/1865)) ([01092d7](https://github.com/intigraph/shantytown/commit/01092d733b2df07035531bfbd8a4c1dec01b886e))
+* **notify:** track pending blocked status alerts through delivery ([#1830](https://github.com/intigraph/shantytown/issues/1830)) ([53b08ff](https://github.com/intigraph/shantytown/commit/53b08ffce791edf18cd1732d45143b033afbf858))
+* **publication:** verify exact Tambo release checksums against reviewed pins ([#1854](https://github.com/intigraph/shantytown/issues/1854)) ([2d10fc5](https://github.com/intigraph/shantytown/commit/2d10fc58cfa5718540c54ef7aecf36000952671d))
+* **recruit:** show safe reasons for unknown ranked ready reads ([#1870](https://github.com/intigraph/shantytown/issues/1870)) ([99d077a](https://github.com/intigraph/shantytown/commit/99d077a466c7245dc09794e051fea64df5517063))
+
+
+### Tests
+
+* **cache:** synchronize owner display readers after cache misses ([#1848](https://github.com/intigraph/shantytown/issues/1848)) ([58f419b](https://github.com/intigraph/shantytown/commit/58f419be5291b7befc0fd2f7ad0f57be4d00fc20))
+* **pool:** verify and document bound haul refill capacity ([#1876](https://github.com/intigraph/shantytown/issues/1876)) ([5bdb5f7](https://github.com/intigraph/shantytown/commit/5bdb5f7cc2f0ef1138a561eea445ceff2b200944))
+
 ## [0.69.0](https://github.com/intigraph/shantytown/compare/v0.68.0...v0.69.0) (2026-12-30)
 
 
