@@ -177,3 +177,60 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     else:
         assert status == 1 and meta['verdict'] is None and meta['error']
         assert not (directory/'review.json').exists() and not posts
+
+
+def test_two_reviews_discard_local_state_and_keep_events(tmp_path, monkeypatch):
+    from shantytown import agy_usage
+    from shantytown.governor import Reading
+
+    parent = tmp_path / "parent"
+    auth = parent / agy_job.TOKEN_PATH
+    auth.parent.mkdir(parents=True)
+    auth.write_text("synthetic credential")
+    auth.chmod(0o600)
+    sentinel = auth.with_name("recall")
+    sentinel.write_text("parent only")
+    for key in ("HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "AGY_ENABLE_SHARED_SERVER"):
+        monkeypatch.setenv(key, str(parent))
+    monkeypatch.setattr(agy_job.shutil, "which", lambda name: "/fixture/agy")
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "read_all",
+                        lambda self: {"seven_day": Reading(pct=0, ok=True)})
+    homes = []
+
+    def launch(argv, *, cwd, env, **kwargs):
+        assert set(env) == {"HOME", "PATH", "TMPDIR", "XDG_RUNTIME_DIR"}
+        home = Path(env["HOME"])
+        assert home != parent and home not in homes and cwd.parent == home
+        homes.append(home)
+        token = home / agy_job.TOKEN_PATH
+        assert token.read_bytes() == auth.read_bytes() and not token.samefile(auth)
+        for directory in (token.parent, Path(env["TMPDIR"]), Path(env["XDG_RUNTIME_DIR"])):
+            assert directory.resolve().is_relative_to(home.resolve())
+            marker = directory / "recall"
+            assert not marker.exists()
+            marker.write_text("job only")
+        return SimpleNamespace(returncode=0, poll=lambda: 0,
+                               communicate=lambda *a, **kw: (stream(MODEL), "diagnostic"))
+
+    monkeypatch.setattr(agy_job.subprocess, "Popen", launch)
+    for index in range(2):
+        result = tmp_path / str(index)
+        agy_job.run_review("fixture", MODEL, result, lock_root=tmp_path / "locks")
+        assert not homes[index].exists()
+    assert sentinel.read_text() == "parent only"
+    for index in range(2):
+        result = tmp_path / str(index)
+        assert (result / "events.ndjson").read_text() == stream(MODEL)
+        assert (result / "stderr.txt").read_text() == "diagnostic"
+        assert json.loads((result / "meta.json").read_text())["verdict"] == "APPROVE"
+
+
+@pytest.mark.parametrize("name", ["tmp", "run"])
+def test_review_refuses_shared_scratch_directory(tmp_path, name):
+    from shantytown.agy import review_environment
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / name).symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(FileExistsError):
+        review_environment(home, "/usr/bin:/bin")

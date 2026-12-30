@@ -82,7 +82,7 @@ def parse_result(stdout, requested_model):
 
 
 def model_group(model):
-    if model.startswith('gemini-4-argon-'):
+    if re.fullmatch(r'gemini-4-argon-(low|medium|high)', model):
         return 'Gemini 4 Argon'
     if re.fullmatch(r'gemini-3\.[0-9]+-(flash|pro)-(low|medium|high)', model):
         return 'Gemini Models'
@@ -128,6 +128,7 @@ def _credential_failure(directory, model):
 
 def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=None):
     """One attempt, serialized per account; no retries or implicit model fallback."""
+    from .agy import review_environment
     from .agy_usage import AgyUsageReader
     if not isinstance(prompt,str) or len(prompt.encode())>2*1024*1024:
         raise ValueError('review prompt exceeds limit')
@@ -158,7 +159,7 @@ def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=No
             binary=shutil.which('agy')
             if not binary:
                 raise ValueError('agy binary unavailable')
-            env={'HOME':str(home),'PATH':str(Path(binary).parent)+':/usr/bin:/bin'}
+            env = review_environment(home, str(Path(binary).parent) + ':/usr/bin:/bin')
             # Probe under the same credential snapshot as the subsequent job.
             def quota_run(argv,**kwargs):
                 return subprocess.run([binary,*argv[1:]],env=env,cwd=ws,**kwargs)

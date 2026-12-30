@@ -13,6 +13,100 @@ The headless behaviour is measured from the Gemini reviewer pilot: about 40
 one-shot reviews on 2026-11-01 and 2026-11-02. The interactive pane behaviour is
 NOT measured yet. Phase 0 below measures it before any code depends on it.
 
+## Native recall and session retention
+
+A reported 1.6.4 parser check reached a second invalid flag after
+`--disable-memory` even though help omitted the memory switch. The documented
+intent of `--no-server` is embedded service operation. Neither observation
+establishes effective behavior. The ordinary launch paths remain unchanged.
+
+### Offline local session candidate
+
+Use only a trusted synthetic executable. `agy_isolation.interactive(root, card,
+binary=path)` yields argv, workspace and a replacement environment for the
+duration of the context. Keep the context open through child exit. The
+credential-free review adapter accepts `agy_headless.run(..., isolated=True)`.
+Both construct closed argument lists with `--disable-memory --no-server`.
+Neither accepts a prepared resume command, extra switches or a shared endpoint.
+The interactive path requires the job's own settings and projected hooks.
+Claude memory keys in canonical hook metadata have no bearing on these flags.
+The attended advisory account path and production admission are unchanged.
+
+The 1.6.4 parser returns exit 2, empty stdout and a stderr line beginning
+`flags provided but not defined: `. Two invalid switches must both appear
+in order with single hyphens. After the complete pane or print argv, only
+the trailing invalid switch may appear. The full `Usage of agy:` suffix must
+match the control byte for byte. Both forms were checked with closed stdin
+in temporary homes. This checks parsing only, without running a session.
+Never retry without the isolation flags.
+
+### Existing paths
+
+* Interactive `agy.launch` changes workspace and can inherit HOME and server
+  selection. Its native settings file only disables credit fallback. Removing
+  Claude memory keys from the canonical hook configuration or adding capture
+  hooks cannot control AGY recall. A SessionStart receipt binds the conversation,
+  process and projections. It does not attest to memory settings.
+* `agy_job.run_review` gives quota probes and the review one temporary home
+  and workspace per invocation. Only the private token is copied from the
+  source profile. This keeps the same account and its possible remote state.
+  Events, stderr and result metadata live outside that home.
+* `agy_headless.run` uses a credential-free temporary home and the bound
+  workspace. The report stays in the st ledger. Both paths construct a minimal
+  environment with private temporary and runtime directories. Same-user
+  filesystem access, fixed sockets, plugins and provider services can still
+  cross those boundaries. Neither path qualifies interactive launch.
+
+### Admission contract for a job requiring isolation
+
+Keep such a launch unsupported until all of the following are demonstrated
+for its version and mode. These are qualification criteria, not a dispatcher
+policy change.
+
+1. Start with a fresh private home and clean job worktree. Reject reuse,
+   aliases, inherited state paths, resume identifiers and unverified plugins.
+   Use a minimal environment and only the authorized job credential. Never
+   import a profile. Retain reviewed `AGENTS.md` as durable input and account
+   for parent instructions. Do not put canaries there.
+2. Require a supported control over automatic reads and writes and evidence
+   of its effective value. Bind a fresh local server or verify independent
+   server and account namespaces. Refuse unknown or shared state before the
+   first task prompt. A missing credential or unsupported option must stop
+   launch without retrying against a default profile.
+3. Keep st hooks and storage independent of scratch cleanup. Before teardown,
+   verify the session ID, tool completion and stop records and retain any
+   required transcript in protected st storage. A receipt pointing into a
+   deleted home alone fails this check. Stop the private server and children
+   before removing scratch state. Treat missing evidence as unqualified.
+
+### Paired canary still required
+
+Repeat the following controls separately for interactive and stream print
+sessions. In an authorized lab, start a known shared service and verify that
+a default client connects to it using process, socket and request traces.
+Leave it available during the isolated pair. Require distinct embedded
+instances bound to the respective child lifetimes, no shared endpoint
+traffic, no remote agent or resume, and no surviving process or socket.
+With an unsupported binary or a conflicting override require zero task input,
+model calls and fallback launches. Preserve the native event stream, exercise
+an allowed tool and a denied tool, and check the corresponding st capture,
+hook and terminal records outside scratch after exit.
+
+In an authorized synthetic account, first prove the probe can detect recall
+with memory enabled and shared state. Use a unique random value in session A,
+confirm a memory write and elicit the value in a new conversation B using
+only its lookup cue. Repeat with a different value and the proposed controls,
+same build, model and account, distinct job homes, worktrees and conversation
+IDs. Exclude the value from B's prompt, files, hook injection, tools and
+retrieval sources. Verify a separate durable instruction still loads.
+
+Check the effective configuration, server identity, read/write events and
+memory stores before and after each turn and after background work settles.
+Require no generated memory in A or B, no retrieval or reproduction in B,
+and both sessions' st records readable after cleanup. Unobservable remote
+state, a failed positive control or missing traces leave isolation unproved.
+Offline sentinel tests exercise local paths and retention only.
+
 ## Goals and acceptance
 
 1. One crew agent runs an ordinary dispatch end to end on `agy`. The item goes

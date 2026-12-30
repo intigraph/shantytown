@@ -10,6 +10,35 @@ from shantytown import agy_headless, cli, config, ephemeral as eph, job_tools
 from shantytown.tmux import NullPanes
 
 
+PARSER = r'''
+import os, sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("1.6.3" if case == "old" else "1.6.4")
+    sys.exit()
+if sys.argv[-1] == "--st-unknown-isolation-control":
+    assert not sys.stdin.read() and Path.home() == Path.cwd()
+    assert "SHANTY_AGENT" not in os.environ
+    if case == "ignored":
+        sys.exit()
+    unknown = [arg[1:] for arg in sys.argv[1:] if arg == case or arg.startswith("--st-unknown")]
+    if case == "last":
+        unknown = unknown[-1:]
+    if case == "reverse":
+        unknown.reverse()
+    if case == "extra":
+        unknown.append("-future")
+    if case == "stdout":
+        print("warning")
+    print("flags provided but not defined:", *unknown, file=sys.stderr)
+    if case != "missing-help":
+        print("Usage of agy:\n  --sandbox  Enable sandbox", file=sys.stderr)
+    if case == "drift" and "--sandbox" in sys.argv:
+        print("extra diagnostic", file=sys.stderr)
+    sys.exit(1 if case == "wrong-exit" else 2)
+assert sys.argv.count("--disable-memory") == sys.argv.count("--no-server") == 1
+'''
+
 FAKE = r'''
 import json, os, shlex, subprocess, sys
 from pathlib import Path
@@ -18,6 +47,12 @@ assert "--sandbox" in sys.argv and "--print=" in sys.argv
 assert "SHANTY_AGENT" not in os.environ
 assert "SHANTY_REMOTE_CONTROL" not in os.environ
 assert not {"--remote-control", "--remote-agent", "remote-control"}.intersection(sys.argv)
+assert not (Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token").exists()
+for key in ("TMPDIR", "XDG_RUNTIME_DIR"):
+    directory = Path(os.environ[key])
+    assert directory.parent == Path.home()
+    assert directory.stat().st_mode & 0o777 == 0o700
+assert Path("AGENTS.md").read_text() == "durable instructions"
 message = json.load(sys.stdin)
 assert message["event"] == "user"
 assert message["message"]["content"].endswith(brief)
@@ -73,6 +108,7 @@ def review(tmp_path, monkeypatch):
     workspace = tmp_path / "review"
     (workspace / ".agents").mkdir(parents=True)
     monkeypatch.chdir(workspace)
+    Path("AGENTS.md").write_text("durable instructions")
     profile = {"mcp_servers": ["facts"], "mcp_tools": {"facts": ["quipu_search"]},
                "verdicts": ["request-changes", "blocked"]}
     policy = config.Ephemeral(jobs=job_tools.validate_specs({"review": profile}, eph.JOBS))
@@ -104,12 +140,12 @@ def review(tmp_path, monkeypatch):
     brief = cli._spawn_job_prompt(rec)
     assert rec["item_context"] in brief
 
-    def run(case="success"):
+    def run(case="success", *, isolated=False):
         binary = tmp_path / "agy"
         target = {key: rec[key] for key in ("name", "repo", "forge", "pr", "head")}
-        binary.write_text(f"#!{sys.executable}\n{case=}\n{target=}\n{brief=}\nworkspace={str(workspace)!r}\n" + FAKE)
+        binary.write_text(f"#!{sys.executable}\n{case=}\n{target=}\n{brief=}\nworkspace={str(workspace)!r}\n" + (PARSER if isolated else "") + FAKE)
         binary.chmod(0o700)
-        return agy_headless.run(root, rec["name"], binary=binary)
+        return agy_headless.run(root, rec["name"], binary=binary, isolated=isolated)
 
     return run, root, rec, reports
 
@@ -189,3 +225,121 @@ def test_moved_binding_before_report(review, monkeypatch):
     with pytest.raises(ValueError, match="binding changed"):
         run()
     assert not reports
+
+
+def test_isolated_print_preserves_guard_stream_and_receipt(review):
+    run, root, rec, reports = review
+    with pytest.raises(ValueError, match="forbidden tool"):
+        run("shell", isolated=True)
+    assert reports == []
+    assert run(isolated=True) == eph.read(root, rec["name"])["result"]
+    assert len(reports) == 1
+
+
+@pytest.mark.parametrize("case", [
+    "--disable-memory", "--no-server", "--sandbox", "--input-format", "old", "ignored",
+    "last", "reverse", "extra", "stdout", "missing-help", "drift", "wrong-exit",
+])
+def test_isolation_refuses_without_parser_proof(review, case):
+    run, _, _, reports = review
+    with pytest.raises(ValueError, match="unsupported"):
+        run(case, isolated=True)
+    assert not reports
+
+
+@pytest.mark.parametrize("mode", [None, "false", 1])
+def test_unknown_isolation_never_defaults(review, mode):
+    run, _, _, reports = review
+    with pytest.raises(ValueError, match="unknown agy isolation"):
+        run(isolated=mode)
+    assert not reports
+
+
+@pytest.fixture
+def pane(review, tmp_path):
+    from shantytown import agy
+    from shantytown.harness import get
+    from shantytown.protocols import Agent
+
+    _, root, rec, _ = review
+    card = Agent(rec["name"], harness="agy", workspace=rec["workspace"], model="test")
+    program = get("agy")
+    settings = root / "settings" / program.agent_settings_name(card.name)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(program.render(program.settings(card.role, root)))
+    body = agy.project_hooks(card.workspace, settings)
+    rec["kit_files_sha256"][".agents/hooks.json"] = hashlib.sha256(body.encode()).hexdigest()
+    eph.write(root, rec)
+    binary = tmp_path / "agy"
+    binary.write_text(f"#!{sys.executable}\ncase='success'\n" + PARSER)
+    binary.chmod(0o700)
+    return root, card, binary, settings
+
+
+def test_isolated_pane_uses_private_state_and_durable_hooks(pane, monkeypatch):
+    from shantytown import agy, agy_isolation, checkpoint_capture
+
+    root, card, binary, settings = pane
+
+    def capture(store, agent, item):
+        assert (store, agent, item) == (root, card.name, "it-1")
+        return {"SHANTY_CAPTURE_LEVEL": "fixture", "SHANTY_CAPTURE_DESTINATION": "spool"}
+
+    monkeypatch.setattr(checkpoint_capture, "environment", capture)
+    monkeypatch.setenv("AGY_SERVER", "shared")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "inherited")
+    hooks = Path(card.workspace) / ".agents/hooks.json"
+    before = hooks.read_bytes(), settings.read_bytes()
+    assert b"shantytown.stats capture" in before[1]
+    with agy_isolation.interactive(root, card, binary=binary) as (argv, cwd, env):
+        assert argv == [str(binary), "--disable-memory", "--no-server", "--sandbox",
+                        "--model", "test", "--settings", str(agy.native_settings_path(settings))]
+        assert str(cwd) == card.workspace
+        assert "AGY_SERVER" not in env and "XDG_CONFIG_HOME" not in env
+        assert env["SHANTY_AGENT"] == card.name and env["SHANTY_CAPTURE_LEVEL"] == "fixture"
+        assert env["SHANTY_AGY_RECEIPT"] == str(agy.receipt_path(root, card.name))
+        home = Path(env["HOME"])
+        assert home.stat().st_mode & 0o777 == 0o700
+        for key in ("TMPDIR", "XDG_RUNTIME_DIR"):
+            directory = Path(env[key])
+            assert directory.parent == home and directory.stat().st_mode & 0o777 == 0o700
+        (home / "memory").write_text("canary")
+        with agy_isolation.interactive(root, card, binary=binary) as (_, _, other):
+            assert home != Path(other["HOME"])
+            assert not (Path(other["HOME"]) / "memory").exists()
+    assert not home.exists()
+    assert (hooks.read_bytes(), settings.read_bytes()) == before
+
+
+@pytest.mark.parametrize("arg", ["--remote-agent", "--remote-control", "--resume=old",
+                                 "--server=shared", "--disable-memory=false", "--no-server=false",
+                                 "--settings", "--future"])
+def test_pane_rejects_overrides(pane, arg):
+    from dataclasses import replace
+    from shantytown import agy_isolation
+
+    root, card, binary, _ = pane
+    override = replace(card, harness_options={"agy": {arg: True}})
+    with pytest.raises(ValueError, match="without overrides"):
+        with agy_isolation.interactive(root, override, binary=binary):
+            pytest.fail("accepted conflicting arguments")
+
+
+def test_pane_rejects_foreign_native_settings(pane):
+    from shantytown import agy, agy_isolation
+
+    root, card, binary, settings = pane
+    agy.native_settings_path(settings).write_text('{"remoteAgent":"shared"}')
+    with pytest.raises(ValueError, match="unexpected agy launch settings"):
+        with agy_isolation.interactive(root, card, binary=binary):
+            pytest.fail("accepted foreign settings")
+
+
+def test_pane_rejects_replaced_kit(pane):
+    from shantytown import agy_isolation
+
+    root, card, binary, _ = pane
+    (Path(card.workspace) / ".agents/hooks.json").write_text("{}")
+    with pytest.raises(ValueError, match="changed provisioned"):
+        with agy_isolation.interactive(root, card, binary=binary):
+            pytest.fail("accepted replaced hooks")
