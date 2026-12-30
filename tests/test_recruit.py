@@ -4,6 +4,7 @@ import json
 import subprocess
 
 import pytest
+from rdflib import Graph
 
 from shantytown import cli
 from shantytown import ephemeral as eph
@@ -460,7 +461,6 @@ def test_capacity_is_rechecked_after_governor_probe(tmp_path):
 
 
 def test_recruitment_reads_only_typed_direct_links_once_before_cap(tmp_path, monkeypatch):
-    from rdflib import Graph
     from types import SimpleNamespace
     from shantytown import directive_rank, quipu, seeds_plate
 
@@ -485,8 +485,12 @@ def test_recruitment_reads_only_typed_direct_links_once_before_cap(tmp_path, mon
     rows += [row("held", labels=["repo:o/n", "hold"]), row("about", lane="now"),
              row("untyped", lane="now"), row("linked", lane="later", rank="99"),
              row("child", parent="parent", directive_links=["label:directive"], lane="now")]
-    out, _ = fill(tmp_path, rows, pol=policy(max_agents=1),
-                  read_directives=lambda ids: directive_rank.recruitment_links(tracker, ids))
+    def read_directives(ids):
+        linked = directive_rank.recruitment_links(tracker, ids)
+        assert linked == {"linked"}
+        return linked
+
+    out, _ = fill(tmp_path, rows, pol=policy(max_agents=1), read_directives=read_directives)
     assert len(calls) == 1 and "<https://example.org/held>" not in calls[0]
     assert [(t["item"], t["recruit"]["tier"]) for t in out.queued] == [("linked", "directive")]
 
