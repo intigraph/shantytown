@@ -162,6 +162,26 @@ def history_screen(previous, body=GHOST):
         "banner-after-prompt", "plain-prompt",
         "absent", "dim-history", "no-history", "typed", "wrapped"])
 def test_diagnostics_explain_one_capture(screen, state, reason, verdict, detail):
+    assert_diagnostics(screen, state, reason, verdict, detail)
+
+
+@pytest.mark.parametrize("output", ["output", "\x1b[2moutput\x1b[0m"])
+@pytest.mark.parametrize("warning", ["", "\n⚠ 1 warning · f2 to view"])
+def test_footerless_prompt_missing_style(output, warning):
+    rule = "─" * 80
+    screen = f"{output}\n{rule}\n› private draft\n{rule}{warning}"
+    assert_diagnostics(screen, triage.INPUT_UNKNOWN, "stripped-attributes",
+                       input_box.UNKNOWN, "styling is missing")
+
+
+@pytest.mark.parametrize("prefix", ["", "› private history\n" + RULE + "\n"])
+def test_footerless_missing_upper_rule_or_conflicting_prompt(prefix):
+    screen = f"\x1b[2moutput\x1b[0m\n{prefix}› private draft\n{RULE}"
+    assert_diagnostics(screen, triage.INPUT_UNKNOWN, "ambiguous-codex-prompts",
+                       input_box.UNKNOWN, "Ambiguous Codex prompts")
+
+
+def assert_diagnostics(screen, state, reason, verdict, detail):
     captures = iter([screen, screen])
     panes = SimpleNamespace(capture=lambda pane, *, attrs, **kw: next(captures) if attrs else "")
     shown = input_box.show(panes, "offline")

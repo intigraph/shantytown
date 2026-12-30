@@ -29,7 +29,7 @@ def unknown_reason(screen: str) -> str:
     if "\x1b" not in screen or triage._input_lines(screen) is not None:
         return "stripped-attributes"
 
-    # A model footer makes triage veto even a single plain chevron.
+    # Both model and footerless frames can veto a single plain chevron.
     # Styling on unrelated output cannot supply the missing prompt evidence.
     lines = screen.splitlines()
     while lines and not triage.strip_attrs(lines[-1]).strip():
@@ -47,10 +47,17 @@ def unknown_reason(screen: str) -> str:
         prompts.append(i)
     if len(prompts) == 1:
         index = prompts[0]
-        tail = plain[max(index + 1, len(lines) - triage._TAIL_LINES):]
-        if (plain[index].startswith("›") and "\x1b" not in lines[index]
-                and any(re.match(r"(?:GPT-|gpt-|codex\b)", row) for row in tail)):
-            return "stripped-attributes"
+        if plain[index].startswith("›") and "\x1b" not in lines[index]:
+            tail = plain[max(index + 1, len(lines) - triage._TAIL_LINES):]
+            if any(re.match(r"(?:GPT-|gpt-|codex\b)", row) for row in tail):
+                return "stripped-attributes"
+            bottom = len(plain) - 1
+            while bottom > index and triage._CODEX_WARNING_ROW.fullmatch(plain[bottom]):
+                bottom -= 1
+            if (index > 0 and 0 < bottom - index <= triage._CODEX_COMPOSER_ROWS
+                    and triage._CODEX_RULE.fullmatch(plain[index - 1])
+                    and triage._CODEX_RULE.fullmatch(plain[bottom])):
+                return "stripped-attributes"
     return "ambiguous-codex-prompts"
 
 
