@@ -1466,6 +1466,21 @@ def _parent_unchanged(ws: Path, link: Path, first: Path, what: str) -> None:
         raise ProvisionError(f"{what} parent changed before write: {link.name}")
 
 
+def _checked_retired_links(card, ws, manifest, retired):
+    if not retired:
+        return []
+    previous = json.loads((ws / tooling.RECEIPT).read_text())["skills"]
+    roots = {src.resolve().parent for _, src in manifest.sources(ws)}
+    return _retired_checks(card, retired, previous, roots)
+
+
+def _unlink_retired(ws, keep):
+    for link, owned, parent in keep:
+        if not owned:
+            _parent_unchanged(ws, link, parent, "retired skill link")
+            link.unlink()
+
+
 @record_projection
 def provision(card: Agent, root, *, secrets=None, settings_path=None,
               require_manifest=False) -> list[str]:
@@ -1577,6 +1592,11 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 tomllib.loads(config.read_text())
             except (OSError, ValueError):
                 raise ProvisionError("cannot project tooling: Codex config is unreadable") from None
+        from .ephemeral import is_ephemeral_name
+        job = is_ephemeral_name(card.name)
+        # A missing remaining source must not keep a withdrawn crew skill live.
+        if not job:
+            _unlink_retired(ws, _checked_retired_links(card, ws, manifest, retired))
         parents = {}
         for name, src in manifest.sources(ws):
             if not (src / "SKILL.md").is_file():
@@ -1595,10 +1615,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                     raise ProvisionError(f"repository-owned skill destination: {name}")
                 if link.exists() and not link.is_symlink():
                     raise ProvisionError(f"refusing to replace personal skill: {name}")
-        previous = (json.loads((ws / tooling.RECEIPT).read_text())["skills"]
-                    if retired else {})
-        roots = {src.resolve().parent for _, src in manifest.sources(ws)}
-        keep = _retired_checks(card, retired, previous, roots)
+        if job:
+            keep = _checked_retired_links(card, ws, manifest, retired)
         for path, text in updates.items():
             if protected(card, path):
                 continue
@@ -1629,10 +1647,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                     link.unlink()
                 _parent_unchanged(ws, link, parents[link], "skill link")
                 link.symlink_to(src)
-        for link, owned, parent in keep:
-            if not owned:
-                _parent_unchanged(ws, link, parent, "retired skill link")
-                link.unlink()
+        if job:
+            _unlink_retired(ws, keep)
         (ws / tooling.RECEIPT).write_text(json.dumps({"skills": {
             name: str(src) for name, src in manifest.sources(ws)}}) + "\n")
 
