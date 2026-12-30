@@ -187,3 +187,54 @@ def test_drained_incident_is_retired_before_retry(tmp_path, monkeypatch, turn):
     else:
         notices.sweep(tmp_path, notices.Policy(), (None, None, retyped))
     assert states(tmp_path) == ["consumed"]
+
+
+@pytest.mark.parametrize("job, diagnostic", [
+    ("task", "launch crashed: PRIVATE 'already has a task job'"),
+    ("task", "launch crashed: PRIVATE 'already has a review'"),
+    ("review", "launch refused: PRIVATE 'already has a review'"),
+    ("apply", "launch refused: PRIVATE"),
+])
+@pytest.mark.parametrize("retry", [False, True])
+def test_dropped_incident_redacts_every_notice(tmp_path, monkeypatch, job, diagnostic, retry):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral as eph
+    from test_stop_policy_pool import _deployment, _ticket
+
+    _deployment(tmp_path)
+    _ticket(tmp_path, 1, requester="lead", job=job)
+    tid = "q-000000000001"
+    args = SimpleNamespace(root=tmp_path)
+    comments, wakes = [], []
+    monkeypatch.setattr(cli, "_panes", lambda _: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda _: lambda *a: comments.append(a))
+    monkeypatch.setattr(cli, "_spawn_result_route",
+                        lambda *_: (None, None, lambda *a: wakes.append(a) or True))
+    write = eph._write_record
+
+    def fail_pending(root, path, data):
+        if path.parent == alerts.directory(root):
+            raise OSError("PRIVATE")
+        write(root, path, data)
+
+    with monkeypatch.context() as patch:
+        if retry:
+            patch.setattr(eph, "_write_record", fail_pending)
+        with eph.lock(tmp_path):
+            eph.drop(tmp_path, tid, diagnostic, notices.time.time(),
+                     lost=job == "task", refused=job != "task")
+    kept = eph.kept_path(tmp_path, tid)
+    assert bool(eph._read_record(tmp_path, kept, trusted=True).get("startup_retry")) == retry
+    if retry:
+        alerts.retry_drop(tmp_path, {"id": tid})
+    saved = eph._read_record(tmp_path, kept, trusted=True)
+    assert "startup_retry" not in saved and saved["reason"] == diagnostic
+    cli._spawn_notify_dropped(args)
+    cli._spawn_notify_dropped(args)
+    event, = FilesEvents(tmp_path / "events").pending("boss")
+    assert saved["startup_incident"] and event.reason == "ephemeral-startup-failed"
+    assert [to for to, _ in wakes] == ["boss", "lead"]
+    assert event.detail in wakes[0][1] and "startup failed" in wakes[1][1]
+    (item, comment), = comments
+    assert item == "queued-1" and "startup failed" in comment
+    assert "PRIVATE" not in str((event, comments, wakes))

@@ -98,6 +98,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class DuplicateRefused(Refused):
+    """Admission found an existing holder or review verdict."""
+
+
 class MemberNotSaved(Refused):
     """Validation stopped before the first member transition."""
 
@@ -145,12 +149,18 @@ class Passing(Refused):
         self.red_base, self.lane = red_base, lane
 
 
+class DuplicateText(str):
+    """A peer census proved another job holds the item."""
+
+
 class PassingText(str):
     """A reason some check returned as text, for a state that ends by itself."""
 
 
 def refused(why, **kw) -> Refused:
     """The refusal for a reason text; passing when the check marked it so."""
+    if isinstance(why, DuplicateText):
+        return DuplicateRefused(why)
     return Passing(why, **kw) if isinstance(why, PassingText) else Refused(why)
 
 
@@ -7031,7 +7041,7 @@ def delivered_with_residuals(rec: dict | None, verdict: str, cause: str) -> bool
 
 
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
-                  now: float, *, residuals: bool = False) -> dict:
+                  now: float, *, residuals: bool = False, duplicate: bool = False) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
     the first result, so the administrator never hears two different stories."""
     # Read transcripts OUTSIDE the ledger lock; stored only with the first result.
@@ -7121,7 +7131,7 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
-            if failed_start:
+            if failed_start and not (duplicate and cause == "launch refused"):
                 from . import startup_alert
                 startup_alert.stage_job(root, rec)
             write(root, rec)
@@ -8248,7 +8258,7 @@ def launch_requeued(result: dict) -> bool:
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
-           assignee_of=None, create_evidence=None, finish_group=None) -> tuple[dict, list[str]]:
+           assignee_of=None, create_evidence=None, finish_group=None, duplicate=False) -> tuple[dict, list[str]]:
     from .mini_dispatch import settle
     group_problems = []
     with run_lock(root, name):
@@ -8338,7 +8348,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             summary += f'\nauthorship {failure}; auto-merge will refuse'
     if residuals and not group_problems:
         verdict = "done"
-    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
+    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals, duplicate=duplicate)
     if rec.get("startup_incident"):
         from . import startup_alert
         startup_alert.flush(root, wake)

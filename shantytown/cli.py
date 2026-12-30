@@ -3602,7 +3602,8 @@ def _launch_refused(a, why, *, quiet=False) -> int:
         print(f"  refused: {why}", file=sys.stderr)
     from .fleet_governor import CapacityWait
     from .provision import SourceUnavailable
-    from .ephemeral import PassingText
+    from .ephemeral import DuplicateRefused, DuplicateText, PassingText
+    a._duplicate_refusal = isinstance(why, (DuplicateRefused, DuplicateText))
     a._passing_refusal = isinstance(why, PassingText)
     a._capacity_wait = why if isinstance(why, CapacityWait) else None
     a._source_unavailable = isinstance(why, SourceUnavailable)
@@ -6964,6 +6965,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
 
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
                                finish_group=finish_group,
+                               duplicate=getattr(a, "_duplicate_refusal", False),
                                persist_event=events.persist,
                                comment=_spawn_item_comment(a, actor=name),
                                create_evidence=_spawn_result_evidence(a),
@@ -8386,7 +8388,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if held and not despite:
                 detail = (f"{a.retry} was left running and nothing was launched." if a.retry
                           else "nothing was launched or queued. Wait for it to end, or")
-                raise eph.Refused(
+                raise eph.DuplicateRefused(
                     f"{req.item} already has a task job: {', '.join(held)}; {detail} "
                     "pass --despite-live REASON for a deliberate parallel slice")
             return held
@@ -8681,7 +8683,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 dup += eph.review_verdicts_at(a.root, req.repo, req.pr, head, forge=req.forge,
                                               superseded=retry_of)
                 if dup and not despite:
-                    raise eph.Refused(
+                    raise eph.DuplicateRefused(
                         f"{req.repo}#{req.pr} at head {head[:12]} already has a review: "
                         f"{', '.join(dup)}; nothing was launched or queued. A new head is "
                         "reviewed again; pass --despite-live REASON for a deliberate "
@@ -9231,6 +9233,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         a._capacity_wait = None
         a._source_unavailable = False
         a._passing_refusal = False
+        a._duplicate_refusal = False
         if recruitment is not None:
             try:
                 recruitment.recheck(req, uid_launch, existing=True)
@@ -12038,7 +12041,7 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
     if ticket.get("lost") or ticket["job"] in ("apply", "review") and not started:
         # No job record exists to carry this failure to the item. An apply that
         # waited and was then refused says so there too: the wake can be missed.
-        reason = "startup failed" if ticket.get("startup_retry") else ticket["reason"]
+        reason = "startup failed" if ticket.get("startup_incident") else ticket["reason"]
         try:
             _spawn_item_comment(a)(ticket["item"], f"Queued {ticket['job']} job {ticket['id']} "
                                    f"failed before it started: {reason}. "
@@ -12089,7 +12092,7 @@ def _spawn_notify_dropped(a):
         if now - (ticket.get("dropped_at") or 0) > eph.DROPPED_VISIBLE_S:
             continue
         hint = eph.requeue_hint(a.root, ticket)
-        reason = "startup failed" if ticket.get("startup_retry") else ticket["reason"]
+        reason = "startup failed" if ticket.get("startup_incident") else ticket["reason"]
         _spawn_queue_notice(a, ticket, f"dropped {ticket['id']}: {reason}"
                             + (f". {hint}" if hint else ""))
 
@@ -12598,11 +12601,12 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         with eph.lock(a.root):
             if eph.owns_claim(a.root, ticket):
                 # Refused before its ledger record: it can never launch as asked.
+                duplicate = out == REFUSED and getattr(ns, "_duplicate_refusal", False)
                 why = "launch refused: " + (getattr(ns, "_ticket_refused", None)
                                             or f"spawn returned {out}")
                 why += drain_log.failure(ticket["id"], "ticket dropped")
-                print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time(), refused=True)}",
-                      file=sys.stderr)
+                line = eph.drop(a.root, ticket["id"], why, time.time(), refused=not duplicate)
+                print(f"  queue: {line}", file=sys.stderr)
         _spawn_notify_dropped(a)
         if out != OK:
             rc = out

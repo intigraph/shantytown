@@ -5,7 +5,6 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
-import re
 import sys
 import time
 
@@ -23,9 +22,7 @@ def _identity(value):
 
 
 def stage(root, rec, reason, now, *, crashed=False, grant=False):
-    """Return False for exclusions, None for a retryable storage failure."""
-    if re.search("already has a (task job|review)", reason):
-        return False
+    """Return True on success or None for a retryable storage failure."""
     try:
         source = _identity(rec.get("name") or rec.get("id"))
         item = _identity(rec.get("item"))
@@ -52,9 +49,8 @@ def stage_job(root, rec):
     result = rec["result"]
     staged = stage(root, rec, result["summary"].split("\n", 1)[0], result["at"],
                    crashed=result["cause"] != "launch refused")
-    if staged is not False:
-        # Administrator delivery belongs to the incident even during an outage.
-        rec["startup_incident"] = True
+    # Administrator delivery belongs to the incident even during an outage.
+    rec["startup_incident"] = True
     if staged is None:
         rec["startup_retry"] = True
     else:

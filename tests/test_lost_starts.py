@@ -1110,3 +1110,10 @@ def test_startup_incident_survives_recovery_but_no_longer_counts_as_lost(root):
     assert lost(root) == []
     incident, = FilesEvents(root / "events").pending("boss")
     assert incident.frm == rec["name"] and "recovery" in incident.detail
+
+
+def test_crash_quoting_a_holder_refusal_still_counts_as_lost(root):
+    board(root, {"id": "it-1"})
+    drop(root, startup_incident=True, lost=True,
+         reason="launch crashed: PRIVATE 'already has a task job'")
+    assert lost(root) == ["it-1"]

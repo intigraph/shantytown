@@ -1504,7 +1504,9 @@ other. A held or unreadable pool leaves the prior state alone.
 Terminal startup failures also go directly to the administrator, even without
 bundle configuration or a known priority. Each failed attempt leaves a durable
 event before the first pane wake. The administrator receives one classified
-incident per attempt. Lost-start lines and Stop reminders omit the original
+incident per attempt. A confirmed duplicate task or review does not trigger
+an incident. Quoted refusal text alone cannot suppress an alert. Item comments,
+requester notices, lost-start lines and Stop reminders omit the original
 diagnostic, which stays in the job or dropped ticket. Further failures within a minute join the
 next turn or reaper batch. If staging fails, the job record or dropped ticket
 retains the retry without sending the diagnostic to the administrator. Consuming the

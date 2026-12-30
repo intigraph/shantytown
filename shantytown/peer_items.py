@@ -150,7 +150,9 @@ def admission(fleet, item, *, members=(), recruit=False):
     proceeds and the caller prints the warning naming the unknown."""
     held, unknown = holders(fleet, {item, *members})
     if held:
-        return (f"{item} already has a task job on another host: {', '.join(held)}; "
+        from .ephemeral import DuplicateText
+        return DuplicateText(
+                f"{item} already has a task job on another host: {', '.join(held)}; "
                 "nothing was launched. Wait for it to end, or pass --despite-live REASON "
                 "for a deliberate parallel slice"), ''
     if unknown:

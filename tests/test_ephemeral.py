@@ -3976,6 +3976,8 @@ def test_the_drain_does_not_launch_a_ticket_whose_item_gained_a_live_task_job(
     _st(root, "--drain")
     assert len(launched) == 1 and eph.tickets(root) == []
     assert "already has a task job" in capsys.readouterr().err
+    assert not any(e.reason == "ephemeral-startup-failed"
+                   for e in FilesEvents(root / "events").pending("boss"))
     # Its own ticket does not hold the item against the drain that launches it.
     assert _task(root, "it-3") == cli.OK and len(launched) == 2
     assert _task(root, "it-4") == cli.OK

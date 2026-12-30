@@ -173,6 +173,7 @@ def _from_ticket(ticket: dict, path: Path) -> dict:
         start += "" if ticket.get("read_only") else " --no-read-only"
         start += f' --summary "$(jq -r .task_brief {shlex.quote(str(path))})"'
     return {"item": str(ticket["item"]), "at": at, "job": ticket.get("job"),
+            "startup_incident": ticket.get("startup_incident", False),
             "class": classify(reason, crashed=bool(ticket.get("lost"))), "reason": reason,
             "requester": ticket.get("requester"), "priority": ticket.get("priority"),
             "source": ticket.get("id"), "start": start, **_review(ticket)}
@@ -183,6 +184,7 @@ def _from_job(rec: dict, at: float) -> dict:
     reason = str(result.get("summary") or result.get("cause") or "").split("\n", 1)[0]
     again = int(rec.get("attempt") or 1) < eph.MAX_ATTEMPTS
     return {"item": str(rec["item"]), "at": at, "job": rec.get("job"),
+            "startup_incident": rec.get("startup_incident", False),
             "class": classify(reason, crashed=result.get("cause") in (*_CRASHED, "launcher died", "timeout")),
             "reason": reason, "requester": rec.get("spawned_by"), "priority": None,
             "source": rec["name"], "start": (f"st agent spawn --retry {rec['name']}" if again
@@ -506,7 +508,8 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     waited: dict[str, dict] = {}            # item -> newest start refused for a holder
     reviews: dict[str, dict] = {}           # pull request, or item -> newest lost review
     def failure(row):
-        if re.search("already has a (task job|review)", row["reason"]):
+        # Only legacy records lack the incident decision made at admission.
+        if not row.get("startup_incident") and re.search("already has a (task job|review)", row["reason"]):
             # Refused because the work was running: nothing was lost while it runs. If
             # that holder then ended without an outcome, the item stood still anyway.
             if not row.get("closed") and row["at"] > waited.get(row["item"], {"at": -1})["at"]:
