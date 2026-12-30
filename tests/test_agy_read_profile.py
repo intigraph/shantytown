@@ -113,9 +113,8 @@ def route(request, case, tmp_path, monkeypatch):
     import subprocess
     from shantytown import agy_headless, agy_hooks
 
-    review, active, servers, call = case
+    review, active, _, call = case
     workspace = tmp_path / active.workspace
-    monkeypatch.chdir(tmp_path)
     (workspace / ".agents").mkdir(parents=True)
     monkeypatch.chdir(workspace)
     kit = workspace / ".agents/mcp_config.json"
@@ -154,7 +153,7 @@ def test_no_review_denied(route):
     assert route[0]() == "deny"
 
 
-@pytest.mark.parametrize("change", ["none", "arguments", "endpoint", "id", "no-pre", "before"])
+@pytest.mark.parametrize("change", ["none", "arguments", "endpoint", "id", "no-pre", "before", "repeat"])
 def test_review_pair(case, route, change):
     review, active, _, call = case
     invoke, kit = route
@@ -165,9 +164,11 @@ def test_review_pair(case, route, change):
         return
     if change != "no-pre":
         assert invoke(fixture=policy) == "allow"
-    if change == "arguments":
+    if change in ("arguments", "repeat"):
         args = call["args"]["Arguments"]
         args["query" if review.server == "bobbin" else "file"] = "other"
+    if change == "repeat":
+        assert invoke(fixture=policy) == "deny"
     if change == "endpoint":
         kit.write_text(kit.read_text().replace("sample.invalid", "other.invalid"))
     if change == "id":

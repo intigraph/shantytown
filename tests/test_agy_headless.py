@@ -608,3 +608,36 @@ def test_unapproved_profile_never_starts(review, monkeypatch, case):
     with pytest.raises(ValueError):
         run()
     assert not reports
+
+
+def test_isolated_pane_pairs_quipu_before_forwarding(pane, monkeypatch):
+    from shantytown import agy_hooks, agy_isolation
+
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
+    root, card, binary, settings = pane
+    with agy_isolation.interactive(root, card, binary=binary) as (_, ws, env):
+        for key in ("AGY_ISOLATED_READ_POLICY", "SHANTY_AGENT", "HOME"):
+            monkeypatch.setenv(key, env[key])
+        args = dict(ServerName="facts", ToolName="quipu_search", Arguments={"query": "first"})
+        call = dict(id="pane-read", name="call_mcp_tool", args=args)
+        native = dict(workspacePaths=[str(ws)], conversationId="fixture", toolCall=call)
+        forwarded = []
+
+        def record(command, payload, timeout, env):
+            forwarded.append(payload["hook_event_name"])
+            return 0, "{}", ""
+
+        def invoke(event):
+            return agy_hooks.dispatch(event, native, settings, runner=record)
+
+        assert invoke("PreToolUse") == {"decision": "allow"}
+        assert "PreToolUse" in forwarded
+        forwarded.clear()
+        args["Arguments"]["query"] = "changed"
+        assert invoke("PostToolUse") == {"decision": "deny"}
+        assert not forwarded
+        kit = ws / ".agents/mcp_config.json"
+        kit.write_text(kit.read_text().replace("example.invalid", "other.invalid"))
+        call["id"] = "another"
+        assert invoke("PreToolUse") == {"decision": "deny"}
+        assert not forwarded

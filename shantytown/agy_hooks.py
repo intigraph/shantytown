@@ -211,8 +211,7 @@ def _pane_read(native, settings_path, fixture):
         workspace = str(Path.cwd())
         directory = Path(settings_path).parent
         tools, kit_hash = {fixture["server"]: [fixture["tool"]]}, None
-    elif (args["ServerName"] in ("bobbin", "yupana")
-          or args["ToolName"] in ("search", "yupana_symbols")):
+    elif args["ServerName"] in ("bobbin", "yupana"):
         raise ValueError("missing reviewed read policy")
     else:
         return None
@@ -220,7 +219,7 @@ def _pane_read(native, settings_path, fixture):
     if native["workspacePaths"] != [workspace] or not isinstance(session, str) or not session.strip():
         raise ValueError("unexpected read context")
     digest = agy_read_guard.fingerprint(call, tools, workspace, kit_hash, fixture)
-    return directory, hashlib.sha256((session + digest).encode()).hexdigest()
+    return directory, (session, call["id"]), digest
 
 
 def dispatch(event, native, settings_path, *, runner=execute, started=None, fixture=None):
@@ -246,7 +245,7 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None, fixt
             try:
                 read = _pane_read(native, settings_path, fixture)
                 if read and event == "PostToolUse":
-                    agy_read_guard.pair(read[0], event, read[1])
+                    agy_read_guard.pair(event, *read)
             except (ValueError, OSError, KeyError, TypeError):
                 return {"decision": "deny"}
     payload = translated(equivalent, native)
@@ -332,7 +331,7 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None, fixt
             raise ValueError('st agy hook deadline exhausted')
         if read:
             try:
-                agy_read_guard.pair(read[0], event, read[1])
+                agy_read_guard.pair(event, *read)
             except OSError:
                 return {"decision": "deny"}
         return {'decision': 'allow'}

@@ -44,20 +44,25 @@ def fingerprint(call, tools, workspace, kit_hash=None, fixture=None):
                                       server=fixture["server"], url=fixture["url"],
                                       tool=fixture["tool"])
         active = profile.Scope(**fixture["active"])
-        expected = {review.server: {"type": "http", "url": review.url}}
+        url = servers[review.server]["serverUrl"]
+        projected = {review.server: {"type": "http", "url": url}}
         if (active.workspace != Path(workspace).name
-                or kit != {"mcpServers": {review.server: {"serverUrl": review.url}}}
-                or not profile.matches(review, active, expected, call)):
+                or kit != {"mcpServers": {review.server: {"serverUrl": url}}}
+                or not profile.matches(review, active, projected, call)):
             raise ValueError("unreviewed fixture read")
     # Bind arguments without retaining queries or response bodies in the log.
     return hashlib.sha256(json.dumps(
         [workspace, actual, fixture, call], sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def pair(directory, event, digest):
-    # A second Post or two concurrent callbacks cannot consume the same Pre.
-    pending = directory / ("pending-" + digest)
+def pair(event, directory, identity, digest):
+    # Reserve each ID once, even if a second Pre changes the arguments.
+    # The empty directory survives Post until the private home is discarded.
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    slot = directory / ("read-" + key)
+    pending = slot / digest
     if event == "PreToolUse":
+        slot.mkdir(mode=0o700)
         pending.touch(mode=0o600, exist_ok=False)
     elif event == "PostToolUse":
         pending.unlink()
@@ -89,7 +94,7 @@ if __name__ == "__main__":
               and ((event == "PreToolUse" and "toolResult" not in native)
                    or (event == "PostToolUse" and successful(native.get("toolResult")))))
         if ok:
-            pair(denied.parent, event, digest)
+            pair(event, denied.parent, native["toolCall"]["id"], digest)
     except (KeyError, ValueError, TypeError, OSError, RecursionError):
         ok = False
     if ok:
