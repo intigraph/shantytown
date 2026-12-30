@@ -29,9 +29,12 @@ class Board(SdTracker):
         if self.fault == "delivery":
             raise TimeoutError
         ident = f"new-{len(self.creates)}"
-        self.items[ident] = SimpleNamespace(id=ident, title=fields["title"], status="open",
+        self.items[ident] = SimpleNamespace(id=ident, title=fields["title"],
+            status=fields.get("status", "open"),
             description=fields["description"], priority=fields["priority"], issue_type=fields["type"],
             lane=None, revision=4, assignee=None)
+        if self.fault == "crash":
+            raise SystemExit
         if self.fault == "create":
             raise TimeoutError
         return self.items[ident]
@@ -40,7 +43,7 @@ class Board(SdTracker):
         self.moves.append((ident, fields))
         if self.fault == "denied":
             raise PermissionError
-        self.items[ident].lane = fields["lane"]
+        self.items[ident].status, self.items[ident].lane = fields["status"], fields["lane"]
         if self.fault == "update":
             raise TimeoutError
 
@@ -91,11 +94,11 @@ Note [P2 low-risk] check elsewhere/repo#8
     route(tmp_path, board, SUMMARY.replace("1.", "9."), head="b"*40)
     assert [c["priority"] for c in board.creates] == [3, 2]
     for fields in board.creates:
-        assert fields["type"] == "task"
+        assert fields["type"] == "task" and fields["status"] == "blocked"
         assert not {"parent", "assignee", "deps", "lane"} & fields.keys()
         assert f"example/project#9 at {'a'*40} (item task-1)" in fields["description"]
         assert "supersecret" not in str(fields) and "Preserve edits" not in str(fields)
-    assert board.moves == [(i, dict(lane="later", if_revision=4)) for i in board.items]
+    assert board.moves == [(i, dict(status="open", lane="later", if_revision=4)) for i in board.items]
     assert ledger(tmp_path) == [(i, "filed") for i in board.items]
     assert blocker in follow.public_summary(summary)
     assert "Rename dialog" not in follow.public_summary(summary)
@@ -121,15 +124,65 @@ def test_uncertain_writes_only_read_back(tmp_path, capsys, fault, creates, moves
     board = Board(fault)
     route(tmp_path, board)
     assert ledger(tmp_path) == [(item, state)]
+    expected = ("open", "later") if state == "filed" else ("blocked", None)
+    assert all((i.status, i.lane) == expected for i in board.items.values())
     board.fault = None
     route(tmp_path, board)
     assert len(board.creates) == creates and len(board.moves) == moves
     assert ledger(tmp_path) == [(item, state)]
+    assert all((i.status, i.lane) == expected for i in board.items.values())
     assert "private diagnostic" not in capsys.readouterr().err
     if fault in ("delivery", "create"):
         assert board.lookups
     if fault == "denied":
         board.items[item].lane = "later"
         route(tmp_path, board)
+        assert ledger(tmp_path) == [(item, "pending")]
+        board.items[item].status = "open"
+        route(tmp_path, board)
         assert ledger(tmp_path) == [(item, "filed")]
         assert len(board.moves) == 1
+
+
+def test_crash_after_create_leaves_blocked_task(tmp_path):
+    board = Board("crash")
+    with pytest.raises(SystemExit):
+        route(tmp_path, board)
+    assert ledger(tmp_path) == [(None, "pending")]
+    assert board.items["new-1"].status == "blocked"
+    board.fault = None
+    route(tmp_path, board)
+    assert ledger(tmp_path) == [("new-1", "pending")]
+    assert board.items["new-1"].status == "blocked"
+    assert len(board.creates) == 1 and not board.moves
+
+
+@pytest.mark.parametrize("change", [{}, {"revision": None}, {"assignee": "someone"},
+                                    {"title": "other"}, {"status": "in_progress"}])
+def test_sd_stages_then_opens_in_later(tmp_path, monkeypatch, change):
+    tracker = SdTracker()
+    monkeypatch.setattr(tracker, "prove_store", lambda: True)
+    writes = []
+    row = {}
+
+    def command(*args):
+        if args[0] == "create":
+            writes.append(args)
+            flags = dict(arg.split("=", 1) for arg in args if "=" in arg)
+            row.update(id="new-1", title=args[1], status=flags.get("--status", "open"),
+                       priority=int(flags["--priority"]), description=flags["--description"],
+                       issue_type=flags["--type"], revision=7, assignee=None, lane=None)
+            row.update(change)
+        elif args[0] == "update":
+            writes.append(args)
+            row.update(status="open", lane="later", revision=8)
+        data = {"id": "task-1"} if args[1] == "task-1" else row
+        return SimpleNamespace(returncode=0, stdout=json.dumps(data), stderr="")
+
+    monkeypatch.setattr(tracker, "_bd", command)
+    route(tmp_path, tracker)
+    route(tmp_path, tracker)
+    assert "--status=blocked" in writes[0]
+    assert writes[1:] == ([] if change else [
+        ("update", "new-1", "--status=open", "--lane=later", "--if-revision=7", "--json")])
+    assert ledger(tmp_path) == [("new-1", "pending" if change else "filed")]

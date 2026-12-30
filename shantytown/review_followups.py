@@ -102,7 +102,9 @@ def _deliver(db, key, fields, tracker_of, source):
     exact(tracker, source)
     if fresh:
         try:
-            ident = opaque_id(tracker.create(**fields).id)
+            # Creation cannot set a lane. A crash before the guarded update
+            # must leave optional work unavailable for dispatch.
+            ident = opaque_id(tracker.create(status="blocked", **fields).id)
         except Exception:
             fresh = False
     if not ident:
@@ -114,11 +116,12 @@ def _deliver(db, key, fields, tracker_of, source):
     observed = exact(tracker, ident)
     if (observed.title != fields["title"] or observed.description != fields["description"]
             or observed.priority != fields["priority"] or observed.issue_type != "task"
-            or observed.assignee or observed.status != "open"):
+            or observed.assignee):
         return False
-    if fresh and not observed.lane and type(observed.revision) is int and observed.revision > 0:
+    if (fresh and observed.status == "blocked" and not observed.lane
+            and type(observed.revision) is int and observed.revision > 0):
         try:
-            tracker.update(ident, lane="later", if_revision=observed.revision)
+            tracker.update(ident, status="open", lane="later", if_revision=observed.revision)
         except Exception:
             pass  # A lost reply can still have moved the item.
         observed = exact(tracker, ident)
