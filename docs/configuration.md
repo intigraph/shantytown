@@ -1497,9 +1497,14 @@ still-pending request and prevents a failed delivery from requeuing it.
 Overlapping drains trigger a fresh local check without waiting for each
 other. A held or unreadable pool leaves the prior state alone.
 
-For results and dropped starts, P0, deadlines in the next two hours,
-unreadable priority or deadline, missing
-records, unproven authorship, review caps and first alerts bypass the wait.
+For P0, only recorded `done` and `approve` results that need no decision
+join the routine bundle, even when due within two hours. This leaves deadline
+alerts unchanged. Other P0 results and all P0 dropped starts bypass the wait,
+including approvals with a refused lifecycle action or unproved landing.
+
+For P1 through P4, deadlines in the next two hours bypass the wait.
+At every priority, unreadable priority or deadline, missing records,
+unproven authorship, review caps and first alerts bypass the wait.
 A blocked job, failed job or lost start on P1 also bypasses it unless a live or
 queued job covers the same target. Governance events and human questions retain
 their usual path.

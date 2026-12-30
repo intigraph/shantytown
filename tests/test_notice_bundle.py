@@ -36,15 +36,17 @@ def result(world, name, verdict="done", recorded=True):
     notices.result(root, POLICY, routes, "boss", rec, recorded)
 
 
-def test_ten_with_intervening_p0(world):
+@pytest.mark.parametrize("priority", [0, 1])
+def test_ten_with_intervening_p0(world, priority):
     root, routes, sent = world
+    item(root, priority)
     for i in range(10):
         notices.time.time = lambda: NOW + 30 * i
         if i == 5:
             item(root, 0)
-            result(world, "urgent")
+            result(world, "urgent", "blocked")
             assert len(sent) == 1 and "urgent" in sent[0][1] and "job0" not in sent[0][1]
-            item(root)
+            item(root, priority)
         result(world, f"job{i}", "approve" if i == 2 else "done")
     assert len(sent) == 2
     text = sent[1][1]
@@ -56,7 +58,15 @@ def test_ten_with_intervening_p0(world):
 
 
 @pytest.mark.parametrize("priority,due,verdict,recorded,urgent", [
-    (0, None, "done", True, True),
+    (0, None, "done", True, False),
+    (0, 60, "done", True, False),
+    (0, 60, "approve", True, False),
+    (0, "unknown", "done", True, True),
+    (0, "2026-05-01T00:00:00", "done", True, True),
+    (0, None, "done", False, True),
+    (0, None, "blocked", True, True),
+    (0, None, "failed", True, True),
+    (0, None, "request-changes", True, True),
     (None, 10000, "done", True, True),
     (True, 10000, "done", True, True),
     (1, None, "done", True, False),
@@ -81,8 +91,47 @@ def test_delivery_policy(world, priority, due, verdict, recorded, urgent):
     assert len(sent) == int(urgent)
     notices.on_turn(root, "boss", routes[2])
     assert len(sent) == 1
-    if verdict != "done" or not recorded:
+    if verdict not in ("done", "approve") or not recorded:
         assert "Needs a decision" in sent[0][1]
+
+
+@pytest.mark.parametrize("state", ["merged", "enqueued", "auto-merge"])
+def test_due_p0_approval_waits_for_its_recipient_once(world, state):
+    root, routes, sent = world
+    item(root, 0, 60)
+    (root / "shantytown.toml").write_text('[notice_bundle]\nagents=["boss", "lead"]\n')
+    policy = config.load(root).notice_bundle
+    rec = dict(name="review", job="review", item="task", result=dict(verdict="approve"),
+               landing={"state": state})
+    notices.result(root, policy, routes, "lead", rec, True)
+    notices.on_turn(root, "boss", routes[2])
+    assert not sent
+    notices.on_turn(root, "lead", routes[2])
+    notices.result(root, policy, routes, "lead", rec, True)
+    notices.time.time = lambda: NOW + 1800
+    notices.sweep(root, policy, routes)
+    assert len(sent) == 1 and sent[0][0] == "lead" and "Approved" in sent[0][1]
+
+
+@pytest.mark.parametrize("extra", [
+    {"lifecycle_refusal": "refused"},
+    {"landing": {"state": "unproved"}},
+    {"landing": {"state": "elsewhere"}},
+    {"landing": {"state": "unknown"}},
+    {"landing": {}},
+    {"landing": "invalid"},
+    {"review_capped": True},
+    {"publication": {"authorship": "NOT recorded: unavailable"}},
+    {"alert_event": "signal"},
+])
+def test_p0_approval_requires_clean_result(world, extra):
+    root, routes, sent = world
+    item(root, 0)
+    rec = dict(name="review", job="review", item="task", result=dict(verdict="approve"), **extra)
+    notices.result(root, POLICY, routes, "boss", rec, True)
+    assert len(sent) == 1
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize("source", ["live", "tickets"])
@@ -94,8 +143,10 @@ def test_retry_covered(world, monkeypatch, source, repo):
     assert bool(world[2]) == (repo != "org/project")
 
 
-def test_turn_instead_of_wake(world):
+@pytest.mark.parametrize("priority", [0, 1])
+def test_turn_instead_of_wake(world, priority):
     root, routes, sent = world
+    item(root, priority)
     result(world, "job")
     notices.on_turn(root, "other", routes[2])
     assert not sent
@@ -108,8 +159,10 @@ def test_turn_instead_of_wake(world):
         assert db.execute("SELECT wakes FROM counters").fetchone()[0] == 0
 
 
-def test_restart_age_and_stopped_recipient(world):
+@pytest.mark.parametrize("priority", [0, 1])
+def test_restart_age_and_stopped_recipient(world, priority):
     root, routes, sent = world
+    item(root, priority)
     result(world, "job")
     routes = (lambda name: SimpleNamespace(reports_to="director"), lambda card: False, routes[2])
     notices.time.time = lambda: NOW + 1799
@@ -120,8 +173,10 @@ def test_restart_age_and_stopped_recipient(world):
     assert sent[0][0] == "director"
 
 
-def test_crash_after_claim_never_replays(world):
+@pytest.mark.parametrize("priority", [0, 1])
+def test_crash_after_claim_never_replays(world, priority):
     root, routes, sent = world
+    item(root, priority)
     result(world, "job")
     notices.time.time = lambda: NOW + 3700
 
@@ -136,8 +191,10 @@ def test_crash_after_claim_never_replays(world):
         assert db.execute("SELECT state FROM notices").fetchone()[0] == "UNKNOWN"
 
 
-def test_late_notice_once_even_if_pane_unavailable(world, capsys):
+@pytest.mark.parametrize("priority", [0, 1])
+def test_late_notice_once_even_if_pane_unavailable(world, priority, capsys):
     root, routes, sent = world
+    item(root, priority)
     result(world, "job")
     notices.time.time = lambda: NOW + 3700
     for _ in range(2):
@@ -148,8 +205,10 @@ def test_late_notice_once_even_if_pane_unavailable(world, capsys):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_notify_record_is_immediate(world, enabled):
+@pytest.mark.parametrize("priority", [0, 1])
+def test_notify_record_is_immediate(world, priority, enabled):
     root, routes, sent = world
+    item(root, priority)
     events = FilesEvents(root / "events")
     recorded = []
     rec = dict(name="job", job="task", harness="codex", administrator="boss", item="task",
@@ -193,8 +252,10 @@ def test_stop_attaches_only_to_an_existing_turn(world, capsys):
     assert not sent
 
 
-def test_first_alert_and_review_cap_are_immediate(world, monkeypatch):
+@pytest.mark.parametrize("priority", [0, 1])
+def test_first_alert_and_review_cap_are_immediate(world, priority, monkeypatch):
     root, routes, sent = world
+    item(root, priority)
     rec = dict(name="one", job="task", item="task", result=dict(verdict="done"), alert_event="signal")
     notices.result(root, POLICY, routes, "boss", rec, True)
     assert len(sent) == 1
@@ -204,7 +265,7 @@ def test_first_alert_and_review_cap_are_immediate(world, monkeypatch):
     assert "review cap" in sent[1][1]
 
 
-@pytest.mark.parametrize("priority,covered", [(1, True), (1, False), (2, False)])
+@pytest.mark.parametrize("priority,covered", [(0, True), (0, False), (1, True), (1, False), (2, False)])
 def test_dropped_start(world, monkeypatch, priority, covered):
     from shantytown import cli
     root, routes, sent = world
@@ -217,7 +278,7 @@ def test_dropped_start(world, monkeypatch, priority, covered):
     ticket = dict(id="ticket", repo="org/project", pr=42, job="task", item="task", requester="boss")
     for _ in range(2):
         cli._spawn_queue_notice(SimpleNamespace(root=root), ticket, "dropped")
-    assert len(sent) == int(not covered and priority == 1)
+    assert len(sent) == int(priority == 0 or (not covered and priority == 1))
     notices.on_turn(root, "boss", routes[2])
     assert len(sent) == 1 and "ticket dropped" in sent[0][1]
 
@@ -251,7 +312,7 @@ def test_repeated_stops_wait_without_tracker_reads(world, monkeypatch, readable)
         assert notices.lead_stop(root, reg, None, "report", "boss", "task")
         if offset == 60:
             assert not sent and not reads
-            result(world, "urgent")
+            result(world, "urgent", "blocked")
             assert len(sent) == 1 and "urgent" in sent[0][1] and "stopped" not in sent[0][1]
     assert len(reads) == len(sent) == 1
     notices.time.time = lambda: NOW + 1800
@@ -298,10 +359,10 @@ def test_urgent_retry_does_not_starve_new_or_due_rows(world):
         return "first" not in text
 
     unavailable = (root, (None, None, wake), sent)
-    result(unavailable, "first")
+    result(unavailable, "first", "failed")
     attempts.clear()
     notices.time.time = lambda: NOW + 1800
-    result(unavailable, "second")
+    result(unavailable, "second", "blocked")
     assert [text.split()[-2] for text in attempts] == ["first", "second", "routine"]
     notices.sweep(root, POLICY, routes)
     assert len(sent) == 1 and "first" in sent[0][1]
@@ -488,7 +549,7 @@ def test_interrupted_turn_releases_pane_evidence_after_grace(world):
 def test_recover_multiple_panes_skips_confirmed_reminder_and_other_recipient(world):
     root, routes, sent = world
     unknown = (None, None, lambda *_: None)
-    item(root, priority=0)
+    item(root, priority=1, due=60)
     for name in ("previous", "first", "second"):
         result((root, unknown, sent), name)
     notices.submit(root, POLICY, unknown, "other", "private", "result", "Done", "private", "task")
