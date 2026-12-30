@@ -847,6 +847,8 @@ uses `Gemini Models` and `gemini-4-argon-high` uses `Gemini 4 Argon`.
 Spawn checks fresh quota before setup and again before launch. It requires
 an unexpired weekly bucket and available quota in every returned window.
 A base tier, a governor override or a reset time alone cannot admit the job.
+The isolated pane and isolated headless candidates each repeat the check
+once after setup, immediately before handing off to the model.
 Paid credit fallback stays disabled.
 
 ```toml
@@ -937,7 +939,9 @@ Each attempt uses an empty workspace and a temporary private HOME containing
 only a real 0600 copy of `antigravity-oauth-token`. The copy and temporary
 conversation state are removed on every exit. Native hooks deny all tools;
 PR descriptions and diffs are untrusted data. Jobs serialize under one local
-subscription lock, check the selected quota before dispatch, disable credit
+subscription lock and check quota once before dispatch with the temporary
+credential. The selected model group must have fresh, unexpired weekly
+quota and capacity in every returned window. Jobs disable credit
 fallback and never retry. A model mismatch, tool attempt, timeout, nonzero exit,
 workspace mutation, empty response or invalid verdict schema yields no verdict.
 Raw events, stderr and metadata remain private in the result directory.

@@ -141,7 +141,7 @@ def run(root, name, *, binary, isolated=False):
                                   summary="nonempty review")) + "\n\n")
     message = {"event": "user", "message": {"content": contract + brief}}
     if isolated is True:
-        from .agy_isolation import candidate_argv
+        from .agy_isolation import candidate_argv, require_quota
         argv = candidate_argv(binary, model)
     elif isolated is False:
         argv = [binary, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -151,6 +151,8 @@ def run(root, name, *, binary, isolated=False):
         raise ValueError("unknown agy isolation mode")
     with tempfile.TemporaryDirectory(prefix="agy-review-") as tmp:
         denied = _guard(Path(tmp), spec["mcp_tools"])
+        if isolated:
+            require_quota(root, model)
         child = subprocess.run(
             argv,
             cwd=Path.cwd(), env=review_environment(Path(tmp), "/usr/bin:/bin"),

@@ -9,7 +9,7 @@ import re
 import subprocess
 import tempfile
 
-from . import agy
+from . import agy, agy_usage
 
 _FLAGS = ("--disable-memory", "--no-server")
 _INVALID = "--st-unknown-isolation-control"
@@ -68,6 +68,11 @@ def candidate_argv(binary, model, *, settings=None):
     return argv
 
 
+def require_quota(root, model):
+    if why := agy_usage.ephemeral_refusal(root, model):
+        raise ValueError(why)
+
+
 @contextmanager
 def interactive(root, card, *, binary):
     """Yield argv, cwd and replacement env for one synthetic ephemeral pane."""
@@ -110,4 +115,5 @@ def interactive(root, card, *, binary):
             env["ST_REPORTS_TO"] = card.reports_to
         if card.domain:
             env["ST_ROLE_DOMAIN"] = card.domain
+        require_quota(root, card.model)
         yield argv, workspace, env

@@ -129,7 +129,8 @@ def _credential_failure(directory, model):
 def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=None):
     """One attempt, serialized per account; no retries or implicit model fallback."""
     from .agy import review_environment
-    from .agy_usage import AgyUsageReader
+    from .agy_usage import AgyUsageReader, weekly_refusal
+    from .governor import DEFAULT_MAX_AGE_S
     if not isinstance(prompt,str) or len(prompt.encode())>2*1024*1024:
         raise ValueError('review prompt exceeds limit')
     if type(timeout) is not int or not 1 <= timeout <= 1800:
@@ -164,7 +165,7 @@ def run_review(prompt, model, directory, *, timeout=840, auth=None, lock_root=No
             def quota_run(argv,**kwargs):
                 return subprocess.run([binary,*argv[1:]],env=env,cwd=ws,**kwargs)
             before=AgyUsageReader(limit_id=group,run=quota_run).read_all()
-            if any(not r.ok or r.pct is None or r.pct>=100 for r in before.values()):
+            if weekly_refusal(before, group, DEFAULT_MAX_AGE_S):
                 raise ValueError('agy quota is exhausted or unknown; no request sent')
             argv=[binary,'--print=','--input-format','stream-json','--output-format','stream-json',
                   '--model',model,'--sandbox','--disable-slash-commands',

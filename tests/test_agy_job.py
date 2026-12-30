@@ -55,11 +55,18 @@ def test_stale_or_closed_advisory_does_not_post(tmp_path):
     assert len(calls)==1
 
 
+def weekly(reader, pct=0):
+    from shantytown.governor import Reading, SEVEN_DAY
+
+    now = reader.now()
+    return {SEVEN_DAY: Reading(pct=pct, at=now, reset_at=now + 600,
+                               source="agy_usage", limit_id=reader.limit_id)}
+
+
 def test_zero_quota_refuses_before_spawning_model(tmp_path,monkeypatch):
     from shantytown import agy_usage
-    from shantytown.governor import Reading
     auth=tmp_path/'auth';auth.write_text('fixture-only');auth.chmod(0o600)
-    monkeypatch.setattr(agy_usage.AgyUsageReader,'read_all',lambda self:{'seven_day':Reading(pct=100,ok=True)})
+    monkeypatch.setattr(agy_usage.AgyUsageReader,'read_all',lambda self: weekly(self, 100))
     monkeypatch.setattr(agy_job.shutil,'which',lambda name:'/fixture/agy')
     monkeypatch.setattr(agy_job.subprocess,'Popen',lambda *args,**kwargs:pytest.fail('exhausted quota spawned a model'))
     with pytest.raises(ValueError,match='exhausted'):
@@ -84,9 +91,8 @@ def test_native_refusal_remains_no_verdict_even_with_success_text():
 
 def test_cancelled_job_kills_child_and_removes_temporary_auth(tmp_path,monkeypatch):
     from shantytown import agy_usage
-    from shantytown.governor import Reading
     auth=tmp_path/'auth';auth.write_text('fixture-only');auth.chmod(0o600)
-    monkeypatch.setattr(agy_usage.AgyUsageReader,'read_all',lambda self:{'seven_day':Reading(pct=0,ok=True)})
+    monkeypatch.setattr(agy_usage.AgyUsageReader,'read_all',weekly)
     monkeypatch.setattr(agy_job.shutil,'which',lambda name:'/fixture/agy')
     captured={}
     class Child:
@@ -130,7 +136,6 @@ def test_missing_auth_records_failure_without_launch(tmp_path, monkeypatch):
 ], ids=['missing-auth', 'null', 'object', 'boolean', 'bad-review', 'bad-event', 'duplicate', 'valid'])
 def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     from shantytown import agy_usage
-    from shantytown.governor import Reading
 
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(agy_job.signal, 'signal', lambda *args: None)
@@ -161,7 +166,7 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
     monkeypatch.setattr(agy_job.subprocess, 'Popen', launch)
     monkeypatch.setattr(agy_job.shutil, 'which', lambda name: '/fixture/agy')
     monkeypatch.setattr(agy_usage.AgyUsageReader, 'read_all',
-                        lambda self: {'seven_day': Reading(pct=0, ok=True)})
+                        weekly)
     monkeypatch.setattr(agy_job, 'post_advisory', lambda *args: posts.append(args) or 'posted')
     status = agy_job.main(['--repo', 'example/repo', '--pr', '1', '--head', head,
                            '--model', MODEL, '--result-dir', str(directory), '--post'])
@@ -181,7 +186,6 @@ def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
 
 def test_two_reviews_discard_local_state_and_keep_events(tmp_path, monkeypatch):
     from shantytown import agy_usage
-    from shantytown.governor import Reading
 
     parent = tmp_path / "parent"
     auth = parent / agy_job.TOKEN_PATH
@@ -194,7 +198,7 @@ def test_two_reviews_discard_local_state_and_keep_events(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(parent))
     monkeypatch.setattr(agy_job.shutil, "which", lambda name: "/fixture/agy")
     monkeypatch.setattr(agy_usage.AgyUsageReader, "read_all",
-                        lambda self: {"seven_day": Reading(pct=0, ok=True)})
+                        weekly)
     homes = []
 
     def launch(argv, *, cwd, env, **kwargs):

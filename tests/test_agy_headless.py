@@ -227,7 +227,8 @@ def test_moved_binding_before_report(review, monkeypatch):
     assert not reports
 
 
-def test_isolated_print_preserves_guard_stream_and_receipt(review):
+def test_isolated_print_preserves_guard_stream_and_receipt(review, monkeypatch):
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
     run, root, rec, reports = review
     with pytest.raises(ValueError, match="forbidden tool"):
         run("shell", isolated=True)
@@ -278,6 +279,8 @@ def pane(review, tmp_path):
 
 def test_isolated_pane_uses_private_state_and_durable_hooks(pane, monkeypatch):
     from shantytown import agy, agy_isolation, checkpoint_capture
+
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
 
     root, card, binary, settings = pane
 
