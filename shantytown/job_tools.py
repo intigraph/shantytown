@@ -444,6 +444,9 @@ def prepare_settings(root, card, base):
         if (ambient := _ambient_opencode_mcp(card)):
             raise ValueError("OpenCode MCP is declared outside the job config: " + ", ".join(ambient))
         data = json.loads(source)
+        if (not isinstance(data, dict) or not isinstance(data.get("plugin"), list)
+                or "instructions" in data):
+            raise ValueError("unsafe OpenCode job config")
         # The kit comes from the workspace .mcp.json that provisioning wrote for
         # THIS job (already narrowed to the profile, credentials projected), never
         # from the shared role file, which holds no kit (aegis-j550, measured on
@@ -469,7 +472,8 @@ def prepare_settings(root, card, base):
                 raise ValueError(str(exc)) from None
         bridges = [p for p in data.get("plugin", []) if isinstance(p, list) and len(p) == 2
                    and str(p[0]).endswith(PLUGIN_NAME) and isinstance(p[1], dict)]
-        if len(bridges) != 1:
+        if (len(bridges) != 1 or len(data["plugin"]) != 1
+                or bridges[0][0] != (Path(base).resolve().parent / PLUGIN_NAME).as_uri()):
             raise ValueError("OpenCode job config needs exactly one shantytown bridge")
         # sattler ruling 2026-11-27 (aegis-j550 c22): an ephemeral opencode job
         # runs unattended, the same posture as a claude job. Nobody answers an

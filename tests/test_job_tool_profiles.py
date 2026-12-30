@@ -1387,6 +1387,7 @@ for path in "$HOME/.config/opencode/AGENTS.md" "$XDG_CONFIG_HOME/opencode/openco
     esac
     printf '\0'
 done
+printf '%s\0' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 printf '%s\0' "$SHANTY_AGENT" "$OPENCODE_CONFIG" "$OPENCODE_CONFIG_CONTENT" "$@"
 """)
     stub.chmod(0o700)
@@ -1414,7 +1415,12 @@ printf '%s\0' "$SHANTY_AGENT" "$OPENCODE_CONFIG" "$OPENCODE_CONFIG_CONTENT" "$@"
         command = get_harness("opencode").launch(card, target, root=tmp_path)
         raw = subprocess.check_output(["/bin/sh", "-c", command], env=env, timeout=5)
         fields = raw.decode().split("\0")[:-1]
-        agent, selected, content, *args = fields[5:]
+        agent, selected, content, *args = fields[10:]
+        home = tmp_path / f"settings/opencode/job-{agent}/home"
+        assert Path(fields[5]) == home
+        for directory in map(Path, fields[5:10]):
+            assert directory.resolve().is_relative_to(home)
+            assert directory.stat().st_mode & 0o077 == 0
         assert agent == card.name
         assert Path(selected) == tmp_path / f"settings/opencode/job-{agent}/opencode.json"
         assert bridge_options(Path(selected).read_text())["hooks"]["PreToolUse"]
@@ -1427,8 +1433,6 @@ printf '%s\0' "$SHANTY_AGENT" "$OPENCODE_CONFIG" "$OPENCODE_CONFIG_CONTENT" "$@"
     "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
     "OPENCODE_CONFIG_CONTENT",
 ])
-@pytest.mark.xfail(strict=True, raises=AmbientOpenCodeState,
-                   reason="The adapter inherits ambient OpenCode state across job launches")
 def test_opencode_job_excludes_ambient_state(opencode_launches, key):
     exposed = []
     phases = ("fresh A", "fresh B", "relaunched A")
@@ -1437,3 +1441,29 @@ def test_opencode_job_excludes_ambient_state(opencode_launches, key):
             exposed.append(phase)
     if exposed:
         raise AmbientOpenCodeState(key, exposed)
+
+
+@pytest.mark.parametrize("field", ["instructions", "extra_plugin", "wrong_bridge"])
+def test_opencode_job_refuses_unsafe_config(tmp_path, monkeypatch, field):
+    _, card, base, _ = _opencode_job(tmp_path, monkeypatch)
+    data = json.loads(base.read_text())
+    if field == "instructions":
+        data[field] = ["foreign.md"]
+    elif field == "extra_plugin":
+        data["plugin"].append("foreign-plugin")
+    else:
+        data["plugin"][0][0] = "file:///foreign/shantytown-bridge.js"
+    base.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="OpenCode job config"):
+        jobs.prepare_settings(tmp_path, card, str(base))
+
+
+def test_opencode_job_refuses_shared_settings_or_redirected_home(tmp_path, monkeypatch):
+    _, card, base, _ = _opencode_job(tmp_path, monkeypatch)
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    harness = get_harness("opencode")
+    with pytest.raises(ValueError, match="own regular settings"):
+        harness.launch(card, base, root=tmp_path)
+    (target.parent / "home").symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="must not alias"):
+        harness.launch(card, target, root=tmp_path)
