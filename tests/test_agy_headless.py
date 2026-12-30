@@ -461,7 +461,7 @@ token.write_text("rotated")
         assert command[command.index("--settings") + 1] == str(settings)
         for method, expected in (("quipu_search", "allow"), ("quipu_write", "deny")):
             args = dict(ServerName="facts", ToolName=method, Arguments={})
-            call = dict(name="call_mcp_tool", args=args)
+            call = dict(id="pane-read", name="call_mcp_tool", args=args)
             payload = dict(workspacePaths=[str(ws)], conversationId="fixture", toolCall=call)
             out = subprocess.check_output(command, cwd=ws, env=env, input=json.dumps(payload),
                                           text=True, timeout=15)

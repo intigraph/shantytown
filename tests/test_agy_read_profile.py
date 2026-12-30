@@ -1,5 +1,5 @@
 """Synthetic controls for the unconnected read profile candidate."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -104,3 +104,74 @@ def test_call_arguments(case, change):
 def test_call_envelope(case, change):
     case[-1].update(change)
     assert not profile.matches(*case)
+
+
+@pytest.fixture(params=["pane", "headless"])
+def route(request, case, tmp_path, monkeypatch):
+    import json
+    import shlex
+    import subprocess
+    from shantytown import agy_headless, agy_hooks
+
+    review, active, servers, call = case
+    workspace = tmp_path / active.workspace
+    monkeypatch.chdir(tmp_path)
+    (workspace / ".agents").mkdir(parents=True)
+    monkeypatch.chdir(workspace)
+    kit = workspace / ".agents/mcp_config.json"
+    kit.write_text(json.dumps({"mcpServers": {review.server: {"serverUrl": review.url}}}))
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"hooks":{}}')
+    native = dict(workspacePaths=[str(workspace)], conversationId="session", toolCall=call)
+    home = tmp_path / "home"
+
+    def invoke(event="PreToolUse", **kwargs):
+        if event == "PostToolUse":
+            native["toolResult"] = dict(isError=False, content=[dict(type="text", text="ok")])
+        if request.param == "pane":
+            result = agy_hooks.dispatch(event, native, settings, **kwargs)
+            return result.get("decision", "allow")
+        path = home / ".gemini/config/hooks.json"
+        if not path.exists():
+            agy_headless._guard(home, {review.server: [review.tool]}, **kwargs)
+        command = json.loads(path.read_text())["review"][event][0]["hooks"][0]["command"]
+        return json.loads(subprocess.check_output(
+            shlex.split(command), input=json.dumps(native), text=True, timeout=10))["decision"]
+    return invoke, kit
+
+
+def test_wrong_scope_denied(case, route):
+    review, active, servers, call = case
+    if review.server == "bobbin":
+        call["args"]["Arguments"]["repo"] = "other"
+    else:
+        active = replace(active, tenant="other")
+    assert not profile.matches(review, active, servers, call)
+    assert route[0](fixture=dict(asdict(review), active=asdict(active))) == "deny"
+
+
+def test_no_review_denied(route):
+    assert route[0]() == "deny"
+
+
+@pytest.mark.parametrize("change", ["none", "arguments", "endpoint", "id", "no-pre", "before"])
+def test_review_pair(case, route, change):
+    review, active, _, call = case
+    invoke, kit = route
+    policy = dict(asdict(review), active=asdict(active))
+    if change == "before":
+        kit.write_text(kit.read_text().replace("sample.invalid", "other.invalid"))
+        assert invoke(fixture=policy) == "deny"
+        return
+    if change != "no-pre":
+        assert invoke(fixture=policy) == "allow"
+    if change == "arguments":
+        args = call["args"]["Arguments"]
+        args["query" if review.server == "bobbin" else "file"] = "other"
+    if change == "endpoint":
+        kit.write_text(kit.read_text().replace("sample.invalid", "other.invalid"))
+    if change == "id":
+        call["id"] = "other"
+    assert invoke("PostToolUse", fixture=policy) == ("allow" if change == "none" else "deny")
+    if change == "none":
+        assert invoke("PostToolUse", fixture=policy) == "deny"

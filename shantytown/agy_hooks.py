@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from . import agy_stop
+from . import agy_read_guard, agy_stop
 from .hook_bundles import AGY_COMPLETION
 from .agy import canonical, private_write, projected_hooks, receipt_path, native_process, native_settings_path
 
@@ -196,7 +196,34 @@ def _unique_object(pairs):
     return result
 
 
-def dispatch(event, native, settings_path, *, runner=execute, started=None):
+def _pane_read(native, settings_path, fixture):
+    call = native["toolCall"]
+    args = call["args"]
+    policy = os.environ.get("AGY_ISOLATED_READ_POLICY")
+    if policy is not None:
+        bound = json.loads(policy, object_pairs_hook=_unique_object)
+        if fixture is not None or bound["agent"] != os.environ.get("SHANTY_AGENT"):
+            raise ValueError("unexpected pane identity")
+        workspace = bound["workspace"]
+        directory = Path(os.environ["HOME"])
+        tools, kit_hash = bound["tools"], bound["kit_hash"]
+    elif fixture is not None:
+        workspace = str(Path.cwd())
+        directory = Path(settings_path).parent
+        tools, kit_hash = {fixture["server"]: [fixture["tool"]]}, None
+    elif (args["ServerName"] in ("bobbin", "yupana")
+          or args["ToolName"] in ("search", "yupana_symbols")):
+        raise ValueError("missing reviewed read policy")
+    else:
+        return None
+    session = native["conversationId"]
+    if native["workspacePaths"] != [workspace] or not isinstance(session, str) or not session.strip():
+        raise ValueError("unexpected read context")
+    digest = agy_read_guard.fingerprint(call, tools, workspace, kit_hash, fixture)
+    return directory, hashlib.sha256((session + digest).encode()).hexdigest()
+
+
+def dispatch(event, native, settings_path, *, runner=execute, started=None, fixture=None):
     deadline = None
     if event == 'PreToolUse':
         deadline = (time.monotonic() if started is None else started) + _PRE_TOOL_SECONDS
@@ -212,6 +239,16 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None):
             stop_snapshot, continuing = agy_stop.state(settings_path, native)
     except (OSError, ValueError):
         return {}
+    read = None
+    if event in ("PreToolUse", "PostToolUse") and isinstance(native, dict):
+        call = native.get("toolCall")
+        if fixture is not None or (isinstance(call, dict) and call.get("name") == "call_mcp_tool"):
+            try:
+                read = _pane_read(native, settings_path, fixture)
+                if read and event == "PostToolUse":
+                    agy_read_guard.pair(read[0], event, read[1])
+            except (ValueError, OSError, KeyError, TypeError):
+                return {"decision": "deny"}
     payload = translated(equivalent, native)
     if event == 'Stop':
         payload['stop_hook_active'] = continuing
@@ -293,6 +330,11 @@ def dispatch(event, native, settings_path, *, runner=execute, started=None):
     if event == 'PreToolUse':
         if time.monotonic() >= deadline:
             raise ValueError('st agy hook deadline exhausted')
+        if read:
+            try:
+                agy_read_guard.pair(read[0], event, read[1])
+            except OSError:
+                return {"decision": "deny"}
         return {'decision': 'allow'}
     if event == 'Stop':
         return agy_stop.response(stop_snapshot, continuing, native, reasons, notes)

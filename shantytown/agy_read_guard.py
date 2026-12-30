@@ -4,6 +4,13 @@ import json
 from pathlib import Path
 import sys
 
+if __name__ == "__main__":
+    # -I omits the script directory. Load only installed siblings, never cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import agy_read_profile as profile
+else:
+    from . import agy_read_profile as profile
+
 
 def unique(pairs):
     obj = dict(pairs)
@@ -12,16 +19,50 @@ def unique(pairs):
     return obj
 
 
-def fingerprint(call, tools):
+def fingerprint(call, tools, workspace, kit_hash=None, fixture=None):
+    path = Path(workspace) / ".agents/mcp_config.json"
+    if path.resolve(strict=True) != path:
+        raise ValueError("unexpected MCP kit path")
+    raw = path.read_bytes()
+    kit = json.loads(raw, object_pairs_hook=unique)
+    servers = kit["mcpServers"]
+    actual = hashlib.sha256(raw).hexdigest()
     args = call["args"]
     if (set(call) != {"id", "name", "args"} or call["name"] != "call_mcp_tool"
             or not isinstance(call["id"], str) or not call["id"].strip()
             or set(args) != {"ServerName", "ToolName", "Arguments"}
             or not isinstance(args["Arguments"], dict)
+            or not isinstance(tools[args["ServerName"]], list)
             or args["ToolName"] not in tools[args["ServerName"]]):
         raise ValueError("unapproved MCP read")
+    if fixture is None:
+        if (actual != kit_hash or args["ToolName"] not in profile.QUIPU_READ_TOOLS
+                or not servers[args["ServerName"]]["serverUrl"]):
+            raise ValueError("unverified read policy")
+    else:
+        review = profile.ReviewedRead(scope=profile.Scope(**fixture["scope"]),
+                                      server=fixture["server"], url=fixture["url"],
+                                      tool=fixture["tool"])
+        active = profile.Scope(**fixture["active"])
+        expected = {review.server: {"type": "http", "url": review.url}}
+        if (active.workspace != Path(workspace).name
+                or kit != {"mcpServers": {review.server: {"serverUrl": review.url}}}
+                or not profile.matches(review, active, expected, call)):
+            raise ValueError("unreviewed fixture read")
     # Bind arguments without retaining queries or response bodies in the log.
-    return hashlib.sha256(json.dumps(call, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(
+        [workspace, actual, fixture, call], sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def pair(directory, event, digest):
+    # A second Post or two concurrent callbacks cannot consume the same Pre.
+    pending = directory / ("pending-" + digest)
+    if event == "PreToolUse":
+        pending.touch(mode=0o600, exist_ok=False)
+    elif event == "PostToolUse":
+        pending.unlink()
+    else:
+        raise ValueError("invalid read event")
 
 
 def successful(result):
@@ -40,13 +81,16 @@ if __name__ == "__main__":
     event = sys.argv[4]
     try:
         native = json.load(sys.stdin, object_pairs_hook=unique)
-        digest = fingerprint(native["toolCall"], json.loads(sys.argv[3]))
+        policy = json.loads(sys.argv[3], object_pairs_hook=unique)
+        digest = fingerprint(native["toolCall"], workspace=sys.argv[2], **policy)
         ok = (native["workspacePaths"] == [sys.argv[2]] and not native.get("error")
               and native.get("status", "SUCCESS") == "SUCCESS"
               and not native.get("denied_actions")
               and ((event == "PreToolUse" and "toolResult" not in native)
                    or (event == "PostToolUse" and successful(native.get("toolResult")))))
-    except (KeyError, ValueError, TypeError):
+        if ok:
+            pair(denied.parent, event, digest)
+    except (KeyError, ValueError, TypeError, OSError, RecursionError):
         ok = False
     if ok:
         with denied.with_name("reads").open("a", encoding="ascii") as log:

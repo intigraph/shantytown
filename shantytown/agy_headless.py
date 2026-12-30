@@ -89,12 +89,13 @@ def _binding(root, name):
     return target, rec["model"], spec, cli._spawn_job_prompt(rec), rec["deadline"]
 
 
-def _guard(home, tools):
+def _guard(home, tools, *, kit_hash=None, fixture=None):
     # Headless jobs need no shell, local file mutation or report tool. A denied
     # attempt invalidates even a subsequent SUCCESS that omits denied_actions.
     denied = home / "denied"
     command = shlex.join([sys.executable, "-I", str(Path(__file__).resolve().with_name(
-        "agy_read_guard.py")), str(denied), str(Path.cwd()), json.dumps(tools)])
+        "agy_read_guard.py")), str(denied), str(Path.cwd()), json.dumps(
+            dict(tools=tools, kit_hash=kit_hash, fixture=fixture))])
     config = home / ".gemini/config"
     config.mkdir(parents=True)
     hooks = {}
@@ -126,7 +127,8 @@ def _terminal(raw, model, target, spec, reads):
             raise ValueError("unqualified tool step")
         call = step["toolCall"]
         try:
-            digest = fingerprint(call, spec["mcp_tools"])
+            digest = fingerprint(call, spec["mcp_tools"], str(Path.cwd()),
+                                 spec["kit_files_sha256"][".agents/mcp_config.json"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("unverified native tool activity") from exc
         if call["id"] in seen:
@@ -194,7 +196,8 @@ def run(root, name, *, binary, isolated=False, source_home=None):
             # A child can rotate the staged file before returning its summary.
             secret = (tmp / agy_auth.TOKEN_PATH).read_bytes().strip()
 
-        denied = _guard(Path(tmp), spec["mcp_tools"])
+        denied = _guard(Path(tmp), spec["mcp_tools"],
+                        kit_hash=spec["kit_files_sha256"][".agents/mcp_config.json"])
         if isolated:
             require_quota(root, model)
         child = subprocess.run(

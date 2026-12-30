@@ -9,6 +9,8 @@ No profile here provisions a server or grants launch authority.
 from dataclasses import dataclass
 import re
 
+QUIPU_READ_TOOLS = {"quipu_query", "quipu_ask", "quipu_search", "quipu_graph_list"}
+
 
 @dataclass(frozen=True)
 class Scope:
