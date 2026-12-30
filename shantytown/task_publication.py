@@ -348,7 +348,10 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
         public = ending_public
         if public is None:
             public = publication_text.public_target(gh, repo, forge=rec.get("forge", "github"))
-        publication_text.commits(read, tip, head, item_exists=item_exists, public=public)
+        publication_text.commits(read, tip, head, item_exists=item_exists, public=public,
+                                 repo=repo, forge=rec.get('forge', 'github'),
+                                 public_base=lambda: publication_text.fetch_public_base(
+                                     read, 'origin', info['base']['sha']))
         if public:
             # Existing metadata is already public and this repair does not edit it.
             # Keep cleanup visible without stranding a clean commit-only repair.

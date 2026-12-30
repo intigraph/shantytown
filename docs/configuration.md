@@ -1020,6 +1020,27 @@ bare tracker-item proof and the opaque digest check: an operational digest is
 private detail only when the world can read it. Generic private-key and token
 checks still apply on every target. Public repositories enforce every class.
 
+For a release checksum that needs repository-specific verification, the
+owning project must independently verify the artifacts against authenticated
+release evidence and review how the source uses each checksum. An operator
+can then record that review in an external deployment's `shantytown.toml`.
+Set `SHANTY_ROOT` to the absolute deployment directory outside the checkout.
+A policy discovered by walking up the candidate tree cannot grant an exception.
+
+Each `[[publication.release_pins]]` table names one exact `forge`, `repo`
+(owner/name) and `path` (repository relative). Set `file_sha256` to the
+SHA-256 of the complete reviewed UTF-8 file with LF endings and `checksums`
+to a nonempty array of verified SHA-256 values, each appearing exactly once.
+Use lowercase hexadecimal. The guard checks staged and committed contents
+against the reviewed policy. A merge is checked against each parent. For
+configured paths the guard also checks newly reachable side commits, even
+when a later commit restores the file. History already published on the
+destination or verified upstream base is excluded. The guard scans the complete
+reviewed file even when Git marks it binary and omits the patch. Any change
+to that file requires fresh review. At that destination
+and path these proofs replace generic release heuristics. Other destinations
+retain the usual checks. Configured denylist patterns still apply.
+
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
 field (or a release URL) occurs on the same or immediately adjacent line in
