@@ -115,8 +115,14 @@ class World:
                 return real(*args, **kwargs)
             self.monkeypatch.setattr(owner, attribute, wrapped)
 
-        spy(Path, "is_file", lambda p: "check beta source"
-            if p.parts[-2:] == ("beta", "SKILL.md") and p.parent.parent.name == "v1" else None)
+        def check_source(path):
+            if path == self.document("beta"):
+                # The trace collapses adjacent unlinks, so check both homes here.
+                if self.kind == "crew" and "alpha" not in self.data["skills"]:
+                    assert self.served("alpha") == ["gone", "gone"]
+                return "check beta source"
+
+        spy(Path, "is_file", check_source)
         spy(Path, "unlink", lambda p, *a: f"unlink {p.name}" if p.name in ORIGINAL else None)
         spy(Path, "write_text", lambda p, *a: "write receipt" if p.name == T.RECEIPT else None)
         spy(job_tools, "filter_manifest", lambda manifest, profile: "apply job profile"
@@ -142,11 +148,9 @@ JOB_FINISH = ["apply job profile", *FINISH, "write job record", "apply job profi
 
 
 @pytest.mark.parametrize("kind,by,how,error,alpha,events", [
-    # Without a content check, an edit is invisible and retirement works.
-    ("crew", "name", "edited", None, "gone",
-     ["check beta source", "unlink alpha", "write receipt"]),
-    # Crew checks every remaining source first, so beta blocks alpha's removal.
-    ("crew", "name", "missing", MISSING, "served", ["check beta source"]),
+    # Crew retires alpha even when checking beta will abort provisioning.
+    ("crew", "name", "edited", None, "gone", ["unlink alpha", *FINISH]),
+    ("crew", "name", "missing", MISSING, "gone", ["unlink alpha", "check beta source"]),
     # Jobs revoke before the profile refusal; beta is never examined.
     pytest.param("job", "name", "edited", PROFILE, "gone",
                  ["unlink alpha", "apply job profile"], marks=CANDIDATES),
@@ -210,7 +214,7 @@ def test_exposure_after_beta_is_repaired(kit, monkeypatch, kind, by):
     world.document("beta").write_bytes(ORIGINAL["beta"])
     error = attempt(lambda: P.provision(world.card, world.root))
     assert error == (PROFILE if (kind, by) == ("job", "name") else None)
-    # Repair ends the crew delay. It never ends exposure after a pin withdrawal.
+    # Repair must preserve retirement by name. Pin withdrawal remains unseen.
     assert set(world.served("alpha")) == {"gone" if by == "name" else ORIGINAL["alpha"]}
 
 
@@ -265,9 +269,6 @@ def test_composed_order(kit, monkeypatch, kind, by, how, copies, order):
     assert errors, "beta changed, so some error must surface"
     revoked = set(world.served("alpha")) == {"gone"}
     kept = set(world.served("beta")) == {ORIGINAL["beta"]}
-    # Crew provisioning itself stops at a missing linked source before unlinking,
-    # so calling it first is not enough unless links point at verified copies.
-    blocked = kind == "crew" and how == "missing" and not copies
-    assert revoked == (order == "revoke" and not blocked)
+    assert revoked == (order == "revoke")
     assert kept == copies
     assert (revoked and kept) == (order == "revoke" and copies)
