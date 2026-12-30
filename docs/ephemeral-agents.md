@@ -4261,7 +4261,13 @@ At spawn, generic stored queries `references_to` and `entity_facts` collect one
 bounded, one-hop snapshot: at most four exact IRIs, twelve facts each, a 64 KiB
 response bound and a five-second request budget. The item IRI is derived from
 the explicitly configured namespace; `--quipu-node IRI` adds an exact PR,
-repository or service node without guessing identity from a label. The injected
+repository or service node without guessing identity from a label. The item
+and distinct explicit IRIs come first. Among the first twelve incoming
+references, an exact `trackedBy` link whose source has a visible RDF type
+of `Directive` gets priority. The collector checks each candidate at most
+once within the shared deadline. Direct evidence such as `aboutWorkItem`
+episodes and `prov:wasGeneratedBy` links follows verified directives, ahead
+of generic references. The injected
 block is capped at 6,000 JSON characters, with omissions and truncation visible.
 A separate two-second exact-item read includes the newest three comment
 snippets from the proven board graph; it does not promote them into all current

@@ -32,6 +32,37 @@ def _ask(server, name, params, task, timeout):
     return result
 
 
+_RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+_PROV = "http://www.w3.org/ns/prov#"
+
+
+def _link(predicate):
+    return predicate.rsplit("/", 1)[-1].rsplit("#", 1)[-1] in _LINKS
+
+
+def _observation(entity, facts):
+    rows = facts["rows"]
+    if not rows:
+        return {"iri": entity, "state": "UNKNOWN", "reason": "no facts in selected dataset"}
+    bounded = []
+    for row in rows[:MAX_FACTS]:
+        if not isinstance(row, dict) or not isinstance(row.get("p"), str):
+            raise ValueError("malformed entity fact")
+        raw = row.get("o")
+        datatype = raw.get("datatype") if isinstance(raw, dict) else None
+        value = raw.get("value") if isinstance(raw, dict) else raw
+        if not isinstance(value, (str, bool, int, float)):
+            raise ValueError("malformed entity fact value")
+        text = value if isinstance(value, str) else json.dumps(value)
+        fact = {"predicate": row["p"], "value": text[:400], "value_truncated": len(text) > 400}
+        if datatype is not None:
+            fact["datatype"] = datatype
+        bounded.append(fact)
+    partial = (facts["truncated"] or len(rows) >= MAX_FACTS
+               or any(f["value_truncated"] for f in bounded))
+    return {"iri": entity, "state": "PARTIAL" if partial else "OBSERVED", "facts": bounded}
+
+
 def collect(root, item, nodes=(), *, ask=None, clock=time.monotonic):
     """Existing generic stored queries only; at most four exact nodes, one hop.
 
@@ -51,60 +82,93 @@ def collect(root, item, nodes=(), *, ask=None, clock=time.monotonic):
         if not deployment_default(root, "QUIPU_SERVER") or not deployment_default(root, "SHANTY_ONTO_NS"):
             raise ValueError("explicit graph endpoint and namespace required")
         server, onto = resolve_server(root=root), resolve_onto(root=root)
-        queue = list(dict.fromkeys([onto + item, *nodes]))
-        if len(queue) > MAX_NODES or any(not isinstance(n, str) or not _IRI.fullmatch(n) for n in queue):
+        seeds = list(dict.fromkeys([onto + item, *nodes]))
+        if len(seeds) > MAX_NODES or any(not isinstance(n, str) or not _IRI.fullmatch(n) for n in seeds):
             raise ValueError("context needs at most four exact absolute node IRIs")
-        seeds = list(queue)
-        # Incoming governance/evidence links are read once for the item. The
-        # inverse edge is significant: decisions need not be outgoing facts.
-        refs = ask(server, "references_to", {"entity": seeds[0], "limit": MAX_FACTS},
-                   item, max(0.05, MAX_SECONDS - (clock() - started)))
-        if refs["truncated"] or len(refs["rows"]) >= MAX_FACTS:
-            result["warnings"].append("incoming references capped; coverage UNKNOWN")
-        for row in refs["rows"][:MAX_FACTS]:
-            if not isinstance(row, dict):
-                raise ValueError("malformed reference row")
-            source, predicate = row.get("s"), row.get("p", "")
-            if (isinstance(source, str) and _IRI.fullmatch(source)
-                    and predicate.rsplit("/", 1)[-1].rsplit("#", 1)[-1] in _LINKS
-                    and source not in queue):
-                queue.append(source)
-        cursor = 0
-        while cursor < min(len(queue), MAX_NODES):
-            entity = queue[cursor]
-            cursor += 1
+        from . import operator_policy
+        from .work_context import QUECHUA
+        namespaces = (onto, QUECHUA)
+        try:
+            namespaces += tuple(operator_policy.current(root).vocabulary_aliases)
+        except operator_policy.Unreadable:
+            result["warnings"].append("vocabulary aliases UNKNOWN")
+        tracked = {ns + "trackedBy" for ns in namespaces}
+        types = {ns + "Directive" for ns in namespaces}
+        evidence = {ns + name for ns in namespaces for name in
+                    ("aboutWorkItem", "decidedIn", "governedBy", "evidence", "hasEvidence")}
+        evidence.update({_PROV + "wasGeneratedBy", _PROV + "wasDerivedFrom"})
+        candidates, near, rules = {}, {}, {}
+
+        def consider(source, predicate, incoming=False):
+            if not isinstance(source, str) or not _IRI.fullmatch(source) or source in seeds:
+                return
+            if predicate in evidence:
+                near[source] = None
+            elif incoming and predicate in tracked:
+                rules[source] = None
+            elif not _link(predicate):
+                return
+            candidates[source] = None
+
+        expired = False
+
+        def read(name, entity):
+            nonlocal expired
+            if expired:
+                raise TimeoutError
             left = MAX_SECONDS - (clock() - started)
             if left <= 0:
+                expired = True
                 result["warnings"].append("context deadline reached; remaining nodes UNKNOWN")
+                raise TimeoutError
+            return ask(server, name, {"entity": entity, "limit": MAX_FACTS}, item, left)
+
+        try:
+            refs = read("references_to", seeds[0])
+            if refs["truncated"] or len(refs["rows"]) >= MAX_FACTS:
+                result["warnings"].append("incoming references capped; coverage UNKNOWN")
+            for row in refs["rows"][:MAX_FACTS]:
+                consider(row["s"], row["p"], incoming=True)
+        except Exception as exc:
+            result["warnings"].append(f"incoming references UNKNOWN ({type(exc).__name__})")
+
+        # A trackedBy edge alone can also point back to a non-directive.
+        # Cache each probe so a fallback costs no second read.
+        cache = {}
+        selected = {}
+
+        def hydrate(entity):
+            if entity not in cache:
+                try:
+                    facts = read("entity_facts", entity)
+                    node = _observation(entity, facts)
+                    rows = facts["rows"][:MAX_FACTS]
+                except Exception as exc:
+                    warning = f"node read UNKNOWN ({type(exc).__name__})"
+                    if not expired and warning not in result["warnings"]:
+                        result["warnings"].append(warning)
+                    node, rows = {"iri": entity, "state": "UNKNOWN"}, []
+                cache[entity] = node, rows
+            return cache[entity]
+
+        for entity in seeds:
+            node, rows = hydrate(entity)
+            selected[entity] = node
+            for row in rows:
+                consider(row["o"], row["p"])
+        for entity in rules:
+            if len(selected) == MAX_NODES:
                 break
-            facts = ask(server, "entity_facts", {"entity": entity, "limit": MAX_FACTS}, item, left)
-            rows = facts["rows"]
-            if not rows:
-                result["nodes"].append({"iri": entity, "state": "UNKNOWN", "reason": "no facts in selected dataset"})
-                continue
-            bounded = []
-            for row in rows[:MAX_FACTS]:
-                if not isinstance(row, dict) or not isinstance(row.get("p"), str):
-                    raise ValueError("malformed entity fact")
-                raw = row.get("o")
-                datatype = raw.get("datatype") if isinstance(raw, dict) else None
-                value = raw.get("value") if isinstance(raw, dict) else raw
-                if not isinstance(value, (str, bool, int, float)):
-                    raise ValueError("malformed entity fact value")
-                text = value if isinstance(value, str) else json.dumps(value)
-                fact = {"predicate": row["p"], "value": text[:400],
-                        "value_truncated": len(text) > 400}
-                if datatype is not None:
-                    fact["datatype"] = datatype
-                bounded.append(fact)
-                if (entity in seeds and isinstance(raw, str)
-                        and row["p"].rsplit("/", 1)[-1].rsplit("#", 1)[-1] in _LINKS):
-                    if _IRI.fullmatch(raw) and raw not in queue:
-                        queue.append(raw)
-            partial = (facts["truncated"] or len(rows) >= MAX_FACTS
-                       or any(f["value_truncated"] for f in bounded))
-            result["nodes"].append({"iri": entity, "state": "PARTIAL" if partial else "OBSERVED", "facts": bounded})
-        if len(queue) > MAX_NODES:
+            node, rows = hydrate(entity)
+            if any(row["p"] == _RDF_TYPE and isinstance(row["o"], str)
+                   and row["o"] in types for row in rows):
+                selected[entity] = node
+        for entity in near | candidates:
+            if len(selected) == MAX_NODES:
+                break
+            selected[entity] = hydrate(entity)[0]
+        result["nodes"] = list(selected.values())
+        if len(seeds) + len(candidates) > MAX_NODES:
             result["warnings"].append("node bound reached; related nodes UNKNOWN")
         if any(n.get("facts") for n in result["nodes"]):
             result["state"] = "PARTIAL"  # dataset coverage is deliberately not promoted
