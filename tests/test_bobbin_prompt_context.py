@@ -18,6 +18,7 @@ TURNS = [("alpha", "find references"), ("beta", "find references"), ("alpha", "n
 
 def projected(root, name):
     script = root / "fixture.py"
+    (root / "note").write_text(MARKER)
     script.write_text('''import json, sys
 from pathlib import Path
 
@@ -27,11 +28,11 @@ with Path(__file__).with_name("calls").open("a") as log:
     print(json.dumps([payload["hook_event_name"], *turn]), file=log)
 if turn == ["alpha", "find references"]:
     print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "UserPromptSubmit", "additionalContext": sys.argv[1]}}))
+        "hookEventName": "UserPromptSubmit", "additionalContext": Path(__file__).with_name("note").read_text()}}))
 else:
     print("{}")
 ''')
-    command = shlex.join([sys.executable, str(script), MARKER])
+    command = shlex.join([sys.executable, str(script)])
     bundle = root / "bundle.json"
     bundle.write_text(json.dumps({
         "schema": hook_bundles.SCHEMA, "name": "prompt-example", "owner": "fixture",
@@ -124,7 +125,13 @@ def test_opencode_consumes_context_only_in_originating_session(opencode_systems)
     assert unrelated == ["baseline"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
+class StalePromptContext(AssertionError):
+    pass
+
+
+@pytest.mark.xfail(strict=True, raises=StalePromptContext,
                    reason="OpenCode retains earlier prompt notes in the session context map")
 def test_opencode_next_prompt_excludes_stale_context(opencode_systems):
+    if opencode_systems[2] == ["baseline", MARKER]:
+        raise StalePromptContext(opencode_systems[2])
     assert opencode_systems[2] == ["baseline"]
