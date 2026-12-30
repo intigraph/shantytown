@@ -595,7 +595,9 @@ def render(snapshot, budget=6000):
         snapshot["comments"] = (f"comments {COMMENTS_UNREAD}" if "reason" in comments
                                 else "0 comments on this item")
     while len(json.dumps(snapshot, ensure_ascii=True, sort_keys=True)) > budget and snapshot.get("nodes"):
-        node = snapshot["nodes"][-1]
+        # A verbose item could evict every explicit IRI and directive. Trim
+        # the longest fact list first, breaking ties in favour of earlier nodes.
+        node = max(reversed(snapshot["nodes"]), key=lambda n: len(n.get("facts", ())))
         if node.get("facts"):
             node["facts"].pop()
             node["state"] = "PARTIAL"

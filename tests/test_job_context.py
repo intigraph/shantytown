@@ -222,3 +222,21 @@ def test_explicit_nodes_survive_reference_outage_and_fill_bound(configured):
     assert [n["iri"] for n in result["nodes"]] == [ONTO + "item-1", *nodes]
     assert result["state"] == "UNKNOWN" and "references UNKNOWN" in str(result["warnings"])
     assert not context.collect(None, "item-1", nodes + ["urn:d"], ask=ask)["nodes"]
+
+
+def test_verbose_item_cannot_evict_exact_iris_from_prompt(configured):
+    def ask(server, name, params, task, timeout):
+        if name == "references_to":
+            return answer([{"s": "urn:rule", "p": ONTO + "trackedBy"}])
+        if params["entity"] == "urn:rule":
+            return answer([{"p": RDF, "o": ONTO + "Directive"}])
+        return answer([{"p": ONTO + "text", "o": str(i) + "x" * 399}
+                       for i in range(context.MAX_FACTS)])
+
+    snapshot = context.collect(None, "item-1", ["urn:explicit"], ask=ask)
+    body = context.render(snapshot).splitlines()[-1]
+    assert len(body) <= 6000
+    nodes = json.loads(body)["nodes"]
+    assert [n["iri"] for n in nodes] == [ONTO + "item-1", "urn:explicit", "urn:rule"]
+    assert nodes[0]["facts_omitted"] and nodes[1]["facts_omitted"]
+    assert nodes[2]["facts"][0]["value"] == ONTO + "Directive"
