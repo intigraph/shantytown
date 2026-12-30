@@ -12,6 +12,13 @@ Tool-hook exit 2, a deny decision, other errors and timeouts prevent the tool ca
 A dangerous card opts into OpenCode's `--auto`; explicit deny permissions and the
 hook bridge remain active.
 
+Ephemeral OpenCode jobs with a tool profile use a private home and XDG
+config, data, state and cache directories under their job settings directory.
+Relaunching the job reuses those directories. The launcher clears inherited
+inline config and config directory overrides and disables project config.
+Keep provider settings in the role or agent file. Profiled jobs refuse extra
+plugins, instruction overrides and a bridge outside that file’s directory.
+
 ## Codex with Ollama
 
 Use a per-agent Codex config override, so changing a local card never changes all

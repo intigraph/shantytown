@@ -14,6 +14,32 @@ from pathlib import Path
 PLUGIN_NAME = "shantytown-bridge.js"
 
 
+def _job_environment(card, root, settings_path):
+    from dataclasses import replace
+    from .job_tools import selected, settings_target
+
+    if selected(root, card.name) is None:
+        return {}
+    target = settings_target(root, replace(card, harness="opencode"))
+    if (Path(settings_path).absolute() != target.absolute() or target.is_symlink()
+            or target.parent.is_symlink() or not target.is_file()):
+        raise ValueError("OpenCode job requires its own regular settings file")
+
+    # A relaunch must find its own history. Keep it under the settings tree
+    # retired with this job, away from the operator and sibling jobs.
+    home = target.parent.resolve() / "home"
+    paths = {"HOME": home, "XDG_CONFIG_HOME": home / ".config",
+             "XDG_DATA_HOME": home / ".local-share", "XDG_STATE_HOME": home / ".state",
+             "XDG_CACHE_HOME": home / ".cache"}
+    for path in paths.values():
+        if path.is_symlink():
+            raise ValueError("OpenCode job state must not alias another directory")
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.stat().st_mode & 0o077:
+            raise ValueError("OpenCode job state must be private")
+    return {key: str(path) for key, path in paths.items()}
+
+
 def private_write(path, text):
     target = Path(path).resolve()
     with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as f:
@@ -151,7 +177,14 @@ def make_harness(base):
                 env["ST_ROLE_DOMAIN"] = card.domain
             # Carry the exact launch selection to tools; absence must clear a
             # stale parent model rather than claim another card's provenance.
-            line = "env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS " + " ".join(
+            prefix = "env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS "
+            if isolated := _job_environment(card, root, settings_path):
+                env.update(isolated)
+                # Inline config merges even with an explicit OPENCODE_CONFIG.
+                prefix += ("-u OPENCODE_CONFIG_CONTENT -u OPENCODE_CONFIG_DIR "
+                           "-u OPENCODE_TEST_HOME -u OPENCODE_PERMISSION ")
+                env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+            line = prefix + " ".join(
                 f"{k}={shlex.quote(v)}" for k, v in env.items())
             line += " opencode"
             if card.dangerous:
