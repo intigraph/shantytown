@@ -1097,3 +1097,55 @@ def test_labelled_refill_rechecks_late_attempt(tmp_path, archive):
 
     fill(tmp_path, [sprint_task("a")], pol=policy(require_ready_label="sprint"), heads=heads)
     assert not eph.tickets(tmp_path)
+
+
+def test_ranked_p0_room_after_ordinary_queue(tmp_path):
+    pol = policy(max_agents=10, priority_slots=2, recruit_reserve=1)
+    for suffix in "abcde":
+        eph.write(tmp_path, dict(name="eph-task-" + suffix * 6, state=eph.LIVE,
+                                 item=suffix, priority=1, harness="codex"))
+
+    def only_codex(h):
+        return h == "codex"
+
+    fill(tmp_path, [row("one", priority=1), row("two", priority=1)], pol=pol, admits=only_codex)
+    assert len(eph.tickets(tmp_path)) == 2
+    out, reads = fill(tmp_path, [row("ordinary")], pol=pol)
+    assert reads == [1] and not out.queued
+    status = recruit.status_lines(tmp_path, pol, eph.pool_state(tmp_path), eph.live(tmp_path),
+                                  eph.tickets(tmp_path), NOW)
+    assert "2 recruitable slot(s)" in status and "2 P0-only" in status
+    rows = [row("ordinary"), *(row(f"urgent-{i}", priority=0) for i in range(3))]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=only_codex)
+    assert out.free == len(out.queued) == 2
+    assert all(t["priority"] == 0 for t in out.queued)
+    assert fill(tmp_path, rows, pol=pol)[1] == []
+
+
+def test_ranked_parallel_releases_recount_p0_room(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    pol = policy(max_agents=2, priority_slots=1)
+    fill(tmp_path, [row("ordinary")], pol=pol)
+    ready = Barrier(2, timeout=5)
+
+    def release(item):
+        def heads(repo):
+            ready.wait()
+            return []
+
+        return fill(tmp_path, [row(item, priority=0)], pol=pol, heads=heads)[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(release, ["first", "second"]))
+    assert [out.free for out in results] == [1, 1]
+    assert sum(len(out.queued) for out in results) == 1
+    assert len(eph.tickets(tmp_path)) == 2
+
+
+def test_ranked_p0_respects_harness_cap_and_governor(tmp_path):
+    pol = policy(max_agents=5, priority_slots=1, max_agents_by_harness={"codex": 2})
+    rows = [row("first", priority=0), row("second", priority=0), row("third", priority=0)]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=lambda h: h == "codex")
+    assert [t["harness"] for t in out.queued] == ["codex", "codex"]

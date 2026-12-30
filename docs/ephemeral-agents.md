@@ -2066,6 +2066,8 @@ claim takes the last slot in the totals. The check also accounts for delays,
 item waits and harness and job caps. Several tickets may fit the same slot.
 Launch checks still apply.
 Recruitable room also accounts for queued work and the explicit reserve.
+With ranked recruitment enabled, status breaks that total into ordinary
+and P0-only slots.
 The last ready-work admission uses the original ticket’s enqueue time.
 For a capacity retry or a launched job, status looks up the original local
 admission receipt by event ID. Without that receipt the retry or job adds
@@ -2083,7 +2085,7 @@ ready-work event (an item became ready or was ranked), authorized for an
 administrator, lead or human shell under the normal identity policy. Set `reserve = 2` in
 `[ephemeral.pool]` to leave two slots for reviews and other explicit launches.
 The default is zero. For both ranked fills and ready-work events, start with
-`total = max(0, max_agents - reserve)`. Recruitable room is the smaller of
+`total = max(0, max_agents - reserve)`. Ordinary room is the smaller of
 
 - `total - all occupied slots`
 - `max(0, total - P0-only slots) - occupied non-P0 slots`
@@ -2094,7 +2096,12 @@ wait (`waits_on`) and held tickets still in the queued state whose
 With two slots, one P0-only slot, no explicit reserve, one live P0 and
 an empty queue, both limits leave one general slot free.
 
-A fill stops when either limit is exhausted, when the pool is paused or
+Ranked P0 candidates use the first limit alone. For example, with nine
+slots, two P0-only slots and no review reserve, five ordinary jobs and
+two queued P1 tickets leave room for two ranked P0 tickets. Each harness
+also applies its own cap and priority slots.
+
+A ranked fill stops when total room is exhausted, when the pool is paused or
 draining, or when the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
 concurrent triggers cannot recruit past the target.
 
@@ -2895,8 +2902,8 @@ inside `max_agents`, so the host never runs more jobs.
   pressure, the governor and a harness capped at 0 hold a P0 too, and the
   refusal names which one.
 - A P0 that is queued while it could start kicks the drain at once.
-- The recruiter fills only ordinary slots, also when it picks a P0 item. Its P0
-  ticket may then use a reserved slot like any other.
+- Ranked recruitment can use P0-only slots for P0 items. Ready-work event
+  recruitment still checks ordinary room. Both respect the explicit review reserve.
 - A ticket whose item becomes P0 may use a reserved slot from then on. `--priority 0` on an
   item that is not P0 needs `--priority-reason TEXT`, and so does one whose priority
   cannot be read while slots are reserved. `--list` shows on every job and ticket who
