@@ -1114,7 +1114,7 @@ def test_ranked_p0_room_after_ordinary_queue(tmp_path):
     assert reads == [1] and not out.queued
     status = recruit.status_lines(tmp_path, pol, eph.pool_state(tmp_path), eph.live(tmp_path),
                                   eph.tickets(tmp_path), NOW)
-    assert "2 recruitable slot(s)" in status and "2 P0-only" in status
+    assert "2 recruitable slot(s)" in status[0] and "2 P0-only" in status[0]
     rows = [row("ordinary"), *(row(f"urgent-{i}", priority=0) for i in range(3))]
     out, _ = fill(tmp_path, rows, pol=pol, admits=only_codex)
     assert out.free == len(out.queued) == 2
