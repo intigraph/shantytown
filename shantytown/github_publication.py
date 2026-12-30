@@ -1,0 +1,145 @@
+"""Final GitHub text boundary. Yupana owns policy and rendering."""
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import asdict
+
+from . import ephemeral as eph
+from collections.abc import Callable
+from dataclasses import dataclass, field
+import re
+
+
+class Refused(eph.Refused):
+    """The proposed text must not be sent."""
+
+
+@dataclass(frozen=True)
+class Publication:
+    repository_id: int
+    repository: str
+    operation: str
+    target: str
+    agent: str
+    body: str = field(repr=False)
+
+
+def checked_publication(
+    *,
+    repo: str,
+    resolved: dict,
+    operation: str,
+    target: str,
+    author: str,
+    bound_name: str,
+    body: str,
+    evaluate: Callable[[Publication], bool],
+) -> Publication:
+    """Check one final payload and return the exact request evaluated.
+
+    Target identifies the specific object or creation context (including
+    head/base where applicable). Call afresh for each attempted write.
+    Only a trusted Yupana client may supply evaluate. It must return True
+    exclusively for an explicit allow of this request.
+    """
+    if (type(resolved) is not dict or type(resolved.get("id")) is not int
+            or resolved["id"] <= 0 or type(repo) is not str
+            or type(resolved.get("full_name")) is not str
+            or resolved["full_name"].lower() != repo.lower()
+            or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
+            or repo.split("/")[1] in (".", "..")):
+        raise Refused("unverified GitHub repository")
+    if (type(author) is not str or type(bound_name) is not str
+            or author != bound_name or not re.fullmatch(r"[A-Za-z0-9_-]+", author)):
+        raise Refused("unverified agent identity")
+    if (type(body) is not str or any(type(value) is not str or not value.strip()
+                                     or not value.isprintable() or value != value.strip()
+                                     for value in (operation, target))):
+        raise Refused("incomplete GitHub publication")
+    request = Publication(resolved["id"], resolved["full_name"], operation, target, author, body)
+    try:
+        allowed = evaluate(request)
+    except Exception:
+        # Transport errors can include the entire private request.
+        allowed = False
+    if allowed is not True:
+        raise Refused("GitHub publication not authorized by Yupana; refer to operator")
+    return request
+
+
+def installed():
+    return shutil.which("yupana")
+
+
+def _identity(job, repo, number, head):
+    if job is None:
+        from .actor_identity import authenticated_actor
+        bound = authenticated_actor()
+        return os.environ.get("SHANTY_AGENT", bound), bound
+    root, rec = job
+    if root is None or not eph.record_is_job(rec, "task", "triage", "review"):
+        raise Refused("missing publication job")
+    name = rec["name"]
+    saved = eph._read_record(root, eph._path(root, name), trusted=True)
+    if (saved.get("repo") != repo or saved.get("forge", "github") != "github"
+            or any(saved.get(k) != rec.get(k) for k in ("job", "repo", "item", "spawned_at"))
+            or saved.get("pr") and saved["pr"] != number):
+        raise Refused("publication job mismatch")
+    if rec["job"] == "review":
+        target = eph.review_target(root, name)
+        if (target["forge"], target["repo"], target["pr"], target["head"]) != (
+                "github", repo, number, head):
+            raise Refused("review binding mismatch")
+    return name, saved["name"]
+
+
+def _response(pairs):
+    if len(pairs) != 1 or pairs[0][0] != "body" or type(pairs[0][1]) is not str:
+        raise ValueError
+    return dict(pairs)
+
+
+def approved(api, repo, operation, target, body, *, forge="github", job=None,
+             number=None, head=None, repository_id=None):
+    """Run once for this send, after existing guards and all generated trailers."""
+    if forge != "github" or not (tool := installed()):
+        return body
+    try:
+        author, bound = _identity(job, repo, number, head)
+        if number is not None and (type(number) is not int or number <= 0):
+            raise Refused("invalid target")
+        resolved = api(f"repos/{repo}") if repository_id is None else {
+            "id": repository_id, "full_name": repo}
+        def evaluate(request):
+            nonlocal result
+            data = json.dumps(asdict(request), ensure_ascii=False).encode()
+            if len(data) > 512 * 1024:
+                return False
+            reply = subprocess.run([tool, "github-publication"], input=data, timeout=15,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/")
+            if reply.returncode != 0 or len(reply.stdout) > 512 * 1024:
+                return False
+            result = json.loads(reply.stdout.decode("utf-8"), object_pairs_hook=_response)["body"]
+            # Verify the wire contract without choosing owners or rendering a post.
+            marker = "-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent "
+            footer = marker + f"`{author}`"
+            text = body.rstrip()
+            if text.endswith(footer):
+                text = text[:-len(footer)].rstrip()
+            return (bool(text) and result.count(marker) == 1 and len(result) <= 65536
+                    and result == text + "\n\n" + footer)
+
+        result = None
+        checked_publication(repo=repo, resolved=resolved, operation=operation, target=target,
+                            author=author, bound_name=bound, body=body, evaluate=evaluate)
+        return result
+    except Exception:
+        # Subprocess, API and decoder exceptions can all carry private text.
+        pass
+    raise Refused("GitHub publication refused; verify identity and refer to operator")
+
+
+def comment(api, repo, number, body, *, forge="github", job=None, head=None):
+    return approved(api, repo, "comment.create", f"issues/{number}", body,
+                    forge=forge, job=job, number=number, head=head)

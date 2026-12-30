@@ -1411,3 +1411,21 @@ def test_protected_publication_takes_over_prior_review_label(reviewed):
     eph.write(reviewed.root, reviewed.rec)
     reviewed.approve()
     assert reviewed.names() == ["hold"] and not reviewed.armed()
+
+
+def test_queued_hold_uses_job_and_keeps_marker(tmp_path, held, publication_tool, monkeypatch):
+    from contextlib import nullcontext
+    fake, rec, pending, at = held
+    monkeypatch.setenv("SHANTY_AGENT", "controller")
+    rec.update(name="eph-task-abc123", job="task", state=eph.DONE, result={"verdict": "done"})
+    pending["body"] = hold_comment.render(hold_comment.DEFAULT, at)
+    eph.write(tmp_path, rec)
+    for _ in range(2):
+        assert not hold_comment.retry(tmp_path, lambda _: nullcontext(fake))
+    row, = fake.comments
+    assert row["body"].splitlines()[0] == pending["body"]
+    if rec["forge"] == "github":
+        request, = publication_tool
+        assert request["agent"] == rec["name"] and row["body"].endswith("`eph-task-abc123`")
+    else:
+        assert not publication_tool and row["body"] == pending["body"]

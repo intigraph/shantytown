@@ -859,3 +859,23 @@ def test_overlap_body_budget(candidate, public, size, count):
         submit()
     assert len(attempts) == len(forge.writes) == 1
     assert forge.comments == []
+
+
+def test_publication_checks_complete_creation_text(candidate, publication_tool):
+    forge = Forge()
+    create(forge)
+    request, = publication_tool
+    assert request["repository_id"] == 123 and request["repository"] == REPO
+    assert request["operation"] == "pull.create" and HEAD in request["target"]
+    assert "Overlap preflight:" in request["body"]
+    assert forge.writes[0]["body"] == request["body"].rstrip() + (
+        "\n\n-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `writer`")
+
+
+def test_refusal_precedes_create_attempt(candidate, publication_tool, monkeypatch):
+    from shantytown import actor_identity
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: None)
+    forge = Forge()
+    with pytest.raises(p.Refused, match="operator") as error:
+        create(forge)
+    assert error.value.create_sent is False and not forge.writes and not publication_tool

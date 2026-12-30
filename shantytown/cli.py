@@ -5201,10 +5201,14 @@ def _spawn_review_only(a, job):
 
 def _spawn_direct_review_comment(root, rec, verdict, head, summary):
     body = _public_review_body(rec, verdict, head, summary)
+    from . import github_publication
+    approved = github_publication.comment(
+        _gh_json, rec["repo"], rec["pr"], body, forge=providers.for_record(rec).name,
+        job=(root, rec), head=head)
     reservation, prior = review_publication.claim(root, rec, head, verdict, body=body)
     if prior:
         return prior.get("url", ""), review_publication.replay_note(prior)
-    url, note = _spawn_post_review_comment(rec, verdict, head, body)
+    url, note = _spawn_post_review_comment(rec, verdict, head, approved)
     if url:
         review_publication.confirm(root, reservation, {"state": "posted", "url": url})
     return url, note
@@ -5450,6 +5454,10 @@ def _spawn_post_review_entry(a, name, sender):
             outcome, note = prior, review_publication.replay_note(prior)
         else:
             send = sender(rec)
+            from . import github_publication
+            body = github_publication.comment(
+                send, target["repo"], target["pr"], body, forge=target["forge"],
+                job=(a.root, rec), head=entry["head"])
             result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
             comment_id = int(result["id"])
             back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
@@ -5698,6 +5706,10 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, 
     try:
         body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
             rec, "request-changes", head, summary, receipt_only=comment_posted)
+        from . import github_publication
+        body = github_publication.approved(
+            gh, repo, "review.create", f"pulls/{pr}/reviews@{head}", body,
+            job=(root, rec), head=head, number=pr)
         reservation, prior = (review_publication.claim(
             root, rec, head, "request-changes", native=True) if root is not None else (None, None))
         back = None
@@ -7929,7 +7941,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 from .task_checkpoint import publish
                 result = publish(rec, a.head, api=_publication_api(rec))
             else:
-                result = task_publication.publish(rec, a.head, gh=_publication_api(rec))
+                result = task_publication.publish(rec, a.head, gh=_publication_api(rec), root=a.root)
             title = getattr(a, "pr_title", None)
             body_file = getattr(a, "pr_body_file", None)
             if not result.get("pr"):
@@ -7964,7 +7976,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raw = sys.stdin.read(70000) if str(body_file) == "-" else body_file.read_text(encoding="utf-8")[:70000]
                     body = raw
                 try:
-                    result = update_metadata(rec, result, title, body, api=_publication_api(rec),
+                    result = update_metadata(rec, result, title, body, api=_publication_api(rec), root=a.root,
                                              scope_change=getattr(a, "pr_scope_change", False))
                 except eph.Refused as error:
                     # The push itself is published and verified; only metadata failed.
@@ -9241,7 +9253,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             check_launch()
             # Before the write: a refusal here must still find the record that
             # admission wrote, or nothing ends the launch and it keeps its slot.
-            if req.job == "review" and providers.for_record(rec).bound_review:
+            from . import github_publication
+            if req.job == "review" and (providers.for_record(rec).bound_review
+                                        or github_publication.installed()):
                 eph.bind_review_target(a.root, rec)
             eph.write(a.root, rec)
             expected_launch = None

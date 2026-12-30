@@ -679,3 +679,29 @@ def test_direct_interleaved_blockers_keep_their_own_receipts(tmp_path, monkeypat
         assert send(finding, "edited")[0] == f"https://example.test/{finding}"
     assert len(bodies) == 2
     assert all("Private" not in body for body in bodies)
+
+
+def test_bound_review_publication(tmp_path, monkeypatch, publication_tool):
+    job = dict(JOB, forge="github")
+    eph.write(tmp_path, job)
+    eph.bind_review_target(tmp_path, job)
+    f = ReviewForge()
+    def gh(path):
+        if path == "repos/o/n":
+            return dict(id=17, full_name="o/n")
+        return f.gh(path)
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    sent = []
+    def post(rec, verdict, head, body):
+        sent.append(body)
+        return "https://example.test/comment", "posted"
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", post)
+    cli._spawn_direct_review_comment(tmp_path, job, "request-changes", HEAD, "report")
+    cli._spawn_request_changes(job, HEAD, "report", root=tmp_path, gh=gh, run=f.run)
+    assert [doc["operation"] for doc in publication_tool] == ["comment.create", "review.create"]
+    assert sent[0].endswith("`eph-review-abc123`")
+    assert f.posted[0]["body"].startswith(cli._CHANGES_REVIEW_MARK)
+    assert f.posted[0]["body"].endswith("`eph-review-abc123`")
+    with pytest.raises(eph.Refused):
+        cli._spawn_direct_review_comment(tmp_path, job, "approve", OLD, "report")
+    assert len(sent) == 1

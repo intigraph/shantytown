@@ -2484,3 +2484,15 @@ def test_public_repair_removes_legacy_values_inside_unclosed_fence(source, monke
         source, monkeypatch, 'github', draft=False, title=FEAT, body=body)
     checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes == [('patch', {'body': prose})]
+
+
+def test_approved_metadata_readback_and_repeat(source, monkeypatch, publication_tool):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    eph.write(root, rec)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    body = BODY
+    for _ in range(2):
+        checkpoint.update_metadata(rec, receipt, None, body, api=api, root=root)
+        body = writes[-1][1]['body']
+        assert body.count("Sent by") == 1 and body.endswith("`eph-task-abc123`")
+    assert [doc['operation'] for doc in publication_tool] == ['pull.edit'] * 2

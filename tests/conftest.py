@@ -886,3 +886,32 @@ def _neutral_operator_policy(monkeypatch):
     config. A test that needs another policy sets its own."""
     from shantytown import config, operator_policy
     monkeypatch.setattr(operator_policy, '_load', lambda root=None: (config.OperatorPolicy(), None))
+
+
+@pytest.fixture(autouse=True)
+def isolated_github_publication(monkeypatch):
+    """A developer's installed policy executable must never receive fixture text."""
+    from shantytown import github_publication
+    monkeypatch.setattr(github_publication, "installed", lambda: None)
+
+
+@pytest.fixture
+def publication_tool(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from shantytown import github_publication as publication, actor_identity
+
+    requests = []
+    def run(argv, *, input, timeout, stdout, stderr, cwd):
+        assert argv == ["/tools/yupana", "github-publication"]
+        doc = json.loads(input)
+        assert set(doc) == {"repository_id", "repository", "operation", "target", "agent", "body"}
+        requests.append(doc)
+        footer = "-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `" + doc["agent"] + "`"
+        body = doc["body"].rstrip().removesuffix(footer).rstrip() + "\n\n" + footer
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"body": body}).encode())
+
+    monkeypatch.setattr(publication, "installed", lambda: "/tools/yupana")
+    monkeypatch.setattr(publication, "subprocess", SimpleNamespace(run=run, PIPE=-1, DEVNULL=-3))
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: "writer")
+    return requests
