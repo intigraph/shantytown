@@ -22,7 +22,7 @@ def test_ready_workflow_head_comments_once_without_arming(tmp_path, filename):
     assert mark(f, tmp_path)[0] == 'awaiting-lead-approval'
     assert mark(f, tmp_path)[0] == 'awaiting-lead-approval'
     assert not f.calls and len(f.comments) == 1
-    assert f.comments[0][-1] == f'body=workflow change awaiting lead approval at {HEAD}'
+    assert f.comments[0] == f'workflow change awaiting lead approval at {HEAD}'
     records = [json.loads(line) for line in (eph.ledger_dir(tmp_path) / 'workflow-awaiting.jsonl').read_text().splitlines()]
     assert [r['outcome'] for r in records] == ['commenting', 'commented']
     assert all(r['classification'] == 'workflow-change' and r['head'] == HEAD for r in records)

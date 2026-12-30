@@ -648,6 +648,9 @@ def finalize(rec, receipt, title, body, *, api, public=None, root=None):
     if append_summary and body is not None:
         # The job wrote this body during its run; replacing it with the summary
         # silently lost its install notes and deployment values.
+        from . import github_publication
+        if forge == 'github' and github_publication.installed():
+            current = github_publication.without_footer(current, rec['name'])
         composed = kept_body(current, body)
         if composed is not None and len(composed.encode()) > METADATA_BODY_MAX:
             body, body_kept = info.get('body') or '', 'kept as is; the summary would pass the size limit'

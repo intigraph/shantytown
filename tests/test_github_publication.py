@@ -95,3 +95,36 @@ def test_external_or_invalid_reply_never_publishes(monkeypatch, publication_tool
                             "outside/project", 1, "private")
     assert "private" not in str(exc.value) and exc.value.__context__ is None
     assert run.call_count == 1 and "private" not in str(run.call_args.args)
+
+
+@pytest.mark.parametrize("invalid", ["mismatch", "timeout", "oversize", "redirect", "malformed"])
+def test_refused_comment_leaves_marker_unwritten(invalid, publication_tool, monkeypatch):
+    from shantytown import github_publication as publication, pr_binding
+    forge = pr_binding.GitHubAdapter()
+    identity = {"full_name": "Example/Project", "id": 7}
+    forge.api = Mock(return_value=identity)
+    text = "private"
+    if invalid == "mismatch":
+        monkeypatch.setenv("SHANTY_AGENT", "someone-else")
+    elif invalid == "timeout":
+        monkeypatch.setattr(publication.subprocess, "run", Mock(side_effect=TimeoutError(text)))
+    elif invalid == "oversize":
+        text *= 80000
+    elif invalid == "redirect":
+        identity["full_name"] = "external/project"
+    else:
+        identity["id"] = False
+    with pytest.raises(pr_binding.Refused, match="operator"):
+        forge.comment("example/project", 7, text)
+    assert all(call.args == ("repos/example/project",) for call in forge.api.call_args_list)
+    assert not publication_tool
+
+
+def test_lifecycle_marker_uses_resolved_repository(publication_tool):
+    from shantytown import pr_binding
+    forge = pr_binding.GitHubAdapter()
+    forge.api = Mock(return_value={"full_name": "Example/Project", "id": 7})
+    text = "closed\n\n<!-- marker -->"
+    forge.comment("example/project", 7, text)
+    assert publication_tool[0]["repository"] == "Example/Project"
+    forge.api.assert_called_with("repos/example/project/issues/7/comments", {"body": text + "\n\n" + FOOTER})

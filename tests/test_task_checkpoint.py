@@ -2496,3 +2496,15 @@ def test_approved_metadata_readback_and_repeat(source, monkeypatch, publication_
         body = writes[-1][1]['body']
         assert body.count("Sent by") == 1 and body.endswith("`eph-task-abc123`")
     assert [doc['operation'] for doc in publication_tool] == ['pull.edit'] * 2
+
+
+def test_private_summary_follows_the_original_body_before_signature(source, monkeypatch, publication_tool):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', visibility='private')
+    eph.write(root, rec)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    checkpoint.update_metadata(rec, receipt, None, BODY, api=api, root=root)
+    checkpoint.finalize(rec, receipt, checkpoint.WIP_TITLE, SUMMARY, api=api, root=root, public=False)
+    final = api(f"repos/{rec['repo']}/pulls/7")['body']
+    assert final.startswith(BODY) and SUMMARY in final
+    assert final.count('Bead:') == final.count('Sent by') == 1
+    assert final.endswith("`eph-task-abc123`")

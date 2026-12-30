@@ -206,7 +206,11 @@ def test_supersession_proves_replacement_and_records_reason(fault, store):
     if fault == 'hold': pr['labels'] = [dict(name='hold')]
     if fault == 'unmerged': replacement['merged'] = False
     calls, reads = [], [0]
-    def gh(path, *args):
+    posted = []
+    def gh(path, *args, payload=None):
+        if payload is not None:
+            assert '--input' in args
+            posted.append(payload)
         assert args[-2:] == ('--hostname', 'github.com')
         args = args[:-2]
         calls.append((path, args))
@@ -229,7 +233,7 @@ def test_supersession_proves_replacement_and_records_reason(fault, store):
     else:
         assert pt.close_superseded(rec, HEAD, 8, 'covered by replacement', gh=gh,
                                 checkout=cli._spawn_checkout, forge_by_repo={})['verified']
-        assert any('body=Superseded by #8: covered by replacement' in args for _, args in calls)
+        assert posted == [{'body': 'Superseded by #8: covered by replacement'}]
 
 
 def test_protected_triage_cannot_close_any_pr():
@@ -1036,12 +1040,12 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
         assert path == f'repos/o/n/git/commits/{middle}'
         return dict(sha=middle, parents=[] if fault == 'uncontained' else [dict(sha=HEAD)])
 
-    def github(path, *args):
+    def github(path, *args, payload=None):
         assert kind == GITHUB, 'wrong forge'
         assert args[-2:] == ('--hostname', 'github.com')
         args = args[:-2]
         return request(path, args[1] if args else 'GET',
-                       dict([args[3].split('=', 1)]) if args else None)
+                       payload or (dict([args[3].split('=', 1)]) if args else None))
 
     def forgejo(api, path, body=None, *, method=None):
         assert kind == FORGEJO and api.base == 'https://forge.example'

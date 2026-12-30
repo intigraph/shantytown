@@ -133,7 +133,7 @@ class GitHub:
         return name in contexts
 
     def close_superseded(self, api, comments, path, reason):
-        api(comments, '-X', 'POST', '-f', f'body={reason}')
+        api(comments, '-X', 'POST', '--input', '-', payload={'body': reason})
         api(path, '-X', 'PATCH', '-f', 'state=closed')
 
     def branch_head(self, api, repo, branch):

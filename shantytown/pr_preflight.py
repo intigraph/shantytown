@@ -873,7 +873,7 @@ def run(*args, **kwargs):
 
 def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
          create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False, hold_details=None,
-         hold_paths=False, queue_hold=False, job=None, progress, ending_public=None):
+         hold_paths=False, queue_hold=False, job=None, claimed=None, progress, ending_public=None):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -1066,7 +1066,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     try:
         final_body = github_publication.approved(
             api, repo, "pull.create", f"{first_candidate['head_ref']}@{final_candidate['head']}->{base}",
-            body + appendix, forge=forge, job=job, repository_id=repository_id)
+            body + appendix, forge=forge, job=job, repository_id=repository_id, claimed=claimed)
     except github_publication.Refused as error:
         raise Refused(str(error)) from None
     progress.update(sent=True, hold=hold)

@@ -32,7 +32,8 @@ class WorkflowForge(Forge):
 
     def run(self, argv, **kw):
         if argv[1:3] == ['api', 'repos/o/n/issues/7/comments']:
-            self.comments.append(argv)
+            assert argv[-2:] == ['--input', '-']
+            self.comments.append(json.loads(kw['input'])['body'])
             return CompletedProcess(argv, 0, '{}', '')
         return super().run(argv, **kw)
 
@@ -53,7 +54,7 @@ def test_approval_enqueues_once_and_audits_private_identity_public_head(tmp_path
     assert records[1]['actor'] == 'manager' and records[1]['head'] == HEAD
     assert all(r['identity_mode'] == 'verified' for r in records)
     assert 'manager' not in str(f.comments)
-    assert f.comments[0][-1] == f'body=workflow change approved for the merge queue at {HEAD}'
+    assert f.comments[0] == f'workflow change approved for the merge queue at {HEAD}'
     assert 'admitted' in (eph.ledger_dir(tmp_path) / 'pr-events.jsonl').read_text()
 
 
@@ -203,7 +204,7 @@ def test_compat_approval_labels_every_receipt(tmp_path, role):
     events = [json.loads(line) for line in
               (eph.ledger_dir(tmp_path) / 'pr-events.jsonl').read_text().splitlines()]
     assert 'identity_mode=compat-unverified' in events[-1]['detail']
-    assert 'approved (unverified caller identity)' in f.comments[0][-1]
+    assert 'approved (unverified caller identity)' in f.comments[0]
     assert 'manager' not in str(f.comments)
 
 
@@ -249,3 +250,15 @@ def test_cli_failed_auth_never_falls_back(store, monkeypatch):
     monkeypatch.setattr(workflow, 'approve', lambda *a, **kw: pytest.fail('no fallback'))
     assert cli.main(['--root', str(root), 'agent', 'spawn', '--approve-workflow',
                      'o/n#7', '--head', HEAD]) == cli.REFUSED
+
+
+def test_workflow_publication_matches_attested_author(publication_tool):
+    f = WorkflowForge()
+    def gh(path):
+        assert path == 'repos/o/n'
+        return dict(id=1, full_name='o/n')
+    with pytest.raises(eph.Refused):
+        workflow._comment(gh, f.run, 'o/n', 7, 'receipt', actor='different')
+    assert not f.comments
+    workflow._comment(gh, f.run, 'o/n', 7, 'receipt', actor='writer')
+    assert f.comments[0].startswith('receipt\n\n') and f.comments[0].endswith('`writer`')

@@ -4713,18 +4713,21 @@ def _spawn_inside(a, *, principal=None) -> str | None:
                                 pane_pid=reader)
 
 
-def _gh_json(*args):
+def _gh_json(*args, **kwargs):
     from .pr_drain_budget import active
     budget = active.get()
     if budget is not None and args[0] != "graphql":
         budget.debit(lambda: _gh_request("rate_limit"))
-    return _gh_request(*args)
+    return _gh_request(*args, **kwargs)
 
 
-def _gh_request(*args):
+def _gh_request(*args, payload=None):
     import subprocess
-    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=60)
+    options = {"input": json.dumps(payload)} if payload is not None else {}
+    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=60, **options)
     if r.returncode != 0:
+        if payload is not None:
+            raise RuntimeError("GitHub write failed")
         raise RuntimeError(f"gh api {args[0]} failed: {(r.stderr or '').strip()[:160]}")
     return json.loads(r.stdout)
 
@@ -7735,6 +7738,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if not a.verdict:
                 raise eph.Refused("--report needs --verdict")
             job = eph.read(a.root, me) or {}
+            if job and job.get("name") != me:
+                raise eph.Refused("report record names another job")
             if job.get("result") is not None:
                 report_unsaved = False
                 raise eph.Refused("this job already has a final result")
@@ -7899,7 +7904,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 raise eph.Refused("supersession has no dry-run mutation")
             result = pr_triage.close_superseded(eph.read(a.root, inside), a.head,
-                        a.close_superseded, a.summary, gh=_gh_json, checkout=_spawn_checkout,
+                        a.close_superseded, a.summary, gh=_gh_json, checkout=_spawn_checkout, root=a.root,
                         forge_by_repo=policy.forge_by_repo)
             print(json.dumps(result))
             return OK
@@ -7933,6 +7938,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     or claimed and claimed != me):
                 raise eph.Refused("--publish requires this task job's own verified identity")
             rec = eph.read(a.root, me)
+            if rec and rec.get("name") != me:
+                raise eph.Refused("publication record names another job")
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
             from . import read_only_job

@@ -784,3 +784,28 @@ and natural events at both receivers with no missed or duplicate pages or
 false clears. Roll back by stopping the shadow owner and reverting producer
 hooks while retaining journal and cursors. Only owned configuration may
 retire the prior readers after approval.
+
+## GitHub publication with Yupana
+
+When the publishing process finds `yupana` on its trusted executable search
+path, it sends the final GitHub markdown to `yupana github-publication` on
+standard input. Install a version that supports that command before enabling
+the combined installation. Configure owned destinations in Yupana. Shantytown
+has no owner list or consent switch. An outside or unknown destination needs
+the operator's approval for that specific send. There is no manual approval
+channel in this adapter, so those sends stop.
+
+The request contains the canonical GitHub repository ID and name, operation,
+target, verified agent and body. Foreground commands require an attested actor.
+Job publications use the job ledger and review launch binding, including when
+a controller sends the text. The adapter checks that the returned markdown
+keeps the original content and ends with one author signature. Missing identity,
+command errors, timeouts and invalid responses prevent the write.
+
+This applies to PR creation and description edits, review verdicts, change
+requests, hold comments and their queued retries, predecessor and supersession
+comments, workflow notices, lifecycle markers and advisory reviews. Existing
+descriptions stay in place unless the publication already calls for an edit.
+The controller's separate verdict comment queue remains Forgejo-only.
+Standalone Shantytown and other forges keep their existing publication policy.
+External clients and direct shell commands do not pass through this adapter.

@@ -1,14 +1,13 @@
 """Final GitHub text boundary. Yupana owns policy and rendering."""
 import json
 import os
+import re
 import shutil
 import subprocess
-from dataclasses import asdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
 
 from . import ephemeral as eph
-from collections.abc import Callable
-from dataclasses import dataclass, field
-import re
 
 
 class Refused(eph.Refused):
@@ -46,7 +45,7 @@ def checked_publication(
     if (type(resolved) is not dict or type(resolved.get("id")) is not int
             or resolved["id"] <= 0 or type(repo) is not str
             or type(resolved.get("full_name")) is not str
-            or resolved["full_name"].lower() != repo.lower()
+            or not resolved["full_name"].isascii() or resolved["full_name"].lower() != repo.lower()
             or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
             or repo.split("/")[1] in (".", "..")):
         raise Refused("unverified GitHub repository")
@@ -68,15 +67,25 @@ def checked_publication(
     return request
 
 
+_MARKER = "-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent "
+_MAX_BYTES = 512 * 1024
+
+
 def installed():
     return shutil.which("yupana")
 
 
-def _identity(job, repo, number, head):
+def without_footer(body, author):
+    """Only strip the same job's terminal signature before composing new trailers."""
+    return body.rstrip().removesuffix(f"{_MARKER}`{author}`").rstrip()
+
+
+def _identity(job, repo, number, head, claimed):
     if job is None:
         from .actor_identity import authenticated_actor
         bound = authenticated_actor()
-        return os.environ.get("SHANTY_AGENT", bound), bound
+        author = claimed if claimed is not None else os.environ.get("SHANTY_AGENT", bound)
+        return author, bound
     root, rec = job
     if root is None or not eph.record_is_job(rec, "task", "triage", "review"):
         raise Refused("missing publication job")
@@ -84,7 +93,7 @@ def _identity(job, repo, number, head):
     saved = eph._read_record(root, eph._path(root, name), trusted=True)
     if (saved.get("repo") != repo or saved.get("forge", "github") != "github"
             or any(saved.get(k) != rec.get(k) for k in ("job", "repo", "item", "spawned_at"))
-            or saved.get("pr") and saved["pr"] != number):
+            or saved.get("pr") is not None and (type(saved["pr"]) is not int or saved["pr"] != number)):
         raise Refused("publication job mismatch")
     if rec["job"] == "review":
         target = eph.review_target(root, name)
@@ -101,34 +110,35 @@ def _response(pairs):
 
 
 def approved(api, repo, operation, target, body, *, forge="github", job=None,
-             number=None, head=None, repository_id=None):
+             number=None, head=None, repository_id=None, claimed=None):
     """Run once for this send, after existing guards and all generated trailers."""
     if forge != "github" or not (tool := installed()):
         return body
     try:
-        author, bound = _identity(job, repo, number, head)
-        if number is not None and (type(number) is not int or number <= 0):
+        if not os.path.isabs(tool) or os.environ.get("GH_HOST", "github.com").lower() != "github.com":
+            raise Refused("unverified executable or GitHub host")
+        author, bound = _identity(job, repo, number, head, claimed)
+        if operation != "pull.create" and (type(number) is not int or number <= 0):
             raise Refused("invalid target")
         resolved = api(f"repos/{repo}") if repository_id is None else {
             "id": repository_id, "full_name": repo}
+
         def evaluate(request):
             nonlocal result
+            if len(request.body) > 65536:
+                return False
             data = json.dumps(asdict(request), ensure_ascii=False).encode()
-            if len(data) > 512 * 1024:
+            if len(data) > _MAX_BYTES:
                 return False
             reply = subprocess.run([tool, "github-publication"], input=data, timeout=15,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/")
-            if reply.returncode != 0 or len(reply.stdout) > 512 * 1024:
+            if reply.returncode != 0 or len(reply.stdout) > _MAX_BYTES:
                 return False
             result = json.loads(reply.stdout.decode("utf-8"), object_pairs_hook=_response)["body"]
             # Verify the wire contract without choosing owners or rendering a post.
-            marker = "-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent "
-            footer = marker + f"`{author}`"
-            text = body.rstrip()
-            if text.endswith(footer):
-                text = text[:-len(footer)].rstrip()
-            return (bool(text) and result.count(marker) == 1 and len(result) <= 65536
-                    and result == text + "\n\n" + footer)
+            text = without_footer(body, author)
+            return (bool(text) and result.count(_MARKER) == 1 and len(result) <= 65536
+                    and result.rstrip("\n") == f"{text}\n\n{_MARKER}`{author}`")
 
         result = None
         checked_publication(repo=repo, resolved=resolved, operation=operation, target=target,
@@ -140,6 +150,6 @@ def approved(api, repo, operation, target, body, *, forge="github", job=None,
     raise Refused("GitHub publication refused; verify identity and refer to operator")
 
 
-def comment(api, repo, number, body, *, forge="github", job=None, head=None):
+def comment(api, repo, number, body, *, forge="github", job=None, head=None, claimed=None):
     return approved(api, repo, "comment.create", f"issues/{number}", body,
-                    forge=forge, job=job, number=number, head=head)
+                    forge=forge, job=job, number=number, head=head, claimed=claimed)
