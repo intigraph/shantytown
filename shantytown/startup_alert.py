@@ -47,6 +47,34 @@ def stage(root, rec, reason, now, *, crashed=False, grant=False):
         return None
 
 
+def stage_job(root, rec):
+    """Use the recorded attempt even when another ending supplies a new story."""
+    result = rec["result"]
+    staged = stage(root, rec, result["summary"].split("\n", 1)[0], result["at"],
+                   crashed=result["cause"] != "launch refused")
+    if staged is not False:
+        # Administrator delivery belongs to the incident even during an outage.
+        rec["startup_incident"] = True
+    if staged is None:
+        rec["startup_retry"] = True
+    else:
+        rec.pop("startup_retry", None)
+
+
+def retry_jobs(root):
+    """Teardown can finish before the pending directory becomes writable."""
+    for job in eph.records(root, only=lambda rec: rec.get("startup_retry")):
+        try:
+            with eph.lock(root):
+                rec = eph.read(root, job["name"])
+                if rec and rec.get("startup_retry"):
+                    stage_job(root, rec)
+                    if not rec.get("startup_retry"):
+                        eph.write(root, rec)
+        except Exception as exc:
+            print(f"startup incident retry pending ({type(exc).__name__})", file=sys.stderr)
+
+
 def retry_drop(root, ticket):
     """The dropped ticket owns the incident until staging succeeds."""
     try:

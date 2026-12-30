@@ -577,6 +577,39 @@ def test_requeue_runs_the_checks_of_a_new_request(q, monkeypatch, capsys):
     assert _st(q.root, "--requeue", tid) == cli.OK and len(q.launched) == 1   # not marked by the refusal
 
 
+@pytest.mark.parametrize("outcome", [cli.REFUSED, cli.OK])
+@pytest.mark.parametrize("mask", [0o022, 0o002])
+def test_requeue_finishes_its_claim_after_incident_retry(q, monkeypatch, outcome, mask):
+    from shantytown import startup_alert
+
+    ticket = _queue(q.root)
+    tid = ticket["id"]
+    with monkeypatch.context() as patch, eph.lock(q.root):
+        patch.setattr(startup_alert, "stage", lambda *_: None)
+        eph.drop(q.root, tid, "private", time.time(), refused=True)
+    path = eph.kept_path(q.root, tid)
+
+    def spawn(ns):
+        startup_alert.retry_drop(q.root, ticket)
+        return outcome
+
+    monkeypatch.setattr(cli, "_cmd_spawn", spawn)
+    args = SimpleNamespace(root=q.root, requeue=tid, dry_run=False)
+    old = os.umask(mask)
+    try:
+        assert cli._spawn_requeue(args, "first") == outcome
+    finally:
+        os.umask(old)
+    saved = eph._read_record(q.root, path, trusted=True)
+    assert "startup_retry" not in saved and "requeue_claim" not in saved
+    assert len(list(startup_alert.directory(q.root).glob("*.json"))) == 1
+    if outcome == cli.REFUSED:
+        assert cli._spawn_requeue(args, "second") == cli.REFUSED
+    else:
+        with pytest.raises(eph.Refused, match="already queued"):
+            cli._spawn_requeue(args, "second")
+
+
 def test_requeue_claim_excludes_a_second_caller(q, monkeypatch):
     tid = _dropped(q.root)
     started, release = Event(), Event()

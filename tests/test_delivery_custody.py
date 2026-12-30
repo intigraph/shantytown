@@ -1304,8 +1304,8 @@ def test_startup_without_inbox_pages_live_lead_after_restart(tmp_path, monkeypat
     assert not startup_alert.unresolved(tmp_path, 'admin')
 
 
-@pytest.mark.parametrize("queued", [False, True])
-def test_launch_diagnostics_stay_out_of_administrator_status(tmp_path, monkeypatch, queued):
+@pytest.mark.parametrize("queued,interrupted", [(False, False), (True, False), (False, True)])
+def test_launch_diagnostics_stay_out_of_administrator_status(tmp_path, monkeypatch, queued, interrupted):
     from contextlib import closing
     from shantytown import ephemeral as eph, lost_starts, notice_bundle, startup_alert, stop_event
     from test_ephemeral import _rec
@@ -1334,13 +1334,33 @@ def test_launch_diagnostics_stay_out_of_administrator_status(tmp_path, monkeypat
         assert json.loads(eph.kept_path(root, ticket["id"]).read_text())["reason"] == reason
     else:
         rec = _rec(root, administrator="admin", spawned_by="admin", state=eph.LAUNCHING, now=now)
-        eph.finish(root, rec["name"], "failed", reason, "launch failed", now=now,
-                   persist_event=events.persist, comment=lambda *_: None,
-                   schedule_teardown=lambda _: None, wake=wake)
+        write = eph._write_record
+
+        def fail_pending(root, path, data):
+            if path.parent == startup_alert.directory(root):
+                raise OSError(sentinel)
+            write(root, path, data)
+
+        with monkeypatch.context() as patch:
+            if interrupted:
+                patch.setattr(eph, "_write_record", fail_pending)
+            eph.finish(root, rec["name"], "failed", reason, "launch failed", now=now,
+                       persist_event=events.persist, comment=lambda *_: None,
+                       schedule_teardown=lambda _: None, wake=wake)
         saved = eph.read(root, rec["name"])
         assert reason in saved["result"]["summary"]
         # Simulate teardown without starting a process or touching a checkout.
         eph.write(root, dict(saved, state=eph.DONE))
+        if interrupted:
+            assert not events.pending("admin") and not wakes
+            assert saved["startup_retry"] is True
+            from shantytown import ephemeral_archive
+            assert ephemeral_archive.keep_reason(root, eph.read(root, rec["name"]),
+                                                 now + ephemeral_archive.ARCHIVE_AFTER_S + 1) == "startup incident pending"
+            for _ in range(2):
+                startup_alert.retry_jobs(root)
+                startup_alert.flush(root, wake)
+            assert "startup_retry" not in eph.read(root, rec["name"])
 
     pending = events.pending("admin")
     stop = stop_event._compose_reason(pending, {}, now=now)

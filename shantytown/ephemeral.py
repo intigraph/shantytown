@@ -2744,9 +2744,7 @@ def requeue_hint(root, ticket: dict) -> str:
 
 def write_kept(path: Path, ticket: dict) -> None:
     """Replace under the ledger lock so a crash leaves either complete record."""
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
-    os.replace(tmp, path)
+    _write_record(path.parent, path, ticket)
 
 
 def dropped(root, now: float, within: float = DROPPED_VISIBLE_S, *,
@@ -7119,10 +7117,13 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             request_settle(rec)
             if failed_start:
                 from . import startup_alert
-                if startup_alert.stage(root, rec, summary.split("\n", 1)[0], now,
-                                       crashed=cause != "launch refused"):
-                    rec["startup_incident"] = True
+                startup_alert.stage_job(root, rec)
             write(root, rec)
+        elif rec.get("startup_retry"):
+            from . import startup_alert
+            startup_alert.stage_job(root, rec)
+            if not rec.get("startup_retry"):
+                write(root, rec)
     return rec
 
 

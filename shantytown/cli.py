@@ -12332,10 +12332,13 @@ def _spawn_requeue(a, caller: str) -> int:
     rc = _cmd_spawn(ns)
     if rc in (OK, REFUSED):
         with eph.lock(a.root):
-            if json.loads(path.read_text()) == claimed:
+            # Incident retry can clear its own marker while spawn runs unlocked.
+            current = eph._read_record(a.root, path, trusted=True)
+            if current.get("requeue_claim") == claimed["requeue_claim"]:
+                del current["requeue_claim"]
                 if rc == OK:
-                    ticket["requeued_at"] = time.time()
-                eph.write_kept(path, ticket)
+                    current["requeued_at"] = time.time()
+                eph.write_kept(path, current)
     return rc
 
 
@@ -12638,6 +12641,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
     if not dry_run:
         _policy, reap_cfg = _spawn_verdict_policy(a)
         from . import notice_bundle, startup_alert
+        startup_alert.retry_jobs(a.root)
         if startup_alert.directory(a.root).exists():
             startup_alert.flush(a.root, _spawn_result_route(a, panes)[2])
         if notice_bundle.database(a.root).exists():

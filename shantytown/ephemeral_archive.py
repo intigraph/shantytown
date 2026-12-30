@@ -161,6 +161,8 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
         return "not done"
     if not isinstance(rec.get("result"), dict):
         return "no result"
+    if rec.get("startup_retry"):
+        return "startup incident pending"
     ended = _ended(rec)
     if ended is None or now - ended <= ARCHIVE_AFTER_S:
         return "ended within the archive window"

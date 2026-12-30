@@ -1506,8 +1506,8 @@ bundle configuration or a known priority. Each failed attempt leaves a durable
 event before the first pane wake. The administrator receives one classified
 incident per attempt. Lost-start lines and Stop reminders omit the original
 diagnostic, which stays in the job or dropped ticket. Further failures within a minute join the
-next turn or reaper batch. If staging fails, the dropped ticket retains
-the retry without sending the diagnostic to the administrator. Consuming the
+next turn or reaper batch. If staging fails, the job record or dropped ticket
+retains the retry without sending the diagnostic to the administrator. Consuming the
 event retires any pending wake. An unconfirmed wake is never typed again. A launch
 handed back to the queue does not trigger an incident. Check
 `st agent spawn --list` for current lost starts and replacement work before
