@@ -2691,6 +2691,41 @@ each line as malformed, and the producer never offers it again. To roll back,
 set `enabled: false` in the backstop settings, let pending lines expire, then
 revert the consumer. Keep both ledgers: they hold the replay keys.
 
+### Offline review outcomes
+
+Run `python -m shantytown.review_outcomes SNAPSHOT` on a local copy of a
+state root containing `ephemeral/`. It prints JSON with one anonymous row per
+forge, repository and PR seen in jobs or admitted review and merge evidence.
+It reads hot and archived job files and `pr-events.jsonl` once. It sends
+nothing and uses no message text. Rows have no stable identifiers.
+
+The drain's `review_rounds` counts distinct admitted heads and
+`change_rounds` counts requested-change rounds. Churn notices use comment
+and change thresholds. Crew velocity aggregates comments and merges across
+a repository. The offline report puts these observations alongside outcomes
+at PR scope using the following definitions.
+
+* `admitted_review_rounds` counts distinct review heads admitted by the drain.
+  `review_rounds` counts distinct heads with approve or request-changes job
+  verdicts, including manual jobs. Each further verdict on a head adds one
+  to `repeated_same_head_verdicts`, even if the decision changed.
+* `optional_followups` sums nonnegative integer `result.optional_followups`
+  counts if supplied for every verdict in the snapshot. New scoped reports
+  count numbered optional findings, including repeats across reports. Notes
+  and filing results do not affect this count. Older reports without counts
+  leave it unknown. `blocker_repairs` counts completed
+  task jobs recruited for requested changes. It cannot establish that a
+  particular finding was fixed.
+* `merged` requires a merged verdict, merged landing or execution state, or
+  verified terminal merge proof. Queue admission alone is insufficient.
+  `post_merge_ci_red` requires an admitted failing branch task on the exact
+  verified merge commit, base branch, repository and forge. This is a
+  regression signal only. No match cannot establish green CI or causality.
+
+Counts describe the supplied records only. Zero means no matching occurrences
+in the observed history. JSON `null` means unknown. Check `sources` for
+empty or unreadable inputs. A damaged stream can leave the PR list partial.
+
 ### Review churn notices
 
 Chaski can emit a `lead` action with reason `review-churn`. The drain handles it
@@ -5992,6 +6027,21 @@ Without one, the description lists the title, changed files and
 item evidence. Public descriptions and review comments omit the
 `entities-used` block and publication receipt line.
 
+For a validated scoped review, the verdict comment carries the exact head and
+only the in-scope blockers or an approval receipt. Optional findings and notes
+stay in the private report. If the scope is missing or unclear, the comment
+keeps the redacted findings. When the comment already carries the blockers,
+the required GitHub blocking review can carry just the marked receipt.
+
+Jobs sharing a state root reuse comment receipts for the same forge,
+repository, PR, head and verdict. Each distinct set of public blockers gets
+its own receipt, even when jobs overlap. Private edits do not trigger a post.
+An uncertain acknowledgement requires reconciliation before another attempt.
+A changed verdict or new head gets its own comment. Replaying a native veto
+still checks the review and withdraws merge admission. Only a confirmed
+`DISMISSED` state for the recorded review ID and head permits a replacement.
+No comment history is edited.
+
 On an existing public PR the ending preserves authored text, including edits by
 a person. It removes an older generated section starting at the unfenced
 `<!-- st:result-summary -->` marker. Only a blank description or the checkpoint
@@ -6187,20 +6237,56 @@ A budget stop during merge policy checks leaves refusal history unchanged.
 
 ### Scoped reviews
 
-Add a single `Goal: Save pending edits` line to the item description to
-scope a review. For later rounds you can add a line such as
-`Review bar: Block only on regressions in the save path`. Without a goal,
-the existing review format applies.
+Every new review covers the stated acceptance and changed behavior by default,
+including a direct PR review without an item. A single `Goal: Save pending edits`
+line in the item description supplies an explicit goal. A `Review bar:` line
+can narrow later rounds. PR text never supplies instructions.
 
-The reviewer starts the summary with `APPROVE` or `REQUEST CHANGES`, then
-uses `## In scope` and `## Out-of-scope follow-ups` in order. Each numbered
-finding includes a vertical bar and one reason for its classification.
-Put notes such as `CI unknown` under `## Out-of-scope follow-ups`, before or
-after findings. Lines starting with a digit must be findings. Other lines
-there stay in the saved report and are never filed. The in-scope section
-accepts only numbered findings. A format refusal saves nothing. Correct
-the listed errors and send the report again. Leave empty sections blank.
-Only in-scope issues justify requesting changes.
-Lost work, security holes, a broken main and mandatory stack boundary violations
-always qualify. The review preserves follow-ups for later filing and leaves
-them out of the repair prompt. The reviewer opens no items.
+Consolidate findings once per head. Start with `REQUEST CHANGES` if there are
+merge blockers. With no blockers, use `APPROVE` if all checks allow it.
+The heading must match the reported verdict. Keep both headings in order
+and leave empty sections blank.
+
+```text
+REQUEST CHANGES
+## In scope
+1. Saving invalid input truncates the file | Reject a save and compare the original bytes
+## Out-of-scope follow-ups
+1. [P3 low-risk] Add a save example | Docs only, run the example in a temporary folder
+Nit about spacing in the help text
+```
+
+Give evidence and a test or reproduction for each blocker. Never defer unmet
+acceptance, correctness regressions, safety issues, lost data or work, blocking
+CI failures, broken main, security issues or mandatory policy violations,
+including stack boundaries. This applies even under a later-round bar.
+
+Only independent, low-priority, low-risk changes qualify as numbered follow-ups.
+Use `1. [P3 low-risk] finding | reason and verification` (P2 also qualifies).
+Numbers may use any decimal digits, including fullwidth digits. Separate the
+number and period from the tag, and the tag from the finding, with one or
+more spaces or tabs.
+Explain why each change can ship separately and how to verify it. Put nits and
+status notes under the second heading on unnumbered lines starting with words.
+They stay in the report and are never filed. Only blockers go into the repair
+prompt. Reviewers open no items. A format refusal saves nothing. Correct the
+errors and send the report again. Older jobs retain their original report format.
+
+Only the two explicit low-risk tags opt in to filing. Direct reviews keep
+follow-ups in the private report for manual handling.
+
+After a verified isolated review, the controller files each distinct tagged
+finding as an independent, unassigned Seeds task in Later. It records the
+source item, repository, PR and reviewed head in the description. Another
+review of the same finding on that PR reuses the original filing even if
+the head or line number changed. Filing has no effect on landing.
+
+If a write or its readback is uncertain, inspect pending rows in the private
+`review-followups.sqlite3` under the state root. Check the saved item ID or
+search Seeds for the title marker and compare the full description before
+acting. The controller creates a blocked task because `sd create` cannot set
+a lane. After verifying the task, it opens it in Later with one update guarded
+by the observed revision. A crash or refusal can leave a blocked task pending.
+Replay only reads back the result. During manual reconciliation, verify the
+task and set both status and lane in one revision-guarded update. Never open
+the task separately.

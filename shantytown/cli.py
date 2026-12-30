@@ -170,6 +170,7 @@ comment, and in a repo whose whole thesis is the exact count, that is the bug.
 from __future__ import annotations
 
 from . import publication_providers as providers
+from . import review_publication
 from .plate_capacity import PlateFull, CapacityUnknown
 import argparse
 import errno
@@ -5147,9 +5148,23 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
     return note, ""
 
 
-def _public_review_body(rec, verdict, head, summary):
+def _public_review_body(rec, verdict, head, summary, *, receipt_only=False):
     """Only reviewer findings can cross from the private report to the forge."""
     from . import entities_used, publication_text
+    if rec.get("review_scope"):
+        from . import review_scope
+        try:
+            inside, _ = review_scope.groups(summary, verdict=verdict)
+        except ValueError:
+            # Legacy or damaged reports may contain blockers after any heading.
+            pass
+        else:
+            if receipt_only:
+                summary = ""
+            elif verdict == "approve":
+                summary = REVIEW_ONLY_LANDING if summary.endswith("\n\n" + REVIEW_ONLY_LANDING) else ""
+            else:
+                summary = "\n".join(inside)
     findings = entities_used.public_text(summary).strip()
     # The bound job and item are private even without a deployment denylist.
     for key in ("name", "item"):
@@ -5164,7 +5179,8 @@ def _public_review_body(rec, verdict, head, summary):
     if verdict == "request-changes":
         findings = findings[:20000]
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
-    return f"{heading} at head {head}\n\n{findings}\n\nIndependent review by st.\n"
+    details = f"{findings}\n\n" if findings else ""
+    return f"{heading} at head {head}\n\n{details}Independent review by st.\n"
 
 
 #: An approve on a review-only host: the review counts, the landing is elsewhere.
@@ -5183,11 +5199,21 @@ def _spawn_review_only(a, job):
     return bool(getattr(policy, "review_only", False)) and not policy.verdict_graph
 
 
-def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
+def _spawn_direct_review_comment(root, rec, verdict, head, summary):
+    body = _public_review_body(rec, verdict, head, summary)
+    reservation, prior = review_publication.claim(root, rec, head, verdict, body=body)
+    if prior:
+        return prior.get("url", ""), review_publication.replay_note(prior)
+    url, note = _spawn_post_review_comment(rec, verdict, head, body)
+    if url:
+        review_publication.confirm(root, reservation, {"state": "posted", "url": url})
+    return url, note
+
+
+def _spawn_post_review_comment(rec, verdict, head, body, *, run=None):
     """Post the attended verdict and return its URL and private report note."""
     import subprocess
     run = run or subprocess.run
-    body = _public_review_body(rec, verdict, head, summary)
     if providers.for_record(rec).json_writes:
         try:
             result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
@@ -5364,7 +5390,7 @@ REVIEW_COMMENT_CHANGED = ("forge verdict comment kept queued: its record changed
 
 #: What the public body and its address come from. Other steps of the pass write
 #: other fields of the record meanwhile, and those must not hold a comment back.
-_REVIEW_BODY_FIELDS = ("name", "item", "job", "forge", "repo", "pr")
+_REVIEW_BODY_FIELDS = ("review_scope", "name", "item", "job", "forge", "repo", "pr")
 
 
 def _spawn_review_entry_view(root, name):
@@ -5418,15 +5444,21 @@ def _spawn_post_review_entry(a, name, sender):
         rec["review_comment"] = {**entry, "state": "posting", "at": time.time()}
         eph.write(a.root, rec)
     try:
-        send = sender(rec)
-        result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
-        comment_id = int(result["id"])
-        back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
-        if back.get("body") != body:
-            raise ValueError("verdict comment read back differs")
-        url = str(result.get("html_url") or "")
-        outcome = {"state": "posted", "id": comment_id, "url": url}
-        note = f"forge verdict comment posted {url}".rstrip() + " (read back)"
+        reservation, prior = review_publication.claim(
+            a.root, rec, entry["head"], entry["verdict"], body=body)
+        if prior:
+            outcome, note = prior, review_publication.replay_note(prior)
+        else:
+            send = sender(rec)
+            result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
+            comment_id = int(result["id"])
+            back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
+            if back.get("body") != body:
+                raise ValueError("verdict comment read back differs")
+            url = str(result.get("html_url") or "")
+            outcome = {"state": "posted", "id": comment_id, "url": url}
+            note = f"forge verdict comment posted {url}".rstrip() + " (read back)"
+            review_publication.confirm(a.root, reservation, outcome)
     except Exception as error:  # noqa: BLE001 - reported, the pass continues
         outcome = {"state": "unknown", "error": type(error).__name__}
         note = "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
@@ -5635,7 +5667,7 @@ def _spawn_same_account(repo, pr, gh):
         return False
 
 
-def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
+def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, comment_posted=False):
     """A review job's REQUEST CHANGES, made binding on the forge. Returns
     (notes, problem); never raises, because reporting and teardown follow.
 
@@ -5665,19 +5697,39 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     notes, problems = [], []
     try:
         body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
-            rec, "request-changes", head, summary)
-        review, error = _spawn_gh_write(
-            ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
-            {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
+            rec, "request-changes", head, summary, receipt_only=comment_posted)
+        reservation, prior = (review_publication.claim(
+            root, rec, head, "request-changes", native=True) if root is not None else (None, None))
+        back = None
+        if prior and prior["state"] == "posted":
+            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(prior['id'])}")
+            if (back.get("state") == "DISMISSED" and back.get("commit_id") == head
+                    and back.get("id") == prior["id"]):
+                reservation, prior = review_publication.claim(
+                    root, rec, head, "request-changes", native=True, dismissed_id=prior["id"])
+                back = None
+        if prior:
+            if prior["state"] != "posted":
+                review, error = None, "previous acknowledgement UNKNOWN, not sent again"
+            else:
+                review = prior
+        else:
+            review, error = _spawn_gh_write(
+                ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
+                {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
     except Exception as exc:  # noqa: BLE001 - a failed review must never skip withdrawal
         review, error = None, type(exc).__name__
     if review is None:
         problems.append("GitHub REQUEST_CHANGES review NOT posted: " + (error or "no review returned"))
     else:
         try:
-            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
-            if back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head:
+            if back is None:
+                back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
+            if (back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head
+                    or back.get("id") != int(review["id"])):
                 raise ValueError(f"read back {back.get('state')} at {back.get('commit_id')}")
+            if reservation:
+                review_publication.confirm(root, reservation, {"state": "posted", "id": int(review["id"])})
             notes.append(f"GitHub REQUEST_CHANGES review {review['id']} at {head[:12]} (read back)")
         except Exception as error:  # noqa: BLE001 - an unproved review is reported, not assumed
             problems.append("GitHub REQUEST_CHANGES review unproved: "
@@ -7715,7 +7767,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if job.get("review_scope") and a.verdict in ("approve", "request-changes"):
                 from . import review_scope
                 try:
-                    review_scope.validate(a.verdict, summary)
+                    review_scope.validate(a.verdict, summary, tagged_followups=job.get("tagged_followups"))
                 except ValueError as error:
                     raise eph.Refused(str(error)) from None
             report_unsaved = False
@@ -7733,12 +7785,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             queued_comment = False
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 try:
+                    from .review_followups import public_summary
+                    public = public_summary(summary)
                     if _spawn_controller_posts_review(job, policy):
                         queued_comment = True
                         evidence, posted = _spawn_queue_review_comment(
-                            a.root, me, a.verdict, a.head, summary)
+                            a.root, me, a.verdict, a.head, public)
                     else:
-                        evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
+                        evidence, posted = _spawn_direct_review_comment(
+                            a.root, job, a.verdict, a.head, public)
                 except Exception as exc:  # noqa: BLE001 - still sign the veto and withdraw admission
                     if a.verdict != "request-changes":
                         raise
@@ -7763,7 +7818,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     value for value in (note, problem) if value)).strip()
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
-                notes, refused = _spawn_request_changes(job, a.head, findings, root=a.root)
+                notes, refused = _spawn_request_changes(
+                    job, a.head, findings, root=a.root, comment_posted=bool(evidence))
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else []),
                                      *([REVIEW_COMMENT_VETO_UNKNOWN] if queued_comment else [])]).strip()
                 if refused:
@@ -12637,14 +12693,15 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                 if result:
                     verdict, summary = result['verdict'], result['summary']
                     if rec['job'] == 'review' and verdict in ('approve', 'request-changes'):
-                        from . import job_review
+                        from . import job_review, review_followups
                         from .gate_verdict import VerdictError
                         verified = False
                         if 'review' in result:
                             try:
                                 if rec.get("review_scope"):
                                     from . import review_scope
-                                    review_scope.validate(verdict, summary)
+                                    review_scope.validate(
+                                        verdict, summary, tagged_followups=rec.get("tagged_followups"))
                                 spec, digest = job_launch.load(rec['name'])
                                 provider = providers.lookup(rec.get("forge", providers.DEFAULT))
                                 if (provider is not None
@@ -12668,7 +12725,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         comment = None
                         if verified and _spawn_controller_posts_review(rec, reap_cfg.ephemeral):
                             comment, comment_note = _spawn_controller_review_comment(
-                                a, reap_cfg, rec['name'], verdict, result['review']['head'], summary)
+                                a, reap_cfg, rec['name'], verdict, result['review']['head'],
+                                review_followups.public_summary(summary))
                             if comment != 'posted':
                                 problems.append(f"{rec['name']}: {comment_note}")
                         posted = comment in (None, 'posted')
@@ -12717,6 +12775,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             landing["notes"] = "\n\n".join(notes)
                             _spawn_record_landing(a.root, rec["name"], landing)
                             summary += "\n\n" + landing["notes"]
+                        if verified and rec.get("review_scope"):
+                            review_followups.consume(a.root, rec, spec, result, lambda: _tracker(a))
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary

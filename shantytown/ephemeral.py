@@ -5452,8 +5452,8 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
    newer run still running is pending, not red. Report `hold` separately from CI.
    If the read is refused, CI is UNKNOWN: say so, never guess it.
-4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
-   findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
+4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with only
+   numbered blockers. Keep optional findings and notes private. Use `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
 5. NEVER push, never merge, never edit the branch. Report with the head you read and the comment's URL:
      st agent spawn --report --verdict <approve|request-changes> --head <sha> --evidence <comment-url> {review_args}
@@ -5472,10 +5472,10 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    newer run still running is pending, not red. Report `hold` separately from CI.
    If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Do NOT comment on the PR, push, merge or edit source: your permissions allow only the commands above.
-   st posts your summary as the ONE verdict comment on the PR.
+   st posts ONE verdict comment on the PR with only the blockers or an approval receipt.
 5. Report with a summary headed APPROVE or REQUEST CHANGES with numbered findings:
      st agent spawn --report --verdict <approve|request-changes> --head <sha> {review_args}
-   st posts it on the PR, then signs the verdict record naming you as the reviewer.""",
+   st posts the verdict comment, then signs the verdict record naming you as the reviewer.""",
     "merge": """JOB: merge {repo}#{pr} at EXACTLY head {head} THROUGH THE SERIALIZED MERGE LANE. st holds the lane for {repo}
 for you for as long as you live; it is why no other merge can run beside you. Never merge any other PR or head.
 1. `gh pr view {pr} --repo {repo} --json headRefOid,mergeable,mergeStateStatus,reviews,author,isDraft`
@@ -7074,6 +7074,15 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 # timeout or teardown ending has no such words to parse.
                 from .entities_used import parse
                 rec["result"]["entities_used"] = parse(summary)
+                if (rec.get("job") == "review" and rec.get("tagged_followups")
+                        and verdict in ("approve", "request-changes")):
+                    from . import review_scope
+                    try:
+                        _, optional = review_scope.groups(summary, verdict=verdict, tagged_followups=True)
+                    except ValueError:
+                        pass  # An unreadable count must never prevent recording the verdict.
+                    else:
+                        rec["result"]["optional_followups"] = len(optional)
             if rec.get("job") == "review" and verdict == "request-changes":
                 from . import pr_events as pe
                 target = pe.scope(rec)
