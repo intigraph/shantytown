@@ -14,6 +14,8 @@ class Evidence:
     admitted: set = field(default_factory=set)
     heads: Counter = field(default_factory=Counter)
     missing_head: bool = False
+    comments: dict[tuple[str, str], set[int]] = field(default_factory=lambda: defaultdict(set))
+    missing_comment: bool = False
     followups: int | None = 0
     repairs: int = 0
     merged: bool = False
@@ -27,6 +29,14 @@ class Evidence:
             head = eph.reported_review_head(row)
             if isinstance(head, str) and pe._SHA.fullmatch(head):
                 self.heads[head] += 1
+                # A replay can attach the same posted receipt to several jobs.
+                receipt = row.get("review_comment")
+                if (isinstance(receipt, dict) and receipt.get("state") == "posted"
+                        and receipt.get("head") == head and receipt.get("verdict") == verdict
+                        and type(receipt.get("id")) is int and receipt["id"] > 0):
+                    self.comments[head, verdict].add(receipt["id"])
+                else:
+                    self.missing_comment = True
             else:
                 self.missing_head = True
             # Older snapshots only have the findings in private prose.
@@ -56,6 +66,10 @@ class Evidence:
             admitted_review_rounds=len(self.admitted) if coverage["events"] == "read" else None,
             review_rounds=len(self.heads) if known else None,
             repeated_same_head_verdicts=self.heads.total() - len(self.heads) if known else None,
+            repeated_same_head_comments=(
+                sum(len(ids) - 1 for ids in self.comments.values())
+                if known and self.heads and not self.missing_comment else None
+            ),
             optional_followups=self.followups if jobs_known and (self.heads or self.missing_head) else None,
             blocker_repairs=self.repairs if jobs_known else None,
             merged=True if self.merged else None,
@@ -114,7 +128,8 @@ def report(root):
                 # main-red reason. A PR check on the same SHA is not enough.
                 elif (source == "events" and pr is None and row.get("job") == "task"
                       and row.get("branch") and isinstance(row.get("failing"), list)
-                      and row["failing"] and row.get("outcome") == "admitted"):
+                      and row["failing"] and row.get("outcome") == "admitted"
+                      and all(isinstance(check, str) and check.strip() for check in row["failing"])):
                     red[scope].add((row["branch"], row.get("head")))
         except (OSError, ValueError, TypeError, AttributeError, eph.Refused):
             coverage[source] = "unknown"

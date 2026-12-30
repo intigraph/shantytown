@@ -20,7 +20,7 @@ events in that projection can reach the bridge.
 | --- | --- | --- | --- |
 | Startup | `SessionStart` includes the resume brief and session anchor | Same event and builders | `SessionStart` writes a receipt before command execution. Context returns through `injectSteps`. |
 | User prompt | `UserPromptSubmit` runs incident recall | Same event with Codex recall | `PreInvocation` maps to `UserPromptSubmit` only at `invocationNum == 0`. It takes `lastUserInput` and inherits the Claude recall command. |
-| Before a tool | `PreToolUse` matches Bash, edits and configured MCP guards | Bash guard. No equivalent default edit or MCP policy matcher. | Catch-all `PreToolUse` translates native names and arguments before applying canonical matchers. |
+| Before a tool | `PreToolUse` matches Bash, edits and configured MCP guards | Bash, `^apply_patch$` via `codex_pre_edit` and configured `mcp__.*` guard ([#1836](https://github.com/intigraph/shantytown/pull/1836)). | Catch-all `PreToolUse` translates native names and arguments before applying canonical matchers. |
 | Result | Capture on `PostToolUse` and `PostToolUseFailure` | Both capture events added during provisioning | Only `PostToolUse`. Native `error` becomes `tool_response.error`. No distinct failure event reaches the bridge. |
 | Stop | Worker sends before haul. Blocking drain supported for receiving roles. | Same routing. A block needs a nonempty reason. | Worker only. A block can produce `continue` with a reason once per turn, only for `fullyIdle: true` and `terminationReason: NO_TOOL_CALL`. |
 | Recovery | Workspace `PreCompact` checkpoint and async `StopFailure` notification | Pre-cycle gate, no equivalent default events | Neither event is projected. No qualified automatic clear or blocking drain. |
@@ -31,8 +31,10 @@ Stop depends on [#1835](https://github.com/intigraph/shantytown/pull/1835).
 Its `tests/test_provider_capture.py` checks the actual invocation count.
 Older builders can register the same command twice for those events.
 The outcome recorder pairs on session, agent and `tool_use_id` or
-`tool_call_id`. AGY translation supplies neither ID, so capture cannot
-produce a paired outcome. Codex shell hooks can use an inner execution
+`tool_call_id`. AGY forwards a consistent native `id`, `callId` or
+`toolCallId` as `tool_use_id` and rejects conflicts. The fixture without an ID
+still cannot produce a paired outcome. The [opt-in completion provider](harnesses.md#antigravity-cli-agy-experimental)
+requires an ID and a storage receipt. Codex shell hooks can use an inner execution
 ID and lose exit status. Keep native transcript IDs separate and leave missing
 process status unknown. Never join on command text or timing.
 The canonical `PostToolUseFailure` and `StopFailure` entries have no native route.

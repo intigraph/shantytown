@@ -945,6 +945,18 @@ and context window. Launch checks the current group again before starting.
 Turning the option off prevents queued grouped events from starting. Running
 hauls retain their usual handoff and yield rules.
 
+With `[ephemeral]` recruiting enabled (`recruit = true`), set
+`require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
+refill to explicit tasks carrying that exact, case-sensitive label. The value
+must be a nonempty string without surrounding whitespace. Invalid values
+prevent configuration loading. Any prior job for the same item ID, including
+an archived failure or a completed read-only probe, prevents automatic
+refill for that ID even after edits. A running haul applies the same rules
+when deciding whether to yield to ranked work. If the archive changes during
+ranking, refill waits for the next trigger. Omit the key for the usual ranking
+and retry rules. This option leaves Chaski events and manual launches unchanged
+and does not turn on recruitment by itself.
+
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
 The same table accepts `reserve`, a nonnegative number of slots withheld from
@@ -1497,9 +1509,14 @@ still-pending request and prevents a failed delivery from requeuing it.
 Overlapping drains trigger a fresh local check without waiting for each
 other. A held or unreadable pool leaves the prior state alone.
 
-For results and dropped starts, P0, deadlines in the next two hours,
-unreadable priority or deadline, missing
-records, unproven authorship, review caps and first alerts bypass the wait.
+For P0, only recorded `done` and `approve` results that need no decision
+join the routine bundle, even when due within two hours. This leaves deadline
+alerts unchanged. Other P0 results and all P0 dropped starts bypass the wait,
+including approvals with a refused lifecycle action or unproved landing.
+
+For P1 through P4, deadlines in the next two hours bypass the wait.
+At every priority, unreadable priority or deadline, missing records,
+unproven authorship, review caps and first alerts bypass the wait.
 A blocked job, failed job or lost start on P1 also bypasses it unless a live or
 queued job covers the same target. Governance events and human questions retain
 their usual path.
@@ -1510,7 +1527,16 @@ Inspect `notice-bundles.sqlite3` under the state root with
 `SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
 wake counts once per represented kind. Count distinct sent pane batches in
 `notices` for a combined total. Compare result IDs against the job ledger.
-A delivery interrupted after claim stays `UNKNOWN`. After two minutes, an existing
+Result IDs distinguish recipients and outcomes even when a job name repeats.
+A delivery interrupted after claim stays `UNKNOWN`. Each pane attempt carries
+a unique notice marker. The prompt hook records the receiving session in
+`pane_receipts` only when the destination and complete attributed prompt match
+that attempt. It reads up to 65,536 characters plus one for overflow detection
+and stores no prompt text. A matching receipt prevents a reminder across
+restarts, including for P0 results, without changing the transport state.
+Missing, oversized or partial evidence leaves recovery available.
+
+After two minutes, an existing
 turn for that recipient can show the full grouped entries from an unconfirmed
 pane wake, even with no new notices. A confirmed turn retires that reminder.
 No pane wake repeats those entries. For an interrupted turn, later bundles

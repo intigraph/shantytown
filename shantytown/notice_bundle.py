@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -75,13 +76,22 @@ def routine(root, item, now, *, record=None, recorded=True, lost=False):
         if not row:
             return False
         priority = row["priority"]
-        if row["id"] != item or type(priority) is not int or not 1 <= priority <= 4:
+        if row["id"] != item or type(priority) is not int or not 0 <= priority <= 4:
             return False
         # An explicit empty field is a known absence. A missing field is unreadable.
         if row["due_at"] not in (None, ""):
             due = datetime.fromisoformat(row["due_at"])
-            if due.tzinfo is None or now <= due.timestamp() <= now + 7200:
+            if due.tzinfo is None or (priority != 0 and now <= due.timestamp() <= now + 7200):
                 return False
+        if priority == 0:
+            # Deadline alerts run separately. Only a clean result can wait.
+            from .job_evidence import requires_alert_evidence
+            return (record is not None and recorded is True and not lost
+                    and record["result"]["verdict"] in ("done", "approve")
+                    and not needs_decision(record, recorded)
+                    and not requires_alert_evidence(record)
+                    and ("landing" not in record or record["landing"]["state"] in
+                         ("merged", "enqueued", "auto-merge")))
         if record is not None:
             from .job_evidence import authorship_failure, requires_alert_evidence
             if (not recorded or authorship_failure(record) or requires_alert_evidence(record)
@@ -128,6 +138,10 @@ def connect(root, *, timeout=2):
         CREATE TABLE IF NOT EXISTS pane_recovery (
             batch TEXT PRIMARY KEY, claim TEXT, attempted REAL, confirmed INTEGER DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS pane_receipts (
+            batch TEXT PRIMARY KEY, destination TEXT, fingerprint TEXT UNIQUE,
+            session TEXT, received REAL
+        );
         CREATE INDEX IF NOT EXISTS delivery ON notices(batch, state);
         CREATE INDEX IF NOT EXISTS uncertain ON notices(recipient, batch) WHERE state='UNKNOWN';
         CREATE VIEW IF NOT EXISTS counters AS
@@ -173,6 +187,9 @@ def reminders(db, recipient, now, *, turn):
               SELECT 1 FROM pane_recovery AS p WHERE p.batch=n.batch
               AND (p.confirmed OR p.attempted>?))))
           AND NOT EXISTS (
+              SELECT 1 FROM pane_receipts AS receipt WHERE receipt.batch=n.batch
+              AND receipt.destination=n.destination AND receipt.session IS NOT NULL)
+          AND NOT EXISTS (
               SELECT 1 FROM reminders AS r JOIN notices AS carrier ON carrier.batch=r.reported_in
               WHERE r.batch=n.batch AND carrier.state='sent')
         ORDER BY attempted, rowid""", (recipient, now - 120, turn, now - 120))
@@ -217,6 +234,14 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
                        [(previous, batch, now) for previous in panes])
         parts = [render(bundle, late), *summaries.values()] if rows else []
         body = "\n".join([*parts, *panes.values()])
+        if not turn:
+            # Two events can render identically. Bind the complete prompt to
+            # this attempt before the hook can race the pane return.
+            from .attribution import ST_JOB_RESULT, attribute
+            body = body.replace("\n", f"\n[notice {batch}]\n", 1)
+            fingerprint = hashlib.sha256(attribute(body, ST_JOB_RESULT).encode()).hexdigest()
+            db.execute("""INSERT INTO pane_receipts (batch,destination,fingerprint)
+                          VALUES (?,?,?)""", (batch, destination, fingerprint))
         db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
                           channel=?, attempted=?, late=max(late,?) WHERE id=?""",
                        [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
@@ -241,6 +266,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
         if not result:
+            db.execute("DELETE FROM pane_receipts WHERE batch=? AND session IS NULL", (batch,))
             # Recovery cannot withdraw an in-flight UNKNOWN. On definite
             # failure discard it if another low period now owns the latch.
             db.execute("""DELETE FROM notices WHERE batch=? AND kind='refill'
@@ -347,17 +373,24 @@ def _refill_transition(db, recipient, line, now):
                           (SELECT notice FROM refill WHERE recipient=?)""", (line, recipient))
 
 
+def needs_decision(rec, recorded):
+    from .job_evidence import authorship_failure
+    landing = rec.get("landing")
+    return (rec["result"]["verdict"] == "request-changes"
+            or rec.get("review_capped") or rec.get("lifecycle_refusal")
+            or (landing is not None and (not isinstance(landing, dict)
+                                         or landing.get("state") in ("unproved", "elsewhere")))
+            or not recorded or bool(authorship_failure(rec)))
+
+
 def result(root, policy, routes, recipient, rec, recorded):
     from .ephemeral import reported_pr_head
     from .job_evidence import authorship_failure
     verdict = rec["result"]["verdict"]
-    repo, pr, _ = reported_pr_head(rec)
+    repo, pr, head = reported_pr_head(rec)
     target = f"{repo}#{pr}" if pr else "PR —"
     failure = verdict in ("blocked", "failed")
-    decision = (verdict == "request-changes"
-                or rec.get("review_capped") or rec.get("lifecycle_refusal")
-                or (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"))
-    decision = decision or not recorded or bool(authorship_failure(rec))
+    decision = needs_decision(rec, recorded)
     heading = "Needs a decision" if decision or failure else "Approved" if verdict == "approve" else "Done"
     line = f"{rec['item']} {target} {rec['name']} {verdict}"
     if authorship_failure(rec):
@@ -369,7 +402,10 @@ def result(root, policy, routes, recipient, rec, recorded):
             line += f" evidence {evidence}"
     if not recorded:
         line += " (item record UNKNOWN, inspect ledger)"
-    submit(root, policy, routes, recipient, "result:" + rec["name"], "result", heading,
+    event = [recipient, rec["name"], rec["item"], repo, pr, head, rec["result"],
+             rec.get("landing"), rec.get("lifecycle_refusal"), heading, line]
+    identity = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+    submit(root, policy, routes, recipient, f"result:{rec['name']}:{identity}", "result", heading,
            line, rec["item"], record=rec, recorded=recorded)
 
 
@@ -385,7 +421,25 @@ def sweep(root, policy, routes):
         print(f"notice_bundle: sweep UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
-def on_turn(root, me, emit):
+def prompt_receipt(stream):
+    """Only an entire attributed wake can witness receipt. Never store prompt text."""
+    try:
+        raw = stream.read(65537)
+        if len(raw) > 65536:
+            return
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or payload.get("hook_event_name") != "UserPromptSubmit":
+            return
+        session, prompt = payload.get("session_id"), payload.get("prompt")
+        if (isinstance(session, str) and re.fullmatch(r"[\w.:-]{1,256}", session)
+                and isinstance(prompt, str)):
+            # The pane adapter substitutes line separators to avoid extra submits.
+            return session, hashlib.sha256(prompt.replace("\u2028", "\n").encode()).hexdigest()
+    except (ValueError, OSError, RecursionError):
+        return
+
+
+def on_turn(root, me, emit, *, receipt=None):
     if not root or not database(root).exists():
         return
     from .config import load_or_default
@@ -393,7 +447,14 @@ def on_turn(root, me, emit):
         cfg, error = load_or_default(root)
         if not error and me in cfg.notice_bundle.agents:
             with closing(connect(root)) as db:
-                return deliver(db, cfg.notice_bundle, me, me, emit, time.time(), turn=True)
+                now = time.time()
+                if receipt:
+                    session, fingerprint = receipt
+                    with db:
+                        db.execute("""UPDATE pane_receipts SET session=?, received=?
+                                      WHERE destination=? AND fingerprint=? AND session IS NULL""",
+                                   (session, now, me, fingerprint))
+                return deliver(db, cfg.notice_bundle, me, me, emit, now, turn=True)
     except Exception as exc:
         print(f"notice_bundle: turn UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
@@ -410,7 +471,7 @@ def main():
                                                 "additionalContext": text}}), flush=True)
         return True
 
-    on_turn(args.root, os.environ.get("SHANTY_AGENT"), emit)
+    on_turn(args.root, os.environ.get("SHANTY_AGENT"), emit, receipt=prompt_receipt(sys.stdin))
 
 
 def lead_stop(root, reg, panes, me, to, item):

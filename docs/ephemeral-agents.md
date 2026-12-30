@@ -2076,6 +2076,33 @@ evidence is UNKNOWN. Neither age nor absence establishes current tracker
 demand or recruiter health. Check the ready-work event feed or ranked drain
 logs for recent activity. These diagnostics never poll or trigger a fill.
 
+One slot can be free now even if all three tasks in the last ready read
+were skipped. With [pool settings](configuration.md) `require_ready_label = "sprint"`
+and `recruit_max_priority = 1`, look for these two lines in status:
+
+```text
+recruiter: Chaski ready-work events + ranked drain; 1 recruitable slot(s) after queue and explicit reserve 0
+last ranked ready read: 2m ago, 0 candidate(s) then; skipped attempted 1, ineligible 1, priority 1
+```
+
+Tracker ready counts precede the pool’s eligibility checks. After basic
+ready selection, ranked refill counts only the first matching skip reason
+per row. Status groups counts by reason and lists them alphabetically.
+Check them in this order:
+
+1. `ineligible` — The label rule requires an explicit `task` with the exact
+   case-sensitive label. `Sprint` fails. Hauls and rows with `bound_members`
+   cannot be ranked individually.
+2. `attempted` — With that rule enabled, any prior job for the same item ID
+   counts, even an archived failure or a completed read-only probe. Editing
+   the task does not reset its history.
+3. `priority` — The ceiling admits P0 and P1 here. A fresh P2 task with
+   `sprint` stops here, before checks for holds, claims and open PRs.
+
+Chaski ready-work events share the priority ceiling but skip the ranked
+label and attempt checks. Check the separate local admission line for event
+activity. With `ready_hauls` enabled, only a grouped event can recruit a haul.
+
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
@@ -2693,38 +2720,8 @@ revert the consumer. Keep both ledgers: they hold the replay keys.
 
 ### Offline review outcomes
 
-Run `python -m shantytown.review_outcomes SNAPSHOT` on a local copy of a
-state root containing `ephemeral/`. It prints JSON with one anonymous row per
-forge, repository and PR seen in jobs or admitted review and merge evidence.
-It reads hot and archived job files and `pr-events.jsonl` once. It sends
-nothing and uses no message text. Rows have no stable identifiers.
-
-The drain's `review_rounds` counts distinct admitted heads and
-`change_rounds` counts requested-change rounds. Churn notices use comment
-and change thresholds. Crew velocity aggregates comments and merges across
-a repository. The offline report puts these observations alongside outcomes
-at PR scope using the following definitions.
-
-* `admitted_review_rounds` counts distinct review heads admitted by the drain.
-  `review_rounds` counts distinct heads with approve or request-changes job
-  verdicts, including manual jobs. Each further verdict on a head adds one
-  to `repeated_same_head_verdicts`, even if the decision changed.
-* `optional_followups` sums nonnegative integer `result.optional_followups`
-  counts if supplied for every verdict in the snapshot. New scoped reports
-  count numbered optional findings, including repeats across reports. Notes
-  and filing results do not affect this count. Older reports without counts
-  leave it unknown. `blocker_repairs` counts completed
-  task jobs recruited for requested changes. It cannot establish that a
-  particular finding was fixed.
-* `merged` requires a merged verdict, merged landing or execution state, or
-  verified terminal merge proof. Queue admission alone is insufficient.
-  `post_merge_ci_red` requires an admitted failing branch task on the exact
-  verified merge commit, base branch, repository and forge. This is a
-  regression signal only. No match cannot establish green CI or causality.
-
-Counts describe the supplied records only. Zero means no matching occurrences
-in the observed history. JSON `null` means unknown. Check `sources` for
-empty or unreadable inputs. A damaged stream can leave the PR list partial.
+See [Offline review outcomes](review-outcomes.md) for the anonymous report
+and how to interpret missing evidence.
 
 ### Review churn notices
 

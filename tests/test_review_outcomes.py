@@ -43,7 +43,7 @@ def test_anonymous_review_and_repair_counts(tmp_path):
     assert review_outcomes.report(tmp_path) == dict(
         sources=dict(jobs="read", events="read"),
         prs=[dict(review_rounds=2, admitted_review_rounds=1, repeated_same_head_verdicts=1,
-                  optional_followups=2, blocker_repairs=1, merged=True, post_merge_ci_red=None)])
+                  repeated_same_head_comments=None, optional_followups=2, blocker_repairs=1, merged=True, post_merge_ci_red=None)])
     assert before == {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
 
@@ -82,3 +82,54 @@ def test_damaged_snapshot_does_not_claim_clean_history(tmp_path):
     assert row["merged"] is True
     assert row["review_rounds"] is row["blocker_repairs"] is None
     assert "secret" not in json.dumps(result)
+
+
+def posted(comment_id, head=A, verdict="approve"):
+    return dict(REVIEW, head=head, result=dict(verdict=verdict, summary="private finding"),
+                review_comment=dict(state="posted", id=comment_id, verdict=verdict,
+                                    head=head, url="https://private.example/comment"))
+
+
+def test_comment_replays_and_distinct_posts_are_anonymous(tmp_path):
+    jobs = [posted(91821), posted(91821), posted(91822), posted(91823, B),
+            posted(91824, verdict="request-changes")]
+    snapshot(tmp_path, jobs)
+    row, = review_outcomes.report(tmp_path)["prs"]
+    assert row == dict(admitted_review_rounds=None, review_rounds=2,
+                       repeated_same_head_verdicts=3, repeated_same_head_comments=1,
+                       optional_followups=None, blocker_repairs=0, merged=None,
+                       post_merge_ci_red=None)
+
+
+@pytest.mark.parametrize("change", [{}, {"state": "unknown"}, {"head": B},
+                                    {"verdict": "request-changes"}, {"id": True}])
+def test_only_complete_posted_receipts_establish_zero_repeats(tmp_path, change):
+    second = posted(31)
+    second["review_comment"].update(change)
+    snapshot(tmp_path, [posted(31), second])
+    row, = review_outcomes.report(tmp_path)["prs"]
+    assert row["repeated_same_head_comments"] == (None if change else 0)
+
+
+@pytest.mark.parametrize("proof", [None, dict(PROOF, verified=False), dict(PROOF, head=B),
+                                   dict(PROOF, pr=18), dict(PROOF, merge_commit=None)])
+def test_unverified_merge_cannot_link_regression(tmp_path, proof):
+    snapshot(tmp_path, [dict(REVIEW, terminal_merge=proof)], [RED])
+    row, = review_outcomes.report(tmp_path)["prs"]
+    assert row["merged"] is row["post_merge_ci_red"] is None
+
+
+@pytest.mark.parametrize("events", [None, [], [dict(RED, failing=[])],
+                                    [dict(RED, failing=[None])], [dict(RED, outcome="held")]])
+def test_missing_regression_evidence_is_unknown(tmp_path, events):
+    snapshot(tmp_path, [dict(REVIEW, terminal_merge=PROOF)], events)
+    row, = review_outcomes.report(tmp_path)["prs"]
+    assert row["merged"] is True
+    assert row["post_merge_ci_red"] is None
+
+
+def test_conflicting_merge_commits_cannot_link_regression(tmp_path):
+    snapshot(tmp_path, [dict(REVIEW, terminal_merge=PROOF),
+                        dict(REVIEW, terminal_merge=dict(PROOF, merge_commit=B))], [RED])
+    row, = review_outcomes.report(tmp_path)["prs"]
+    assert row["post_merge_ci_red"] is None
