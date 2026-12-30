@@ -302,7 +302,7 @@ def test_urgent_retry_does_not_starve_new_or_due_rows(world):
     attempts.clear()
     notices.time.time = lambda: NOW + 1800
     result(unavailable, "second")
-    assert [text.split()[-2] for text in attempts] == ["first", "second", "routine"]
+    assert [text.splitlines()[2].split()[-2] for text in attempts] == ["first", "second", "routine"]
     notices.sweep(root, POLICY, routes)
     assert len(sent) == 1 and "first" in sent[0][1]
 
@@ -459,7 +459,7 @@ def test_unknown_pane_recovers_on_empty_turn_once(world):
     assert ("Needs a decision\ntask org/project#42 review failed (review cap reached) "
             "evidence record-7") in sent[1][1]
     with closing(notices.connect(root)) as db:
-        row = db.execute("SELECT state,channel,attempted FROM notices WHERE id='result:review'").fetchone()
+        row = db.execute("SELECT state,channel,attempted FROM notices WHERE id LIKE 'result:review:%'").fetchone()
         assert tuple(row) == ("UNKNOWN", "pane", NOW)
 
 
@@ -497,7 +497,7 @@ def test_recover_multiple_panes_skips_confirmed_reminder_and_other_recipient(wor
     with closing(notices.connect(root)) as db, db:
         db.execute("""INSERT INTO reminders SELECT old.batch, carrier.batch
                       FROM notices old, notices carrier
-                      WHERE old.id='result:previous' AND carrier.id='result:confirmed'""")
+                      WHERE old.id LIKE 'result:previous:%' AND carrier.id LIKE 'result:confirmed:%'""")
     notices.time.time = lambda: NOW + 120
     notices.on_turn(root, "boss", routes[2])
     body = sent[1][1]
@@ -506,3 +506,101 @@ def test_recover_multiple_panes_skips_confirmed_reminder_and_other_recipient(wor
     assert "previous" not in body and "private" not in body
     notices.on_turn(root, "boss", routes[2])
     assert len(sent) == 2
+
+
+def prompt_hook(root, monkeypatch, prompt, session="session-a", agent="boss"):
+    import io
+    import sys
+    monkeypatch.setenv("SHANTY_AGENT", agent)
+    monkeypatch.setattr(sys, "argv", ["notice_bundle", "--root", str(root)])
+    payload = dict(hook_event_name="UserPromptSubmit", session_id=session, prompt=prompt)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    notices.main()
+
+
+def test_received_p0_survives_restart_and_duplicate_hook(world, monkeypatch, capsys):
+    from shantytown import cli, tmux
+    root, routes, sent = world
+    item(root, 0)
+    prompts = []
+
+    def send(pane, text):
+        prompts.append(text)
+        # The hook can race the return from the pane adapter.
+        prompt_hook(root, monkeypatch, text)
+        raise tmux.PaneSubmissionUnverified("unknown")
+
+    monkeypatch.setattr(cli, "_registry", lambda _: {"boss": SimpleNamespace(pane="p")})
+    pane_routes = cli._spawn_result_route(SimpleNamespace(root=root),
+                                         SimpleNamespace(send=send, exists=lambda _: True))
+    result((root, pane_routes, sent), "job", "blocked")
+    assert len(prompts) == 1
+    notices.time.time = lambda: NOW + 120
+    prompt_hook(root, monkeypatch, prompts[0])
+    assert not capsys.readouterr().out
+    prompt_hook(root, monkeypatch, "next", session="session-b")
+    notices.on_turn(root, "boss", routes[2])
+    assert not capsys.readouterr().out and not sent
+    with closing(notices.connect(root)) as db:
+        assert tuple(db.execute("""SELECT state, session FROM notices
+                                   JOIN pane_receipts USING(batch)""").fetchone()) == ("UNKNOWN", "session-a")
+
+
+def test_result_identity_includes_recipient_and_outcome(world):
+    root, routes, sent = world
+    item(root, 0)
+    for name, verdict in [("job", "done"), ("job", "blocked"), ("job", "done")]:
+        result(world, name, verdict)
+    rec = dict(name="job", job="task", item="task", repo="org/project", pr=42,
+               result=dict(verdict="done", summary="never sign this"))
+    notices.result(root, POLICY, routes, "other", rec, True)
+    assert [to for to, _ in sent] == ["boss", "boss", "other"]
+    assert "Needs a decision" in sent[1][1] and "job blocked" in sent[1][1]
+
+
+@pytest.mark.parametrize("case", ["edited", "wrong-agent", "no-session", "oversized", "quoted"])
+def test_inexact_prompt_keeps_decision_recoverable(world, monkeypatch, case):
+    from shantytown.attribution import ST_JOB_RESULT, attribute
+    root, routes, sent = world
+    (root / "shantytown.toml").write_text('[notice_bundle]\nagents=["boss","other"]\n')
+    item(root, 0)
+    attempts = []
+    result((root, (None, None, lambda _, body: attempts.append(body)), sent), "job", "blocked")
+    text = attribute(attempts[0], ST_JOB_RESULT)
+    if case == "edited":
+        text = text.replace("blocked", "done")
+    if case == "quoted":
+        text = "quoted " + text
+    prompt_hook(root, monkeypatch, text, session={"no-session": "", "oversized": "x" * 65536}.get(case, "s"),
+                agent="other" if case == "wrong-agent" else "boss")
+    notices.time.time = lambda: NOW + 120
+    notices.on_turn(root, "boss", routes[2])
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 1 and "Needs a decision" in sent[0][1] and "job blocked" in sent[0][1]
+
+
+def test_old_attempt_cannot_ack_retry_or_identically_rendered_event(world, monkeypatch):
+    from shantytown.attribution import ST_JOB_RESULT, attribute
+    root, routes, sent = world
+    item(root, 0)
+    attempts = []
+
+    def wake(_, body):
+        attempts.append(attribute(body, ST_JOB_RESULT))
+        return False if len(attempts) == 1 else None
+
+    adapter = (None, None, wake)
+    rec = dict(name="job", item="task", result=dict(verdict="done", at=NOW))
+    notices.result(root, POLICY, adapter, "boss", rec, True)
+    notices.sweep(root, POLICY, adapter)
+    rec["result"]["at"] += 1
+    notices.result(root, POLICY, adapter, "boss", rec, True)
+    assert len(set(attempts)) == 3
+    prompt_hook(root, monkeypatch, attempts[0])
+    prompt_hook(root, monkeypatch, attempts[1])
+    notices.time.time = lambda: NOW + 120
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 1 and sent[0][1].count("job done") == 1
+    with closing(notices.connect(root)) as db:
+        assert db.execute("""SELECT count(*) FROM notices JOIN pane_receipts USING(batch)
+                             WHERE session IS NOT NULL""").fetchone()[0] == 1

@@ -1510,7 +1510,16 @@ Inspect `notice-bundles.sqlite3` under the state root with
 `SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
 wake counts once per represented kind. Count distinct sent pane batches in
 `notices` for a combined total. Compare result IDs against the job ledger.
-A delivery interrupted after claim stays `UNKNOWN`. After two minutes, an existing
+Result IDs distinguish recipients and outcomes even when a job name repeats.
+A delivery interrupted after claim stays `UNKNOWN`. Each pane attempt carries
+a unique notice marker. The prompt hook records the receiving session in
+`pane_receipts` only when the destination and complete attributed prompt match
+that attempt. It reads up to 65,536 characters plus one for overflow detection
+and stores no prompt text. A matching receipt prevents a reminder across
+restarts, including for P0 results, without changing the transport state.
+Missing, oversized or partial evidence leaves recovery available.
+
+After two minutes, an existing
 turn for that recipient can show the full grouped entries from an unconfirmed
 pane wake, even with no new notices. A confirmed turn retires that reminder.
 No pane wake repeats those entries. For an interrupted turn, later bundles
