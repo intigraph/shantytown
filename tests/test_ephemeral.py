@@ -3709,14 +3709,65 @@ def test_a_target_that_is_not_wholly_ignored_cargo_debris_is_kept(tmp_path, case
         assert (target / 'debug' / 'big.rlib').exists()
 
 
+def _agy_quota(root, monkeypatch, *, model="gemini-3.8-flash-low", group="Gemini Models"):
+    from shantytown import agy_usage, governor
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text() + f"""
+[ephemeral.model_by_harness]
+agy = "{model}"
+[governor.by_harness.agy]
+source = "agy_usage"
+limit_id = "{group}"
+""")
+    now = cli.time.time()
+    reading = governor.Reading(source="agy_usage", limit_id=group, pct=25,
+                               at=now, reset_at=now + 3600)
+    readings = [{governor.SEVEN_DAY: reading}] * 2
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "read_all", lambda self: readings.pop(0))
+    return readings
+
+
+@pytest.mark.parametrize("job", ["task", "review"])
+@pytest.mark.parametrize("case", ["missing", "unknown", "exhausted", "expired at launch", "fresh"])
+def test_agy_spawn_requires_weekly_quota(store, monkeypatch, capsys, job, case):
+    from dataclasses import replace
+    from shantytown import governor
+    root, panes, launched = store
+    if case != "missing":
+        reads = _agy_quota(root, monkeypatch, model="gemini-4-argon-high", group="Gemini 4 Argon")
+        weekly = reads[0][governor.SEVEN_DAY]
+        if case == "unknown":
+            reads[0] = {governor.FIVE_HOUR: weekly}
+        elif case == "exhausted":
+            reads[0] = {governor.SEVEN_DAY: replace(weekly, pct=100)}
+        elif case == "expired at launch":
+            reads[1] = {governor.SEVEN_DAY: replace(weekly, reset_at=weekly.at)}
+    args = ["--pr", "3"] if job == "review" else []
+    rc = _st(root, "--ephemeral", "--job", job, "--item", "it-1",
+             "--harness", "agy", "--repo", "o/n", *args)
+    if case == "fresh":
+        assert rc == cli.OK
+        assert launched[0].model == "gemini-4-argon-high"
+        assert not reads
+    else:
+        assert rc == cli.REFUSED
+        assert "agy " in capsys.readouterr().err
+        assert not launched and not panes._live
+        if case == "expired at launch":
+            assert not reads
+            assert not eph.live(root)
+
+
 @pytest.mark.parametrize("harness", ["agy", "opencode"])
-def test_a_job_on_a_harness_no_crew_card_uses_gets_its_role_artifact(store, harness):
+def test_a_job_on_a_harness_no_crew_card_uses_gets_its_role_artifact(store, harness, monkeypatch):
     """aegis-j550: the first live --harness agy review refused "could not
     materialize settings" because only `roles set` emitted role files, and only
     for harnesses some crew card names. Spawn must emit the job harness's role
     artifact before launch, or no job on that harness can ever start."""
     from shantytown.harness import get
     root, _panes, launched = store
+    if harness == "agy":
+        _agy_quota(root, monkeypatch)
     toml = root / "shantytown.toml"
     toml.write_text(toml.read_text() + f'[ephemeral.harness_by_job]\ntask = "{harness}"\n')
     role_file = root / "settings" / get(harness).settings_name("worker")
@@ -3730,14 +3781,15 @@ def test_a_job_on_a_harness_no_crew_card_uses_gets_its_role_artifact(store, harn
     if harness == "agy":
         # agy launches on the provider-owned file provision writes beside it.
         from shantytown.agy import native_settings_path
-        assert native_settings_path(role_file).is_file()
+        assert json.loads(native_settings_path(role_file).read_text()) == {"useG1Credits": False}
 
 
-def test_spawn_never_rewrites_an_existing_role_artifact(store):
+def test_spawn_never_rewrites_an_existing_role_artifact(store, monkeypatch):
     """The role file is shared with live crew on that harness: leave it alone."""
     from shantytown.harness import get
     root, _panes, _launched = store
     toml = root / "shantytown.toml"
+    _agy_quota(root, monkeypatch)
     toml.write_text(toml.read_text() + '[ephemeral.harness_by_job]\ntask = "agy"\n')
     role_file = root / "settings" / get("agy").settings_name("worker")
     role_file.parent.mkdir(parents=True)
