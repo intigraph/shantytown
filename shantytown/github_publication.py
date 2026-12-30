@@ -1,48 +1,68 @@
-"""Isolated adapter for final GitHub agent text. No live policy or sender.
+"""Isolated client contract for Yupana's github_publication::Policies::check.
 
-The caller supplies the canonical GitHub response and an independently
-authenticated name (session or launch binding). Never use the sending
-controller's session as the binding for a job. Yupana owns rendering and
-policy, including any one-use authorization. This interface is in-process
-only, pending a governed transport.
+Only a protected dispatcher may construct evidence and supply the client.
+No production transport, renderer, consent consumer or sender is installed.
 """
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from enum import Enum
 import re
+from typing import Protocol
 
 
 class Refused(Exception):
     """The proposed text must not be sent."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
+class Session:
+    """Authenticated live crew session."""
+
+    name: str
+
+
+@dataclass(frozen=True, repr=False)
+class BoundJob:
+    """Original author from the launch binding, even for controller sends."""
+
+    name: str
+
+
+@dataclass(frozen=True, repr=False)
 class Publication:
-    repository_id: int
-    repository: str
-    operation: str
-    target: str
-    agent: str
-    body: str = field(repr=False)
+    destination: tuple[str, str]
+    body: str
+    author: str
+
+
+class Decision(Enum):
+    """Map Rust Ok(()) to ALLOW and Err to its corresponding refusal."""
+
+    ALLOW = "Allow"
+    DESTINATION = "Destination"
+    IDENTITY = "Identity"
+    ATTRIBUTION = "Attribution"
+    OPERATOR_CONSENT = "OperatorConsent"
+    EXTERNAL_ATTRIBUTION = "ExternalAttribution"
+
+
+class Policies(Protocol):
+    def check(self, request: Publication, evidence: Session | BoundJob) -> Decision: ...
 
 
 def checked_publication(
     *,
     repo: str,
     resolved: dict,
-    operation: str,
-    target: str,
     author: str,
-    bound_name: str,
+    evidence: Session | BoundJob,
     body: str,
-    evaluate: Callable[[Publication], bool],
+    policies: Policies,
 ) -> Publication:
-    """Check one final payload and return the exact request evaluated.
+    """Return exactly the checked payload for one GitHub send attempt.
 
-    Target identifies the specific object or creation context (including
-    head/base where applicable). Call afresh for each attempted write.
-    Only a trusted Yupana client may supply evaluate. It must return True
-    exclusively for an explicit allow of this request.
+    Supply the canonical github.com response, independently authenticated
+    author evidence and the final rendered body. Recheck on every attempt.
     """
     if (type(resolved) is not dict or type(resolved.get("id")) is not int
             or resolved["id"] <= 0 or type(repo) is not str
@@ -51,19 +71,19 @@ def checked_publication(
             or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
             or repo.split("/")[1] in (".", "..")):
         raise Refused("unverified GitHub repository")
-    if (type(author) is not str or type(bound_name) is not str
-            or author != bound_name or not re.fullmatch(r"[A-Za-z0-9_-]+", author)):
+    if (type(evidence) not in (Session, BoundJob) or type(evidence.name) is not str
+            or type(author) is not str or author != evidence.name
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", author)):
         raise Refused("unverified agent identity")
-    if (type(body) is not str or any(type(value) is not str or not value.strip()
-                                     or not value.isprintable() or value != value.strip()
-                                     for value in (operation, target))):
-        raise Refused("incomplete GitHub publication")
-    request = Publication(resolved["id"], repo, operation, target, author, body)
+    if type(body) is not str:
+        raise Refused("missing GitHub publication text")
+    owner, name = repo.split("/")
+    request = Publication((owner, name), body, author)
     try:
-        allowed = evaluate(request)
+        decision = policies.check(request, evidence)
     except Exception:
         # Transport errors can include the entire private request.
-        allowed = False
-    if allowed is not True:
+        decision = None
+    if decision is not Decision.ALLOW:
         raise Refused("GitHub publication not authorized by Yupana; refer to operator")
     return request

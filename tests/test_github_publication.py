@@ -2,75 +2,85 @@ from unittest.mock import Mock
 
 import pytest
 
-from shantytown.github_publication import Publication, Refused, checked_publication
+from shantytown.github_publication import (
+    BoundJob, Decision, Publication, Refused, Session, checked_publication,
+)
 
 
 FOOTER = "-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `writer`"
 
 
-def check(evaluate, **changes):
-    fields = dict(repo="InTiGrApH/new", resolved={"full_name": "InTiGrApH/new", "id": 42},
-                  operation="comment.create", target="issues/7", author="writer",
-                  bound_name="writer", body="private")
-    return checked_publication(evaluate=evaluate, **(fields | changes))
+def check(policies, **changes):
+    fields = dict(repo="Example/new", resolved={"full_name": "Example/new", "id": 42},
+                  author="writer", evidence=Session("writer"), body="private")
+    return checked_publication(policies=policies, **(fields | changes))
 
 
-@pytest.mark.parametrize("operation", [
-    "pull.create", "pull.edit", "issue.create", "issue.edit", "comment.create",
-    "comment.edit", "review.create", "reply.create",
-])
-def test_passes_exact_final_payload_each_time(operation):
+@pytest.mark.parametrize("evidence", [Session("writer"), BoundJob("writer")])
+def test_passes_exact_final_payload_each_time(evidence, monkeypatch):
+    monkeypatch.setenv("SHANTY_AGENT", "controller")
     body = "hold-v1 reason\n\n<!-- marker -->\n\n" + FOOTER
-    expected = Publication(42, "InTiGrApH/new", operation, "issues/7", "writer", body)
-    policy = Mock(side_effect=[True, False])
-    result = check(policy, operation=operation, body=body)
-    policy.assert_called_once_with(expected)
-    assert result is policy.call_args.args[0]
+    expected = Publication(("Example", "new"), body, "writer")
+    policies = Mock()
+    policies.check.side_effect = [Decision.ALLOW, Decision.OPERATOR_CONSENT]
+    result = check(policies, evidence=evidence, body=body)
+    policies.check.assert_called_once_with(expected, evidence)
+    assert result is policies.check.call_args.args[0]
     assert body not in repr(result)
     with pytest.raises(Refused, match="operator"):
-        check(policy, operation=operation, body=result.body)
-    assert policy.call_count == 2
+        check(policies, evidence=evidence, body=result.body)
+    assert policies.check.call_count == 2
 
 
 @pytest.mark.parametrize("changes", [
-    dict(resolved=None), dict(resolved={"id": True, "full_name": "InTiGrApH/new"}),
+    dict(resolved=None), dict(resolved={"id": True, "full_name": "Example/new"}),
     dict(resolved={"id": 1, "full_name": "other/new"}), dict(author=None),
-    dict(bound_name=""), dict(bound_name="controller"), dict(author="a\n", bound_name="a\n"),
-    dict(author="`spoof`", bound_name="`spoof`"), dict(operation=""), dict(target=" "),
-    dict(body=None),
+    dict(evidence=None), dict(evidence="writer"), dict(evidence=BoundJob("controller")),
+    dict(author="a\n", evidence=Session("a\n")), dict(author="`spoof`", evidence=Session("`spoof`")),
+    dict(author="-bad", evidence=BoundJob("-bad")), dict(body=None),
 ])
 def test_unbound_input_never_reaches_policy(changes):
-    policy = Mock(return_value=True)
+    policies = Mock()
     with pytest.raises(Refused):
-        check(policy, **changes)
-    policy.assert_not_called()
+        check(policies, **changes)
+    policies.check.assert_not_called()
 
 
 @pytest.mark.parametrize("repo", ["", "a/..", "a/b/c", "github.com/a/b", "a/b?c", "а/b"])
 def test_ambiguous_target(repo):
     with pytest.raises(Refused, match="repository"):
-        check(lambda _: True, repo=repo, resolved={"id": 42, "full_name": repo})
+        check(None, repo=repo, resolved={"id": 42, "full_name": repo})
 
 
-@pytest.mark.parametrize("decision", [None, False, 1, "allow", {"allowed": True}])
+@pytest.mark.parametrize("decision", [None, False, True, 1, "Allow", {"allowed": True}])
 def test_only_explicit_allow(decision):
+    policies = Mock()
+    policies.check.return_value = decision
     with pytest.raises(Refused, match="operator"):
-        check(lambda _: decision)
+        check(policies)
 
 
-@pytest.mark.parametrize("repo,body", [
-    ("scbrown/another", "missing"), ("intigraph/new", FOOTER + "\n\n" + FOOTER),
-    ("intigraph-extra/new", "outside"), ("other/new", "no proof"),
+@pytest.mark.parametrize("owner,body,decision", [
+    ("Example", "missing", Decision.ATTRIBUTION),
+    ("Example", FOOTER + "\n\n" + FOOTER, Decision.ATTRIBUTION),
+    ("Example-extra", FOOTER, Decision.EXTERNAL_ATTRIBUTION),
+    ("other", "no proof", Decision.OPERATOR_CONSENT),
+    ("Example", FOOTER, Decision.DESTINATION),
+    ("Example", FOOTER, Decision.IDENTITY),
 ])
-def test_policy_refusals_are_final(repo, body):
-    policy = Mock(return_value=False)
+def test_policy_refusals_are_final(owner, body, decision):
+    policies = Mock()
+    policies.check.return_value = decision
+    repo = owner + "/new"
     with pytest.raises(Refused, match="operator"):
-        check(policy, repo=repo, resolved={"id": 42, "full_name": repo}, body=body)
-    policy.assert_called_once_with(Publication(42, repo, "comment.create", "issues/7", "writer", body))
+        check(policies, repo=repo, resolved={"id": 42, "full_name": repo}, body=body)
+    policies.check.assert_called_once_with(Publication((owner, "new"), body, "writer"), Session("writer"))
 
 
 def test_failure_does_not_disclose_text():
+    policies = Mock()
+    policies.check.side_effect = TimeoutError("private")
     with pytest.raises(Refused, match="operator") as error:
-        check(Mock(side_effect=TimeoutError("private")))
+        check(policies)
     assert "private" not in str(error.value)
     assert error.value.__context__ is None
