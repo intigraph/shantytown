@@ -848,7 +848,9 @@ Spawn checks fresh quota before setup and again before launch. It requires
 an unexpired weekly bucket and available quota in every returned window.
 A base tier, a governor override or a reset time alone cannot admit the job.
 The isolated pane and isolated headless candidates each repeat the check
-once after setup, immediately before handing off to the model.
+with the pinned executable and disposable launch HOME. After the probe
+they recheck job identity, policy and deadline before handing off to the
+model. A changed staged credential blocks launch or a headless report.
 Paid credit fallback stays disabled.
 
 ```toml

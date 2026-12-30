@@ -68,7 +68,7 @@ def _directory(path):
         os.close(fd)
 
 
-def _stage(source_home, home):
+def _read_token(source_home):
     with _directory(source_home / _TOKEN.parent) as parent:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(_TOKEN.name, flags, dir_fd=parent), "rb") as src:
@@ -80,6 +80,27 @@ def _stage(source_home, home):
             data = src.read(credentials.LIMIT + 1)
             if len(data) != info.st_size or not data.strip():
                 raise ValueError
+    return data, info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def staged_token(home):
+    try:
+        return _read_token(Path(home))
+    except (OSError, ValueError):
+        raise ValueError("unsafe review summary or changed agy credential") from None
+
+
+def revalidate(root, card, mode, home, snapshot):
+    try:
+        _admit(root, card, mode)
+        if staged_token(home) != snapshot:
+            raise ValueError
+    except Exception:
+        raise ValueError("isolated agy authentication unavailable") from None
+
+
+def _stage(source_home, home):
+    data, *_ = _read_token(source_home)
     with _directory(home) as base, ExitStack() as stack:
         parent = base
         for part in _TOKEN.parent.parts:

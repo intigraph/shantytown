@@ -4,10 +4,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from . import agy, agy_usage
 
@@ -73,8 +75,13 @@ def candidate_argv(binary, model, *, settings=None):
     return argv
 
 
-def require_quota(root, model):
-    if why := agy_usage.ephemeral_refusal(root, model):
+def require_quota(root, model, binary, env):
+    # The default reader resolves agy on PATH and sees the caller's quota.
+    def probe(argv, **kwargs):
+        return subprocess.run([binary, *argv[1:]], env=env, cwd=env["HOME"],
+                              stdin=subprocess.DEVNULL, **kwargs)
+
+    if why := agy_usage.ephemeral_refusal(root, model, run=probe):
         raise ValueError(why)
 
 
@@ -102,6 +109,7 @@ def _pane_binding(root, card):
             or not ephemeral.record_is_job(record, *ephemeral.JOBS)
             or not record.get("administrator") or type(record.get("identity_version")) is not int
             or record["identity_version"] != 1
+            or not math.isfinite(record.get("deadline", 0)) or record.get("deadline", 0) <= time.time()
             or record.get("result") is not None or record.get("model") != card.model
             or record.get("workspace") != str(workspace)
             or workspace.resolve(strict=True) != workspace):
@@ -142,6 +150,10 @@ def interactive(root, card, *, binary, source_home=None):
             else agy_auth.isolated_home(root, card, mode="pane", source_home=source_home))
     with home as tmp:
         env = agy.review_environment(Path(tmp), "/usr/bin:/bin")
+        snapshot = agy_auth.staged_token(tmp) if source_home is not None else None
+        require_quota(root, card.model, argv[0], env)
+        if snapshot is not None:
+            agy_auth.revalidate(root, card, "pane", tmp, snapshot)
         env.update(task_attribution.environment(card, root))
         env.update(SHANTY_AGENT=card.name, SHANTY_ROOT=str(root), SHANTY_MODEL=card.model,
                    SHANTY_AGY_RECEIPT=str(agy.receipt_path(root, card.name)),
@@ -152,5 +164,4 @@ def interactive(root, card, *, binary, source_home=None):
         if _pane_binding(root, card) != binding:
             raise ValueError("agy job binding changed during qualification")
         _native_settings(settings)
-        require_quota(root, card.model)
         yield argv, Path(record["workspace"]), env

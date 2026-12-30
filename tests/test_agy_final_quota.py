@@ -1,7 +1,9 @@
 """Offline integration checks for the isolated launch candidates."""
 from dataclasses import replace
 import json
+from pathlib import Path
 import subprocess
+import time
 
 import pytest
 
@@ -13,11 +15,9 @@ from test_ephemeral import store  # noqa: F401, E402
 MODEL = "gemini-3.8-flash-low"
 
 
-@pytest.mark.parametrize("route", ["pane", "headless", "review"])
-@pytest.mark.parametrize("quota", ["empty", "missing-weekly", "expired", "fresh"])
-def test_final_quota(pane, review, source_home, tmp_path, monkeypatch, route, quota):
+@pytest.fixture
+def configured(pane):
     root, card, binary, _ = pane
-    _, _, _, reports = review
     # Provisioning pins the generated settings and hooks in the stored record.
     rec = eph.read(root, card.name)
     card = replace(card, model=MODEL)
@@ -30,6 +30,14 @@ agy = "{MODEL}"
 source = "agy_usage"
 limit_id = "Gemini Models"
 """)
+    return root, card, binary
+
+
+@pytest.mark.parametrize("route", ["pane", "headless", "review"])
+@pytest.mark.parametrize("quota", ["empty", "missing-weekly", "expired", "fresh"])
+def test_final_quota(configured, review, source_home, tmp_path, monkeypatch, route, quota):
+    root, card, binary = configured
+    _, _, _, reports = review
     events = []
     original = agy_usage.AgyUsageReader._read
 
@@ -116,3 +124,86 @@ def test_spawn_final_read(store, monkeypatch, job, quota):
     else:
         assert rc == cli.REFUSED
         assert not launched and not panes._live and not eph.live(root)
+
+
+@pytest.mark.parametrize("route", ["pane", "headless"])
+@pytest.mark.parametrize("case", ["funded", "empty", "finished", "expired", "policy", "quota-policy", "rotate"])
+def test_staged_quota(configured, source_home, review, tmp_path, monkeypatch, route, case):
+    root, card, binary = configured
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    token = parent / agy_job.TOKEN_PATH
+    token.parent.mkdir(parents=True)
+    token.write_text("parent")
+    monkeypatch.setenv("HOME", str(parent))
+    monkeypatch.setenv("PATH", str(parent))
+    monkeypatch.setenv("UNRELATED_SECRET", "private")
+    log = tmp_path / "probe"
+    probe = f'''
+import json, os, sys
+from pathlib import Path
+if "/usage" in sys.argv:
+    token = Path.home() / {str(agy_job.TOKEN_PATH)!r}
+    staged = token.read_text() == "fixture-only"
+    Path({str(log)!r}).write_text(json.dumps([sys.argv[0], staged, str(Path.home()),
+        Path.cwd() == Path.home(), "UNRELATED_SECRET" in os.environ]))
+    if {case == "rotate"}:
+        token.write_text("rotated")
+    bucket = dict(window="weekly", remaining_fraction=int({case != "empty"} if staged else {case != "funded"}),
+                  reset_time="2099-01-01T00:00:00Z")
+    group = dict(name="Gemini Models", buckets=[bucket])
+    print(json.dumps(dict(status="SUCCESS", num_turns=0,
+        command=dict(name="usage", data=dict(groups=[group])))))
+    sys.exit()
+'''
+    shebang, parser = binary.read_text().split("\n", 1)
+    binary.write_text(shebang + "\n" + probe + parser)
+    (parent / "agy").write_text(binary.read_text())
+    (parent / "agy").chmod(0o700)
+
+    if case == "expired":
+        rec = eph.read(root, card.name)
+        rec["deadline"] = time.time() + 10
+        eph.write(root, rec)
+    read = agy_usage.AgyUsageReader._read
+
+    def during_probe(reader):
+        readings = read(reader)
+        if case == "finished":
+            rec = eph.read(root, card.name)
+            rec["result"] = {"cause": "report"}
+            eph.write(root, rec)
+        elif case == "expired":
+            deadline = eph.read(root, card.name)["deadline"]
+            monkeypatch.setattr(time, "time", lambda: deadline)
+        elif case == "quota-policy":
+            path = root / "shantytown.toml"
+            path.write_text(path.read_text().replace("Gemini Models", "other"))
+        elif case == "policy":
+            with (root / "shantytown.toml").open("a") as config:
+                config.write('\n[ephemeral]\nrequire_verified_identity = true\n')
+        return readings
+
+    monkeypatch.setattr(agy_usage.AgyUsageReader, "_read", during_probe)
+    deliveries = []
+    run = subprocess.run
+
+    def watch(argv, **kwargs):
+        if "--print=" in argv and "input" in kwargs:
+            deliveries.append(kwargs["env"]["HOME"])
+            raise ValueError("synthetic stop")
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", watch)
+    with pytest.raises(ValueError):
+        if route == "pane":
+            with agy_isolation.interactive(root, card, binary=binary, source_home=source_home) as (_, _, env):
+                deliveries.append(env["HOME"])
+                raise ValueError("synthetic stop")
+        else:
+            agy_headless.run(root, card.name, binary=binary, isolated=True, source_home=source_home)
+    assert not review[3]
+    executable, staged, home, private_cwd, inherited = json.loads(log.read_text())
+    assert deliveries == ([home] if case == "funded" else [])
+    assert executable == str(binary) and staged and private_cwd and not inherited
+    assert not Path(home).exists()

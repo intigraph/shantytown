@@ -57,7 +57,8 @@ if authenticated:
     assert "fixture-only" not in repr((sys.argv, dict(os.environ)))
     print(token.read_text(), file=sys.stderr)
     Path("print-home").write_text(str(Path.home()))
-    token.write_text("rotated")
+    if case in ("rotate", "rotate-echo"):
+        token.write_text("rotated")
 else:
     assert not token.exists()
 for key in ("TMPDIR", "XDG_RUNTIME_DIR"):
@@ -105,6 +106,8 @@ if case == "malformed":
 if case in target:
     target[case] = {"pr": 2, "head": "b"*40, "repo": "other/repo", "name": "eph-review-abcdef"}[case]
 value = dict(target, verdict="request-changes", summary="修正\nline two")
+if case == "rotate-echo":
+    value["summary"] = token.read_text()
 if case == "echo":
     value["summary"] = "error: fixture-only"
 if case == "verdict":
@@ -189,7 +192,7 @@ def test_one_accepted_report(review, monkeypatch):
 @pytest.mark.parametrize("case", ["quota", "http"])
 @pytest.mark.parametrize("isolated", [False, True])
 def test_throttled_after_input_never_replays_or_reports(review, case, isolated, source_home, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
     run, root, rec, reports = review
     with pytest.raises(agy_headless.StreamThrottled) as error:
         run(case, isolated=isolated, source_home=source_home if isolated else None)
@@ -273,7 +276,7 @@ def test_moved_binding_before_report(review, monkeypatch):
 
 
 def test_isolated_print_preserves_guard_stream_and_receipt(review, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
     run, root, rec, reports = review
     with pytest.raises(ValueError, match="forbidden tool"):
         run("shell", isolated=True)
@@ -322,7 +325,7 @@ def pane(review, tmp_path):
 def test_isolated_pane_uses_private_state_and_durable_hooks(pane, monkeypatch):
     from shantytown import agy, agy_isolation, checkpoint_capture
 
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
 
     root, card, binary, settings = pane
 
@@ -391,7 +394,7 @@ def test_pane_rejects_replaced_kit(pane):
 
 
 def test_pane_executes_job_gate(pane, source_home, caplog, capsys, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
     import shlex
     import subprocess
     from shantytown import agy_isolation
@@ -518,9 +521,9 @@ def source_home(tmp_path, monkeypatch):
     assert token.read_bytes() == b"fixture-only"
 
 
-@pytest.mark.parametrize("case", ["success", "write", "echo"])
+@pytest.mark.parametrize("case", ["success", "write", "echo", "rotate", "rotate-echo"])
 def test_isolated_print_token(review, source_home, caplog, capsys, case, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model: "")
+    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
     run, root, rec, reports = review
     if case == "success":
         receipt = run(isolated=True, source_home=source_home)

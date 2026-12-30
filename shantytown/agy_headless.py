@@ -174,14 +174,19 @@ def run(root, name, *, binary, isolated=False, source_home=None):
             if _binding(root, name) != binding:
                 raise ValueError("review binding changed during staging")
             # A child can rotate the staged file before returning its summary.
-            secret = (tmp / agy_auth.TOKEN_PATH).read_bytes().strip()
+            snapshot = agy_auth.staged_token(tmp)
 
         denied = _guard(Path(tmp), spec["mcp_tools"])
+        env = review_environment(Path(tmp), "/usr/bin:/bin")
         if isolated:
-            require_quota(root, model)
+            require_quota(root, model, argv[0], env)
+            if source_home is not None:
+                agy_auth.revalidate(root, card, "print", tmp, snapshot)
+            if _binding(root, name) != binding:
+                raise ValueError("review binding changed during quota probe")
         child = subprocess.run(
             argv,
-            cwd=Path.cwd(), env=review_environment(Path(tmp), "/usr/bin:/bin"),
+            cwd=Path.cwd(), env=env,
             input=(json.dumps(message, ensure_ascii=False) + "\n").encode(),
             capture_output=True, timeout=min(840, deadline - time.time()))
         if child.returncode:
@@ -196,7 +201,8 @@ def run(root, name, *, binary, isolated=False, source_home=None):
         log = Path(tmp) / "reads"
         reads = log.stat().st_size if log.exists() else 0
         verdict, summary = _terminal(child.stdout, model, target, spec, reads)
-        if source_home is not None and secret in summary.encode():
+        if source_home is not None and (
+                agy_auth.staged_token(tmp) != snapshot or snapshot[0].strip() in summary.encode()):
             raise ValueError("unsafe review summary")
     if _binding(root, name) != binding:
         raise ValueError("review binding changed during execution")

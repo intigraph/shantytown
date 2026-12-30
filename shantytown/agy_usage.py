@@ -70,7 +70,7 @@ class AgyUsageReader:
                                                        error='agy selected window absent', limit_id=self.limit_id))
 
 
-def ephemeral_refusal(root, model):
+def ephemeral_refusal(root, model, *, run=None):
     """A tierless telemetry policy still needs positive proof before spending."""
     from . import config, governor
     from .agy_job import model_group
@@ -84,7 +84,14 @@ def ephemeral_refusal(root, model):
         policy = cfg.governor.by_harness.get('agy')
         if not policy or policy.source != 'agy_usage' or policy.limit_id != group:
             return 'agy quota requires explicit agy_usage for ' + group
-        readings = governor.reader_for(policy, now=time.time).read_all()
+        reader = (governor.reader_for(policy, now=time.time) if run is None else
+                  AgyUsageReader(policy.window, group, run=run, now=time.time))
+        readings = reader.read_all()
+        if run is not None:
+            current = config.load(root)
+            if (current.ephemeral.model_by_harness.get('agy') != model
+                    or current.governor.by_harness.get('agy') != policy):
+                return 'agy quota policy changed during probe'
         return weekly_refusal(readings, group, policy.max_age_seconds)
     except Exception:
         # Neither a provider diagnostic nor a config exception is safe to relay.
