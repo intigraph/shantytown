@@ -1242,7 +1242,9 @@ def test_agy_projected_mcp_gate_runs_with_a_fresh_home(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
     _, card = record(tmp_path, ws, "agy", profile(mcp_tools={"bobbin": ["search"]}))
-    jobs.prepare_settings(tmp_path, card, "unused", source='{"hooks":{}}')
+    base = tmp_path / "settings.json"
+    base.write_text('{"hooks":{}}')
+    jobs.prepare_settings(tmp_path, card, str(base))
     kit = ws / ".agents"
     (kit / "mcp_config.json").write_text(json.dumps({"mcpServers": {"bobbin": {
         "serverUrl": "https://example.invalid/mcp"}}}))
