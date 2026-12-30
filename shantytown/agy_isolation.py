@@ -137,7 +137,7 @@ def _pane_binding(root, card):
 @contextmanager
 def interactive(root, card, *, binary, source_home=None):
     """Yield argv, cwd and replacement env for one synthetic ephemeral pane."""
-    from . import agy_auth, task_attribution
+    from . import agy_auth, job_tools, task_attribution
 
     root = Path(root).resolve()
     binding = _pane_binding(root, card)
@@ -155,6 +155,13 @@ def interactive(root, card, *, binary, source_home=None):
         if snapshot is not None:
             agy_auth.revalidate(root, card, "pane", tmp, snapshot)
         env.update(task_attribution.environment(card, root))
+        spec = job_tools._selected(record, card.name)
+        env["AGY_ISOLATED_PANE"] = "1"
+        env["AGY_ISOLATED_READ_POLICY"] = json.dumps({
+            "workspace": record["workspace"], "agent": card.name,
+            "tools": spec["mcp_tools"],
+            "kit_hash": record["kit_files_sha256"][".agents/mcp_config.json"],
+        })
         env.update(SHANTY_AGENT=card.name, SHANTY_ROOT=str(root), SHANTY_MODEL=card.model,
                    SHANTY_AGY_RECEIPT=str(agy.receipt_path(root, card.name)),
                    BOBBIN_ROLE=identity["role"], ST_ROLES=",".join(identity["roles"]),
