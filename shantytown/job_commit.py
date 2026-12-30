@@ -17,7 +17,7 @@ def _git(workspace, *args):
                           text=True, capture_output=True).stdout
 
 
-def install(workspace, *, public):
+def install(workspace, *, public, repo=None, forge="github"):
     """Git shares hooks, so only the linked job gitdir opts into the check."""
     try:
         paths = _git(workspace, "rev-parse", "--path-format=absolute", "--git-dir",
@@ -47,6 +47,8 @@ exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" 
             return "existing commit-msg hook preserved"
         marker = gitdir / _MARKER
         mode = "public" if public else "internal"
+        if public and publication_text.tambo_release_target(repo, forge):
+            mode = "public github intigraph/tambo"
         if marker.is_symlink():
             return "unexpected marker"
         if not marker.exists():
@@ -61,8 +63,10 @@ exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" 
 
 def main(marker, message):
     try:
-        public = Path(marker).read_text() != "internal"
-        publication_text.staged(lambda *args: _git(".", *args), Path(message).read_text(), public=public)
+        mode = Path(marker).read_text()
+        repo = "intigraph/tambo" if mode == "public github intigraph/tambo" else None
+        publication_text.staged(lambda *args: _git(".", *args), Path(message).read_text(),
+                                public=mode != "internal", repo=repo)
     except publication_text.Refused as exc:
         print(exc, file=sys.stderr)
         return 1
