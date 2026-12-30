@@ -3,7 +3,6 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
-import re
 import sqlite3
 import sys
 
@@ -11,9 +10,6 @@ from . import ephemeral, publication_providers as providers, review_scope
 from .jobs import mask_secrets
 from .sd import SdTracker
 from .work_item import exact, opaque_id
-
-
-_TAG = re.compile(r"[0-9]+\.\s+\[P([23]) low-risk\]\s+([^|]+)\|\s*(\S.*)")
 
 
 def public_summary(summary):
@@ -24,7 +20,7 @@ def public_summary(summary):
     for line in lines:
         if line.strip() == review_scope.OUT:
             outside = True
-        if not outside or not _TAG.fullmatch(line.strip()):
+        if not outside or not review_scope.TAGGED_FOLLOWUP.fullmatch(line.strip()):
             public.append(line)
     return "".join(public)
 
@@ -57,8 +53,8 @@ def _requests(root, rec, spec, result):
     pr = target["pr"]
     _, outside = review_scope.groups(result["summary"], verdict=result["verdict"])
     for line in outside:
-        match = _TAG.fullmatch(line)
-        if not match or not match[2].strip():
+        match = review_scope.TAGGED_FOLLOWUP.fullmatch(line)
+        if not match:
             continue
         finding = mask_secrets(match[2].strip())
         reason = mask_secrets(match[3])

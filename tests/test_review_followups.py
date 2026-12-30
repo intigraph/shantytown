@@ -75,6 +75,35 @@ def ledger(root):
         return db.execute("SELECT item, state FROM filings").fetchall()
 
 
+@pytest.mark.parametrize("line", [
+    LINE.replace("1.", "１."),
+    "  ２.\t[P3 low-risk]  Rename dialog\t|\tCosmetic. Check title.  ",
+    "3.  [P3 low-risk]\u00a0Rename dialog|Check title.",
+])
+def test_counted_tag_is_private_and_filed_once(tmp_path, line):
+    summary = SUMMARY.replace(LINE, line)
+    scope.validate("approve", summary, tagged_followups=True)
+    assert scope.groups(summary, tagged_followups=True) == ([], [line.strip()])
+    assert "Rename dialog" not in follow.public_summary(summary)
+    board = Board()
+    for report in (summary, summary, SUMMARY):
+        route(tmp_path, board, report)
+        assert ledger(tmp_path) == [("new-1", "filed")]
+        assert board.items["new-1"].lane == "later"
+        assert len(board.creates) == len(board.moves) == 1
+
+
+@pytest.mark.parametrize("line", [
+    "１. [P3 low-risk]  | reason",
+    "1. [P3 low-risk] | extra | reason",
+    "1. [P3 low-risk] Rename dialog |  ",
+    "1.[P3 low-risk] Rename dialog | reason",
+])
+def test_empty_or_malformed_tag_refused_before_counting(line):
+    with pytest.raises(ValueError):
+        scope.validate("approve", SUMMARY.replace(LINE, line), tagged_followups=True)
+
+
 def test_mixed_private_findings_and_replay(tmp_path):
     board = Board()
     blocker = "1. [P2 low-risk] Preserve edits | Lost work"

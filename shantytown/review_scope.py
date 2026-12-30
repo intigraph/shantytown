@@ -4,6 +4,11 @@ import re
 IN = "## In scope"
 OUT = "## Out-of-scope follow-ups"
 
+# A counted request must also be recognized by private filtering and intake.
+TAGGED_FOLLOWUP = re.compile(
+    r"\d+\.\s+\[P([23]) low-risk\]\s+([^\s|][^|]*)\|\s*(\S.*)"
+)
+
 
 DEFAULT_SCOPE = "stated acceptance and changed behavior"
 
@@ -114,8 +119,7 @@ def groups(summary, *, verdict=None, tagged_followups=False):
         if not re.fullmatch(r"\d+\.\s+\S.*", finding) or not reason.strip():
             errors.append(f"{section}: {_quote(line)} expected '1. Finding | scope reason'")
             continue
-        if section == OUT and tagged_followups and not re.fullmatch(
-                r"\d+\. \[P[23] low-risk\] \S.*", finding):
+        if section == OUT and tagged_followups and not TAGGED_FOLLOWUP.fullmatch(line):
             errors.append(f"{OUT}: {_quote(line)} expected '1. [P3 low-risk] finding | reason and verification' or P2")
             continue
         (inside if section == IN else outside).append(line)

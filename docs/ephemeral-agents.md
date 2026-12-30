@@ -6251,6 +6251,9 @@ including stack boundaries. This applies even under a later-round bar.
 
 Only independent, low-priority, low-risk changes qualify as numbered follow-ups.
 Use `1. [P3 low-risk] finding | reason and verification` (P2 also qualifies).
+Numbers may use any decimal digits, including fullwidth digits. Separate the
+number and period from the tag, and the tag from the finding, with one or
+more spaces or tabs.
 Explain why each change can ship separately and how to verify it. Put nits and
 status notes under the second heading on unnumbered lines starting with words.
 They stay in the report and are never filed. Only blockers go into the repair
