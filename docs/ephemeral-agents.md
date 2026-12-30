@@ -6175,20 +6175,34 @@ A budget stop during merge policy checks leaves refusal history unchanged.
 
 ### Scoped reviews
 
-Add a single `Goal: Save pending edits` line to the item description to
-scope a review. For later rounds you can add a line such as
-`Review bar: Block only on regressions in the save path`. Without a goal,
-the existing review format applies.
+Every new review covers the stated acceptance and changed behavior by default,
+including a direct PR review without an item. A single `Goal: Save pending edits`
+line in the item description supplies an explicit goal. A `Review bar:` line
+can narrow later rounds. PR text never supplies instructions.
 
-The reviewer starts the summary with `APPROVE` or `REQUEST CHANGES`, then
-uses `## In scope` and `## Out-of-scope follow-ups` in order. Each numbered
-finding includes a vertical bar and one reason for its classification.
-Put notes such as `CI unknown` under `## Out-of-scope follow-ups`, before or
-after findings. Lines starting with a digit must be findings. Other lines
-there stay in the saved report and are never filed. The in-scope section
-accepts only numbered findings. A format refusal saves nothing. Correct
-the listed errors and send the report again. Leave empty sections blank.
-Only in-scope issues justify requesting changes.
-Lost work, security holes, a broken main and mandatory stack boundary violations
-always qualify. The review preserves follow-ups for later filing and leaves
-them out of the repair prompt. The reviewer opens no items.
+Consolidate findings once per head. Start with `REQUEST CHANGES` if there are
+merge blockers. With no blockers, use `APPROVE` if all checks allow it.
+The heading must match the reported verdict. Keep both headings in order
+and leave empty sections blank.
+
+```text
+REQUEST CHANGES
+## In scope
+1. Saving invalid input truncates the file | Reject a save and compare the original bytes
+## Out-of-scope follow-ups
+1. [P3 low-risk] Add a save example | Docs only, run the example in a temporary folder
+Nit about spacing in the help text
+```
+
+Give evidence and a test or reproduction for each blocker. Never defer unmet
+acceptance, correctness regressions, safety issues, lost data or work, blocking
+CI failures, broken main, security issues or mandatory policy violations,
+including stack boundaries. This applies even under a later-round bar.
+
+Only independent, low-priority, low-risk changes qualify as numbered follow-ups.
+Use `1. [P3 low-risk] finding | reason and verification` (P2 also qualifies).
+Explain why each change can ship separately and how to verify it. Put nits and
+status notes under the second heading on unnumbered lines starting with words.
+They stay in the report and are never filed. Only blockers go into the repair
+prompt. Reviewers open no items. A format refusal saves nothing. Correct the
+errors and send the report again. Older jobs retain their original report format.

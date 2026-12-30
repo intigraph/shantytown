@@ -7715,7 +7715,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if job.get("review_scope") and a.verdict in ("approve", "request-changes"):
                 from . import review_scope
                 try:
-                    review_scope.validate(a.verdict, summary)
+                    review_scope.validate(a.verdict, summary, tagged_followups=job.get("tagged_followups"))
                 except ValueError as error:
                     raise eph.Refused(str(error)) from None
             report_unsaved = False
@@ -12644,7 +12644,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             try:
                                 if rec.get("review_scope"):
                                     from . import review_scope
-                                    review_scope.validate(verdict, summary)
+                                    review_scope.validate(
+                                        verdict, summary, tagged_followups=rec.get("tagged_followups"))
                                 spec, digest = job_launch.load(rec['name'])
                                 provider = providers.lookup(rec.get("forge", providers.DEFAULT))
                                 if (provider is not None
