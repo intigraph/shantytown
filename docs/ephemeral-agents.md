@@ -2710,8 +2710,10 @@ at PR scope using the following definitions.
   verdicts, including manual jobs. Each further verdict on a head adds one
   to `repeated_same_head_verdicts`, even if the decision changed.
 * `optional_followups` sums nonnegative integer `result.optional_followups`
-  counts if supplied for every verdict in the snapshot. Current review
-  summaries alone leave this unknown. `blocker_repairs` counts completed
+  counts if supplied for every verdict in the snapshot. New scoped reports
+  count numbered optional findings, including repeats across reports. Notes
+  and filing results do not affect this count. Older reports without counts
+  leave it unknown. `blocker_repairs` counts completed
   task jobs recruited for requested changes. It cannot establish that a
   particular finding was fixed.
 * `merged` requires a merged verdict, merged landing or execution state, or
