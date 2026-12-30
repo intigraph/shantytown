@@ -1737,8 +1737,8 @@ def test_script_lock_patch_must_match_post_image(script_repo):
 
 
 _TARGET = "example/project"
-_PINS = "builtins/pins.toml"
-_SOURCE = "src/crew.rs"
+_PINS = "fixtures/artifacts.toml"
+_SOURCE = "sample/installer.rs"
 _SUM = hashlib.sha256(b"archive").hexdigest()
 _OTHER = hashlib.sha256(b"wheel").hexdigest()
 _TABLE = f'[checksums]\nlinux = "{_SUM}"\nmac = "{_OTHER}"\n'
@@ -1955,3 +1955,57 @@ def test_release_proof_configuration_refuses_invalid_entries(pins_repo, change):
     config.write_text(config.read_text().replace(original, invalid[change]))
     with pytest.raises(guard.Refused, match="configuration unreadable"):
         guard.policy()
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_default_push_reader_preserves_reviewed_file(pins_repo, tmp_path, monkeypatch, path, text):
+    from shantytown import workspace
+
+    read, stage, _ = pins_repo
+    base = read("rev-parse", "HEAD")
+    read("remote", "add", "origin", f"https://github.com/{_TARGET}.git")
+    monkeypatch.setattr(p, "github", lambda url: {"visibility": "public"}
+                        if url == f"repos/{_TARGET}" else {"sha": base})
+    run = workspace.run_with_group_timeout
+
+    def local_fetch(command, *args, **kwargs):
+        if command[3] == "fetch":
+            command = [*command[:-2], str(tmp_path), base]
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "run_with_group_timeout", local_fetch)
+    pushes = []
+
+    def push(*args):
+        pushes.append(args)
+        return 0, "", ""
+
+    stage(path, text)
+    read("commit", "-qm", "pin")
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert result.ok, result.reason
+    base = read("rev-parse", "HEAD")
+    stage(path, text.rstrip())
+    read("commit", "-qm", "remove final newline")
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert not result.ok and "digest provenance" in result.reason
+    assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("staged", [True, False])
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_binary_change_to_reviewed_file_refused(pins_repo, staged, path, text):
+    read, stage, _ = pins_repo
+    stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "reviewed baseline")
+    base = read("rev-parse", "HEAD")
+    stage(path, text + "changed\n")
+    assert "Binary files" in read("diff", "--cached")
+    if not staged:
+        read("commit", "-qm", "change binary")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        if staged:
+            guard.staged(read, "pin", public=True, repo=_TARGET)
+        else:
+            guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)

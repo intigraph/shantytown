@@ -855,11 +855,31 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
     script_lines = None
     pending_script = False
     proofs = _release_proofs(read, forge, repo) if public else {}
-    pin_lines = {}
+
+    def reviewed_lines(revision):
+        # Binary and mode-only changes have no +++ header. Ask Git which
+        # configured files changed even when there are no additions to scan.
+        if not proofs:
+            return {}
+        command = (("diff-tree", "--root", "-r", "--no-commit-id", revision)
+                   if revision else ("diff", "--cached"))
+        try:
+            names = read(*command, "--name-only", "-z", "--no-renames", "--",
+                         *(":(literal)" + name for name in proofs))
+        except Exception:
+            raise Refused("publication refused: release paths unreadable") from None
+        reviewed = {}
+        for name in proofs.keys() & set(names.split("\0")):
+            reviewed[name] = _release_lines(read, revision, name, proofs[name])
+            if revision != head:
+                _release_lines(read, head, name, proofs[name])
+        return reviewed
+
+    pin_lines = {} if head else reviewed_lines("")
 
     def prove_literal(value, number):
         if path in proofs:
-            for line, column in pin_lines.get(number, ()):
+            for line, column in pin_lines[path].get(number, ()):
                 if line == value:
                     proven_literals.add((len(additions), column))
             return
@@ -901,6 +921,7 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
         if re.fullmatch(sha, line):
             flush()
             commit = line
+            pin_lines = reviewed_lines(commit)
             in_hunk = False
         elif line.startswith("diff --git "):
             flush()
@@ -913,10 +934,8 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
             pending_script = False
         elif not in_hunk and line.startswith("+++ b/"):
             path = line[6:].removesuffix("\t")
-            if path in proofs:
-                pin_lines = _release_lines(read, commit, path, proofs[path])
-                if commit != head:
-                    _release_lines(read, head, path, proofs[path])
+            if path in proofs and path not in pin_lines:
+                raise Refused("publication refused: release path mismatch")
             if public and path.endswith(".py.lock"):
                 script_lines = _scan_script_lock(read, commit, path, item_exists)
                 pending_script = False
