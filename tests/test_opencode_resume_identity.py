@@ -259,3 +259,46 @@ syncBuiltinESMExports();
     assert fleet.effects() == ["A:s:other"]
     assert fleet.stats() == (1, [("A:s:c", "paired", "open"),
                                  ("A:s:other", "unpaired", "success")])
+
+
+def test_interruption_between_observers_loses_second_delivery_on_resume(fleet):
+    fleet.launch("A", "pre:s:c")
+    host = fleet.root / "host.mjs"
+    host.write_text("""
+import childProcess from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+const spawn = childProcess.spawn;
+let attempts = 0;
+childProcess.spawn = (...args) => {
+  if (++attempts === 2) process.exit(73);
+  return spawn(...args);
+};
+syncBuiltinESMExports();
+""" + HOST)
+    with pytest.raises(subprocess.CalledProcessError) as interrupted:
+        fleet.launch("A", "ok:s:c")
+    assert interrupted.value.returncode == 73
+
+    def captures():
+        return [(p["hook_event_name"], p["session_id"], call_id(p))
+                for p in journal(fleet.shared, "capture")]
+
+    captured = [("PreToolUse", "s", "c"), ("PostToolUse", "s", "c")]
+    completed = [("A:s:c", "paired", "success")]
+    assert captures() == captured
+    assert fleet.effects() == []
+    assert fleet.stats() == (1, completed)
+
+    # The claim covers both observers. Replay neither repeats capture nor
+    # delivers the missed notification to the second receiver.
+    host.write_text(HOST)
+    fleet.launch("A", "ok:s:c")
+    assert captures() == captured
+    assert fleet.effects() == []
+    assert fleet.stats() == (1, completed)
+
+    fleet.launch("A", "pre:s:other ok:s:other")
+    assert len(set(fleet.homes())) == 1
+    assert captures() == captured + [("PreToolUse", "s", "other"), ("PostToolUse", "s", "other")]
+    assert fleet.effects() == ["A:s:other"]
+    assert fleet.stats() == (2, completed + [("A:s:other", "paired", "success")])
