@@ -39,11 +39,12 @@ else:
     if prompt == 'refuse': sys.exit(2)
 """)
     hook = {"type": "command", "command": "python3 retrieve.py"}
+    stop = {"type": "command", "command": """echo '{"decision":"block","reason":"finish"}'"""}
     groups = [{"hooks": [hook]}]
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"hooks": {
         "UserPromptSubmit": [{"hooks": [hook, {"type": "command", "command": "echo unrelated"}]}],
-        "PostToolUse": groups, "Stop": groups,
+        "PostToolUse": groups, "Stop": [{"hooks": [hook, stop]}],
     }}))
     return path
 
@@ -65,7 +66,9 @@ def test_agy_plain_prompt(tmp_path, monkeypatch):
     assert invoke("block") == ["blocked"]
     assert invoke("refuse") == ["st hook requests continuation"]
     assert dispatch("Stop", dict(conversationId="a", fullyIdle=True,
-                                 terminationReason="done"), path) == {}
+                                 terminationReason="NO_TOOL_CALL"), path) == {
+        "decision": "continue", "reason": "finish",
+    }
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="requires Node")
@@ -77,8 +80,10 @@ def test_opencode_plain_prompt(tmp_path):
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import plugin from './bridge.mjs';
-const h = await plugin({directory:process.cwd()}, JSON.parse(readFileSync('settings.json')));
-const send = (text,sessionID='a') => h['chat.message']({sessionID},{parts:[{type:'text',text}]});
+const calls = [];
+const client = {session:{prompt:async request => calls.push(request.body.parts)}};
+const h = await plugin({client,directory:process.cwd()}, JSON.parse(readFileSync('settings.json')));
+const send = (text,sessionID='a') => h['chat.message']({sessionID,model:{providerID:'local',modelID:'test'}},{parts:[{type:'text',text}]});
 async function notes(sessionID='a') {
   const out = {system:[]};
   await h['experimental.chat.system.transform']({sessionID},out);
@@ -99,8 +104,10 @@ await send('search');
 await assert.rejects(send('block'), /blocked/);
 await assert.rejects(send('refuse'), /prompt refused/);
 assert.deepEqual(await notes(), []);
+await send('search');
 await h['tool.execute.after']({sessionID:'a',tool:'read',args:{}},{});
 await h.event({event:{type:'session.idle',properties:{sessionID:'a'}}});
+assert.deepEqual(calls, [[{type:'text',text:'finish'}]]);
 assert.deepEqual(await notes(), []);
 """)
     subprocess.run(["node", "runner.mjs"], cwd=tmp_path, check=True, timeout=30)
