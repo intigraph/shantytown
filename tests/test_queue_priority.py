@@ -727,8 +727,7 @@ def test_retry_relaunch_uses_the_item_or_first_member_read_time(bound):
     assert ticket["item_priority_at"] == NOW
 
 
-def test_dream_drain_passes_over_raised_routine_item_for_eligible_job(board):
-    root = board.root
+def _configure_dream_drain(root):
     with (root / "shantytown.toml").open("a") as config:
         config.write("""
 [dream.sprint]
@@ -736,6 +735,44 @@ enabled = true
 drain_pct = { codex = 80 }
 priority_max = 1
 """)
+
+
+@pytest.mark.parametrize("level", [1, 2, None])
+def test_dream_drain_with_offline_administrator(board, level):
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    if level is not None:
+        board.put("candidate", level)
+    flags = ("--priority", "0", *WHY) if level is None else ()
+    assert _st(root, *TASK, "candidate", "--harness", "codex", *flags) == cli.OK
+    if level == 1:
+        (job,) = eph.live(root)
+        assert job["administrator"] == "boss"
+        assert board.launched[0].name == job["name"]
+    else:
+        assert not board.launched
+        assert _order(root) == [("candidate", 0 if level is None else level)]
+
+
+def test_dream_drain_refuses_retry_before_ending_live_job(board, capsys):
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    board.put("routine", 2)
+    assert _st(root, *TASK, "routine", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    assert _st(root, "--retry", job["name"]) == cli.REFUSED
+    assert "dream drain" in capsys.readouterr().err
+    assert eph.live(root) == [job]
+    assert not eph.tickets(root)
+
+
+def test_dream_drain_passes_over_raised_routine_item_for_eligible_job(board):
+    root = board.root
+    _configure_dream_drain(root)
     board.put("routine", 2)
     board.put("urgent", 1)
     assert _st(root, *TASK, "routine", "--harness", "codex", "--priority", "0", *WHY) == cli.OK

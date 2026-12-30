@@ -851,23 +851,28 @@ def test_local_drain_skips_sprint_retro_and_podcast(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("weekly", [False, True])
 def test_pool_drain_without_standing_agents(tmp_path, weekly):
-    from shantytown import ephemeral
+    from shantytown import cli, ephemeral
     path = tmp_path / "shantytown.toml"
     path.write_text(LOCAL_DRAIN + ('weekly = true\npodcast_to = "audio"\n' if weekly else ""))
     f = make_fleet(tmp_path)
-    f.reg.all().exact().clear()
+    cards = f.reg.all().exact()
+    cards[:] = [card for card in cards if card.role == "administrator"]
+    cards[0].dangerous = False
+    f.panes.exists = lambda name: False
+    admin, _ = cli._spawn_administrator(f.reg, config.load(tmp_path))
     req = ephemeral.Request(job="task", item="example", repo="org/project", harness="claude")
-    args = dict(root=tmp_path, policy=config.Ephemeral(max_agents=5), actor="operator",
-                administrator="operator", host=None, now=NOW, role_of=lambda _: "administrator")
+    args = dict(root=tmp_path, policy=config.Ephemeral(max_agents=5), actor=admin,
+                administrator=admin, host=None, now=NOW, role_of=lambda name: cards[0].role)
     assert not f.tick(base=79)
     assert ephemeral.plan(req, priority=2, **args)
     assert not f.tick(1, base=Reading(pct=80, at=NOW+1, reset_at=NOW+100))
     assert f.state()["drains"]["claude"]["targets"] == []
-    assert ephemeral.plan(req, priority=1, **args)
+    assert ephemeral.plan(req, priority=1, item_priority=1, **args)
     if weekly:
         assert ephemeral.plan(req, priority=2, **args)
     else:
-        for fields in (dict(priority=2), dict(priority=0, item_priority=2), dict(priority=None)):
+        for fields in (dict(priority=2, item_priority=2), dict(priority=0, item_priority=2),
+                       dict(priority=0, item_priority=None), dict(priority=None)):
             with pytest.raises(ephemeral.OverCap, match="dream drain"):
                 ephemeral.plan(req, **fields, **args)
         assert ephemeral.plan(replace(req, harness="codex"), priority=2, **args)

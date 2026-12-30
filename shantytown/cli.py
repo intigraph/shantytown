@@ -8607,6 +8607,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Settled here: a second refusal after the original ends would lose the work.
             host_exempt = True
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
+            # A retry cannot queue if the drain started during the original job.
+            eph.check_dream_drain(a.root, req.harness, item_priority=_spawn_item_level(a, req.item))
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
                        "retried", detached=False, drain=False)
