@@ -979,11 +979,16 @@ def test_second_page_verdict_controls_triage(store, tmp_path, monkeypatch, withd
                                    'moved', 'config', 'identity', 'base', 'unknown',
                                    'retarget', 'job', 'no-origin', 'missing-labels'])
 def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault, request):
-    signed = request.getfixturevalue("publication_tool") if fault == "signed" else None
-    if signed is not None:
-        fault = None
     import subprocess
-    from shantytown import pr_preflight
+    from shantytown import actor_identity, pr_preflight
+
+    signed = None
+    if fault == "signed":
+        # Keep the CLI's attested triage actor when installing the fake renderer.
+        actor = actor_identity.authenticated_actor
+        signed = request.getfixturevalue("publication_tool")
+        monkeypatch.setattr(actor_identity, "authenticated_actor", actor)
+        fault = None
 
     root, panes, _ = store
     monkeypatch.setenv('HOME', str(tmp_path))
