@@ -4046,7 +4046,7 @@ def _run_command(a) -> int:
     return _not_yet(a.cmd)
 
 
-def _default_settings(root: Path, agents=()):
+def _default_settings(root: Path, agents=(), *, preview=False):
     """Resolve a card -> the settings file that wires its graph role's hooks.
 
     The file is EMITTED by `role set` / #6; #5 owns the launch seam,
@@ -4059,7 +4059,7 @@ def _default_settings(root: Path, agents=()):
     # (drain) without a role/trait change that could affect governor tiers.
     receivers = {a.reports_to for a in agents if a.reports_to}
 
-    def resolve(card):
+    def resolve(card, *, with_source=False):
         # PER-AGENT FIRST (GitHub #17). All workers sharing one file meant nothing
         # could differ per agent — so a card's own model, permissions or hooks had
         # nowhere to land. An agent file is used when it EXISTS; otherwise the
@@ -4079,6 +4079,10 @@ def _default_settings(root: Path, agents=()):
                 and (card.name in load(root).operator_capture_by_agent
                      or capture_stamp.is_file())):
             p, _, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
+            if preview:
+                # A job profile needs the proposed bytes even on first launch.
+                return (str(p), rendered) if with_source else str(p)
+            p.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(p, rendered)
             # Remember ownership so removing an opt-in restores the role default.
             write_text_atomic(capture_stamp, "managed\n")
@@ -4268,8 +4272,11 @@ def _launched_now(a, card_name: str, settings_path=None) -> None:
     (the stop is over — a record left behind would make its next real crash read as
     intentional, which is a fabricated decision and worse than no record).
     """
-    if settings_path:
-        _launches(a).record(card_name, settings_path)
+    launches = _launches(a)
+    if not settings_path or launches.record(card_name, settings_path) is None:
+        # A job may still be creating its private settings under another UID.
+        # An earlier session's stamp cannot establish what this one loaded.
+        launches.forget(card_name)
     cfg, _err = config.load_or_default(a.root)
     if cfg.accounts:
         from . import account_state
@@ -4447,7 +4454,10 @@ def _runtime(a, panes):
         agents = _registry(a).all().exact()
     except Exception:
         agents = []
-    return ClaudeRuntime(panes, _default_settings(a.root, agents), root=a.root)
+    resolve = _default_settings(a.root, agents, preview=getattr(a, "dry_run", False))
+    preview = _default_settings(a.root, agents, preview=True)
+    return ClaudeRuntime(panes, resolve, root=a.root,
+                         preview_settings=lambda card: preview(card, with_source=True))
 
 
 def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
@@ -13819,7 +13829,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         harness_mod.require_role_harness(card, root=a.root)
         if not dry_run and hasattr(runtime, "prepare_account_settings"):
             runtime.prepare_account_settings(card)
-        launch = runtime.compose(card)
+        if dry_run and isinstance(runtime, ClaudeRuntime):
+            launch = runtime.compose(card, preview=True)
+        else:
+            launch = runtime.compose(card)
     except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
             harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
         return _launch_refused(a, e)
@@ -13907,6 +13920,16 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             linked = prov_mod.skills_linked(card.workspace)
             if linked:
                 print(f"  linked {len(linked)} skill(s): {', '.join(linked)}")
+    pin_settings = (not uid_launch and isinstance(runtime, ClaudeRuntime)
+                    and harness_mod.name_for(card, root=a.root) == "claude")
+    if pin_settings:
+        # A clone or refresh can introduce a tracked .mcp.json. Recompute the
+        # kit flags while keeping the settings whose StopFailure hook was repaired.
+        try:
+            launch = runtime.compose(card, provisioned_settings=selected_settings)
+        except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
+                harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
+            return _launch_refused(a, e)
     # Spawn preflight runs before the workspace kit exists. Check again after
     # provisioning for every harness, before any session can execute the kit.
     if guard := _job_trust_guard(a, card):
@@ -14013,7 +14036,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     _check_admission(a)
     from .roster_events import mutation
     with mutation(a.root, launched=card.name):
-        runtime.start(card, session)
+        if pin_settings:
+            runtime.start(card, session, launch=launch)
+        else:
+            runtime.start(card, session)
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
@@ -14021,7 +14047,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # rather than silently unapplied. Best-effort on purpose: a stamp that cannot
     # be written leaves the agent reporting `unknown`, which is the truth. It must
     # never turn a successful launch into a failure.
-    _launched_now(a, card.name, runtime.settings_path(card))
+    _launched_now(a, card.name, selected_settings if pin_settings else runtime.settings_path(card))
     ledger_ok = _record_launch_unretirement(a, card)
     def note(why):
         if not getattr(a, "_startup_failure", ""):
@@ -16083,6 +16109,7 @@ def _emit_role_settings(root: Path, roles: set[str],
                   f"matcher={matcher!r} command={command!r}; "
                   "absent from regenerated settings; register intended hooks "
                   "with st ops hooks register before re-emitting", file=sys.stderr)
+        p.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(p, rendered)
         written.append(p)
     return written
@@ -16098,9 +16125,6 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
     program = harness_mod.get(harness_name)
     sdir = Path(root) / "settings"
     p = sdir / (program.agent_settings_name(agent) if agent else program.settings_name(role))
-    # mkdir per artifact, not once for sdir: a harness's name may carry
-    # directories (codex needs a DIRECTORY per role — CODEX_HOME names one).
-    p.parent.mkdir(parents=True, exist_ok=True)
     # Pass the root: the hook must reach THIS store, not cwd/.shanty (the
     # agent's own workspace, which has none) — see _stop_cmd.
     emitted = (settings_for_role(role, root=root, harness_name=harness_name) if agent is None

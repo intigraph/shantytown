@@ -297,6 +297,9 @@ def make_harness(base):
             from .runtime import claude_settings_for_role
             from .hook_bundles import apply
             data = apply(claude_settings_for_role(role, root), role, 'agy', root)
+            # Reuse the hook groups without forwarding Claude-only options.
+            data.pop('autoMemoryEnabled')
+            data['env'].pop('CLAUDE_CODE_DISABLE_AUTO_MEMORY')
             # Never allow the operator's credit preference to create paid fallback.
             data['useG1Credits'] = False
             return data

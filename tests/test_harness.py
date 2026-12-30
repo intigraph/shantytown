@@ -121,7 +121,9 @@ def test_compose_is_byte_identical_for_every_existing_card_shape(card, root):
     before the harness split. Nine agents are running on this host; a launcher
     that quietly dropped --no-chrome or reordered the env would be discovered the
     next time one of them was restarted, by hand, at the worst moment."""
-    assert _runtime(root).compose(card) == _BEFORE[(root, card.name)]
+    expected = _BEFORE[(root, card.name)].replace(
+        " claude ", " CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude ", 1)
+    assert _runtime(root).compose(card) == expected
 
 
 def test_a_card_with_no_harness_field_is_claude():

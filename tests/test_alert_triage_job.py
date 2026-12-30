@@ -196,7 +196,8 @@ def test_native_alert_never_resolves_jobs_or_inherits_forge(inputs, monkeypatch)
     assert not observed
     job_launch.execute(spec)
     drop, (argv, env) = observed
-    assert drop == 'drop' and argv == spec['argv']
+    assert drop == 'drop'
+    assert argv == [spec['argv'][0], '--settings', spec['settings'], *spec['argv'][1:]]
     assert env['HOME'] == identity['home']
     assert 'fixture-forbidden' not in repr((argv, env))
     assert not set(env) & {'GH_TOKEN', 'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}

@@ -82,7 +82,7 @@ def test_omits_the_key_entirely_when_unconfigured(tmp_path, monkeypatch):
     env = claude_settings_for_role("worker", root=tmp_path)["env"]
 
     assert "QUIPU_SERVER" not in env and "SHANTY_ONTO_NS" not in env
-    assert env == {"BOBBIN_ROLE": "worker"}
+    assert env == {"BOBBIN_ROLE": "worker", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
 def test_unreadable_toml_does_not_crash_the_emit(tmp_path, monkeypatch):
@@ -93,7 +93,7 @@ def test_unreadable_toml_does_not_crash_the_emit(tmp_path, monkeypatch):
 
     env = claude_settings_for_role("worker", root=tmp_path)["env"]
 
-    assert env == {"BOBBIN_ROLE": "worker"}
+    assert env == {"BOBBIN_ROLE": "worker", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
 # ---------------------------------------------------------------------------

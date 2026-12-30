@@ -525,6 +525,22 @@ def attest_job(spec):
         raise IdentityError('job key does not attest the protected job principal')
 
 
+def _claude_argv(argv, settings):
+    # A prepared resume may already carry stale file or inline settings.
+    # Use only the job-owned artifact, never a path supplied by a duplicate.
+    from .memory_lifecycle import launch_settings
+    end = argv.index('--') if '--' in argv else len(argv)
+    args = iter(argv[1:end])
+    kept = []
+    for arg in args:
+        if arg == '--settings':
+            if next(args, None) is None:
+                raise IdentityError('Claude settings flag requires a value')
+        elif not arg.startswith('--settings='):
+            kept.append(arg)
+    return [argv[0], '--settings', launch_settings(settings, prepare=True), *kept, *argv[end:]]
+
+
 def execute(spec):
     """Irreversible native UID drop on Linux/macOS; never use a fallback user."""
     import resource
@@ -567,6 +583,14 @@ def execute(spec):
     env.update(config_environment())
     env.update(credentials)
     env.update(materialize(generic_payloads, spec['home']))
+    # Isolated jobs execute a prepared argv without going through Harness.launch.
+    if spec.get('harness') == 'claude':
+        env['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] = '1'
+        if Path(argv[0]).name == 'claude':
+            argv = _claude_argv(argv, spec['settings'])
+    elif spec.get('harness') == 'codex' and Path(argv[0]).name == 'codex':
+        from .codex import memory_args
+        argv = memory_args(argv)
     os.chdir(spec['workspace'])
     os.closerange(3, maximum)
     os.execve(argv[0], argv, env)
