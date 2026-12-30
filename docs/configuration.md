@@ -951,7 +951,9 @@ refill to explicit tasks carrying that exact, case-sensitive label. The value
 must be a nonempty string without surrounding whitespace. Invalid values
 prevent configuration loading. Any prior job for the same item ID, including
 an archived failure or a completed read-only probe, prevents automatic
-refill for that ID even after edits. Omit the key for the usual ranking
+refill for that ID even after edits. A running haul applies the same rules
+when deciding whether to yield to ranked work. If the archive changes during
+ranking, refill waits for the next trigger. Omit the key for the usual ranking
 and retry rules. This option leaves Chaski events and manual launches unchanged
 and does not turn on recruitment by itself.
 

@@ -1081,3 +1081,19 @@ def test_labelled_refill_on_slot_release_skips_every_previous_attempt(tmp_path):
     assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
     fill(tmp_path, rows, pol=policy(max_agents=3))
     assert sorted(t["item"] for t in eph.tickets(tmp_path)) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_labelled_refill_rechecks_late_attempt(tmp_path, archive):
+    from shantytown import ephemeral_archive
+
+    def heads(repo):
+        with eph.lock(tmp_path):
+            probe = dict(finished("eph-task-aaaaaa", "a", "done", NOW), read_only=True)
+            eph.write(tmp_path, probe)
+            if archive:
+                ephemeral_archive.move(tmp_path, probe)
+        return []
+
+    fill(tmp_path, [sprint_task("a")], pol=policy(require_ready_label="sprint"), heads=heads)
+    assert not eph.tickets(tmp_path)

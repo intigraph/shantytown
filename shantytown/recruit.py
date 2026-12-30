@@ -437,12 +437,25 @@ def _live(recs) -> list[dict]:
     return [r for r in recs if r.get("state") in (eph.LAUNCHING, eph.LIVE, eph.ENDING)]
 
 
-def occupancy(root, policy):
-    if not policy.ready_hauls:
+def _archive_cursor(root):
+    """An archive move appends to the index before removing the hot record."""
+    from .ephemeral_archive import index_path
+    try:
+        stat = index_path(root).stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size
+
+
+def occupancy(root, policy, *, attempted=None):
+    if not policy.ready_hauls and attempted is None:
         return eph.live(root), eph.tickets(root)
     # A skipped ledger file could be the one holding the other members.
     try:
-        return eph.live_jobs(eph.records(root, strict=True)), eph.tickets(root, strict=True)
+        jobs = eph.records(root, strict=True)
+        if attempted is not None:
+            attempted.update(job.get("item") for job in jobs)
+        return eph.live_jobs(jobs), eph.tickets(root, strict=True)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         raise eph.Refused("pool occupancy UNKNOWN") from error
 
@@ -598,6 +611,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return _observe(root, result, now, "unknown", log)
+    labelled = policy.require_ready_label is not None
+    cursor = _archive_cursor(root) if labelled else None
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
                      forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority,
                      forge_of=forge_of, require_ready_label=policy.require_ready_label)
@@ -620,9 +635,18 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
         # read of the live jobs and the queue; the loop counts its own adds.
-        live_now, queued_now = occupancy(root, policy)
+        # A probe can finish during forge reads. Count even ended jobs in
+        # the same hot pass. If any moved to cold storage, defer to a fresh
+        # snapshot instead of scanning the archive under the lock.
+        attempted = set() if labelled else None
+        live_now, queued_now = occupancy(root, policy, attempted=attempted)
+        if labelled and cursor != _archive_cursor(root):
+            result.reason = "archive changed during ranking; refill deferred"
+            picks = []
         room = free_slots(root, policy, live_now, queued_now)
         taken = claimed(root, live_now, queued_now)
+        if attempted:
+            taken.update(attempted)
         rooms = eph.harness_rooms(policy, live_now, queued_now)
         for pick in picks:
             if room <= 0:

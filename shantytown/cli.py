@@ -7321,7 +7321,8 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
     forge_of, heads = _recruit_forge_reader(policy, cfg)
     state = recruit.snapshot(a.root, rows, pr_heads=heads, focus=cfg.fleet.focus_epics,
                              forge_token=_recruit_forge_token(policy, cfg), forge_of=forge_of,
-                             max_priority=policy.recruit_max_priority)
+                             max_priority=policy.recruit_max_priority,
+                             require_ready_label=policy.require_ready_label)
     by_id = {row["id"]: row for row in [*rows, target]}
     def order(row, level):
         return (level, recruit.TIERS.index(recruit.tier(row, state.focus, by_id)),
