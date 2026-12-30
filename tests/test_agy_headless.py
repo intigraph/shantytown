@@ -232,7 +232,7 @@ def test_one_accepted_report(review, monkeypatch):
 @pytest.mark.parametrize("case", ["quota", "http", "http-success"])
 @pytest.mark.parametrize("isolated", [False, True])
 def test_throttled_after_input_never_replays_or_reports(review, case, isolated, source_home, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    monkeypatch.setattr("shantytown.agy_isolation.require_quota", lambda *args: lambda: "")
     run, root, rec, reports = review
     with pytest.raises(agy_headless.StreamThrottled) as error:
         run(case, isolated=isolated, source_home=source_home if isolated else None)
@@ -320,7 +320,7 @@ def test_moved_binding_before_report(review, monkeypatch):
 
 
 def test_isolated_print_preserves_guard_stream_and_receipt(review, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    monkeypatch.setattr("shantytown.agy_isolation.require_quota", lambda *args: lambda: "")
     run, root, rec, reports = review
     with pytest.raises(ValueError, match="forbidden tool"):
         run("shell", isolated=True)
@@ -369,7 +369,7 @@ def pane(review, tmp_path):
 def test_isolated_pane_uses_private_state_and_durable_hooks(pane, monkeypatch):
     from shantytown import agy, agy_isolation, checkpoint_capture
 
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    monkeypatch.setattr("shantytown.agy_isolation.require_quota", lambda *args: lambda: "")
 
     root, card, binary, settings = pane
 
@@ -444,7 +444,7 @@ def _hook_env(env):
 
 
 def test_pane_executes_job_gate(pane, source_home, caplog, capsys, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    monkeypatch.setattr("shantytown.agy_isolation.require_quota", lambda *args: lambda: "")
     import shlex
     import subprocess
     from shantytown import agy_isolation
@@ -573,7 +573,7 @@ def source_home(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("case", ["success", "write", "echo", "rotate", "rotate-echo"])
 def test_isolated_print_token(review, source_home, caplog, capsys, case, monkeypatch):
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    monkeypatch.setattr("shantytown.agy_isolation.require_quota", lambda *args: lambda: "")
     run, root, rec, reports = review
     if case == "success":
         receipt = run(isolated=True, source_home=source_home)
@@ -625,7 +625,7 @@ def test_unapproved_profile_never_starts(review, monkeypatch, case):
 def test_isolated_pane_pairs_quipu_before_forwarding(pane, monkeypatch):
     from shantytown import agy_hooks, agy_isolation
 
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    monkeypatch.setattr("shantytown.agy_isolation.require_quota", lambda *args: lambda: "")
     root, card, binary, settings = pane
     with agy_isolation.interactive(root, card, binary=binary) as (_, ws, env):
         for key in ("AGY_ISOLATED_READ_POLICY", "SHANTY_AGENT", "HOME"):
@@ -671,7 +671,7 @@ def _exercise_hooks(pane, monkeypatch, route, case):
     import subprocess
     from shantytown import agy, agy_isolation
 
-    monkeypatch.setattr("shantytown.agy_usage.ephemeral_refusal", lambda root, model, **kwargs: "")
+    monkeypatch.setattr("shantytown.agy_isolation.require_quota", lambda *args: lambda: "")
     root, card, binary, settings = pane
     with agy_isolation.interactive(root, card, binary=binary) as (_, ws, env):
         home = Path(env["HOME"])

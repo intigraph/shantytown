@@ -344,35 +344,33 @@ def test_weekly_reading_ages_out_after_admission(configured, review, source_home
     assert not review[3]
 
 
-class StartedAfterReset(AssertionError):
-    pass
-
-
-# The probe is the last clock check. The credential and binding rechecks that
-# follow it do not look at the reset time again.
-@pytest.mark.xfail(strict=True, raises=StartedAfterReset,
-                   reason="a reading that expires after its probe still starts")
-@pytest.mark.parametrize("route", ["pane", "headless"])
+@pytest.mark.parametrize("route", ["pane", "headless", "review"])
+@pytest.mark.parametrize("crossing", [False, True])
 def test_weekly_reading_ages_out_after_probe(configured, review, source_home, tmp_path,
-                                             monkeypatch, aging, route):
+                                             monkeypatch, aging, route, crossing):
     from shantytown import agy_auth
 
     events, usage, expire = aging
-    revalidate = agy_auth.revalidate
+    check = "staged_token" if route == "review" else "revalidate"
+    original = getattr(agy_auth, check)
 
-    def slow_revalidate(*args):
-        revalidate(*args)
-        expire()
+    def slow_check(*args):
+        result = original(*args)
+        if events == ["usage"]:
+            events.append("checked")
+            if crossing:
+                expire()
+        return result
 
-    monkeypatch.setattr(agy_auth, "revalidate", slow_revalidate)
-    _launch_aging(configured, source_home, tmp_path, monkeypatch, route, events, usage)
-    assert events[0] == "usage"
-    if events != ["usage"]:
-        raise StartedAfterReset(events)
+    monkeypatch.setattr(agy_auth, check, slow_check)
+    error = _launch_aging(configured, source_home, tmp_path, monkeypatch, route, events, usage)
+    assert events == ["usage", "checked"] + ([] if crossing else ["start"])
+    assert ("quota" if crossing else "synthetic stop") in error
+    assert not review[3]
 
 
 @pytest.mark.parametrize("job", ["task", "review"])
-@pytest.mark.parametrize("crossing", [False, True])
+@pytest.mark.parametrize("crossing", [None, "provision", "runtime"])
 def test_weekly_reading_ages_out_during_provisioning(store, monkeypatch, aging, job, crossing):
     from shantytown import cli
     from test_ephemeral import _agy_quota, _st
@@ -395,9 +393,19 @@ def test_weekly_reading_ages_out_during_provisioning(store, monkeypatch, aging, 
         written = provision(root, card)
         assert Path(card.workspace).is_dir() and eph.live(root)
         events.append("provisioned")
-        if crossing:
+        if crossing == "provision":
             expire()
         return written
+
+    runtime = cli._runtime
+
+    def slow_runtime(*args):
+        result = runtime(*args)
+        if crossing == "runtime" and events == ["usage", "provisioned", "usage"]:
+            expire()
+        return result
+
+    monkeypatch.setattr(cli, "_runtime", slow_runtime)
 
     monkeypatch.setattr(cli, "_ensure_job_role_settings", slow_provision)
     args = ["--pr", "3"] if job == "review" else []
