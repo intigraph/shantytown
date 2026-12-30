@@ -5980,6 +5980,18 @@ Without one, the description lists the title, changed files and
 item evidence. Public descriptions and review comments omit the
 `entities-used` block and publication receipt line.
 
+For a validated scoped review, the verdict comment carries the exact head and
+only the in-scope blockers or an approval receipt. Optional findings and notes
+stay in the private report. If the scope is missing or unclear, the comment
+keeps the redacted findings. When the comment already carries the blockers,
+the required GitHub blocking review can carry just the marked receipt.
+
+Jobs sharing a state root reuse the latest comment receipt for the same forge,
+repository, PR, head and verdict. An uncertain acknowledgement stays unknown
+and requires reconciliation before another attempt. A changed verdict or new
+head gets its own comment. Replaying a native veto still checks the review
+and withdraws merge admission. No comment history is edited.
+
 On an existing public PR the ending preserves authored text, including edits by
 a person. It removes an older generated section starting at the unfenced
 `<!-- st:result-summary -->` marker. Only a blank description or the checkpoint

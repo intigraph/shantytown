@@ -766,3 +766,37 @@ def test_a_mailbox_approve_whose_record_changes_meanwhile_runs_no_landing_step(
     ending = reap.run()
     assert ran and reap.order == []
     assert cli.REVIEW_COMMENT_CHANGED in ending[3] and cli.REVIEW_COMMENT_LANDING_HELD in ending[3]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_scoped_comment_replay_across_jobs(tmp_path, quiet_items, fail):
+    from shantytown import review_scope as scope
+    forge = Forge(fail=OSError("timeout") if fail else None)
+    summary = "\n".join(["REQUEST CHANGES", scope.IN, "1. Fix save | loses data",
+                         "2. Restore it-1 | missing file", scope.OUT,
+                         "3. Private suggestion | later", "Private note"])
+    for name in ("eph-review-abc123", "eph-review-def456"):
+        _job(tmp_path, name, review_scope="save")
+        cli._spawn_queue_review_comment(tmp_path, name, "request-changes", HEAD, summary)
+        _drain(tmp_path, forge)
+        entry = eph.read(tmp_path, name)["review_comment"]
+        assert entry["state"] == ("unknown" if fail else "posted")
+        if not fail:
+            assert entry["id"] == 41
+    posts = [payload["body"] for _, payload in forge.calls if payload]
+    assert len(posts) == 1
+    assert posts[0].startswith(f"REQUEST CHANGES at head {HEAD}\n")
+    assert "Fix save" in posts[0] and "Restore [redacted]" in posts[0]
+    assert "Private" not in posts[0] and scope.OUT not in posts[0]
+
+
+def test_scoped_approval_receipt_and_uncertain_blockers():
+    from shantytown import review_scope as scope
+    rec = {"review_scope": "save"}
+    summary = f"APPROVE\n{scope.IN}\n{scope.OUT}\nOptional note"
+    assert cli._public_review_body(rec, "approve", HEAD, summary) == (
+        f"APPROVE at head {HEAD}\n\nIndependent review by st.\n")
+    broken = f"REQUEST CHANGES\n{scope.IN}\npossible loss\n{scope.OUT}\nCheck files"
+    assert broken in cli._public_review_body(rec, "request-changes", HEAD, broken)
+    legacy = f"REQUEST CHANGES\n{scope.IN}\n1. Save | loss\n{scope.OUT}\nCheck files"
+    assert legacy in cli._public_review_body({}, "request-changes", HEAD, legacy)
