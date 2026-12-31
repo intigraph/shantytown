@@ -126,6 +126,27 @@ def test_a_named_file_that_is_missing_does_not_use_the_defaults(host):
     assert code == 0 and 'NOT CONFIGURED' in out and 'absent' in out
 
 
+@pytest.mark.parametrize('content', [None, '', 'internal_host_re=forge\\.invalid\n'],
+                         ids=['unreadable', 'empty', 'no-patterns'])
+@pytest.mark.parametrize('source', ['setting', 'old'])
+def test_an_unusable_file_from_an_earlier_source_stays_loud_as_before(host, source, content):
+    """Only the new path refuses. These two exist on hosts today and must not
+    change; neither may borrow the patterns of another file."""
+    if content is None and os.geteuid() == 0:
+        pytest.skip('permissions do not stop root')
+    if source == 'setting':
+        host.put(NEW, conf('newname'))
+        host.put(OLD, conf('oldname'))
+        path = host.put('own.conf', conf('ownname') if content is None else content)
+        host.env['SCRUB_PATTERNS_FILE'] = str(path)
+    else:
+        path = host.put(OLD, conf('oldname') if content is None else content)
+    if content is None:
+        path.chmod(0)
+    code, out = host.push('reach newname.invalid oldname.invalid')
+    assert code == 0 and 'NOT CONFIGURED' in out and str(path) in out
+
+
 def test_symlink_from_new_to_old_scans_without_a_notice(host):
     old = host.put(OLD, conf('oldname'))
     (host.home / NEW).parent.mkdir(parents=True)
