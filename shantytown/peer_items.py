@@ -241,6 +241,37 @@ def cached_census(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
     return rows, reports, unknown, unreported
 
 
+# Review jobs and tickets, by pull request. KEY carries only task work, so a
+# review that still ran on another host was invisible to the landing here. A
+# census without this key comes from an older st: its reviews are UNKNOWN.
+REVIEWS_KEY = 'pr_reviews'
+
+
+def review_rows(root):
+    """This host's unfinished review jobs and tickets, or None when unreadable.
+
+    `head` is None while nobody has read it yet."""
+    from . import ephemeral as eph
+    try:
+        unreadable = []
+        # Hot records only: an unfinished job is never archived.
+        found = [(r['name'], r) for r in eph.records(root, unreadable=unreadable, only=eph._is_live)]
+        found += [(t['id'], t) for t in eph.tickets(root, strict=True)]
+        if unreadable:
+            return None
+        return [dict(name=name, state=str(r.get('state') or 'queued'), forge=r.get('forge') or 'github',
+                     repo=r['repo'], pr=str(r['pr']), head=r.get('head') or r.get('seen_head'))
+                for name, r in found if r.get('job') == 'review' and r.get('repo') and r.get('pr')]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, eph.Refused):
+        return None
+
+
+def _valid_review(row):
+    return (isinstance(row, dict)
+            and all(isinstance(row.get(key), str) for key in ('name', 'state', 'forge', 'repo', 'pr'))
+            and (row.get('head') is None or isinstance(row['head'], str)))
+
+
 # Every start a host made per item, whatever its kind or ending. The job and
 # report lists above carry only task work that holds an item, so a later review,
 # or a later start that also failed, on another host was invisible here, and a
@@ -299,17 +330,25 @@ def _valid_start(row):
 def cached_starts(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
     """(rows, unknown): every peer's start rows as (host, row), and each peer
     whose starts the saved census cannot show."""
+    return _cached_rows(root, peers, STARTS_KEY, _valid_start, 'start', now, max_age)
+
+
+def cached_reviews(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
+    """(rows, unknown): every peer's unfinished reviews, read as cached_starts."""
+    return _cached_rows(root, peers, REVIEWS_KEY, _valid_review, 'review', now, max_age)
+
+
+def _cached_rows(root, peers, key, valid, what, now, max_age):
     import time
     clock = time.time() if now is None else now
     rows, unknown = [], []
     for peer in sorted(peers.values(), key=lambda p: p.name):
         census, problem = _read_census(root, peer, clock, max_age)
-        starts = None if census is None else census.get(STARTS_KEY)
-        if census is not None and (not isinstance(starts, list)
-                                   or not all(_valid_start(r) for r in starts)):
-            problem = f'{peer.name} (census carries no start list)'
+        found = None if census is None else census.get(key)
+        if census is not None and (not isinstance(found, list) or not all(valid(r) for r in found)):
+            problem = f'{peer.name} (census carries no {what} list)'
         if problem:
             unknown.append(problem)
             continue
-        rows += [(peer.name, r) for r in starts]
+        rows += [(peer.name, r) for r in found]
     return rows, unknown

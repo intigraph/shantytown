@@ -368,6 +368,64 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
     return Answer.complete_read(records, how="Seeds records of one exact pull request address")
 
 
+@declared_read_operation("review-results")
+def review_results(proof, repo: str, pr: int, *, timeout: int = 30) -> Answer[list[dict]]:
+    """Every recorded review result of one pull request, oldest first; raises
+    when unreadable. See review_gate.result for the row.
+
+    Two reads. The exact close reason of run evidence keeps the first one off a
+    text scan of the whole board (1.4 to 3 s measured). The second reads the
+    comments of exactly those parents: the receipt there names the head. Both
+    go to the primary, since a merge follows from what they do not show.
+    """
+    from . import review_gate
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or type(pr) is not int:
+        raise ValueError("invalid pull request")
+    graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
+    prefix = json.dumps(review_gate.result_prefix(repo, pr))
+
+    def read(branches, columns, limit):
+        rows = _query(proof, f"SELECT {columns} WHERE {{ " + " UNION ".join(branches)
+                      + f" }} LIMIT {limit}", timeout)["rows"]
+        if len(rows) >= limit:
+            raise ValueError("review result row budget reached")
+        return rows
+
+    with seeds_read_cache.exact_reads(), seeds_read_cache.direct_reads():
+        found = read([
+            f"{{ GRAPH {_iri(graph)} {{ ?i <{SCHEMA}result> \"Completed run evidence\" ; "
+            f"<{SCHEMA}isPartOf> ?parent ; <{SCHEMA}creator> ?a ; <{SCHEMA}dateCreated> ?at ; "
+            f"<{SCHEMA}description> ?text . FILTER(STRSTARTS(STR(?text), {prefix})) }} }}"
+            for graph in graphs],
+            "(STR(?i) AS ?item) (STR(?parent) AS ?of) (STR(?a) AS ?author) (STR(?at) AS ?created) ?text", 200)
+        for row in found:
+            if (not all(isinstance(row.get(key), str) for key in ("item", "of", "author", "created", "text"))
+                    or not row["item"].startswith(SEEDS + "item/")):
+                raise ValueError("unexpected review result")
+        comments = {}
+        parents = sorted({row["of"] for row in found})
+        for row in read([
+                f"{{ GRAPH {_iri(graph)} {{ ?c <{SCHEMA}parentItem> {_iri(parent)} ; <{SCHEMA}text> ?text . "
+                f'FILTER(STRSTARTS(STR(?text), "Ephemeral review: ")) }} BIND({json.dumps(parent)} AS ?of) }}'
+                for graph in graphs for parent in parents], "?of ?text", 1000) if parents else ():
+            if row.get("of") not in parents or not isinstance(row.get("text"), str):
+                raise ValueError("unexpected review receipt")
+            comments.setdefault(row["of"], []).append(row["text"])
+    timed = []
+    for row in found:
+        at = datetime.fromisoformat(row["created"].replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            raise ValueError("review result without a time zone")
+        timed.append((at, review_gate.result(
+            repo, pr, unquote(row["item"].removeprefix(SEEDS + "item/")),
+            unquote(row["author"].removeprefix(SEEDS + "principal/")), row["text"],
+            comments.get(row["of"], ()))))
+    # Times are whole seconds: in a tie the rejection counts as the newer one.
+    timed.sort(key=lambda pair: (pair[0], pair[1]["verdict"] in review_gate.BLOCKING))
+    return Answer.complete_read([row for _, row in timed],
+                                how="Seeds review evidence of one exact pull request")
+
+
 @declared_read_operation("closed-statuses")
 def closed_statuses(proof, identifiers, *, timeout: int = 30, batch_size=25) -> dict[str, bool | None]:
     """Bounded candidate-only conditions; never a pre-mutation freshness check.

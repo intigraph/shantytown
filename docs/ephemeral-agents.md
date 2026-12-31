@@ -2665,6 +2665,25 @@ incomplete, the original stays open.
   and is offered again; the drain exits 2. Jobs ask the same question with
   `python -m shantytown.classifier_currency` (exit 0 current, exit 2 UNKNOWN) and
   report the tier as UNKNOWN when it does not pass. No other copy is used.
+- **Recorded reviews.** A review job that cannot post its verdict on the pull
+  request still records it on the tracker. Before `classify`, and again after the
+  dry run, the drain reads the `Ephemeral run result:` items of that pull request
+  and the `Ephemeral review:` comments that name their head.
+  - The newest result for this head is REQUEST-CHANGES or BLOCKED: the landing
+    prints `held` with the evidence item. A later APPROVE of the same head lifts
+    it. A job that failed without a verdict changes nothing.
+  - A review job or ticket for this head is unfinished on this host, or in the
+    saved census of a declared peer: `held` until it ends.
+  - The tracker or the local job ledger cannot be read, a rejection has no comment
+    that names its head, or a declared peer has no census of the last 15 minutes
+    with a `pr_reviews` list: `held` as UNKNOWN, and the drain exits 2. So a peer
+    that is off, or that runs an older st, holds every `ci-green` landing here.
+  - No result and no unfinished review for this head: nothing changes. Results for
+    other heads do not count.
+
+  Nothing is settled while held, and the next drain asks again. This needs the
+  Seeds server or the files tracker; another tracker cannot list results, which
+  is UNKNOWN. A review that starts on a peer after its last census is not seen.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,

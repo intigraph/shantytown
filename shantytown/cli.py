@@ -10826,6 +10826,7 @@ def _drain_events(a, discovery=None) -> int:
                         from .forge_lifecycle import land_ci_green
                         _state, receipt = land_ci_green(
                             ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
+                            reviews=_landing_reviews(a, ev, cfg),
                             checkout=_spawn_checkout({"repo": ev["repo"]}),
                             records=pe.ledger_path(a.root).parent / "pr-risk-records")
                     elif providers.for_record(ev).native_landing:
@@ -11573,6 +11574,22 @@ def _drain_main_red_stale(ev):
 def pe_recruit_sources():
     from . import pr_events as pe
     return pe.RECRUIT_SOURCE_NAMES
+
+
+def _landing_reviews(a, ev, cfg):
+    """The recorded and running reviews that can stop a Forgejo landing."""
+    from . import review_gate
+
+    def objection(repo, pr, head):
+        try:
+            # Built here: a tracker that cannot be reached holds the landing.
+            tracker = _tracker(a)
+        except Exception as error:  # noqa: BLE001 - UNKNOWN, never "no review"
+            return f"review results UNKNOWN: tracker unavailable ({type(error).__name__})", True
+        peers = {name: peer for name, peer in cfg.host_peers.items() if peer.name != cfg.host_name}
+        return review_gate.objection(repo, pr, head, root=a.root, tracker=tracker, peers=peers,
+                                     forge=ev.get("forge") or "github")
+    return objection
 
 
 def _drain_event_shared_item(a, ev, info):

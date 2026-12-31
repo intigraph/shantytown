@@ -157,6 +157,17 @@ def _preflight(repo, pr, head, request):
     return info
 
 
+def refuse_rejected(repo, pr, head, reviews):
+    """Raise MergeHeld while a recorded or running review stops this head.
+
+    Held, never settled: the later APPROVE that lifts a rejection, or the
+    result that a hold waits for, must find this landing still on offer.
+    """
+    why, unknown = reviews(repo, pr, head)
+    if why:
+        raise MergeHeld(why, unreadable=unknown)
+
+
 def _helper():
     helper = Path.home() / '.local/share/aegis-exec-src/scripts/pr-risk.py'
     return helper
@@ -271,7 +282,7 @@ def _read_back(repo, pr, head, request, why, *, refused=False):
     raise LandingSettled(LANDING_UNKNOWN, detail)
 
 
-def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=None,
+def land_ci_green(repo, pr, head, *, checkout, records, reviews, dry_run=False, request=None,
                   run=subprocess.run, environ=None):
     """The deterministic ci-green lane: classify, dry merge, execute; no agent.
 
@@ -281,10 +292,13 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
     fetch or classify) raise plain Refused and stay pending. An operator hold
     raises MergeHeld at any step before the execute, and settles nothing. So
     does a classifier that is not proved current, before it is asked.
+    `reviews(repo, pr, head)` is review_gate.objection with its readers bound. It
+    is asked first and again after the dry run, since classify can take minutes.
     """
     author = landing_author(environ)
     request = request or api({'forge': 'forgejo'}, None)
     info = _preflight(repo, pr, head, request)
+    refuse_rejected(repo, pr, head, reviews)
     if dry_run:
         return 'dry-run', f'would classify and land forge {repo}#{pr}@{head} through pr-risk'
     checkout = _checkout(repo, checkout, request, info, run)
@@ -310,6 +324,7 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
              '--author', author, '--expected-head', head]
     refuse_held(repo)
     dry = run(merge, capture_output=True, text=True, timeout=300)
+    refuse_rejected(repo, pr, head, reviews)
     # Before the dry run is judged: a refusal made under a hold must not settle
     # the event, and this is also the last check before the execute.
     refuse_held(repo)

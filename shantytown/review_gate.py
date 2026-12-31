@@ -1,0 +1,102 @@
+"""Whether a recorded review result stops the automatic landing of one head.
+
+A review job could not post its REQUEST CHANGES on the pull request. The only
+record was its result on the tracker, the landing read only the forge, and it
+merged the rejected head twenty minutes later. So the landing also reads what
+st wrote on the tracker, and which reviews still run on any declared host.
+
+This only ever stops a landing. An APPROVE here lifts an earlier rejection of
+the same head; it is not proof of an independent review and grants nothing.
+"""
+from __future__ import annotations
+
+import re
+
+from . import job_names, job_profiles
+
+BLOCKING = ('request-changes', 'blocked')
+# The first line of ephemeral.report_head, which st builds from its own ledger.
+_RESULT = re.compile(r'\[ephemeral review (\S+?)#(\d+)\] (\S+) \([^()\n]*\): ([A-Z-]+)')
+_SHA = re.compile(r' SHA: ([0-9a-f]{40})\.')
+
+
+def result_prefix(repo, pr):
+    return f'[ephemeral review {repo}#{pr}] '
+
+
+def result(repo, pr, evidence, author, text, comments):
+    """One evidence item and its parent's comments as {job, evidence, verdict, head}.
+
+    `head` is None when no st receipt names this evidence: the item and the
+    receipt are two writes, and the second one can be lost. `author` is None on
+    a tracker that records none."""
+    match = _RESULT.match(text)
+    if not match or (match[1], match[2]) != (repo, str(pr)):
+        raise ValueError(f'review evidence {evidence} is unreadable')
+    job, verdict = match[3], match[4].lower()
+    if verdict not in job_profiles.VERDICTS:
+        raise ValueError(f'review evidence {evidence} has an unknown verdict')
+    if verdict == 'approve' and (not re.fullmatch(job_names.ANY, job) or author not in (None, job)):
+        # Only the job's own approval may lift a rejection.
+        verdict = 'failed'
+    heads = {found[1] for body in comments
+             if body.startswith('Ephemeral review: ') and body.endswith(f' Evidence: {evidence}.')
+             and (found := _SHA.search(body))}
+    if len(heads) > 1:
+        raise ValueError(f'review evidence {evidence} names two heads')
+    return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None))
+
+
+def recorded(tracker, repo, pr):
+    """Every review result of this pull request, oldest first; raises when unread."""
+    read = getattr(tracker, 'review_results', None)
+    answer = read(repo, pr) if read else None
+    if answer is None:
+        raise ValueError('this tracker cannot list review results')
+    return answer.exact()
+
+
+def running(root, peers, repo, pr, forge):
+    """(rows, unknown): review jobs and tickets of this pull request on every
+    declared host, and each host whose reviews cannot be read."""
+    from . import peer_items
+    rows, unknown = peer_items.cached_reviews(root, peers)
+    local = peer_items.review_rows(root)
+    if local is None:
+        unknown = ['this host (job ledger unreadable)', *unknown]
+    rows = [*(('this host', row) for row in local or ()), *rows]
+    return ([(host, row) for host, row in rows
+             if (row['forge'], row['repo'], str(row['pr'])) == (forge, repo, str(pr))], unknown)
+
+
+def objection(repo, pr, head, *, root, tracker, peers, forge):
+    """('', False) when nothing recorded stops this head, else (why, unknown)."""
+    try:
+        # Jobs first: one that ends between the two reads then shows its result.
+        jobs, unknown = running(root, peers, repo, pr, forge)
+        results = recorded(tracker, repo, pr)
+    except Exception as error:  # noqa: BLE001 - an unread record is UNKNOWN, never "no review"
+        return f'review results of {repo}#{pr} UNKNOWN ({type(error).__name__}: {str(error)[:160]})', True
+    newest = unbound = None
+    for row in results:
+        if row['verdict'] not in (*BLOCKING, 'approve'):
+            continue                       # the job ended without an opinion
+        if row['head'] == head:
+            newest, unbound = row, None
+        elif row['head'] is None and row['verdict'] in BLOCKING:
+            unbound = row
+    if newest and newest['verdict'] in BLOCKING:
+        return (f"review {newest['job']} ended {newest['verdict'].upper()} at this head "
+                f"(evidence {newest['evidence']}); a later APPROVE of the same head lifts it"), False
+    if unbound:
+        return (f"review {unbound['job']} ended {unbound['verdict'].upper()} at an UNKNOWN head "
+                f"(evidence {unbound['evidence']})"), True
+    # A saved census can still list a job whose result is already recorded.
+    ended = {row['job'] for row in results}
+    waiting = [f"{row['name']} on {host} ({row['state']})" for host, row in jobs
+               if row['name'] not in ended and row['head'] in (None, head)]
+    if waiting:
+        return f"review of this head not finished: {', '.join(waiting)}", False
+    if unknown:
+        return f"running reviews UNKNOWN on {', '.join(unknown)}", True
+    return '', False
