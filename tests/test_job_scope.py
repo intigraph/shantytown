@@ -921,6 +921,131 @@ def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, 
     assert job_scope._marked(4242, marks) is (foreign == "neither")
 
 
+def _unscoped(monkeypatch, tmp_path, *pids):
+    """An ended job without a scope, on a host that runs only these processes."""
+    class Proc(type(Path())):
+        def iterdir(self):
+            assert self == Path("/proc")
+            return (self / str(pid) for pid in pids)
+
+    monkeypatch.setattr(job_scope, "Path", Proc)
+    return _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
+                process_scope={"scope": None, "pane_id": "%0", "server_pid": "123",
+                               "socket_path": "/a"}, result={"verdict": "done"})
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires /proc")
+def test_a_live_process_with_an_empty_environment_is_unknown(monkeypatch, tmp_path):
+    process = subprocess.Popen(["sleep", "60"], env={})
+    try:
+        receipt = job_scope.stop_left_over(_unscoped(monkeypatch, tmp_path, process.pid))
+        assert receipt["result"] == "unknown", receipt
+        assert receipt["unknown"] == [process.pid] and receipt["count"] == 0
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.wait()
+
+
+def _environs(monkeypatch, tmp_path, read, pids=lambda: [4242]):
+    """`_unscoped`, with made-up processes, a clock that only sleeping moves, and the
+    signals that were sent. `read(pid, marks)` is what the environment reads."""
+    rec = _unscoped(monkeypatch, tmp_path)
+    marks = b"\0".join([b"SHANTY_AGENT=" + rec["name"].encode(),
+                        b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
+                        b"TMUX=/a,123,0", b"TMUX_PANE=%0", b""])
+
+    class Proc(type(Path())):
+        def iterdir(self):
+            return (self / str(pid) for pid in pids())
+
+        def stat(self):
+            return SimpleNamespace(st_uid=os.getuid())
+
+        def read_bytes(self):
+            assert self.name == "environ"
+            value = read(int(self.parent.name), marks)
+            if isinstance(value, OSError):
+                raise value
+            return value
+
+    clock = SimpleNamespace(now=0.0, sent=[])
+    monkeypatch.setattr(job_scope, "Path", Proc)
+    monkeypatch.setattr(job_scope, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    monkeypatch.setattr(job_scope, "_pin", nullcontext)
+    monkeypatch.setattr(job_scope, "_protected", lambda *args: False)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
+    monkeypatch.setattr(signal, "pidfd_send_signal",
+                        lambda pid, sig: clock.sent.append((pid, sig)), raising=False)
+    return rec, clock
+
+
+@pytest.mark.parametrize("last, expected", [
+    ("marks", "stopped"),                  # caught during its exec
+    (b"HOME=/\0", "nothing left"),         # exec'd without the marks: not the job's
+    (FileNotFoundError("gone"), "nothing left"),
+    (b"", "unknown"),
+])
+def test_an_empty_environment_is_read_again_before_it_counts(monkeypatch, tmp_path, last, expected):
+    early = [b"", b""]
+    rec, clock = _environs(
+        monkeypatch, tmp_path,
+        lambda pid, marks: early.pop() if early else marks if last == "marks" else last,
+        pids=lambda: [] if clock.sent else [4242])
+    receipt = job_scope.stop_left_over(rec)
+    assert not early and receipt["result"] == expected, receipt
+    assert clock.sent == ([(4242, signal.SIGTERM)] if expected == "stopped" else [])
+    assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
+
+
+def test_a_left_over_that_execs_before_its_signal_is_stopped_next_round(monkeypatch, tmp_path):
+    reads = []
+
+    def read(pid, marks):
+        reads.append(pid)
+        # SETTLE_S is 0: one sweep, then a sweep and the check right before TERM.
+        return b"" if len(reads) == 3 else marks
+
+    rec, clock = _environs(monkeypatch, tmp_path, read, pids=lambda: [] if clock.sent else [4242])
+    monkeypatch.setattr(job_scope, "SETTLE_S", 0)
+    receipt = job_scope.stop_left_over(rec)
+    assert len(reads) > 3 and clock.sent == [(4242, signal.SIGTERM)]
+    assert receipt["result"] == "stopped" and receipt["unknown_count"] == 0, receipt
+
+
+@pytest.mark.parametrize("count", [1, 10, 200])
+def test_all_empty_environments_share_one_wait(monkeypatch, tmp_path, count):
+    pids = list(range(5000, 5000 + count))
+    rec, clock = _environs(monkeypatch, tmp_path, lambda pid, marks: b"", pids=lambda: pids)
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "unknown" and receipt["unknown_count"] == count
+    assert not clock.sent
+    assert clock.now <= job_scope.ENV_WAIT_S + job_scope.POLL_S
+
+
+def test_new_empty_environments_do_not_prolong_the_teardown(monkeypatch, tmp_path):
+    """A left-over that ignores TERM and keeps starting such processes."""
+    sweeps = []
+
+    def pids():
+        sweeps.append(5000 + len(sweeps))
+        return [4242, sweeps[-1]]
+
+    rec, clock = _environs(monkeypatch, tmp_path,
+                           lambda pid, marks: marks if pid == 4242 else b"", pids=pids)
+    receipt = job_scope.stop_left_over(rec)
+    assert clock.sent == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+    # Only the last one still runs. The others were gone when they were read again.
+    assert receipt["result"] == "unknown" and receipt["unknown"] == sweeps[-1:]
+    # Each phase ends with the round that passes its deadline.
+    assert clock.now <= (job_scope.SETTLE_S + job_scope.TERM_WAIT_S + job_scope.KILL_WAIT_S
+                         + job_scope.ENV_WAIT_S + 2 * 0.5)
+
+
 @pytest.mark.parametrize("output, expected", [
     ("7 %42 123 /tmp/a b\n", "%42"), ("7 %42\n", None),
     ("7 %42 123 /tmp/a\n8 %99 123 /tmp/a\n", None),
