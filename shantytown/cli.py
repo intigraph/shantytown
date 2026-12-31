@@ -8494,6 +8494,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._spawn_priority_at = time.time()
             context = _spawn_item_context(a, req.item)
             snapshot = getattr(a, "_spawn_item_snapshot", None)
+            tracker = getattr(a, "_spawn_shared_tracker", None)
+            if (snapshot is None and req.job == "task" and ticket is None and not a.retry
+                    and not unattended and callable(getattr(tracker, "haul", None))):
+                # A failed comment read used to leave only the later priority
+                # lookup, which queued the haul as a single task at its own rank.
+                from .work_item import exact
+                try:
+                    snapshot = exact(tracker, req.item)
+                except Exception as error:
+                    raise eph.Refused("task identity UNKNOWN before haul binding") from error
+                a._spawn_item_snapshot = snapshot
+                context = eph.item_context(snapshot)
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
                 if read_only or unattended or req.pr or not policy.task_publish_first:
                     raise eph.Refused("bound haul requires a writable attended task with publish-first and its own PR")
@@ -8511,12 +8523,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         raise eph.Refused("queued ready haul disabled or changed")
                 a._spawn_priority_at = time.time()
                 req, a._bound_first, group, a._bound_shown = bound_haul.resolve(
-                    _spawn_reader(a), req, policy, expected=expected)
+                    _spawn_reader(a), req, policy, expected=expected,
+                    manual_snapshot=None if expected else snapshot)
+                if ticket and not expected:
+                    revisions = ticket.get("haul_revisions")
+                    if (not isinstance(revisions, list) or any(type(r) is not int for r in revisions)
+                            or revisions != list(req.haul_revisions)):
+                        raise eph.Refused("queued bound haul revisions changed or unproved")
                 if expected and ticket.get("haul_plan") != group["plan"]:
                     raise eph.Refused("queued ready haul plan changed")
                 if ticket and ticket.get("bound_members") != list(req.bound_members):
                     raise eph.Refused("queued bound haul membership changed")
-            elif (ticket or {}).get("bound_members") or "ready_haul" in (ticket or {}):
+            elif ticket and (ticket.get("bound_members") or "ready_haul" in ticket
+                             or "haul_revisions" in ticket):
                 if req.job == "task" and snapshot is None and ticket.get("bound_members"):
                     # Keep the reservation until a later drain can check the haul afresh.
                     raise eph.Passing("queued bound haul snapshot UNKNOWN")
