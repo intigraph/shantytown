@@ -7573,10 +7573,19 @@ def _push_timeout():
     # Match repo push's hook allowance; a declared hook budget also needs time
     # for transport. Never shorten a hook or disable it to fit the old 60s cap.
     from .workspace import DEFAULT_PUSH_TIMEOUT
-    declared = os.environ.get("AEGIS_PREPUSH_LINT_TIMEOUT", "120")
-    value = int(declared)
+    from .deployment_values import deprecated_once
+    name, old = "SHANTY_PREPUSH_LINT_TIMEOUT", "AEGIS_PREPUSH_LINT_TIMEOUT"
+    if name not in os.environ and old in os.environ:
+        deprecated_once(old, name)
+        name = old
+    # A malformed value refuses under the name it was read from. It never falls
+    # back: a push cut off by a budget nobody declared looks like a hook failure.
+    try:
+        value = int(os.environ.get(name, "120"))
+    except ValueError:
+        value = 0
     if not 1 <= value <= 3540:
-        raise ValueError("pre-push lint timeout must be between 1 and 3540 seconds")
+        raise ValueError(f"{name}: pre-push lint timeout must be between 1 and 3540 seconds")
     return max(DEFAULT_PUSH_TIMEOUT, value + 60)
 
 

@@ -174,7 +174,11 @@ def refuse_rejected(repo, pr, head, reviews):
 
 def _helper():
     helper = Path.home() / '.local/share/aegis-exec-src/scripts/pr-risk.py'
-    return helper
+    from .deployment_values import fleet_script
+    try:
+        return fleet_script('scripts/pr-risk.py', helper)
+    except ValueError as error:
+        raise eph.Refused(f'forge landing helper unusable: {error}') from error
 
 
 def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
