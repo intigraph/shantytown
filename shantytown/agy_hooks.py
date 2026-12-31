@@ -201,7 +201,6 @@ def _unique_object(pairs):
 
 def _pane_read(native, settings_path, fixture):
     call = native["toolCall"]
-    args = call["args"]
     policy = os.environ.get("AGY_ISOLATED_READ_POLICY")
     if policy is not None:
         bound = json.loads(policy, object_pairs_hook=_unique_object)
@@ -216,9 +215,9 @@ def _pane_read(native, settings_path, fixture):
         workspace = str(Path.cwd())
         directory = Path(settings_path).parent
         tools, kit_hash = {fixture["server"]: [fixture["tool"]]}, None
-    elif args["ServerName"] in ("bobbin", "yupana"):
-        raise ValueError("missing reviewed read policy")
     else:
+        # This adapter also serves ordinary panes. Refusing servers by name here
+        # denied reads that a job's own profile gate had approved.
         return None
     session = native["conversationId"]
     if native["workspacePaths"] != [workspace] or not isinstance(session, str) or not session.strip():

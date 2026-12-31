@@ -149,7 +149,9 @@ def test_wrong_scope_denied(case, route):
     assert route[0](fixture=dict(asdict(review), active=asdict(active))) == "deny"
 
 
-def test_no_review_denied(route):
+def test_no_review_denied(route, monkeypatch):
+    # The isolated launcher marks its pane; an unmarked one keeps its own gate.
+    monkeypatch.setenv("AGY_ISOLATED_PANE", "1")
     assert route[0]() == "deny"
 
 

@@ -917,7 +917,7 @@ Both isolated pane and headless hooks verify the pinned kit before dispatch
 and require a single nonblank conversation ID per private home. Each read
 must finish before the next starts. Overlapping reads invalidate the sequence,
 and a call ID cannot be reused. An isolated pane denies MCP calls when its
-launch policy is missing. Synthetic Bobbin and Yupana
+launch policy is missing. Other panes keep their job profile gate. Synthetic Bobbin and Yupana
 tests supply a separate review and active scope directly to the adapters.
 They require an exact fixture endpoint and scoped arguments. No launcher
 supplies that fixture policy or enables these services.
