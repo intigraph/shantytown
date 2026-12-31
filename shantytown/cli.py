@@ -6081,8 +6081,10 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
         with declared_read_operation("review-policy"):
             rows = (reader or named_rows)(Path(a.root), eph.REVIEW_MODE_QUERY,
                                           {"repo": repo}, limit=8, timeout=5)
-    except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a pass
+    except Exception as error:  # noqa: BLE001 - unreadable is UNKNOWN, never a pass
         rows = None
+        if detail is not None:
+            detail["unread"] = type(error).__name__
     mode = eph.review_mode_from_rows(rows)
     if mode != "none" and pr is not None and head is not None:
         from .docs_review import exact_docs_count
@@ -10827,6 +10829,7 @@ def _drain_events(a, discovery=None) -> int:
                         _state, receipt = land_ci_green(
                             ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
                             reviews=_landing_reviews(a, ev, cfg),
+                            required=_landing_required(a, ev),
                             checkout=_spawn_checkout({"repo": ev["repo"]}),
                             records=pe.ledger_path(a.root).parent / "pr-risk-records")
                     elif providers.for_record(ev).native_landing:
@@ -11590,6 +11593,38 @@ def _landing_reviews(a, ev, cfg):
         return review_gate.objection(repo, pr, head, root=a.root, tracker=tracker, peers=peers,
                                      forge=ev.get("forge") or "github")
     return objection
+
+
+def _landing_required(a, ev):
+    """What demands a first review of a Forgejo head, with this host's readers."""
+    from . import ephemeral as eph, pr_events as pe, required_review
+
+    def mode():
+        detail = {}
+        value = _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
+                                   gh=lambda path: _lifecycle_api(ev)(path), detail=detail)
+        if value == "none":
+            return ""
+        if detail.get("unread"):
+            raise required_review.Unread(f"stored query {eph.REVIEW_MODE_QUERY}: {detail['unread']}")
+        return f"the review policy of {ev['repo']} is {value}"
+
+    def state(info, git):
+        writer = pe.job_of_branch((info.get("head") or {}).get("ref"))
+
+        def wrote(row):
+            return (row.get("job") != "review" and row.get("repo") == ev["repo"]
+                    and (row.get("name") == writer or str(row.get("pr")) == str(ev["pr"])))
+
+        def records():
+            unreadable = []
+            found = eph.records(a.root, include_archive=True, where=wrote, only=wrote, unreadable=unreadable)
+            if unreadable:
+                raise required_review.Unread("job ledger unreadable: " + ", ".join(unreadable[:3]))
+            return found
+        return required_review.state(ev, info, git=git, mode=mode, records=records,
+                                     tracker=lambda: _tracker(a))
+    return state
 
 
 def _rejection_over(a):

@@ -1,0 +1,373 @@
+"""A green head that has to be reviewed and was not is not landed.
+
+A lead asked for a held draft in a comment. The pull request opened ready,
+without the label and without a review, and the ci-green lane merged it."""
+import json
+import os
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from shantytown import (cli, ephemeral as eph, forge_lifecycle as lifecycle, pr_events as pe, pr_hold,
+                        required_review)
+from shantytown.answer import Answer
+from shantytown.files import FilesTracker
+from shantytown.precompact import CHECKPOINT_MARKER
+from shantytown.work_item import _comments
+
+from test_ephemeral import _st, store  # noqa: F401
+from test_forge_lifecycle import SHA, Lane, ci_green_event, holds, paged  # noqa: F401
+from test_review_gate import OLD, record, review
+
+BASE, NEXT_BASE = 'b' * 40, 'd' * 40
+WRITER, REVIEWER = 'eph-task-abc123', 'eph-review-aaa111'
+PEERS = 'roles/vpn_server/defaults/main.yml'
+ORDER = ('Queueing this now.\n- OPEN THE PULL REQUEST AS A DRAFT AND ADD THE LABEL `hold` IN THE SAME STEP. '
+         'Draft and hold come off only after an independent review approves the exact head.')
+
+
+@pytest.fixture
+def source(tmp_path):
+    """A real repository: git itself answers for the protected paths."""
+    home = tmp_path / 'source'
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    home.mkdir()
+
+    def git(*args):
+        return subprocess.run(['git', '-C', str(home), '-c', 'user.name=t', '-c', 'user.email=t@example.test',
+                               *args], capture_output=True, text=True, env=env)
+
+    def commit(files, *parent):
+        if parent:
+            assert git('checkout', '-q', '--detach', *parent).returncode == 0
+        for name, text in files.items():
+            (home / name).parent.mkdir(parents=True, exist_ok=True)
+            (home / name).write_text(text)
+        assert git('add', '-A').returncode == 0
+        assert git('commit', '-q', '-m', 'x').returncode == 0
+        return git('rev-parse', 'HEAD').stdout.strip()
+    git('init', '-q')
+    return SimpleNamespace(git=git, commit=commit)
+
+
+class Landing(Lane):
+    """The fake forge and pr-risk, with the pull request of a job in a real repository."""
+
+    def __init__(self, tmp_path, source):
+        super().__init__(tmp_path)
+        self.source, self.branch, self.base = source, 'crew/topic', BASE
+        self.classified, self.changed = lambda: None, {}
+        self.commits(None)
+
+    def commits(self, listed, changed=PEERS):
+        base = self.source.commit({PEERS: 'peers: []\n', **({pr_hold.LIST: listed} if listed is not None else {})})
+        self.shas = {BASE: base, SHA: self.source.commit({changed: 'peers: [one]\n'}, base)}
+
+    def request(self, path):
+        info = super().request(path)
+        if isinstance(info, dict) and 'head' in info:
+            info['head']['ref'], info['base']['sha'] = self.branch, self.base
+            info.update(self.changed)
+        return info
+
+    def run(self, argv, **kwargs):
+        if argv[0] == 'git' and argv[3] in ('diff', 'ls-tree', 'show'):
+            words = []
+            for word in argv[3:]:
+                for fake, real in self.shas.items():
+                    word = word.replace(fake, real)
+                words.append(word)
+            return self.source.git(*words)
+        if 'classify' in argv:
+            self.classified()
+        return super().run(argv, **kwargs)
+
+
+@pytest.fixture
+def drain(store, source, monkeypatch, tmp_path, holds, capsys):  # noqa: F811
+    """The real drain, tracker, ledger and git; only the forge, pr-risk and the graph are fakes."""
+    root, _, launched = store
+    monkeypatch.setenv('SHANTY_LANDING_AUTHOR', 'landing-bot')
+    tracker = FilesTracker(root / 'items')
+    item = tracker.create('the work item').id
+    wire = dict(ci_green_event(), item=item)
+    stream = tmp_path / 'events.jsonl'
+    stream.write_text(json.dumps(wire) + '\n')
+    fake, policy = Landing(tmp_path, source), SimpleNamespace(mode='none', asked=0)
+    real = lifecycle.land_ci_green
+
+    def rows(*args, **kwargs):
+        policy.asked += 1
+        if isinstance(policy.mode, Exception):
+            raise policy.mode
+        return [{'mode': policy.mode}] if policy.mode else []
+    monkeypatch.setattr('shantytown.crew_rules.named_rows', rows)
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: fake.request)
+    monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: real(
+        *a, **dict(kw, checkout=fake.checkout, request=paged(fake.request), run=fake.run)))
+    spawned, command = [], cli._cmd_spawn
+
+    def spawn(ns):
+        if not getattr(ns, 'ephemeral', False):
+            return command(ns)                                # the drain itself
+        spawned.append((ns.job, ns.pr, ns.head))
+        return cli.OK
+    monkeypatch.setattr(cli, '_cmd_spawn', spawn)
+
+    def run(*extra):
+        rc = _st(root, '--drain-events', str(stream), *extra)
+        out = capsys.readouterr()
+        return SimpleNamespace(rc=rc, out=out.out + out.err, spawned=list(spawned),
+                               merged=any('--execute' in c for c in fake.calls),
+                               settled=pe.settled(root).get(pe.parse(json.dumps(wire))['event_id']))
+    return SimpleNamespace(run=run, root=root, tracker=tracker, fake=fake, policy=policy, item=item,
+                           say=lambda text: _comments(tracker, item, text))
+
+
+def not_landed(result, *words):
+    assert not result.merged and result.settled is None       # offered again
+    assert all(word in result.out for word in words), result.out
+
+
+def unknown(result, *words):
+    not_landed(result, 'held ', 'UNKNOWN', 'let a review job APPROVE', *words)
+    assert result.rc == cli.CANNOT_TELL and result.spawned == []
+
+
+def job(name=WRITER, **over):
+    """The ledger record of the job that wrote this head."""
+    return dict(dict(name=name, job='task', item='st-1', repo='owner/repo', pr=7, head=SHA, forge='forgejo',
+                     harness='claude', state=eph.DONE, spawned_at=1.0,
+                     result=dict(verdict='done', cause='report', at=2.0, summary='x')), **over)
+
+
+# Missing: nobody has reviewed this head.
+
+def test_replay_a_head_whose_review_was_only_asked_for_in_a_comment(drain):
+    """Green, no draft, no label, no review, policy `none`, no list of protected paths."""
+    drain.say(ORDER)
+    result = drain.run()
+    not_landed(result, 'independent review required', drain.item, 'no review of this head is recorded')
+    assert drain.fake.helper_calls() == []                    # not even classified
+    assert result.spawned == [('review', 7, SHA)]             # the review that was missing starts
+
+
+def test_nothing_demands_a_review_so_the_head_lands(drain):
+    drain.say('Ephemeral task: DONE. PR: owner/repo#7.')
+    result = drain.run()
+    assert result.merged and result.settled['outcome'] == 'admitted' and result.spawned == []
+
+
+# Stale, rejected, current.
+
+def test_only_an_approve_of_exactly_this_head_is_a_review(drain):
+    drain.say(ORDER)
+    record(drain.tracker, review('approve', REVIEWER, head=OLD))
+    not_landed(drain.run(), f'the APPROVE of {REVIEWER} is for head {OLD[:12]}')
+    record(drain.tracker, review('approve', 'eph-review-bbb222'), receipt=False)
+    not_landed(drain.run(), 'is for an UNKNOWN head')
+    record(drain.tracker, review('failed', 'eph-review-ccc222'))
+    not_landed(drain.run())
+    record(drain.tracker, review('approve', 'eph-review-ddd222'))
+    assert drain.run().merged
+
+
+@pytest.mark.parametrize('verdict', ['request-changes', 'blocked'])
+def test_a_rejection_is_named_before_the_missing_review(drain, verdict):
+    drain.say(ORDER)
+    record(drain.tracker, review('approve', REVIEWER))
+    evidence = record(drain.tracker, review(verdict))
+    result = drain.run()
+    not_landed(result, 'held ', verdict.upper(), f'evidence {evidence}')
+    assert 'independent review required' not in result.out and result.spawned == []
+
+
+def test_the_writer_cannot_approve_its_own_head():
+    row = dict(job=WRITER, verdict='approve', head=SHA, evidence='st-2', at=1.0)
+    assert required_review.approval([row], SHA, WRITER) == (False, f'{WRITER} approved its own change')
+    assert required_review.approval([row, dict(row, job=REVIEWER)], SHA, WRITER) == (True, '')
+    assert required_review.approval([dict(row, job=REVIEWER), row], SHA, WRITER) == (True, '')
+    blocked = dict(row, job=REVIEWER, verdict='blocked', head=None)
+    assert required_review.approval([dict(row, job=REVIEWER), blocked], SHA, WRITER)[0] is False
+
+
+# Where the demand can stand.
+
+def test_a_protected_path_needs_a_review(drain):
+    drain.fake.commits('roles/vpn_server/\n')
+    not_landed(drain.run(), PEERS, pr_hold.LIST)
+    record(drain.tracker, review('approve', REVIEWER))
+    assert drain.run().merged
+
+
+def test_a_change_cannot_take_itself_off_the_list(drain):
+    drain.fake.commits(f'{pr_hold.LIST}\nroles/vpn_server/\n', changed=pr_hold.LIST)
+    not_landed(drain.run(), 'independent review required', pr_hold.LIST)
+
+
+def test_a_path_that_is_not_listed_is_exempt(drain):
+    drain.fake.commits('roles/vpn_server/\n', changed='docs/page.md')
+    assert drain.run().merged
+
+
+@pytest.mark.parametrize('mode', ['non-author', None, 'nonne'])
+def test_the_repository_policy_needs_a_review(drain, mode):
+    drain.policy.mode = mode
+    not_landed(drain.run(), 'the review policy of owner/repo is non-author')
+
+
+@pytest.mark.parametrize('over', [
+    dict(hold=True), dict(publication=dict(repo='owner/repo', pr=7, hold_policy=dict(sources=['manual']))),
+    dict(end_publication=dict(pr=7, hold=dict(set=False, reason='label failed')))])
+def test_a_hold_asked_for_at_launch_survives_a_lost_label(drain, over):
+    drain.fake.branch = f'wt/{WRITER}'
+    eph.write(drain.root, job(**over))
+    not_landed(drain.run(), f'job {WRITER} was launched or published with a hold')
+
+
+def test_an_ordinary_job_record_demands_nothing(drain):
+    drain.fake.branch = f'wt/{WRITER}'
+    eph.write(drain.root, job(publication=dict(repo='owner/repo', pr=7, hold_policy=dict(sources=[]))))
+    assert drain.run().merged
+
+
+def test_the_item_of_the_job_is_read_too(drain):
+    """The event can name another item than the one that the job worked on."""
+    other = drain.tracker.create('other', description='The pull request opens as a draft with hold.').id
+    drain.fake.branch = f'wt/{WRITER}'
+    eph.write(drain.root, job(item=other))
+    not_landed(drain.run(), f'{other} says "opens as a draft with hold"')
+
+
+def shared_run(author=WRITER, **published):
+    text = 'x\n\nPublication: ' + json.dumps(dict(
+        dict(repo='owner/repo', pr=7, branch=f'wt/{WRITER}'), **published))
+    return dict(kind='run', author=author, item='st-1', text=text)
+
+
+def test_the_result_of_a_job_on_another_host_carries_its_hold(drain, monkeypatch):
+    drain.fake.branch = f'wt/{WRITER}'
+    rows = [shared_run(author='somebody', hold_policy=dict(sources=[]))]
+    monkeypatch.setattr(FilesTracker, 'pull_request_records', lambda self, address, name:
+                        Answer.complete_read(list(rows), how='test'), raising=False)
+    unknown(drain.run(), f'no record of job {WRITER}')        # somebody else's words are no record
+    rows.append(shared_run(hold_policy=dict(sources=['manual'])))
+    not_landed(drain.run(), f'job {WRITER} was launched or published with a hold')
+    rows[:] = [shared_run(hold_policy=dict(sources=[]))]
+    assert drain.run().merged
+
+
+# Unavailable: held, never landed and never settled.
+
+def test_an_unreadable_policy_is_unknown(drain):
+    drain.policy.mode = TimeoutError('graph')
+    unknown(drain.run(), 'repository review policy', 'repo_review_mode', 'TimeoutError')
+    record(drain.tracker, review('approve', REVIEWER))
+    assert drain.run().merged                                 # a proven review settles it
+
+
+def test_an_unusable_list_is_unknown(drain):
+    drain.fake.commits('# nothing listed\n')
+    unknown(drain.run(), 'protected paths', 'it has no pattern')
+
+
+def test_a_missing_base_commit_is_unknown(drain):
+    drain.fake.base = None
+    unknown(drain.run(), 'the forge gave no base commit')
+
+
+def test_a_job_without_a_record_is_unknown(drain):
+    drain.fake.branch = f'wt/{WRITER}'
+    unknown(drain.run(), 'launch record', f'no record of job {WRITER}')
+
+
+def test_an_unreadable_item_is_unknown(drain):
+    path = drain.tracker._path(drain.item)
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), comments=[{'body': 'a', 'text': 'b'}])))
+    unknown(drain.run(), f'work item {drain.item}', 'a comment on')
+
+
+def test_unread_reviews_start_no_second_review():
+    def fail():
+        raise OSError('store')
+    state, why = required_review.state(
+        dict(repo='owner/repo', pr=7, head=SHA, forge='forgejo', item=None),
+        dict(head=dict(ref='topic', sha=SHA), base=dict(sha=BASE)),
+        git=None, mode=lambda: 'the review policy is non-author', records=list, tracker=fail)
+    assert state == required_review.UNKNOWN and 'required: the review policy' in why and 'OSError: store' in why
+
+
+# Drift: what changed while the classifier ran.
+
+def during_classify(drain, change):
+    def once():
+        drain.fake.classified = lambda: None
+        change()
+    drain.fake.classified = once
+
+
+def test_a_demand_made_during_the_classifier_stops_the_execute(drain):
+    during_classify(drain, lambda: drain.say(ORDER))
+    not_landed(drain.run(), 'independent review required')
+    assert len(drain.fake.helper_calls()) == 2                # classified and dry-run, not executed
+
+
+def test_an_approval_withdrawn_during_the_classifier_stops_the_execute(drain):
+    drain.say(ORDER)
+    record(drain.tracker, review('approve', REVIEWER))
+    during_classify(drain, lambda: record(drain.tracker, review('request-changes')))
+    not_landed(drain.run(), 'REQUEST-CHANGES')
+
+
+def test_a_list_that_arrives_with_a_new_base_stops_the_execute(drain):
+    def move():
+        old = drain.fake.shas
+        drain.fake.commits('roles/vpn_server/\n')
+        drain.fake.shas = {**old, NEXT_BASE: drain.fake.shas[BASE], SHA: drain.fake.shas[SHA]}
+        drain.fake.base = NEXT_BASE
+    during_classify(drain, move)
+    not_landed(drain.run(), pr_hold.LIST)
+    assert len([c for c in drain.fake.calls if 'fetch' in c]) == 2
+
+
+@pytest.mark.parametrize('change', ['label', 'draft', 'head'])
+def test_a_pull_request_that_changed_during_the_classifier_is_not_landed(drain, change):
+    moved = {'label': dict(labels=[dict(name='hold')]), 'draft': dict(draft=True),
+             'head': dict(head=dict(sha=OLD, repo=dict(full_name='owner/repo')))}[change]
+    during_classify(drain, lambda: drain.fake.changed.update(moved))
+    result = drain.run()
+    assert not result.merged and 'PR/head/hold binding unproved' in result.out
+
+
+# The words, and the preview.
+
+@pytest.mark.parametrize('text', [
+    'It opens with hold.', 'opens as a draft with hold', 'open its pull request with a hold', 'OPEN with label hold',
+    'Open the PR with the hold label.', 'OPEN THE PULL REQUEST AS A DRAFT AND ADD THE LABEL `hold` NOW'])
+def test_words_that_ask_for_a_hold(text):
+    assert pr_hold.asked(text)
+
+
+@pytest.mark.parametrize('text', [
+    'It opens with a holding page.', 'Open pull requests hold the lane.', 'opened without a hold label',
+    'Open the file and hold the lock.', None])
+def test_words_that_do_not(text):
+    assert not pr_hold.asked(text)
+
+
+def test_a_checkpoint_that_quotes_a_session_asks_for_nothing(drain):
+    drain.say(f'{CHECKPOINT_MARKER} transcript: the other one opens with a hold')
+    assert drain.run().merged
+
+
+def test_a_comment_can_order_the_review_without_a_label(drain):
+    drain.say('This must not be merged before an independent review.')
+    not_landed(drain.run(), 'independent review required')
+
+
+def test_a_preview_reports_the_missing_review_and_writes_nothing(drain):
+    drain.say(ORDER)
+    result = drain.run('--dry-run')
+    not_landed(result, 'independent review required')
+    assert drain.fake.calls == [] and result.spawned == []

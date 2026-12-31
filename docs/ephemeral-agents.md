@@ -2696,8 +2696,9 @@ incomplete, the original stays open.
     the heads whose review it had started; one without such a list holds nothing.
   - The tracker or the local job ledger cannot be read, or a rejection has no
     comment that names its head: `held` as UNKNOWN, and the drain exits 2.
-  - No result and no unfinished review for this head: nothing changes. Results for
-    other heads do not count.
+  - No result and no unfinished review for this head: no objection. Results for
+    other heads do not count. Whether the head needs a first review is the next
+    question.
 
   Nothing is settled while held, and the next drain asks again. This needs the
   Seeds server or the files tracker; another tracker cannot list results, which
@@ -2711,6 +2712,38 @@ incomplete, the original stays open.
   - Remove the `[host.peers.<name>]` entry of that peer from this host's
     `shantytown.toml`. This host then ignores everything about that peer, not only
     its reviews. Add the entry again when the peer is back.
+- **Required review.** No objection is not a review. After the recorded reviews,
+  and again after the dry run, the drain asks whether this head needs an
+  independent review. An APPROVE that a review job recorded on the tracker for
+  exactly this head is the only proof. It must be the newest opinion on the head,
+  and the job that owns the branch cannot give it. An APPROVE on the pull request
+  alone, a formal forge review and a removed label prove nothing here. Without that
+  proof, each of these can require the review:
+  - Quipu's `repo_review_mode` for the repository is not `none`. A complete
+    documentation-only change is exempt, as on GitHub.
+  - The head changes a file on the base branch's `.github/hold-paths.txt`. A
+    repository without that file protects no path here, whatever the path is.
+  - The job of the branch, or a job on this host that worked on the pull request,
+    was launched or published with a hold. Its record keeps that when the label or
+    the draft state was lost. The result on the tracker carries it between hosts.
+  - The title, text, acceptance criteria or a comment of the work item asks for a
+    pull request that opens with a hold, or says "only after an independent review"
+    or "not merged before (without, until) an independent review". Automatic
+    checkpoint comments do not count.
+
+  **Required and not there:** no merge. The drain starts the review as it does for a
+  GitHub head without one, under the usual caps, and offers the landing again.
+  **UNKNOWN:** one of these could not be read, a branch named after a job has no
+  record of that job, or the recorded reviews could not be read. The landing prints
+  `held` with what could not be read, settles nothing, starts no review, and the
+  drain exits 2. Repair that read, or let a review job approve the head. When
+  everything was read and nothing requires a review, the head lands as before.
+
+  After the dry run the drain also reads the pull request again. A moved head, a
+  draft or a hold label stops the merge. If the base moved, its new list of
+  protected paths is fetched first. A `--dry-run` drain fetches nothing, so it
+  cannot see protected paths, and says so. The `review-satisfied` and
+  `green-and-approved` events do not ask this question.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,
@@ -5011,8 +5044,10 @@ holds the pull request of a task job when one of these is true:
 
 - The job was launched with `--hold`.
 - The work item (title, text or acceptance criteria), a member of its haul or
-  the `--summary` brief says "opens with hold". st reads this at launch.
-  Comments on the item are not read for it. With `--no-pr` or a read-only job
+  the `--summary` brief says "opens with hold", or a close form such as "opens as a
+  draft with hold" or "open the pull request and add the label hold". st reads this
+  at launch. Comments on the item are not read for it, but a Forgejo landing reads
+  them (see **Required review**). With `--no-pr` or a read-only job
   it has no effect.
 - The job changes a file that the repository lists in `.github/hold-paths.txt`.
   See "The list of held paths" below.

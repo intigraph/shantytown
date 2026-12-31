@@ -15,7 +15,7 @@ from shantytown import (cli, ephemeral as eph, files, fleet_governor as fg, forg
 from shantytown.config import HostPeer
 
 from test_ephemeral import _st, store  # noqa: F401
-from test_forge_lifecycle import SHA, Lane, ci_green_event, holds, paged  # noqa: F401
+from test_forge_lifecycle import SHA, Lane, ci_green_event, holds, not_required, paged  # noqa: F401
 
 OLD = 'c' * 40
 REJECTER, SECOND = 'eph-review-ccc333', 'eph-review-aaa111'
@@ -55,6 +55,8 @@ def drain(store, monkeypatch, tmp_path, holds, capsys):  # noqa: F811
     fake = Lane(tmp_path)
     real = lifecycle.land_ci_green
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: fake.request)
+    # Whether a first review is required has its own tests (test_required_review).
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: real(
         *a, **dict(kw, checkout=fake.checkout, request=paged(fake.request), run=fake.run)))
     tracker = files.FilesTracker(root / 'items')
