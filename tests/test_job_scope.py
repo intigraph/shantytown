@@ -918,45 +918,103 @@ def test_a_live_process_with_an_empty_environment_is_unknown(monkeypatch, tmp_pa
         process.wait()
 
 
-@pytest.mark.parametrize("last, expected", [
-    ("marks", True),                       # caught during its exec
-    (b"HOME=/\0", False),                  # exec'd without the marks: not the job's
-    (FileNotFoundError("gone"), FileNotFoundError),
-    (b"", ValueError),
-])
-def test_an_empty_environment_is_read_again_before_it_counts(monkeypatch, last, expected):
-    marks = job_scope._Marks(b"SHANTY_AGENT=test", b"TMPDIR=/job", "%42", "123", "/a")
-    if last == "marks":
-        last = b"\0".join([marks.agent, marks.tmpdir, b"TMUX=/a,123,0", b"TMUX_PANE=%42", b""])
-    early = [b"", b""]
+def _environs(monkeypatch, tmp_path, read, pids=lambda: [4242]):
+    """`_unscoped`, with made-up processes, a clock that only sleeping moves, and the
+    signals that were sent. `read(pid, marks)` is what the environment reads."""
+    rec = _unscoped(monkeypatch, tmp_path)
+    marks = b"\0".join([b"SHANTY_AGENT=" + rec["name"].encode(),
+                        b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
+                        b"TMUX=/a,123,0", b"TMUX_PANE=%0", b""])
 
-    def read():
-        if early:
-            return early.pop()
-        if isinstance(last, OSError):
-            raise last
-        return last
-
-    class Proc:
-        def __init__(self, name):
-            assert name == "/proc/4242"
-
-        def __truediv__(self, name):
-            assert name == "environ"
-            return SimpleNamespace(read_bytes=read)
+    class Proc(type(Path())):
+        def iterdir(self):
+            return (self / str(pid) for pid in pids())
 
         def stat(self):
             return SimpleNamespace(st_uid=os.getuid())
 
+        def read_bytes(self):
+            assert self.name == "environ"
+            value = read(int(self.parent.name), marks)
+            if isinstance(value, OSError):
+                raise value
+            return value
+
+    clock = SimpleNamespace(now=0.0, sent=[])
     monkeypatch.setattr(job_scope, "Path", Proc)
-    monkeypatch.setattr(job_scope, "ENV_WAIT_S", 0.3, raising=False)
+    monkeypatch.setattr(job_scope, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    monkeypatch.setattr(job_scope, "_pin", nullcontext)
+    monkeypatch.setattr(job_scope, "_protected", lambda *args: False)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
-    if isinstance(expected, bool):
-        assert job_scope._marked(4242, marks) is expected
-    else:
-        with pytest.raises(expected):
-            job_scope._marked(4242, marks)
-    assert not early
+    monkeypatch.setattr(signal, "pidfd_send_signal",
+                        lambda pid, sig: clock.sent.append((pid, sig)), raising=False)
+    return rec, clock
+
+
+@pytest.mark.parametrize("last, expected", [
+    ("marks", "stopped"),                  # caught during its exec
+    (b"HOME=/\0", "nothing left"),         # exec'd without the marks: not the job's
+    (FileNotFoundError("gone"), "nothing left"),
+    (b"", "unknown"),
+])
+def test_an_empty_environment_is_read_again_before_it_counts(monkeypatch, tmp_path, last, expected):
+    early = [b"", b""]
+    rec, clock = _environs(
+        monkeypatch, tmp_path,
+        lambda pid, marks: early.pop() if early else marks if last == "marks" else last,
+        pids=lambda: [] if clock.sent else [4242])
+    receipt = job_scope.stop_left_over(rec)
+    assert not early and receipt["result"] == expected, receipt
+    assert clock.sent == ([(4242, signal.SIGTERM)] if expected == "stopped" else [])
+    assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
+
+
+def test_a_left_over_that_execs_before_its_signal_is_stopped_next_round(monkeypatch, tmp_path):
+    reads = []
+
+    def read(pid, marks):
+        reads.append(pid)
+        # SETTLE_S is 0: one sweep, then a sweep and the check right before TERM.
+        return b"" if len(reads) == 3 else marks
+
+    rec, clock = _environs(monkeypatch, tmp_path, read, pids=lambda: [] if clock.sent else [4242])
+    monkeypatch.setattr(job_scope, "SETTLE_S", 0)
+    receipt = job_scope.stop_left_over(rec)
+    assert len(reads) > 3 and clock.sent == [(4242, signal.SIGTERM)]
+    assert receipt["result"] == "stopped" and receipt["unknown_count"] == 0, receipt
+
+
+@pytest.mark.parametrize("count", [1, 10, 200])
+def test_all_empty_environments_share_one_wait(monkeypatch, tmp_path, count):
+    pids = list(range(5000, 5000 + count))
+    rec, clock = _environs(monkeypatch, tmp_path, lambda pid, marks: b"", pids=lambda: pids)
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "unknown" and receipt["unknown_count"] == count
+    assert not clock.sent
+    assert clock.now <= job_scope.ENV_WAIT_S + job_scope.POLL_S
+
+
+def test_new_empty_environments_do_not_prolong_the_teardown(monkeypatch, tmp_path):
+    """A left-over that ignores TERM and keeps starting such processes."""
+    sweeps = []
+
+    def pids():
+        sweeps.append(5000 + len(sweeps))
+        return [4242, sweeps[-1]]
+
+    rec, clock = _environs(monkeypatch, tmp_path,
+                           lambda pid, marks: marks if pid == 4242 else b"", pids=pids)
+    receipt = job_scope.stop_left_over(rec)
+    assert clock.sent == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+    # Only the last one still runs. The others were gone when they were read again.
+    assert receipt["result"] == "unknown" and receipt["unknown"] == sweeps[-1:]
+    # Each phase ends with the round that passes its deadline.
+    assert clock.now <= (job_scope.SETTLE_S + job_scope.TERM_WAIT_S + job_scope.KILL_WAIT_S
+                         + job_scope.ENV_WAIT_S + 2 * 0.5)
 
 
 @pytest.mark.parametrize("output, expected", [
