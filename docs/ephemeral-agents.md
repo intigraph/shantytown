@@ -4896,6 +4896,22 @@ merge while main had landed two PRs. They had compared against a local `main`
 or an `origin/main` fetched when the worktree was cut, and the PR went
 CONFLICTING.
 
+### Regression pass before publishing
+
+Every job that may change source gets one short `REGRESSION PASS` instruction:
+tasks, bound hauls, PR repairs and attended triage, on every harness, launched
+directly or from the queue. For changed behavior the author reproduces the
+defect, names the boundary and the entrypoints that reach it, and tests the
+sibling cases plus one valid control before the first publication. A repair
+reconciles all earlier in-scope blockers together and tests each failure class
+across the affected callers.
+
+Without it, reviews found one variant per round, and each repair answered only
+the last example. The instruction is guidance: it adds no gate, review, PR
+comment or permission, and the evidence goes in the job's normal report.
+Review, merge, apply, read-only, protected triage and dream jobs do not get it,
+nor does a job without a source worktree.
+
 ### Publishing an existing-PR task repair
 
 Task PR titles use `type(scope): description` without a tracker ID. For public
