@@ -51,6 +51,18 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.71.1](https://github.com/intigraph/shantytown/compare/v0.71.0...v0.71.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **job-scope:** count a process with an empty environment as unknown ([#1903](https://github.com/intigraph/shantytown/issues/1903)) ([d6c92f0](https://github.com/intigraph/shantytown/commit/d6c92f0a58852ac4258e36acc5e5ebd12fd3192c))
+
+
+### Tests
+
+* **job-scope:** wait for a tmux pane to exec before reading its environment ([#1902](https://github.com/intigraph/shantytown/issues/1902)) ([2359299](https://github.com/intigraph/shantytown/commit/2359299cef6b6011c4fbbcdc837ef7dc84b84727))
+
 ## [0.71.0](https://github.com/intigraph/shantytown/compare/v0.70.0...v0.71.0) (2026-12-31)
 
 
