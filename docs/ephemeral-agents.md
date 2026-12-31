@@ -4330,6 +4330,37 @@ session file in two folders, by the same inode or the same session id, is read
 from the first. A session found only in a later folder is recounted, not
 `no_transcript`.
 
+## Denied calls in the job report
+
+When a job's result is first written, st reads the harness's own decision records
+for the job's tool calls and stores the refused ones as `denials` on the job
+record. The full report then says how many calls were refused and, for each group,
+three facts:
+
+```text
+Denied calls recorded by the harness: 1.
+- 1x kind=permission-rule, source=localSettings, rule=unknown
+This says who decided, not whether the refusal was right.
+```
+
+- `kind`: what refused the call, such as a permission rule, a hook or the classifier.
+- `source`: where that decision came from. `localSettings` is the settings file
+  that st writes into the job's workspace.
+- `rule`: the deny rule, only when the harness names it and it equals a deny rule
+  that st writes. Otherwise it is `unknown`. Claude Code 2.1.358 names no rule in
+  its record, so expect `unknown`. st does not compare the command with its rules
+  to find a likely one: that would be a guess reported as a fact.
+
+The record and the report never hold the command, the tool input or the message
+the job saw. A denial is not shown to be wrong because its rule is unknown: the
+refusal stands, and the job still stops and reports it.
+
+A job with no refused call has no such paragraph. When st cannot tell, the report
+says `Denied calls: UNKNOWN` with the reason: no transcript, an unreadable one, or
+a harness version that records no decisions. Only Claude jobs are read; for any
+other harness the record is `state: "unsupported"` and the report has no
+paragraph, which does not mean that nothing was refused.
+
 ## Entities used in the end report
 
 Task and review jobs end their report summary with an `entities-used` fenced

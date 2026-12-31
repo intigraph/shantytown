@@ -141,9 +141,19 @@ def live_codex_turns(rec, root):
     return sum(counts) if counts and len(counts) <= MAX_SESSIONS and all(counts) else None
 
 
+def claude_transcripts(rec: dict, home: Path, transcript_roots=None) -> list[Path]:
+    """The Claude transcripts of the job's own workspace, each session once."""
+    from .stats import _claude_project_dir, distinct_transcripts
+    if not rec.get("workspace"):
+        return []
+    project = _claude_project_dir(str(rec["workspace"]))
+    return sorted(distinct_transcripts(
+        path for base in transcript_roots or [home / ".claude" / "projects"]
+        for path in sorted((Path(base) / project).glob("*.jsonl"))))
+
+
 def _sessions(rec: dict, home: Path, state_base: Path, root=None, transcript_roots=None):
     from .harness import get as harness_get
-    from .stats import _claude_project_dir, distinct_transcripts
     harness, workspace = rec.get("harness"), rec.get("workspace")
     if not workspace or harness not in ("claude", "codex"):
         raise LookupError(f"usage capture does not support harness {harness!r}")
@@ -152,11 +162,7 @@ def _sessions(rec: dict, home: Path, state_base: Path, root=None, transcript_roo
         for sid, model, path, turns in _codex_sessions(rec, state_base, root):
             yield sid, model, reader.read_usage(path), turns
     else:
-        roots = transcript_roots or [home / ".claude" / "projects"]
-        project = _claude_project_dir(str(workspace))
-        paths = distinct_transcripts(path for base in roots
-                                     for path in sorted((Path(base) / project).glob("*.jsonl")))
-        yield from _claude_sessions(sorted(paths))
+        yield from _claude_sessions(claude_transcripts(rec, home, transcript_roots))
 
 
 def _claude_sessions(paths):

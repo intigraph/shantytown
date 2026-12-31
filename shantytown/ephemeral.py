@@ -7080,7 +7080,7 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
     the first result, so the administrator never hears two different stories."""
     # Read transcripts OUTSIDE the ledger lock; stored only with the first result.
-    usage = None
+    usage = denials = None
     prior = read(root, name)
     if prior is not None and prior.get("result") is None:
         try:
@@ -7089,6 +7089,11 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
         except Exception as error:  # noqa: BLE001 - capture must never fail an ending
             usage = {"captured_at": now, "state": "unknown",
                      "reason": f"usage capture failed: {type(error).__name__}"}
+        try:
+            from . import job_denials
+            denials = job_denials.collect(prior)
+        except Exception:  # noqa: BLE001 - as for usage: the ending comes first
+            denials = {"state": "unknown", "reason": "reading the denied calls failed"}
     commit_at = (first_commit_at(prior, now)
                  if prior and prior.get("result") is None else None)
     repair_bundle = None
@@ -7128,6 +7133,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 rec["terminal_turns"], rec["terminal_turns_source"] = None, None
             if usage is not None:
                 rec["usage"] = usage
+            if denials is not None:
+                rec["denials"] = denials
             rec["result"] = {"verdict": verdict, "summary": summary,
                              "cause": cause, "at": now}
             if cause == "report":
@@ -7238,6 +7245,9 @@ def report_text(rec: dict) -> str:
         text += (f"\n\nExit observation: {diagnostic['state']}; "
                  f"pane exit code={diagnostic['exit_code']}, signal={diagnostic['signal']}. "
                  "Bounded diagnostic labels and timestamps are in the job ledger.")
+    from .job_denials import report_lines
+    if denied := report_lines(rec):
+        text += '\n\n' + denied
     for field, label in (('publication', 'Publication'), ('end_publication', 'End publication')):
         if rec.get(field):
             text += '\n\n' + label + ': ' + json.dumps(rec[field], sort_keys=True)
