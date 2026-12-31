@@ -764,7 +764,9 @@ def _git(dest: Path | str, *args: str, timeout: float = 60) -> "tuple[int, str]"
     r = run_with_group_timeout(["git", "-C", str(dest), *args], timeout,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True)
-    return r.returncode, (r.stdout or "").strip()
+    # Publication compares blob sizes and hashes, including the last newline.
+    out = r.stdout or ""
+    return r.returncode, out if args[:1] == ("show",) or "-z" in args else out.strip()
 
 
 def _git_push(dest: Path | str, *args: str,

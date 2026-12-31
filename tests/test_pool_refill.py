@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from types import SimpleNamespace
+import os
 import time
 
 import pytest
@@ -74,6 +75,50 @@ def test_deficits_discount_starts_and_respect_lanes(tmp_path):
     assert eph.tickets(tmp_path) == before
 
 
+def test_pending_general_start_across_reserved_and_general_releases(tmp_path, monkeypatch):
+    _deployment(tmp_path, POOL.format(size=3) + "priority_slots = 1\n" + BUNDLE)
+    monkeypatch.setattr(notices, "dispatch", lambda *a: pytest.fail("immediate wake"))
+    _live(tmp_path, 1, priority=0)
+    _live(tmp_path, 2, priority=2)
+    _ticket(tmp_path, 1, priority=2, state=eph.CLAIMED,
+            claimed_at=time.time(), claimed_by=os.getpid())
+    claim, = eph.tickets(tmp_path)
+    holders = {job["priority"]: job for job in eph.live(tmp_path)}
+
+    observe(tmp_path)
+    original, = rows(tmp_path)
+    assert "3/3 slots" in original["line"] and "0 general, 0 P0-only" in original["line"]
+
+    for priority, used, general in [(0, 2, 0), (2, 1, 1)]:
+        eph.write(tmp_path, dict(holders[priority], state=eph.DONE))
+        observe(tmp_path)
+        pending, = rows(tmp_path)
+        assert pending["id"] == original["id"] and pending["state"] == "pending"
+        assert f"{used}/3 slots" in pending["line"]
+        assert f"{general} general, 1 P0-only" in pending["line"]
+        assert "0 locally eligible successors, short by 3" in pending["line"]
+        assert eph.tickets(tmp_path) == [claim]
+
+    delivered = []
+    notices.on_turn(tmp_path, "boss", lambda to, body: delivered.append(body) or True)
+    assert len(delivered) == 1 and pending["line"] in delivered[0]
+
+    # Filling both openings still leaves the buffer one short.
+    _ticket(tmp_path, 2, priority=0)
+    for n in (3, 4, 5):
+        _ticket(tmp_path, n, priority=2)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["sent"]
+    _ticket(tmp_path, 6, priority=2)
+    observe(tmp_path)
+    _ticket(tmp_path, 2, priority=0, not_before=time.time() + 600)
+    observe(tmp_path)
+    sent, fresh = rows(tmp_path)
+    assert sent["state"] == "sent" and fresh["state"] == "pending"
+    assert "2/3 slots" in fresh["line"] and "0 general, 1 P0-only" in fresh["line"]
+    assert "3 locally eligible successors, short by 0" in fresh["line"]
+
+
 def test_p0_uses_reserve_first(tmp_path):
     _deployment(tmp_path, POOL.format(size=3) + "priority_slots = 1\n" + BUNDLE)
     _ticket(tmp_path, 1, priority=0)
@@ -142,7 +187,7 @@ def test_overlapping_drains_recheck_changed_snapshot(tmp_path, monkeypatch):
 
     def overlap(root, cfg, now):
         line = snapshot(root, cfg, now)
-        readings.append(line)
+        readings.append(line.line)
         if len(readings) == 1:
             eph.drop(root, eph.tickets(root)[0]["id"], "removed", now)
             # Both drains must return before the older observation can commit.
@@ -177,3 +222,87 @@ def test_failed_refill_only_retries_while_latched(tmp_path):
     observe(tmp_path)
     fresh, = rows(tmp_path)
     assert fresh["state"] == "pending" and fresh["id"] != original["id"]
+
+
+TRIAGE = '[roles.planner]\n[triage]\nrecipient_role = "planner"\n'
+BOTH = BUNDLE.replace('"boss"', '"boss", "intake"')
+
+
+def planner_pool(root, *, bundle=BOTH, extra=""):
+    _deployment(root, POOL.format(size=2) + extra + TRIAGE + bundle)
+    (root / "crew/intake.json").write_text(
+        '{"role":"lead","roles":["planner"],"reports_to":"boss"}')
+
+
+def test_planner_coalesces_retries_and_rearms_independently(tmp_path, monkeypatch):
+    planner_pool(tmp_path)
+    monkeypatch.setattr(notices, "read_item", lambda *a: pytest.fail("tracker read"))
+    monkeypatch.setattr(notices, "dispatch", lambda *a: pytest.fail("immediate wake"))
+    observe(tmp_path)
+    admin, planner = rows(tmp_path)
+    assert [admin["recipient"], planner["recipient"]] == ["boss", "intake"]
+    assert not planner["urgent"] and "Seeds hauls" in planner["line"]
+    assert "submit" in planner["line"] and "rank" in planner["line"]
+    assert notices.on_turn(tmp_path, "boss", lambda *_: True)
+    assert notices.on_turn(tmp_path, "intake", lambda *_: False) is False
+    for n in range(1, 5):
+        _ticket(tmp_path, n)
+        observe(tmp_path)
+    sent, pending = rows(tmp_path)
+    assert sent["state"] == "sent" and pending["state"] == "pending"
+    assert pending["id"] == planner["id"] and "short by 1" in pending["line"]
+    assert notices.on_turn(tmp_path, "intake", lambda *_: True)
+    observe(tmp_path)
+    assert len(rows(tmp_path)) == 2
+    _ticket(tmp_path, 5)
+    observe(tmp_path)
+    _ticket(tmp_path, 5, not_before=time.time() + 600)
+    observe(tmp_path)
+    assert [r["state"] for r in rows(tmp_path)] == ["sent", "sent", "pending", "pending"]
+
+
+@pytest.mark.parametrize("case", ["unknown", "same", "disabled", "remote", "retired", "stopped"])
+def test_unavailable_planner_keeps_admin(tmp_path, case):
+    planner_pool(tmp_path, bundle=BUNDLE if case == "disabled" else BOTH)
+    card = tmp_path / "crew/intake.json"
+    if case in ("unknown", "same"):
+        card.unlink()
+        if case == "same":
+            (tmp_path / "crew/boss.json").write_text('{"role":"administrator","roles":["planner"]}')
+    elif case == "remote":
+        card.write_text('{"role":"planner","host":"elsewhere"}')
+    elif case == "retired":
+        card.write_text('{"role":"planner","retired":true}')
+    elif case == "stopped":
+        (tmp_path / "stopped").mkdir()
+        (tmp_path / "stopped/intake.json").write_text('{"at":1}')
+    observe(tmp_path)
+    admin, = rows(tmp_path)
+    assert admin["recipient"] == "boss"
+
+
+def test_reserved_opening_alone_does_not_request_more_general_work(tmp_path):
+    planner_pool(tmp_path, extra="priority_slots = 1\n")
+    for n in range(1, 4):
+        _ticket(tmp_path, n, priority=2)
+    observe(tmp_path)
+    admin, planner = rows(tmp_path)
+    assert "1 P0-only" in planner["line"] and "short by 1" in planner["line"]
+    _ticket(tmp_path, 4, priority=2)
+    observe(tmp_path)
+    remaining, = rows(tmp_path)
+    assert remaining["id"] == admin["id"] and "short by 0" in remaining["line"]
+
+
+def test_down_planner_does_not_duplicate_admin_wake(tmp_path):
+    from shantytown.files import FilesRegistry
+
+    planner_pool(tmp_path)
+    observe(tmp_path)
+    sent = []
+    routes = (FilesRegistry(tmp_path / "crew").get, lambda card: card.name == "boss",
+              lambda to, body: sent.append(to) or True)
+    notices.sweep(tmp_path, config.load(tmp_path).notice_bundle, routes)
+    assert sent == ["boss"]
+    assert [r["state"] for r in rows(tmp_path)] == ["sent", "pending"]
+    assert notices.on_turn(tmp_path, "intake", lambda *_: True)

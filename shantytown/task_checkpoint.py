@@ -705,7 +705,8 @@ def push_branch(rec, head, *, api, git=eph._git, ending_public=None):
         preflight.git(ws, 'fetch', '--no-tags', 'origin', 'refs/heads/main')
         fresh = preflight.git(ws, 'rev-parse', 'FETCH_HEAD^{commit}')
         publication_text.commits(lambda *args: preflight.git(ws, *args), fresh, head,
-                                 item_exists=publication_text.item_checker(), public=public)
+                                 item_exists=publication_text.item_checker(), public=public,
+                                 repo=rec['repo'], forge=rec.get('forge', 'github'))
     except (preflight.Refused, publication_text.Refused) as error:
         raise eph.Refused(str(error)) from None
     # Push exactly the scanned commit, never HEAD (aegis-b3d9 review): a commit

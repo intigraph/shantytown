@@ -200,6 +200,7 @@ def test_a_retry_keeps_the_brief_and_cannot_drop_read_only(live, capsys):
     (("--read-only", "--summary", "  "), "must not be empty"),
     (("--read-only", "--summary", "x" * (ro.BRIEF_MAX_BYTES + 1)), "never truncated"),
     (("--summary", "bad \x1b[0m"), "control characters"),
+    (("--read-only", "--summary", "look", "--harness", "agy"), "not enforceable on harness agy"),
     (("--read-only", "--summary", "look", "--harness", "opencode"), "not enforceable on harness opencode"),
     (("--read-only", "--summary", "look", "--job", "triage"), "only to --job task"),
 ])
@@ -342,7 +343,7 @@ def test_a_refused_halt_status_does_not_read_as_halted(tmp_path, monkeypatch, ca
 @pytest.mark.parametrize("read_only", [True, False])
 def test_every_controller_publication_entry_checks_the_record(tmp_path, read_only):
     rec = dict(name="eph-task-abc123", job="task", item="it-1", repo="o/n", state=eph.LIVE,
-               workspace=str(tmp_path / "gone"), read_only=read_only)
+               workspace=str(tmp_path / "gone"), read_only=read_only, harness="agy")
     eph.write(tmp_path, rec)
     head = "a" * 40
     calls = [

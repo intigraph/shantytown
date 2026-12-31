@@ -368,6 +368,8 @@ class PaneNotAgent(RuntimeError):
     message was not delivered.
     """
 
+    pending_custody: str | None = None
+
 
 class PaneTaskList(PaneNotAgent):
     """No existing task is selected, so message input would create a task."""
@@ -547,6 +549,40 @@ class Tmux:
             return None
         return hashlib.sha256(f'{pid}:{started}:{line}'.encode()).hexdigest()
 
+    def _runtime_pane_pid(self, pane, *, require_unique=False):
+        try:
+            r = subprocess.run(
+                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
+                capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        if require_unique:
+            # Discovery cannot attribute a flag to a session's first pane.
+            # Only the outer fields have fixed syntax. Keep session spaces intact.
+            explicit = re.fullmatch(r"%[0-9]+", pane)
+            match = None
+            for line in r.stdout.splitlines():
+                row = re.fullmatch(r"([0-9]+) (.+) (%[0-9]+)", line)
+                if not row:
+                    return None
+                pid, session, pane_id = row.groups()
+                if pane == (pane_id if explicit else session):
+                    if match is not None:
+                        return None
+                    match = pid
+            return match
+        pids = [ln.split()[0] for ln in r.stdout.splitlines()
+                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
+        if not pids:
+            return None
+        root = pids[0]
+        if not root.isdecimal():
+            return None
+        return root
+
     def _runtime_process(self, pane):
         """The launch command line of the AGENT PROCESS running in `pane`.
 
@@ -588,21 +624,8 @@ class Tmux:
         with its own environment and inheriting it here would let the checker's
         own CODEX_HOME answer a question about somebody else's agent.
         """
-        try:
-            r = subprocess.run(
-                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
-                capture_output=True, text=True, timeout=2,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if r.returncode != 0:
-            return None
-        pids = [ln.split()[0] for ln in r.stdout.splitlines()
-                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
-        if not pids:
-            return None
-        root = pids[0]
-        if not root.isdecimal():
+        root = self._runtime_pane_pid(pane)
+        if root is None:
             return None
         # Darwin has neither GNU etimes nor --ppid. Enumerate only this
         # pane's immediate children, then ask ps for those explicit PIDs; never
@@ -837,11 +860,16 @@ class Tmux:
                             and observed.matches(pane, text)
                             and runtime and self.runtime_identity(pane) == runtime):
                         custody.submitted(observed, runtime)
-                except Exception:
+                except Exception as exc:
                     # A failed observation must not discard the original failure
                     # or its durable ownership record.
                     try:
                         custody.failed(self, multiline=True)
+                        # Only expose a durable handoff, never infer one from
+                        # the exception (a busy refusal can have no custody).
+                        if (isinstance(exc, PaneNotAgent) and custody.record
+                                and custody.record['state'] in ('queued', 'deferred')):
+                            exc.pending_custody = custody.record['id']
                     except Exception:
                         pass
                     raise
@@ -1445,6 +1473,26 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "-l", "--", key),
                        check=True)
 
+    def _job_size(self) -> tuple[int, int]:
+        width, height = 160, 88
+        override = os.environ.get("SHANTY_JOB_TMUX_SIZE", "")
+        if re.fullmatch(r"[0-9]{1,3}x[0-9]{1,3}", override):
+            cols, rows = map(int, override.split("x"))
+            if 80 <= cols <= 500 and 24 <= rows <= 300:
+                width, height = cols, rows
+
+        # A cold server has no options to query yet. On a running server
+        # preserve each larger dimension without changing its other sessions.
+        try:
+            result = subprocess.run(self._cmd("show-options", "-gv", "default-size"),
+                                    capture_output=True, text=True, timeout=2)
+        except subprocess.TimeoutExpired:
+            return width, height
+        if result.returncode == 0 and re.fullmatch(r"[0-9]+x[0-9]+", result.stdout.strip()):
+            cols, rows = map(int, result.stdout.split("x"))
+            return max(width, cols), max(height, rows)
+        return width, height
+
     def new_session(self, name: str, cwd: str | None = None) -> str:
         """Create a DETACHED, EMPTY session; return its address (the name).
 
@@ -1465,7 +1513,12 @@ class Tmux:
         """
         if self.exists(name):
             raise RuntimeError(f"session {name!r} already exists — stop it first")
+        from .ephemeral import is_ephemeral_name
+        job = name.startswith("st-") and is_ephemeral_name(name[3:])
         argv = ["new-session", "-d", "-s", name]
+        if job:
+            width, height = self._job_size()
+            argv += ["-x", str(width), "-y", str(height)]
         if cwd and Path(cwd).is_dir():
             # Only when it EXISTS: tmux fails the whole new-session on a missing
             # -c, and a launch refused because a directory is not there yet is a
@@ -1488,8 +1541,7 @@ class Tmux:
             try:
                 subprocess.run(
                     self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-                from .ephemeral import is_ephemeral_name
-                if name.startswith('st-') and is_ephemeral_name(name[3:]):
+                if job:
                     # Preserve native exit facts until ordinary job teardown.
                     subprocess.run(self._cmd('set-option', '-w', '-t', name,
                         'remain-on-exit', 'on'), check=True)

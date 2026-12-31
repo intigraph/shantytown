@@ -1,4 +1,4 @@
-"""Read the existing workspace's Claude memory for a Codex startup.
+"""Explicit workspace memory reader. Keep private files out of startup and resume.
 
 No second memory store, provisioning write, account-profile scan or tracker
 dependency. Notes are historical context; they do not supply new authority.

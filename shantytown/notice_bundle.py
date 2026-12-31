@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -75,13 +76,22 @@ def routine(root, item, now, *, record=None, recorded=True, lost=False):
         if not row:
             return False
         priority = row["priority"]
-        if row["id"] != item or type(priority) is not int or not 1 <= priority <= 4:
+        if row["id"] != item or type(priority) is not int or not 0 <= priority <= 4:
             return False
         # An explicit empty field is a known absence. A missing field is unreadable.
         if row["due_at"] not in (None, ""):
             due = datetime.fromisoformat(row["due_at"])
-            if due.tzinfo is None or now <= due.timestamp() <= now + 7200:
+            if due.tzinfo is None or (priority != 0 and now <= due.timestamp() <= now + 7200):
                 return False
+        if priority == 0:
+            # Deadline alerts run separately. Only a clean result can wait.
+            from .job_evidence import requires_alert_evidence
+            return (record is not None and recorded is True and not lost
+                    and record["result"]["verdict"] in ("done", "approve")
+                    and not needs_decision(record, recorded)
+                    and not requires_alert_evidence(record)
+                    and ("landing" not in record or record["landing"]["state"] in
+                         ("merged", "enqueued", "auto-merge")))
         if record is not None:
             from .job_evidence import authorship_failure, requires_alert_evidence
             if (not recorded or authorship_failure(record) or requires_alert_evidence(record)
@@ -128,6 +138,10 @@ def connect(root, *, timeout=2):
         CREATE TABLE IF NOT EXISTS pane_recovery (
             batch TEXT PRIMARY KEY, claim TEXT, attempted REAL, confirmed INTEGER DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS pane_receipts (
+            batch TEXT PRIMARY KEY, destination TEXT, fingerprint TEXT UNIQUE,
+            session TEXT, received REAL
+        );
         CREATE INDEX IF NOT EXISTS delivery ON notices(batch, state);
         CREATE INDEX IF NOT EXISTS uncertain ON notices(recipient, batch) WHERE state='UNKNOWN';
         CREATE VIEW IF NOT EXISTS counters AS
@@ -173,6 +187,9 @@ def reminders(db, recipient, now, *, turn):
               SELECT 1 FROM pane_recovery AS p WHERE p.batch=n.batch
               AND (p.confirmed OR p.attempted>?))))
           AND NOT EXISTS (
+              SELECT 1 FROM pane_receipts AS receipt WHERE receipt.batch=n.batch
+              AND receipt.destination=n.destination AND receipt.session IS NOT NULL)
+          AND NOT EXISTS (
               SELECT 1 FROM reminders AS r JOIN notices AS carrier ON carrier.batch=r.reported_in
               WHERE r.batch=n.batch AND carrier.state='sent')
         ORDER BY attempted, rowid""", (recipient, now - 120, turn, now - 120))
@@ -202,6 +219,12 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
                           (recipient, turn, urgent_id, urgent_id)).fetchall()
         if not rows and not turn:
             return
+        # A down planner may report to the administrator, who already
+        # receives a separate escalation. Keep the planning request local.
+        if destination != recipient:
+            rows = [row for row in rows if row["kind"] != "planner_refill"]
+            if not rows:
+                return
         bundle = list(bundle_entries(rows))
         if (not turn and urgent_id is None and recipient in policy.agents
                 and len(bundle) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
@@ -217,6 +240,14 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
                        [(previous, batch, now) for previous in panes])
         parts = [render(bundle, late), *summaries.values()] if rows else []
         body = "\n".join([*parts, *panes.values()])
+        if not turn:
+            # Two events can render identically. Bind the complete prompt to
+            # this attempt before the hook can race the pane return.
+            from .attribution import ST_JOB_RESULT, attribute
+            body = body.replace("\n", f"\n[notice {batch}]\n", 1)
+            fingerprint = hashlib.sha256(attribute(body, ST_JOB_RESULT).encode()).hexdigest()
+            db.execute("""INSERT INTO pane_receipts (batch,destination,fingerprint)
+                          VALUES (?,?,?)""", (batch, destination, fingerprint))
         db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
                           channel=?, attempted=?, late=max(late,?) WHERE id=?""",
                        [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
@@ -241,9 +272,10 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
         if not result:
+            db.execute("DELETE FROM pane_receipts WHERE batch=? AND session IS NULL", (batch,))
             # Recovery cannot withdraw an in-flight UNKNOWN. On definite
             # failure discard it if another low period now owns the latch.
-            db.execute("""DELETE FROM notices WHERE batch=? AND kind='refill'
+            db.execute("""DELETE FROM notices WHERE batch=? AND kind IN ('refill','planner_refill')
                           AND NOT EXISTS (SELECT 1 FROM refill
                               WHERE recipient=notices.recipient AND notice=notices.id)""", (batch,))
         db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
@@ -288,6 +320,26 @@ def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
             print(f"notice_bundle: {key} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
+def _refill_planner(root, cfg, files, admin):
+    from .stopped import FilesStops
+    from .tier import find_role_recipient
+
+    if cfg.triage_recipient_role == "administrator":
+        return None
+    try:
+        name = find_role_recipient(files, cfg.triage_recipient_role)
+        if name == admin or name not in cfg.notice_bundle.agents:
+            return None
+        card = files.get(name)
+        if (card.host in (None, cfg.host_name) and not card.retired
+                and name not in cfg.ephemeral.paused_agents
+                and not FilesStops(root / "stopped").get(name)):
+            return name
+    except Exception as exc:
+        print(f"notice_bundle: refill planner UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    return None
+
+
 def pool_refill(root, cfg):
     """Observe only real drains. Never wait for another drain or dispatch a wake."""
     import fcntl
@@ -298,9 +350,8 @@ def pool_refill(root, cfg):
     try:
         if not cfg.notice_bundle.agents or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0:
             return
-        recipient, _ = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
-        if recipient not in cfg.notice_bundle.agents:
-            return
+        files = FilesRegistry(root / "crew")
+        admin, _ = _spawn_administrator(files, cfg)
         # Set a shared dirty bit before competing for the lock. Clear it
         # before sampling and check it AFTER unlock so even a drain racing
         # the handoff either becomes the reader or signals a fresh pass.
@@ -315,10 +366,20 @@ def pool_refill(root, cfg):
                 os.ftruncate(fd, 0)
                 try:
                     now = time.time()
-                    line = stop_pool.refill_line(root, cfg, now)
-                    if line is not None:
-                        with closing(connect(root, timeout=0)) as db:
-                            _refill_transition(db, recipient, line, now)
+                    reading = stop_pool.refill_line(root, cfg, now)
+                    if reading is not None:
+                        planner = _refill_planner(root, cfg, files, admin) if reading.short else None
+                        requests = {}
+                        if reading.line and admin in cfg.notice_bundle.agents:
+                            requests[admin] = ("refill", reading.line)
+                        if planner:
+                            requests[planner] = ("planner_refill", reading.line + (
+                                " Prioritize and rank ready work. Check existing tickets, then create"
+                                " and submit independent ready Seeds hauls to maintain 3 eligible"
+                                " successors. Respect P0-only slots and holds."))
+                        if requests or database(root).exists():
+                            with closing(connect(root, timeout=0)) as db:
+                                _refill_transition(db, requests, now)
                 except Exception as exc:
                     print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
                 finally:
@@ -327,37 +388,44 @@ def pool_refill(root, cfg):
         print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
-def _refill_transition(db, recipient, line, now):
-    # A delivered notice still suppresses repeats. Only evidence of recovery
-    # clears the latch, withdrawing a stale request if it is still pending.
+def _refill_transition(db, requests, now):
+    # One snapshot governs both recipients. Withdraw obsolete pending work
+    # on recovery or role change without disturbing an in-flight receipt.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if not line:
-            db.execute("""DELETE FROM notices WHERE state='pending' AND id IN
-                          (SELECT notice FROM refill WHERE recipient=?)""", (recipient,))
-            db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
-            return
-        key = "refill:" + uuid.uuid4().hex
-        if db.execute("INSERT OR IGNORE INTO refill VALUES (?,?)", (recipient, key)).rowcount:
-            db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
-                          VALUES(?,?,'refill','Needs a decision',?,?,0)""", (key, recipient, line, now))
+        for recipient, notice in db.execute("SELECT recipient, notice FROM refill").fetchall():
+            if recipient not in requests:
+                db.execute("DELETE FROM notices WHERE state='pending' AND id=?", (notice,))
+                db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
+        for recipient, (kind, line) in requests.items():
+            key = "refill:" + uuid.uuid4().hex
+            if db.execute("INSERT OR IGNORE INTO refill VALUES (?,?)", (recipient, key)).rowcount:
+                db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
+                              VALUES(?,?,?,'Needs a decision',?,?,0)""",
+                           (key, recipient, kind, line, now))
+            else:
+                db.execute("""UPDATE notices SET kind=?, line=? WHERE state='pending' AND id IN
+                              (SELECT notice FROM refill WHERE recipient=?)""", (kind, line, recipient))
 
-        else:
-            db.execute("""UPDATE notices SET line=? WHERE state='pending' AND id IN
-                          (SELECT notice FROM refill WHERE recipient=?)""", (line, recipient))
+
+def needs_decision(rec, recorded):
+    from .job_evidence import authorship_failure
+    landing = rec.get("landing")
+    return (rec["result"]["verdict"] == "request-changes"
+            or rec.get("review_capped") or rec.get("lifecycle_refusal")
+            or (landing is not None and (not isinstance(landing, dict)
+                                         or landing.get("state") in ("unproved", "elsewhere")))
+            or not recorded or bool(authorship_failure(rec)))
 
 
 def result(root, policy, routes, recipient, rec, recorded):
     from .ephemeral import reported_pr_head
     from .job_evidence import authorship_failure
     verdict = rec["result"]["verdict"]
-    repo, pr, _ = reported_pr_head(rec)
+    repo, pr, head = reported_pr_head(rec)
     target = f"{repo}#{pr}" if pr else "PR —"
     failure = verdict in ("blocked", "failed")
-    decision = (verdict == "request-changes"
-                or rec.get("review_capped") or rec.get("lifecycle_refusal")
-                or (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"))
-    decision = decision or not recorded or bool(authorship_failure(rec))
+    decision = needs_decision(rec, recorded)
     heading = "Needs a decision" if decision or failure else "Approved" if verdict == "approve" else "Done"
     line = f"{rec['item']} {target} {rec['name']} {verdict}"
     if authorship_failure(rec):
@@ -369,7 +437,10 @@ def result(root, policy, routes, recipient, rec, recorded):
             line += f" evidence {evidence}"
     if not recorded:
         line += " (item record UNKNOWN, inspect ledger)"
-    submit(root, policy, routes, recipient, "result:" + rec["name"], "result", heading,
+    event = [recipient, rec["name"], rec["item"], repo, pr, head, rec["result"],
+             rec.get("landing"), rec.get("lifecycle_refusal"), heading, line]
+    identity = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+    submit(root, policy, routes, recipient, f"result:{rec['name']}:{identity}", "result", heading,
            line, rec["item"], record=rec, recorded=recorded)
 
 
@@ -385,7 +456,25 @@ def sweep(root, policy, routes):
         print(f"notice_bundle: sweep UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
-def on_turn(root, me, emit):
+def prompt_receipt(stream):
+    """Only an entire attributed wake can witness receipt. Never store prompt text."""
+    try:
+        raw = stream.read(65537)
+        if len(raw) > 65536:
+            return
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or payload.get("hook_event_name") != "UserPromptSubmit":
+            return
+        session, prompt = payload.get("session_id"), payload.get("prompt")
+        if (isinstance(session, str) and re.fullmatch(r"[\w.:-]{1,256}", session)
+                and isinstance(prompt, str)):
+            # The pane adapter substitutes line separators to avoid extra submits.
+            return session, hashlib.sha256(prompt.replace("\u2028", "\n").encode()).hexdigest()
+    except (ValueError, OSError, RecursionError):
+        return
+
+
+def on_turn(root, me, emit, *, receipt=None):
     if not root or not database(root).exists():
         return
     from .config import load_or_default
@@ -393,7 +482,14 @@ def on_turn(root, me, emit):
         cfg, error = load_or_default(root)
         if not error and me in cfg.notice_bundle.agents:
             with closing(connect(root)) as db:
-                return deliver(db, cfg.notice_bundle, me, me, emit, time.time(), turn=True)
+                now = time.time()
+                if receipt:
+                    session, fingerprint = receipt
+                    with db:
+                        db.execute("""UPDATE pane_receipts SET session=?, received=?
+                                      WHERE destination=? AND fingerprint=? AND session IS NULL""",
+                                   (session, now, me, fingerprint))
+                return deliver(db, cfg.notice_bundle, me, me, emit, now, turn=True)
     except Exception as exc:
         print(f"notice_bundle: turn UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
@@ -410,7 +506,7 @@ def main():
                                                 "additionalContext": text}}), flush=True)
         return True
 
-    on_turn(args.root, os.environ.get("SHANTY_AGENT"), emit)
+    on_turn(args.root, os.environ.get("SHANTY_AGENT"), emit, receipt=prompt_receipt(sys.stdin))
 
 
 def lead_stop(root, reg, panes, me, to, item):

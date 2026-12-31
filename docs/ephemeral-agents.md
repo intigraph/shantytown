@@ -743,15 +743,114 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 
 ## Running a bound haul
 
-An attended task with `task_publish_first` enabled can take a ready Seeds
-bound haul as its item. Preview the
-plan and member order without starting the job or changing Seeds.
+### Queue and verify a haul as a sprint lead
+
+Use an attended, writable task with `task_publish_first` enabled. Check for
+existing tickets, jobs and ready hauls before creating one. Choose related
+tasks that can share one pull request. Keep each haul within one repository
+and one harness budget. Replace the example member IDs in execution order.
 
 ```sh
-st agent spawn --ephemeral --job task --item example-group --repo owner/repo --dry-run
+st agent spawn --pool status
+st agent spawn --list --json
+sd ready --hauls --json
+sd haul create "Parser and regression tests" example-one example-two --for-harness codex --json
 ```
 
-Remove `--dry-run` to launch. The controller needs an `sd` with `haul show`,
+Creation groups the work in Seeds. It does not submit a job to st. Use the
+returned haul ID in place of `example-group` below. If a suitable haul already
+exists, skip creation. Check that the grouped ready list shows the haul at
+its first member's rank and that the plan shows the expected ordered members,
+repository and harness. Use at least two distinct members and stay within
+the plan's `ceiling`. Check their estimates against the window after the
+plan fraction, reserve and session limit described below.
+
+```sh
+sd haul show example-group --json
+sd ready --hauls --json
+st agent spawn --ephemeral --job task --item example-group --repo owner/repo --harness codex --dry-run
+```
+
+If the preview matches and admission is allowed, submit **once** using the
+haul ID. Then check for one queued ticket or running job on that ID, verify
+the harness and compare the drain preview with the pool status.
+
+```sh
+st agent spawn --ephemeral --job task --item example-group --repo owner/repo --harness codex
+st agent spawn --list --json
+st agent spawn --pool status
+st agent spawn --drain --dry-run
+sd haul show example-group --json
+```
+
+**If the preview and ticket disagree**, keep the three checks separate.
+
+1. **Seeds readiness.** Suppose Seeds lists `example-group` at P1, the rank
+   of `example-one`. The dry run previews `example-one` then `example-two`
+   with `max_context_k=258`. Neither check submits work.
+2. **Queue receipt.** Suppose `QUEUED q-123456789abc` shows P2 and no context
+   limit. The receipt confirms submission and normally omits the limit.
+   Find that `id` in `st agent spawn --list --json`. Check `state` (`queued`),
+   `item` (`example-group`), `repo`, `harness`, ordered `bound_members`,
+   `priority` and `max_context_k` against the plan. An unread item stands
+   at P2 by default (`priority` is null with `item_unread` true). An explicit
+   `priority` of 2 alone doesn't explain the mismatch. The list supplies
+   the pool default when the ticket lacks a limit, so even a matching
+   number alone cannot prove the binding.
+3. **Verified startup.** Match a `live` job for the same haul, members,
+   repository, harness and budget to `sd haul show example-group --json`.
+   Seeds must show `state` as `running` and `job` equal to the live job's
+   `name`. A drain preview or a claimed ticket alone cannot confirm startup.
+
+If the binding remains unproved, save the receipt, preview and both listings
+for the launcher owner. Escalate the mismatch and exclude the haul from the
+eligible successor count. Do not split the members, retry submission or
+override priority or context to force a match.
+
+A waiting ticket can be absent from the immediate drain plan. Check limits,
+holds and governor decisions before taking further action. Never queue
+the members separately. For unfinished work, let the job checkpoint
+with `st haul handoff` as described below. Verify release and readiness
+before selecting those members again.
+
+If the drain cannot read the queued haul’s item snapshot, it keeps the ticket
+and member reservations under the original queue expiry. After the hold, a
+later drain reads the haul again. A confirmed change of type, membership or
+member order still drops the ticket.
+
+Manual submission does not require `ready_hauls`. Automated Chaski intake
+requires `[ephemeral.pool] ready_hauls = true` and a grouped event with
+ordered member revisions. The drain rechecks grouped readiness. An ordinary
+single-item event cannot recruit the group.
+
+### Read the refill request
+
+If you receive the [planner request](configuration.md),
+check existing tickets and active jobs before ranking ready work. Create
+and submit independent ready Seeds hauls to cover general openings and
+leave three eligible successors. Keep reserved slots for genuine P0 work
+and respect holds. The administrator receives a separate capacity alert
+when opted in, so coordinate before submitting the same work twice.
+
+The buffer target is three locally eligible **successors** after immediate
+starts. Each waiting haul counts once, regardless of member count. A planned
+start consumes one slot and leaves the buffer. The following cases use one
+two-member P1 haul, three slots, one P0 reservation and no tighter limits.
+
+| Running before the plan | Planned starts | General open | P0-only open | Successors | Short by |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 1 | 1 | 1 | 0 | 3 |
+| Two P1 | 0 | 0 | 1 | 1 | 2 |
+| Two P1 and one P0 | 0 | 0 | 0 | 1 | 2 |
+
+A low buffer calls for preparing more eligible work even when the pool is
+full. Open general room can take eligible ordinary work now, subject to
+harness, task and admission limits. Only genuine P0 work can use the
+reserved opening. Leave it free while the P1 haul waits.
+
+### Admission and execution
+
+The controller needs an `sd` with `haul show`,
 `haul start` and `haul finish`. It uses the first member for queue priority
 and governor admission. A single slot, session, worktree and pull request
 cover the group. A queued or running job holds all its members. A closed
@@ -1286,7 +1385,9 @@ If the identity is missing, conflicting or ambiguous, or the start time is
 unreadable, teardown lists the PID as unknown and skips it for the rest of
 the pass. Teardown pins each target with a pidfd before checking
 ancestry and checks again before signalling. If an ancestor disappears during
-either check, the receipt lists the target as unknown and teardown spares it.
+either check, teardown spares the target and lists it as unknown unless the
+pidfd confirms the target itself has exited. This also covers a target whose
+process information disappears during inspection.
 An unreadable recorded scope never triggers the fallback. Neither executable
 names nor working directories establish ownership. Each pass appends a receipt to `scope_stops`, with the pid, executable
 basename (or `?` if unreadable) and last signal of each process it stopped.
@@ -1531,7 +1632,10 @@ members it can still identify as UNKNOWN and continues serving unrelated work.
 
 `--harness` pins a job to the requested harness. Otherwise, spawn and pool
 recruitment favor the governor’s preferred lane when it admits the job and
-has room. With no usable preference (balanced, stale or unrated readings),
+has room. The preference compares only the Claude and Codex lanes, including
+named accounts on them: another governed lane without a weekly reading does
+not remove it, although `st crew --governor`, which compares every lane, then
+prints `UNRATED`. With no usable preference (balanced, stale or unrated readings),
 they choose the smaller fraction of occupied slots, counting live jobs and
 queued tickets against each harness cap. `[ephemeral.harness_by_job]` breaks
 ties, defaulting to Codex. A direct spawn configured for a harness outside
@@ -2082,6 +2186,8 @@ claim takes the last slot in the totals. The check also accounts for delays,
 item waits and harness and job caps. Several tickets may fit the same slot.
 Launch checks still apply.
 Recruitable room also accounts for queued work and the explicit reserve.
+With ranked recruitment enabled, status breaks that total into ordinary
+and P0-only slots.
 The last ready-work admission uses the original ticket’s enqueue time.
 For a capacity retry or a launched job, status looks up the original local
 admission receipt by event ID. Without that receipt the retry or job adds
@@ -2092,6 +2198,33 @@ evidence is UNKNOWN. Neither age nor absence establishes current tracker
 demand or recruiter health. Check the ready-work event feed or ranked drain
 logs for recent activity. These diagnostics never poll or trigger a fill.
 
+One slot can be free now even if all three tasks in the last ready read
+were skipped. With [pool settings](configuration.md) `require_ready_label = "sprint"`
+and `recruit_max_priority = 1`, look for these two lines in status:
+
+```text
+recruiter: Chaski ready-work events + ranked drain; 1 recruitable slot(s) after queue and explicit reserve 0
+last ranked ready read: 2m ago, 0 candidate(s) then; skipped attempted 1, ineligible 1, priority 1; only tasks labelled "sprint" can be recruited
+```
+
+Tracker ready counts precede the pool’s eligibility checks. After basic
+ready selection, ranked refill counts only the first matching skip reason
+per row. Status groups counts by reason and lists them alphabetically.
+Check them in this order:
+
+1. `ineligible` — The label rule requires an explicit `task` with the exact
+   case-sensitive label. `Sprint` fails. Hauls and rows with `bound_members`
+   cannot be ranked individually.
+2. `attempted` — With that rule enabled, any prior job for the same item ID
+   counts, even an archived failure or a completed read-only probe. Editing
+   the task does not reset its history.
+3. `priority` — The ceiling admits P0 and P1 here. A fresh P2 task with
+   `sprint` stops here, before checks for holds, claims and open PRs.
+
+Chaski ready-work events share the priority ceiling but skip the ranked
+label and attempt checks. Check the separate local admission line for event
+activity. With `ready_hauls` enabled, only a grouped event can recruit a haul.
+
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
@@ -2099,7 +2232,7 @@ ready-work event (an item became ready or was ranked), authorized for an
 administrator, lead or human shell under the normal identity policy. Set `reserve = 2` in
 `[ephemeral.pool]` to leave two slots for reviews and other explicit launches.
 The default is zero. For both ranked fills and ready-work events, start with
-`total = max(0, max_agents - reserve)`. Recruitable room is the smaller of
+`total = max(0, max_agents - reserve)`. Ordinary room is the smaller of
 
 - `total - all occupied slots`
 - `max(0, total - P0-only slots) - occupied non-P0 slots`
@@ -2110,7 +2243,14 @@ wait (`waits_on`) and held tickets still in the queued state whose
 With two slots, one P0-only slot, no explicit reserve, one live P0 and
 an empty queue, both limits leave one general slot free.
 
-A fill stops when either limit is exhausted, when the pool is paused or
+Ranked P0 candidates use the first limit alone. Count live jobs, claims
+and queued P0 tickets in full. Waiting ordinary tickets can reserve only
+the remaining ordinary slots. With seven slots, two P0-only slots and no
+review reserve, five ordinary jobs leave room for two ranked P0 tickets
+regardless of how many P1 tickets wait. A queued P0 reduces that room to
+one. Apply the same accounting separately to each harness cap.
+
+A ranked fill stops when total room is exhausted, when the pool is paused or
 draining, or when the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
 concurrent triggers cannot recruit past the target.
 
@@ -2707,6 +2847,11 @@ each line as malformed, and the producer never offers it again. To roll back,
 set `enabled: false` in the backstop settings, let pending lines expire, then
 revert the consumer. Keep both ledgers: they hold the replay keys.
 
+### Offline review outcomes
+
+See [Offline review outcomes](review-outcomes.md) for the anonymous report
+and how to interpret missing evidence.
+
 ### Review churn notices
 
 Chaski can emit a `lead` action with reason `review-churn`. The drain handles it
@@ -2906,8 +3051,8 @@ inside `max_agents`, so the host never runs more jobs.
   pressure, the governor and a harness capped at 0 hold a P0 too, and the
   refusal names which one.
 - A P0 that is queued while it could start kicks the drain at once.
-- The recruiter fills only ordinary slots, also when it picks a P0 item. Its P0
-  ticket may then use a reserved slot like any other.
+- Ranked recruitment can use P0-only slots for P0 items. Ready-work event
+  recruitment still checks ordinary room. Both respect the explicit review reserve.
 - A ticket whose item becomes P0 may use a reserved slot from then on. `--priority 0` on an
   item that is not P0 needs `--priority-reason TEXT`, and so does one whose priority
   cannot be read while slots are reserved. `--list` shows on every job and ticket who
@@ -4524,6 +4669,18 @@ bypasses their bytecode through its separate cache prefix; the poisoned-bytecode
 control includes both ordinary and pytest-tagged poison. Arbitrary source,
 untagged bytecode, unknown tag text and redirects still refuse.
 
+### Detached job size
+
+New ephemeral jobs start at 160 columns by 88 rows across harnesses. This keeps
+a full default viewport within the Codex conflict check.
+Set `SHANTY_JOB_TMUX_SIZE` in the launcher to choose another size, such as
+`200x120`. Larger dimensions on a running server are preserved. Standing
+crew, existing sessions and global tmux options stay unchanged. Attaching a
+client can still change the viewport. Composer checks use the visible screen
+only. Codex can refuse a retry even when the prompt fits if the populated
+screen exceeds its 88-row conflict check. Scrollback never supplies missing
+prompt text for a retry.
+
 ### Codex launch observation
 
 Ephemeral Codex startup bodies use explicit terminal bracketed-paste framing.
@@ -5996,6 +6153,21 @@ Without one, the description lists the title, changed files and
 item evidence. Public descriptions and review comments omit the
 `entities-used` block and publication receipt line.
 
+For a validated scoped review, the verdict comment carries the exact head and
+only the in-scope blockers or an approval receipt. Optional findings and notes
+stay in the private report. If the scope is missing or unclear, the comment
+keeps the redacted findings. When the comment already carries the blockers,
+the required GitHub blocking review can carry just the marked receipt.
+
+Jobs sharing a state root reuse comment receipts for the same forge,
+repository, PR, head and verdict. Each distinct set of public blockers gets
+its own receipt, even when jobs overlap. Private edits do not trigger a post.
+An uncertain acknowledgement requires reconciliation before another attempt.
+A changed verdict or new head gets its own comment. Replaying a native veto
+still checks the review and withdraws merge admission. Only a confirmed
+`DISMISSED` state for the recorded review ID and head permits a replacement.
+No comment history is edited.
+
 On an existing public PR the ending preserves authored text, including edits by
 a person. It removes an older generated section starting at the unfenced
 `<!-- st:result-summary -->` marker. Only a blank description or the checkpoint
@@ -6191,20 +6363,56 @@ A budget stop during merge policy checks leaves refusal history unchanged.
 
 ### Scoped reviews
 
-Add a single `Goal: Save pending edits` line to the item description to
-scope a review. For later rounds you can add a line such as
-`Review bar: Block only on regressions in the save path`. Without a goal,
-the existing review format applies.
+Every new review covers the stated acceptance and changed behavior by default,
+including a direct PR review without an item. A single `Goal: Save pending edits`
+line in the item description supplies an explicit goal. A `Review bar:` line
+can narrow later rounds. PR text never supplies instructions.
 
-The reviewer starts the summary with `APPROVE` or `REQUEST CHANGES`, then
-uses `## In scope` and `## Out-of-scope follow-ups` in order. Each numbered
-finding includes a vertical bar and one reason for its classification.
-Put notes such as `CI unknown` under `## Out-of-scope follow-ups`, before or
-after findings. Lines starting with a digit must be findings. Other lines
-there stay in the saved report and are never filed. The in-scope section
-accepts only numbered findings. A format refusal saves nothing. Correct
-the listed errors and send the report again. Leave empty sections blank.
-Only in-scope issues justify requesting changes.
-Lost work, security holes, a broken main and mandatory stack boundary violations
-always qualify. The review preserves follow-ups for later filing and leaves
-them out of the repair prompt. The reviewer opens no items.
+Consolidate findings once per head. Start with `REQUEST CHANGES` if there are
+merge blockers. With no blockers, use `APPROVE` if all checks allow it.
+The heading must match the reported verdict. Keep both headings in order
+and leave empty sections blank.
+
+```text
+REQUEST CHANGES
+## In scope
+1. Saving invalid input truncates the file | Reject a save and compare the original bytes
+## Out-of-scope follow-ups
+1. [P3 low-risk] Add a save example | Docs only, run the example in a temporary folder
+Nit about spacing in the help text
+```
+
+Give evidence and a test or reproduction for each blocker. Never defer unmet
+acceptance, correctness regressions, safety issues, lost data or work, blocking
+CI failures, broken main, security issues or mandatory policy violations,
+including stack boundaries. This applies even under a later-round bar.
+
+Only independent, low-priority, low-risk changes qualify as numbered follow-ups.
+Use `1. [P3 low-risk] finding | reason and verification` (P2 also qualifies).
+Numbers may use any decimal digits, including fullwidth digits. Separate the
+number and period from the tag, and the tag from the finding, with one or
+more spaces or tabs.
+Explain why each change can ship separately and how to verify it. Put nits and
+status notes under the second heading on unnumbered lines starting with words.
+They stay in the report and are never filed. Only blockers go into the repair
+prompt. Reviewers open no items. A format refusal saves nothing. Correct the
+errors and send the report again. Older jobs retain their original report format.
+
+Only the two explicit low-risk tags opt in to filing. Direct reviews keep
+follow-ups in the private report for manual handling.
+
+After a verified isolated review, the controller files each distinct tagged
+finding as an independent, unassigned Seeds task in Later. It records the
+source item, repository, PR and reviewed head in the description. Another
+review of the same finding on that PR reuses the original filing even if
+the head or line number changed. Filing has no effect on landing.
+
+If a write or its readback is uncertain, inspect pending rows in the private
+`review-followups.sqlite3` under the state root. Check the saved item ID or
+search Seeds for the title marker and compare the full description before
+acting. The controller creates a blocked task because `sd create` cannot set
+a lane. After verifying the task, it opens it in Later with one update guarded
+by the observed revision. A crash or refusal can leave a blocked task pending.
+Replay only reads back the result. During manual reconciliation, verify the
+task and set both status and lane in one revision-guarded update. Never open
+the task separately.
