@@ -11592,6 +11592,12 @@ def _landing_reviews(a, ev, cfg):
     return objection
 
 
+def _rejection_over(a):
+    """review_gate.over for the archive pass, with this host's forge and tracker."""
+    from . import review_gate
+    return lambda rec: review_gate.over(rec, api=_lifecycle_api(rec), tracker=lambda: _tracker(a))
+
+
 def _drain_event_shared_item(a, ev, info):
     """(item, why) for a PR this host's job records do not know.
 
@@ -12890,7 +12896,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
     from .submission_trace_retention import pane_snapshot
     lines = recovered + eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
-                     orphan_budget_s=orphan_budget_s)
+                     orphan_budget_s=orphan_budget_s, rejection_over=_rejection_over(a))
     if not dry_run:
         from .terminal_reconciliation import enabled, recover
         try:

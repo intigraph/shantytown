@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import stat
 import time
@@ -40,6 +41,8 @@ ARCHIVE_AFTER_S = 24 * 3600
 # a few hourly passes without holding the reaper for long.
 ARCHIVE_BATCH = 2000
 ARCHIVE_BUDGET_S = 30.0
+# After this, a pass starts no further read about an unposted rejection.
+REJECTION_READ_BUDGET_S = 10.0
 INDEX_KEYS = ("name", "job", "repo", "pr", "head", "forge", "item", "ticket",
               "workflow_run", "step", "requester", "by", "state", "spawned_at",
               "ended_at")
@@ -154,8 +157,15 @@ def _ended(rec: dict) -> float | None:
 VERDICT_COMMENT_PENDING = "verdict comment not yet posted"
 
 
-def keep_reason(root, rec: dict, now: float) -> str | None:
-    """Why `rec` stays hot, or None when it may be archived."""
+#: The keep reason of a rejection that only this ledger records. It ends when the
+#: rejection can hold no landing any more; without that end, every such record
+#: stayed hot, and in every census, for ever.
+REJECTION_UNPOSTED = "rejection not on the tracker"
+
+
+def keep_reason(root, rec: dict, now: float, *, over=frozenset()) -> str | None:
+    """Why `rec` stays hot, or None when it may be archived. `over` has the
+    _rejection_key of each unposted rejection proved to hold nothing."""
     from . import ephemeral as eph
     if rec.get("state") != eph.DONE:
         return "not done"
@@ -192,16 +202,53 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     if comment.get("state") in ("queued", "posting"):
         # The controller posts queued verdict comments from hot records only.
         return VERDICT_COMMENT_PENDING
-    if eph.unposted_rejection(rec):
-        # The ledger holds the only record of this rejection. The landing here
-        # and the census for other hosts read it from the hot directory only.
-        return "rejection not on the tracker"
     # The replacement ticket owns delivery. No result event is emitted
     # for the abandoned launch whose record proved worktree ownership.
     handoff = rec.get("requeued_as") and eph.launch_requeued(rec["result"])
     if not handoff and not result_event_delivered(root, rec["name"]):
         return "result not delivered"
+    # Last, so that archive_pass reads the forge only for a record that nothing
+    # else keeps.
+    if (eph.unposted_rejection(rec) and _landing_gated(rec)
+            and _rejection_key(eph, rec) not in over):
+        # The ledger holds the only record of this rejection. The landing here
+        # and the census for other hosts read it from the hot directory only.
+        return REJECTION_UNPOSTED
     return None
+
+
+def _landing_gated(rec: dict) -> bool:
+    """Whether review_gate can ever read this rejection: only the native landing
+    asks it. An unknown forge name proves nothing, so that record stays."""
+    from . import publication_providers as providers
+    provider = providers.lookup(rec.get("forge") or providers.DEFAULT)
+    return provider is None or provider.native_landing
+
+
+def _rejection_key(eph, rec: dict) -> tuple:
+    """What an answer about a rejection was read for. The answer is used under a
+    later lock, and must not release a record that changed in between."""
+    return (rec["name"], rec.get("forge"), rec.get("repo"), str(rec.get("pr")),
+            eph.reported_review_head(rec), rec["result"].get("verdict"), rec["result"].get("at"))
+
+
+def _rejections_over(eph, recs: list[dict], rejection_over) -> tuple[set, list[str]]:
+    """(keys of the rejections that can hold no landing any more, names unread).
+
+    Called without the ledger lock: every answer is a forge or tracker read.
+    Random order, so that one slow read does not keep the same records unread
+    on every pass."""
+    over, unread = set(), []
+    deadline = time.monotonic() + REJECTION_READ_BUDGET_S
+    for rec in random.sample(recs, len(recs)):
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("read budget spent")
+            if rejection_over(rec):
+                over.add(_rejection_key(eph, rec))
+        except Exception:  # noqa: BLE001 - an unread fact is UNKNOWN, and the record stays
+            unread.append(rec["name"])
+    return over, unread
 
 
 def append_index(root, rec: dict, month: str, *, previous=None) -> None:
@@ -281,13 +328,15 @@ def restore(root, name: str) -> bool:
 
 
 def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
-                 batch: int = ARCHIVE_BATCH, budget_s: float = ARCHIVE_BUDGET_S) -> list[str]:
+                 batch: int = ARCHIVE_BATCH, budget_s: float = ARCHIVE_BUDGET_S,
+                 rejection_over=None) -> list[str]:
     """Archive eligible hot records. Selection reads outside the lock; each move
     re-reads its record under the lock and re-judges it there. `skip` names
-    records with settings still to retire this pass."""
+    records with settings still to retire this pass. `rejection_over(rec)` is
+    review_gate.over with its readers bound; without it, or when it raises, an
+    unposted rejection stays."""
     from . import ephemeral as eph
-    deadline = time.monotonic() + budget_s
-    chosen, waiting = [], []
+    chosen, waiting, rejections = [], [], []
     for r in eph.records(root, ended=True):
         if r.get("name") in skip:
             continue
@@ -296,9 +345,18 @@ def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
             chosen.append(r["name"])
         elif reason == VERDICT_COMMENT_PENDING:
             waiting.append(r["name"])
+        elif reason == REJECTION_UNPOSTED:
+            rejections.append(r)
     # Otherwise archivable: say so, rather than leave it hot without a word.
     held = ([f"ledger archive: kept {len(waiting)} records hot, verdict comment not yet posted: "
              + ", ".join(sorted(waiting)[:5])] if waiting else [])
+    over, unread = _rejections_over(eph, rejections, rejection_over) if rejection_over else (set(), [])
+    chosen += [r["name"] for r in rejections if _rejection_key(eph, r) in over]
+    if unread:
+        held.append(f"ledger archive: kept {len(unread)} records hot, rejection not on the tracker and "
+                    "its pull request or reviews UNKNOWN: " + ", ".join(sorted(unread)[:5]))
+    # From here, so that a slow read above cannot stop every move.
+    deadline = time.monotonic() + budget_s
     if not chosen:
         return held
     if dry_run:
@@ -315,7 +373,7 @@ def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
                 except eph._RECORD_ERRORS as error:
                     eph._skip_record(path, error)
                     continue
-                if keep_reason(root, rec, now) is not None:
+                if keep_reason(root, rec, now, over=over) is not None:
                     continue
                 move(root, rec)
                 moved += 1
