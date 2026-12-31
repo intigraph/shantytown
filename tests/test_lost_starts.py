@@ -109,6 +109,31 @@ def test_each_refusal_has_its_class(root, reason, expected):
     assert f'st_eph_lost_starts{{priority="0",reason="{expected}"}} 1\n' in ls.metrics(root, now=NOW)
 
 
+@pytest.mark.parametrize("refusal", [
+    "queued bound haul membership changed; launcher log: /example/drain.log",
+    "queued bound haul identity unproved",
+])
+def test_lost_haul_points_to_inspection_until_resolved(root, refusal):
+    board(root, {"id": "it-1"})
+    ticket = drop(root, reason=f"launch refused: {refusal}", task_brief="work",
+                  despite_blocker="old exception")
+    for now in (NOW, NOW + 60):
+        line = ls.render(ls.evaluate(root, now=now))[0]
+        assert "it-1  LOST START" in line and refusal in line
+        assert line.endswith(f"inspect Haul it-1 and queue ticket {ticket['id']} to verify membership")
+        assert "start again" not in line and "st agent spawn" not in line
+        assert "--despite" not in line and "--summary" not in line
+    job(root, spawned=NOW + 90)
+    assert lost(root, now=NOW + 120) == []
+
+
+def test_unrelated_queue_refusal_still_offers_restart(root):
+    drop(root, reason="launch refused: queued task missing its checkout")
+    line = ls.render(ls.evaluate(root, now=NOW))[0]
+    assert line.endswith("start again: st agent spawn --ephemeral --job task --item it-1 "
+                         "--repo o/n --pr 7")
+
+
 def test_a_limit_never_teaches_the_override(root):
     drop(root, reason="launch refused: governor: tier is engaged; pass --despite-governor REASON")
     assert "--despite" not in ls.evaluate(root, now=NOW)["lost"][0]["start"]
