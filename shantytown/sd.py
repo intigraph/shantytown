@@ -1444,6 +1444,12 @@ class SdTracker(BrTracker):
         from .seeds_plate import pull_request_records
         return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
 
+    def review_results(self, repo: str, pr: int) -> Answer[list[dict]] | None:
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import review_results
+        return review_results(self.prove_store(), repo, pr, timeout=self.timeout)
+
     def closed_statuses(self, identifiers, *, batch_size=25) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():
             return None

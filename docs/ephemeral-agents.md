@@ -1426,7 +1426,9 @@ The job record is the source of truth. It starts at
 `<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours
 ago, has a recorded result and its keyed result event was delivered. The
 worktree must be gone and any mini retired. Pending final verification, item
-status writes and queued or posting verdict comments keep records hot.
+status writes and queued or posting verdict comments keep records hot. So does a
+rejection that is not on the tracker, while it can still hold a landing (see
+**Recorded reviews**).
 Pending or unknown terminal reconciliation holds a record only while the
 consumer is enabled. Otherwise the archive preserves the request as evidence.
 A job undergoing settings retirement waits until a later pass.
@@ -2676,6 +2678,46 @@ incomplete, the original stays open.
   and is offered again; the drain exits 2. Jobs ask the same question with
   `python -m shantytown.classifier_currency` (exit 0 current, exit 2 UNKNOWN) and
   report the tier as UNKNOWN when it does not pass. No other copy is used.
+- **Recorded reviews.** A review job that cannot post its verdict on the pull
+  request still records it on the tracker. Before `classify`, and again after the
+  dry run, the drain reads the `Ephemeral run result:` items of that pull request
+  and the `Ephemeral review:` comments that name their head.
+  - The newest result for this head is REQUEST-CHANGES or BLOCKED: the landing
+    prints `held` with the evidence item. A later APPROVE of the same head lifts
+    it. A job that failed without a verdict changes nothing.
+  - A finished review rejected this head, but its result was never proved on the
+    tracker: `held`, also after its teardown, until a recorded APPROVE of the same
+    head that is newer. An APPROVE that was not recorded lifts nothing and holds
+    nothing.
+  - The job ledger has the only record of such a rejection, so the record is not
+    archived while it can still hold a landing. Each reap reads the pull request,
+    and the reviews on the tracker if it is not merged. The record is archived once
+    the pull request is merged or a newer APPROVE of the same head is recorded. A
+    pull request that is closed for good without a merge keeps its record hot.
+    A fact that cannot be read is UNKNOWN: the record stays, and the reap names it.
+    Only a forge with this landing lane keeps such records; GitHub does not.
+  - A review job or ticket for this head is unfinished on this host: `held` until
+    it ends.
+  - A declared peer sends both kinds of row in the `pr_reviews` list of its census.
+    The last readable census counts, however old. So a peer that is off holds only
+    the heads whose review it had started; one without such a list holds nothing.
+  - The tracker or the local job ledger cannot be read, or a rejection has no
+    comment that names its head: `held` as UNKNOWN, and the drain exits 2.
+  - No result and no unfinished review for this head: nothing changes. Results for
+    other heads do not count.
+
+  Nothing is settled while held, and the next drain asks again. This needs the
+  Seeds server or the files tracker; another tracker cannot list results, which
+  is UNKNOWN. A review that starts on a peer after its last readable census is
+  not seen.
+
+  **A peer that stays off for days.** A review that it had started holds that head
+  until the peer is back, or until the result of that same review is recorded. An
+  APPROVE by another job does not end this hold. A person can end it in two ways:
+  - Check the review state of the head, then merge the pull request by hand.
+  - Remove the `[host.peers.<name>]` entry of that peer from this host's
+    `shantytown.toml`. This host then ignores everything about that peer, not only
+    its reviews. Add the entry again when the peer is back.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,

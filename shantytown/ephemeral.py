@@ -1589,6 +1589,16 @@ def reported_review_head(rec: dict) -> str | None:
             or rec.get("head"))
 
 
+def unposted_rejection(rec: dict) -> bool:
+    """A finished review that rejected its head, with no proof on the tracker.
+
+    Only `posted` is proof: a reporter that was killed leaves `creating`."""
+    result = rec.get("result")
+    return (rec.get("job") == "review" and isinstance(result, dict)
+            and result.get("verdict") in ("request-changes", "blocked")
+            and (rec.get("report_evidence") or {}).get("state") != "posted")
+
+
 def review_verdicts_at(root, repo, pr, head, *, forge=None,
                        superseded: str | None = None) -> list[str]:
     """Review jobs, archived ones included, that reported approve or
@@ -8662,13 +8672,15 @@ def _settings_candidates(root) -> list[dict]:
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None, orphan_budget_s=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None, rejection_over=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
-    `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
+    `prompt_wait_s` apart ends the job as blocked instead of idling to TTL.
+
+    `rejection_over` goes to archive_pass."""
     if not dry_run:
         from . import job_caller
         job_caller.require(root, "clean up jobs")
@@ -8709,7 +8721,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     from .ephemeral_archive import archive_pass
     with measure("ledger-archive", enabled=not dry_run):
         out.extend(archive_pass(root, now, skip={r["name"] for r in settings_work},
-                                dry_run=dry_run))
+                                dry_run=dry_run, rejection_over=rejection_over))
     # Aggregate trace retention shares the ledger lock with launch/teardown.
     # Failures remain visible without preventing other reaper recovery work.
     from . import submission_trace_retention
