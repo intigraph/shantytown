@@ -331,8 +331,10 @@ def _no_merge_queue_failures(monkeypatch):
 def _fresh_metrics_prefix_notice(monkeypatch):
     """The prefix fallback is said once per process. Without a reset, whether a
     test's stderr carries the line would depend on which test ran first."""
-    from shantytown import deployment_values
+    from shantytown import deployment_values, pr_title_fixed
     monkeypatch.setattr(deployment_values, "_prefix_notice_given", False)
+    monkeypatch.setattr(deployment_values, "_deprecated_noticed", set())
+    monkeypatch.setattr(pr_title_fixed, "_notice_given", False)
 
 
 @pytest.fixture(autouse=True)

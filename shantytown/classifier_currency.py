@@ -66,6 +66,10 @@ def _closure(scripts: Path) -> list[str]:
     return [f"scripts/{name}" for name in sorted(names)] + list(_DATA)
 
 
+def _unknown(why) -> str:
+    return f"UNKNOWN: classifier currency unproved ({why}); take no tier or verdict from any copy"
+
+
 def read(path: Path, *, run=subprocess.run, now=None) -> tuple[str | None, str]:
     """(revision, line): the revision when the classifier is current, else None."""
     root = path.parents[1]
@@ -92,13 +96,17 @@ def read(path: Path, *, run=subprocess.run, now=None) -> tuple[str | None, str]:
             raise ValueError(f"the execution copy at {head[:12]} is behind main {main[:12]}")
     except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as error:
         why = str(error) if type(error) is ValueError else type(error).__name__
-        return None, f"UNKNOWN: classifier currency unproved ({why}); take no tier or verdict from any copy"
+        return None, _unknown(why)
     return head, f"current: {path} at {head}"
 
 
 def main() -> int:
+    from .ephemeral import Refused
     from .forge_lifecycle import _helper
-    revision, line = read(_helper())
+    try:
+        revision, line = read(_helper())
+    except Refused as error:
+        revision, line = None, _unknown(error)
     print(line)
     return 0 if revision else 2
 

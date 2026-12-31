@@ -224,21 +224,40 @@ def test_forgejo_alias_does_not_follow_api_redirect(monkeypatch, status):
             thread.join()
 
 
-@pytest.mark.parametrize('declared,expected', [('120', 600), ('900', 960)])
-def test_push_budget_covers_declared_hook(monkeypatch, declared, expected):
-    monkeypatch.setenv('AEGIS_PREPUSH_LINT_TIMEOUT', declared)
+NEW_BUDGET, OLD_BUDGET = 'SHANTY_PREPUSH_LINT_TIMEOUT', 'AEGIS_PREPUSH_LINT_TIMEOUT'
+
+
+@pytest.fixture(autouse=True)
+def _no_host_hook_budget(monkeypatch):
+    monkeypatch.delenv(OLD_BUDGET, raising=False)
+
+
+@pytest.mark.parametrize('declared,expected,noticed', [
+    ({}, 600, 0), ({NEW_BUDGET: '120'}, 600, 0), ({NEW_BUDGET: '900'}, 960, 0),
+    ({OLD_BUDGET: '120'}, 600, 1), ({OLD_BUDGET: '900'}, 960, 1),
+    ({NEW_BUDGET: '900', OLD_BUDGET: '1800'}, 960, 0),
+    ({NEW_BUDGET: '900', OLD_BUDGET: 'unbounded'}, 960, 0),
+])
+def test_push_budget_covers_declared_hook(monkeypatch, caplog, declared, expected, noticed):
+    for name, value in declared.items():
+        monkeypatch.setenv(name, value)
     calls = []
     monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: calls.append(kw))
     eph._git('push', 'origin', 'feature')
     task_publication._git('push', 'origin', 'feature')
     eph._git('rev-parse', 'HEAD')
     assert [c['timeout'] for c in calls] == [expected, expected, 60]
+    assert caplog.text.count(f'{OLD_BUDGET} is deprecated; use {NEW_BUDGET}') == noticed
 
 
-def test_invalid_hook_budget_never_pushes(monkeypatch):
-    monkeypatch.setenv('AEGIS_PREPUSH_LINT_TIMEOUT', 'unbounded')
+@pytest.mark.parametrize('bad', ['unbounded', '', '0', '3541'])
+@pytest.mark.parametrize('name,other', [(NEW_BUDGET, None), (OLD_BUDGET, None), (NEW_BUDGET, OLD_BUDGET)])
+def test_invalid_hook_budget_never_pushes(monkeypatch, name, other, bad):
+    monkeypatch.setenv(name, bad)
+    if other:
+        monkeypatch.setenv(other, '900')  # a good old value never rescues a bad new one
     monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('dispatched push'))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=name):
         eph._git('push', 'origin', 'feature')
 
 
