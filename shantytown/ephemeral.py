@@ -1687,6 +1687,7 @@ class Request:
     tags: str | None = None
     max_context_k: int | None = None
     bound_members: tuple[str, ...] = ()
+    haul_revisions: tuple[int, ...] = ()  # manual ticket: haul, then members in plan order
     memory_max: int | None = None
     memory_swap_max: int | None = None
     # The administrator's declared reason to let this job run as root. Only
@@ -2337,6 +2338,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
         "id": f"{TICKET_PREFIX}{token()}", "job": req.job, "item": req.item,
         **req.memory_fields(),
         **({"bound_members": list(req.bound_members)} if req.bound_members else {}),
+        **({"haul_revisions": list(req.haul_revisions)} if req.haul_revisions else {}),
         **compact_fields(req, harness),
         **({"max_context_k": req.max_context_k} if req.max_context_k is not None else {}),
         "repo": req.repo, "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "head": req.head,
