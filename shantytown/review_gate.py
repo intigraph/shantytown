@@ -81,23 +81,23 @@ def running(root, peers, repo, pr, forge):
 def over(rec, *, api, tracker):
     """Why this rejection can hold no landing any more, or '' while it still can.
 
+    Only a merge or a newer APPROVE of exactly that head is final. A closed pull
+    request can be reopened and a head can be moved back: a rejection archived
+    in between was gone for this host and its peers, and the rejected head landed.
+
     `rec` is a finished review that ephemeral.unposted_rejection names. Raises
-    when a fact is unread or odd: UNKNOWN never counts as merged, closed,
-    replaced or approved. `tracker()` is called only when the forge did not
-    already answer."""
+    when a fact is unread or odd: UNKNOWN never counts as merged or approved.
+    `tracker()` is called only when the pull request is not merged."""
     repo, pr, head = rec['repo'], int(rec['pr']), ephemeral.reported_review_head(rec)
     info = api(f'repos/{repo}/pulls/{pr}')
     state, merged = info['state'], info['merged']
     if (info['number'] != pr or info['base']['repo']['full_name'] != repo or type(merged) is not bool
             or (state, merged) not in (('open', False), ('closed', False), ('closed', True))):
         raise ValueError(f'pull request {repo}#{pr} is unreadable')
-    if state == 'closed':
-        return 'merged' if merged else 'closed'
-    current = info['head']['sha']
-    if not all(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha) for sha in (current, head)):
-        raise ValueError(f'head of {repo}#{pr} or of its review is unreadable')
-    if current != head:
-        return 'head replaced'
+    if merged:
+        return 'merged'
+    if not (isinstance(head, str) and re.fullmatch(r'[0-9a-f]{40}', head)):
+        raise ValueError(f'head of the review of {repo}#{pr} is unreadable')
     # The same comparison as in objection: one of unknown age lifts nothing.
     ended = float(rec['result']['at'])
     if any(row['verdict'] == 'approve' and row['head'] == head and row['at'] and row['at'] > ended

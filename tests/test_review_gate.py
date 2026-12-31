@@ -248,14 +248,35 @@ def test_a_rejection_that_can_still_hold_is_kept_after_a_year(reaped, capsys, ve
     assert REJECTER in why and not unknown
 
 
-@pytest.mark.parametrize('info', [
-    pull_info(state='closed', merged=True), pull_info(state='closed'), pull_info(sha=OLD),
-    # A closed pull request whose branch is gone has no head any more.
-    pull_info(state='closed', head=None)], ids=['merged', 'closed', 'head-replaced', 'closed-no-head'])
-def test_keeping_ends_with_the_pull_request_or_its_head(reaped, info):
-    reaped.forge(info)
+def test_keeping_ends_with_the_merge(reaped):
+    reaped.forge(pull_info(state='closed', merged=True))
     assert reaped.run()
     assert not peer_items.review_rows(reaped.drain.root)      # and no census carries it
+
+
+AWAY = pytest.mark.parametrize('away', [
+    pull_info(state='closed'), pull_info(sha=OLD),
+    # A closed pull request whose branch is gone has no head any more.
+    pull_info(state='closed', head=None)], ids=['closed', 'head-moved', 'closed-no-head'])
+
+
+@AWAY
+def test_a_rejected_head_that_was_away_at_the_reap_does_not_land_when_it_is_back(reaped, monkeypatch, away):
+    """Closed and reopened, or moved away and back, at the same green head."""
+    reaped.forge(away)
+    archived = reaped.run()
+    assert reaped.asked                                       # this reap did judge the record
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: reaped.drain.fake.request)
+    held(reaped.drain.run(), REJECTER, 'not proved on the tracker')
+    assert not archived and reaped.drain.fake.calls == []
+    assert [row['name'] for row in peer_items.review_rows(reaped.drain.root)] == [REJECTER]
+
+
+@AWAY
+def test_keeping_ends_with_a_newer_approve_while_the_head_is_away(reaped, away):
+    record(reaped.drain.tracker, review('approve', SECOND))
+    reaped.forge(away)
+    assert reaped.run()
 
 
 def test_keeping_ends_with_a_newer_approve_of_the_same_head(reaped):
@@ -280,8 +301,9 @@ def test_an_approve_of_unknown_age_does_not_end_the_keeping(reaped):
 
 
 def test_the_reviewed_head_counts_and_not_the_launch_head(reaped):
-    assert not reaped.run(head=OLD, reviewed_head=SHA)
-    assert reaped.run(head=SHA, reviewed_head=OLD)
+    record(reaped.drain.tracker, review('approve', SECOND))
+    assert not reaped.run(head=SHA, reviewed_head=OLD)
+    assert reaped.run(head=OLD, reviewed_head=SHA)
 
 
 @pytest.mark.parametrize('forge', ['github', None])
@@ -293,7 +315,6 @@ def test_a_forge_without_this_lane_keeps_nothing(reaped, forge):
     OSError('forge down'), None, [], {}, pull_info(number=8), pull_info(state=None), pull_info(state='merged'),
     pull_info(state='closed', merged=None), pull_info(state='closed', merged='yes'), pull_info(state='closed', merged=0),
     pull_info(merged=True),
-    pull_info(head=None), pull_info(sha=None), pull_info(sha=OLD[:12]),
     pull_info(state='closed', base=dict(repo=dict(full_name='owner/other'))),
     pull_info(state='closed', base=None)], ids=str)
 def test_an_unreadable_pull_request_keeps_the_rejection(reaped, capsys, answer):
@@ -304,12 +325,12 @@ def test_an_unreadable_pull_request_keeps_the_rejection(reaped, capsys, answer):
 
 
 @pytest.mark.parametrize('over', [dict(head=None), dict(head=SHA[:12]), dict(forge='elsewhere')])
-def test_an_unreadable_record_keeps_the_rejection(reaped, monkeypatch, over):
+def test_an_unreadable_record_keeps_the_rejection(reaped, monkeypatch, capsys, over):
     record(reaped.drain.tracker, review('approve', SECOND))
-    reaped.forge(pull_info(sha=OLD))
     if 'forge' in over:
         monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lifecycle.api(rec, None))
     assert not reaped.run(**over)
+    assert f'UNKNOWN: {REJECTER}' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('fault', ['raises', 'no-reader', 'incomplete', 'unavailable'])
@@ -331,7 +352,7 @@ def test_an_unreadable_tracker_keeps_the_rejection(reaped, monkeypatch, capsys, 
 
 
 def test_a_pass_that_cannot_ask_keeps_the_rejection(reaped, monkeypatch):
-    reaped.forge(pull_info(state='closed'))
+    reaped.forge(pull_info(state='closed', merged=True))
     monkeypatch.setattr(ephemeral_archive, 'REJECTION_READ_BUDGET_S', 0, raising=False)
     assert not reaped.run() and reaped.asked == []
     ephemeral_archive.archive_pass(reaped.drain.root, time.time())
@@ -344,7 +365,7 @@ def test_the_answer_is_read_without_the_lock_and_only_for_what_it_was_read(reape
         assert not eph.lock_held(root)
         # A second result of this job lands between the read and the move.
         eph.write(root, dict(eph.read(root, REJECTER), reviewed_head=OLD))
-        return pull_info(state='closed')
+        return pull_info(state='closed', merged=True)
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
     assert not reaped.run()
 

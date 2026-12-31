@@ -2680,11 +2680,11 @@ incomplete, the original stays open.
     nothing.
   - The job ledger has the only record of such a rejection, so the record is not
     archived while it can still hold a landing. Each reap reads the pull request,
-    and the reviews on the tracker if it is still open at that head. The record is
-    archived once the pull request is merged or closed, its head was replaced, or a
-    newer APPROVE of the same head is recorded. A fact that cannot be read is
-    UNKNOWN: the record stays, and the reap names it. Only a forge with this
-    landing lane keeps such records; GitHub does not.
+    and the reviews on the tracker if it is not merged. The record is archived once
+    the pull request is merged or a newer APPROVE of the same head is recorded. A
+    pull request that is closed for good without a merge keeps its record hot.
+    A fact that cannot be read is UNKNOWN: the record stays, and the reap names it.
+    Only a forge with this landing lane keeps such records; GitHub does not.
   - A review job or ticket for this head is unfinished on this host: `held` until
     it ends.
   - A declared peer sends both kinds of row in the `pr_reviews` list of its census.
