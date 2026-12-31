@@ -98,6 +98,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class DuplicateRefused(Refused):
+    """Admission found an existing holder or review verdict."""
+
+
 class MemberNotSaved(Refused):
     """Validation stopped before the first member transition."""
 
@@ -145,12 +149,18 @@ class Passing(Refused):
         self.red_base, self.lane = red_base, lane
 
 
+class DuplicateText(str):
+    """A peer census proved another job holds the item."""
+
+
 class PassingText(str):
     """A reason some check returned as text, for a state that ends by itself."""
 
 
 def refused(why, **kw) -> Refused:
     """The refusal for a reason text; passing when the check marked it so."""
+    if isinstance(why, DuplicateText):
+        return DuplicateRefused(why)
     return Passing(why, **kw) if isinstance(why, PassingText) else Refused(why)
 
 
@@ -437,9 +447,13 @@ def _read_ended(root, path, *, repair=False):
 
 
 def _write_record(root, path, data):
+    _replace_record(root, path, data, _trusted_file)
+
+
+def _replace_record(root, path, data, check_existing):
     with _ledger_directory(root, path.parent, create=True) as directory:
         try:
-            _trusted_file(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+            check_existing(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
         except FileNotFoundError:
             pass
         tmp = f".{path.name}.{secrets.token_hex(8)}.tmp"
@@ -2682,7 +2696,8 @@ def released_ticket(ticket, *, recovered=False, not_before=None, held=None, acco
                 **(account_waiting(*account_wait) if account_wait else {}))
 
 
-def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
+def drop(root, tid: str, reason: str, now: float, *, lost: bool = False,
+         refused: bool = False) -> str:
     """Remove a ticket that must never launch, keeping it and its reason under
     queue/dropped/ as the log. Returns the line to print. `lost`: the launch died
     rather than being refused, so the item gets a comment too."""
@@ -2692,9 +2707,19 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
     d = queue_dir(root) / "dropped"
     d.mkdir(parents=True, exist_ok=True)
     out = d / f"{tid}.json"
-    out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason,
-                                   **({"lost": True} if lost else {})),
-                              indent=2, sort_keys=True))
+    incident = False
+    if lost or refused:
+        from . import startup_alert
+        incident = startup_alert.stage(root, t, reason, now)
+    # A retry must pass the trusted ledger read even under a group-writable umask.
+    saved = dict(t, state="dropped", dropped_at=now, reason=reason)
+    if incident is not False:
+        saved["startup_incident"] = True
+    if incident is None:
+        saved["startup_retry"] = True
+    if lost:
+        saved["lost"] = True
+    _write_record(root, out, saved)
     _ticket_path(root, tid).unlink()
     _forget_root_grant(root, tid)
     line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
@@ -2733,12 +2758,13 @@ def requeue_hint(root, ticket: dict) -> str:
 
 def write_kept(path: Path, ticket: dict) -> None:
     """Replace under the ledger lock so a crash leaves either complete record."""
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
-    os.replace(tmp, path)
+    # Queue and cancellation files can inherit a group-writable umask.
+    # Check ownership before replacing them with a private ledger record.
+    _replace_record(path.parent, path, ticket, _owned_file)
 
 
-def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
+def dropped(root, now: float, within: float = DROPPED_VISIBLE_S, *,
+            include_retries=False) -> list[dict]:
     """Tickets dropped in the last `within` seconds, newest first, so --list
     shows a ticket that failed instead of letting it vanish (aegis-za4f.16)."""
     out = []
@@ -2747,7 +2773,7 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
             t = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if now - (t.get("dropped_at") or 0) <= within:
+        if now - (t.get("dropped_at") or 0) <= within or (include_retries and t.get("startup_retry")):
             out.append(t)
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
@@ -7015,7 +7041,7 @@ def delivered_with_residuals(rec: dict | None, verdict: str, cause: str) -> bool
 
 
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
-                  now: float, *, residuals: bool = False) -> dict:
+                  now: float, *, residuals: bool = False, duplicate: bool = False) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
     the first result, so the administrator never hears two different stories."""
     # Read transcripts OUTSIDE the ledger lock; stored only with the first result.
@@ -7093,6 +7119,11 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                     rec["review_capped"] = True
             if residuals:
                 rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
+            from .job_evidence import NEVER_RAN
+            failed_start = (cause in NEVER_RAN or cause == "launch stalled"
+                            or (rec["state"] == LAUNCHING and cause in ("launcher died", "died", "timeout")
+                                and not rec.get("turns") and not (rec.get("bound_haul") or {}).get("started")
+                                and (rec.get("delivery") or {}).get("state") != "verified"))
             rec["state"] = ENDING
             rec["ended_at"] = now
             if cause == "usage limit":
@@ -7109,7 +7140,15 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
+            if failed_start and not (duplicate and cause == "launch refused"):
+                from . import startup_alert
+                startup_alert.stage_job(root, rec)
             write(root, rec)
+        elif rec.get("startup_retry"):
+            from . import startup_alert
+            startup_alert.stage_job(root, rec)
+            if not rec.get("startup_retry"):
+                write(root, rec)
     return rec
 
 
@@ -7368,7 +7407,12 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         route = TO_LEAD
     elif route is not None and queued_by_crew(rec, card_of, is_up):
         route = TO_LEAD     # result_recipient below names the spawner
+    def incident_for(to):
+        return rec.get("startup_incident") and to == rec["administrator"]
+
     def bundled(to, recorded):
+        if incident_for(to):
+            return True
         if bundle is None or to not in bundle[1].agents:
             return False
         from . import notice_bundle
@@ -7429,7 +7473,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         # The routing note is optional. The evidence ID at the end is essential.
         detail = text
     commented = False
-    if bundle is not None and to in bundle[1].agents:
+    # Even without bundling the incident owns administrator delivery. Keep
+    # the item receipt, but never send a second event with launch diagnostics.
+    if incident_for(to) or (bundle is not None and to in bundle[1].agents):
         recorded = receipt.get("state") == "posted"
         if not alert and not receipt:
             commented = True
@@ -8221,7 +8267,7 @@ def launch_requeued(result: dict) -> bool:
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
-           assignee_of=None, create_evidence=None, finish_group=None) -> tuple[dict, list[str]]:
+           assignee_of=None, create_evidence=None, finish_group=None, duplicate=False) -> tuple[dict, list[str]]:
     from .mini_dispatch import settle
     group_problems = []
     with run_lock(root, name):
@@ -8311,7 +8357,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             summary += f'\nauthorship {failure}; auto-merge will refuse'
     if residuals and not group_problems:
         verdict = "done"
-    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
+    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals, duplicate=duplicate)
+    if rec.get("startup_incident"):
+        from . import startup_alert
+        startup_alert.flush(root, wake)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
     if launch_requeued(rec["result"]):

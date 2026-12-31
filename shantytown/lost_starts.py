@@ -73,7 +73,8 @@ _BOARD_KEYS = ("status", "priority", "labels", "defer_until", "issue_type", "tit
 def ended_with_outcome(rec: dict) -> bool:
     """An ended job that worked: neither a start that never ran nor one handed on."""
     result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
-    return result.get("cause") not in (*NEVER_RAN, *_CRASHED, *_HANDED_ON)
+    return not rec.get("startup_incident") and result.get("cause") not in (
+        *NEVER_RAN, *_CRASHED, *_HANDED_ON)
 
 
 def directory(root) -> Path:
@@ -172,6 +173,7 @@ def _from_ticket(ticket: dict, path: Path) -> dict:
         start += "" if ticket.get("read_only") else " --no-read-only"
         start += f' --summary "$(jq -r .task_brief {shlex.quote(str(path))})"'
     return {"item": str(ticket["item"]), "at": at, "job": ticket.get("job"),
+            "startup_incident": ticket.get("startup_incident", False),
             "class": classify(reason, crashed=bool(ticket.get("lost"))), "reason": reason,
             "requester": ticket.get("requester"), "priority": ticket.get("priority"),
             "source": ticket.get("id"), "start": start, **_review(ticket)}
@@ -182,7 +184,8 @@ def _from_job(rec: dict, at: float) -> dict:
     reason = str(result.get("summary") or result.get("cause") or "").split("\n", 1)[0]
     again = int(rec.get("attempt") or 1) < eph.MAX_ATTEMPTS
     return {"item": str(rec["item"]), "at": at, "job": rec.get("job"),
-            "class": classify(reason, crashed=result.get("cause") in _CRASHED),
+            "startup_incident": rec.get("startup_incident", False),
+            "class": classify(reason, crashed=result.get("cause") in (*_CRASHED, "launcher died", "timeout")),
             "reason": reason, "requester": rec.get("spawned_by"), "priority": None,
             "source": rec["name"], "start": (f"st agent spawn --retry {rec['name']}" if again
                                              else _start_command(rec) + _override(reason)),
@@ -195,6 +198,7 @@ def _from_grant(found: dict) -> dict:
     kind = next((k for k in ("task", "review", "triage", "merge", "apply")
                  if eph.is_job_name(found["name"], k)), None)
     return {"item": found["item"], "at": found["at"], "job": kind, "class": "crash",
+            "grant_only": True,
             "reason": f"{found['name']} left only a grant, no job record or ticket",
             "requester": None, "priority": None, "source": found["name"],
             "start": "UNKNOWN, the request was not kept; spawn the job again by hand",
@@ -504,7 +508,8 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     waited: dict[str, dict] = {}            # item -> newest start refused for a holder
     reviews: dict[str, dict] = {}           # pull request, or item -> newest lost review
     def failure(row):
-        if re.search("already has a (task job|review)", row["reason"]):
+        # Only legacy records lack the incident decision made at admission.
+        if not row.get("startup_incident") and re.search("already has a (task job|review)", row["reason"]):
             # Refused because the work was running: nothing was lost while it runs. If
             # that holder then ended without an outcome, the item stood still anyway.
             if not row.get("closed") and row["at"] > waited.get(row["item"], {"at": -1})["at"]:
@@ -556,7 +561,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
             held.update(_items(rec))
             if rec.get("job") == "review":
                 reviewing.update(_about(rec))
-        elif cause in (*NEVER_RAN, *_CRASHED):
+        elif rec.get("startup_incident") or cause in (*NEVER_RAN, *_CRASHED):
             at = _number(rec.get("ended_at")) or _number(rec.get("spawned_at"))
             if at is None or not rec.get("item"):
                 unknown.append(str(rec.get("name")))
@@ -834,9 +839,14 @@ def _one_line(text: str) -> str:
 
 def line(row: dict, now: float) -> str:
     """One line per lost start, with a recovery step."""
-    reason = " ".join(row["reason"].split()).removeprefix("launch refused: ")
+    # The diagnostic can contain arbitrary launcher output. Keep it in the
+    # evidence used for classification, out of the list and recurring Stop.
+    reason = f"item {row['item']} is closed" if row.get("closed") else "startup failed"
+    if row.get("grant_only"):
+        reason = f"{row['source']} left only a grant, no job record or ticket"
+    diagnostic = " ".join(row["reason"].split()).removeprefix("launch refused: ")
     # A fresh spawn cannot prove which members the dropped ticket bound.
-    if reason.partition(";")[0] in ("queued bound haul membership changed",
+    if diagnostic.partition(";")[0] in ("queued bound haul membership changed",
                                     "queued bound haul identity unproved"):
         recovery = f"inspect Haul {row['item']} and queue ticket {row['source']} to verify membership"
     else:
@@ -848,7 +858,7 @@ def line(row: dict, now: float) -> str:
     return _one_line(
         f"{row['item']}  LOST START  {_p(row['priority'])}  "
         f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
-        f"{reason[:140]}{'...' if len(reason) > 140 else ''}"
+        f"{reason}"
         + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
         + f"  {recovery}")
 

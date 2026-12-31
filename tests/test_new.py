@@ -930,7 +930,9 @@ def test_codex_dropped_context_keeps_mail_unread(codex_startup, capsys):
     panes = CodexStartupPanes(screen=READY, drops=True)
     cli._deliver_startup_inbox(args, card, panes, card.pane)
     assert [m.id for m in box.unread("ellie")] == [msg.id]
-    assert "submission not observed" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "startup inbox delivery failed for ellie (RuntimeError)" in error
+    assert "1 pointer(s) remain open" in error and "submission not observed" not in error
 
 
 def test_codex_empty_mail_marker_cannot_match_an_old_delivery(codex_startup):
