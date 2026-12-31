@@ -51,6 +51,22 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.72.0](https://github.com/intigraph/shantytown/compare/v0.71.1...v0.72.0) (2026-12-31)
+
+
+### Features
+
+* **jobs:** tell authors to test sibling failure cases before publishing ([#1899](https://github.com/intigraph/shantytown/issues/1899)) ([36a4a8b](https://github.com/intigraph/shantytown/commit/36a4a8b39e420fb448507bfd5bb01fbc1c7da041))
+* **review:** let an approve release a draft that waits only for that review ([#1908](https://github.com/intigraph/shantytown/issues/1908)) ([2825cff](https://github.com/intigraph/shantytown/commit/2825cff04dd5645541cf68cd0494b4fce22f4d82))
+
+
+### Bug Fixes
+
+* **decisions:** require a proven identity before executing a signed choice ([#1910](https://github.com/intigraph/shantytown/issues/1910)) ([e1f4405](https://github.com/intigraph/shantytown/commit/e1f4405e7b8d93a5d47caa76d6f4e9eb764abdd8))
+* **haul:** leave out started items while their gate waits ([#1911](https://github.com/intigraph/shantytown/issues/1911)) ([c65628b](https://github.com/intigraph/shantytown/commit/c65628b37035eb849ec4c6e98aa609bd769b8e18))
+* **landing:** stop a green Forgejo landing on a review rejection recorded only on the tracker ([#1901](https://github.com/intigraph/shantytown/issues/1901)) ([462f31b](https://github.com/intigraph/shantytown/commit/462f31be55996841618fdc0420ee71a52467a3eb))
+* **queue:** preserve manual haul bindings across incomplete context reads ([#1894](https://github.com/intigraph/shantytown/issues/1894)) ([6acc840](https://github.com/intigraph/shantytown/commit/6acc840d23ac605eca4bc52ed76ab9364a84be4a))
+
 ## [0.71.1](https://github.com/intigraph/shantytown/compare/v0.71.0...v0.71.1) (2026-12-31)
 
 
