@@ -5702,6 +5702,12 @@ def _spawn_land_queued_approval(a, name, problems) -> str:
         problems.append(f"{name}: queued approve not landed ({type(error).__name__})")
         return ""
     try:
+        if providers.for_record(rec).native_landing:
+            # The comment can be hours late. A second review that rejected this head
+            # meanwhile may stand only on the tracker, and `land` reads the forge.
+            from .forge_lifecycle import refuse_rejected
+            refuse_rejected(rec["repo"], rec["pr"], head,
+                            _landing_reviews(a, rec, _spawn_verdict_policy(a)[1]))
         state, receipt = _spawn_land_approval(a, rec, head)
         outcome = {"state": state, "head": head, "receipt": str(receipt)[:600]}
         note = str(receipt)

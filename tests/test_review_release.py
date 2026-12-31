@@ -15,13 +15,14 @@ import pytest
 
 from test_pr_auto_merge import HEAD
 from test_pr_hold import GUARD_CHANGE, HOLD_LIST, ending, existing, parse_hold  # noqa: F401
+from test_review_gate import live, record, review
 from test_review_changes_binding import (  # noqa: F401
     JOB, ReviewForge, a_for, no_identity_service, signed)
 from test_task_checkpoint import source  # noqa: F401
 from test_task_publication import repair  # noqa: F401
 
 from shantytown import cli, ephemeral as eph, hold_comment, pr_auto_merge, pr_hold, review_hold
-from shantytown import forge_lifecycle, task_publication as pub
+from shantytown import files, forge_lifecycle, task_publication as pub
 
 NEW = "d" * 40
 AUTHOR = "eph-task-abc123"
@@ -151,6 +152,15 @@ def test_any_other_hold_records_no_release(ending, change):  # noqa: F811
     assert "until a person lifts the hold" in note
 
 
+@pytest.mark.parametrize("words", ["opens with hold", "opens as a draft with hold",
+                                   "Open the PR as a draft and add the label `hold`"])
+def test_any_words_that_ask_for_a_hold_outlast_the_review(words):
+    listed = pr_hold.PathReason("it changes a listed path")
+    listed.release = pr_hold.INDEPENDENT_REVIEW
+    assert pr_hold.policy(pr_hold.asked("a plain brief"), None, listed)["release"] == "independent-review"
+    assert "release" not in pr_hold.policy(pr_hold.asked(words), None, listed)
+
+
 def test_a_requested_draft_is_not_released_by_a_review():
     because = pr_hold.PathReason("it changes a, listed in b")
     because.release = pr_hold.INDEPENDENT_REVIEW
@@ -223,6 +233,7 @@ def test_a_hold_after_a_fix_is_still_released_at_the_new_head(tmp_path, approve)
     ("--hold", dict(hold=True), {}),
     ("not marked", dict(policy={"release": None}), {}),
     ("not marked", dict(policy={"sources": ["manual", "protected"], "release": None}), {}),
+    ("not marked", dict(policy={"sources": ["decision"], "release": None}), {}),
     ("no job record proves", dict(policy={"node_id": "PR_other"}), {}),
     ("no job record proves", dict(policy={"base_ref": "release"}), {}),
     ("did not open it as a draft", dict(hold_={"draft": None}), {}),
@@ -463,6 +474,50 @@ def test_a_late_comment_lands_nothing_else(tmp_path, sweep, change):
     # The step reads the record again under the lock, without the sweep's filter.
     assert cli._spawn_land_queued_approval(a_for(tmp_path), JOB["name"], []) == ""
     assert not sweep.landed
+
+
+@pytest.fixture
+def recorded(tmp_path):
+    """Write one finished review of this pull request to the tracker of the sweep."""
+    tracker = files.FilesTracker(tmp_path / "items")
+    item = tracker.create("the work item").id
+    return lambda verdict, name, **over: record(
+        tracker, review(verdict, name, **{**dict(head=HEAD, repo="o/n", item=item), **over}))
+
+
+@pytest.mark.parametrize("verdict", ["request-changes", "blocked"])
+def test_a_later_recorded_rejection_stops_a_late_landing(tmp_path, sweep, recorded, verdict):
+    """The approve waited for its comment. A second review rejected the head
+    meanwhile, and only the tracker has that: the forge shows no veto."""
+    queued(tmp_path)
+    recorded("approve", JOB["name"])
+    evidence = recorded(verdict, "eph-review-ccc333")
+    (problem,) = sweep.run()
+    assert not sweep.landed and verdict.upper() in problem and f"evidence {evidence}" in sweep.notes[0]
+    assert sweep.run() == [] and not sweep.landed
+
+
+def test_an_approve_after_the_rejection_still_lands_late(tmp_path, sweep, recorded):
+    queued(tmp_path)
+    recorded("request-changes", "eph-review-ccc333")
+    recorded("request-changes", "eph-review-ddd444", head=NEW)
+    recorded("approve", JOB["name"])
+    assert sweep.run() == [] and sweep.landed == [("o/n", 7, HEAD)]
+
+
+def test_a_running_second_review_stops_a_late_landing(tmp_path, sweep, recorded):
+    queued(tmp_path)
+    recorded("approve", JOB["name"])
+    eph.write(tmp_path, live("eph-review-ccc333", head=HEAD) | dict(repo="o/n"))
+    (problem,) = sweep.run()
+    assert "review of this head not finished: eph-review-ccc333" in problem and not sweep.landed
+
+
+def test_unread_reviews_stop_a_late_landing(tmp_path, sweep, monkeypatch):
+    queued(tmp_path)
+    monkeypatch.setattr(files, "review_results", lambda *a: (_ for _ in ()).throw(OSError("store")))
+    (problem,) = sweep.run()
+    assert "UNKNOWN" in problem and "OSError: store" in problem and not sweep.landed
 
 
 @pytest.mark.parametrize("held", [dict(draft=True), dict(labels=[{"name": "hold"}])])

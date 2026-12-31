@@ -2709,6 +2709,9 @@ incomplete, the original stays open.
     other heads do not count. Whether the head needs a first review is the next
     question.
 
+  An APPROVE whose comment was posted late asks the same question once, before its
+  landing step.
+
   Nothing is settled while held, and the next drain asks again. This needs the
   Seeds server or the files tracker; another tracker cannot list results, which
   is UNKNOWN. A review that starts on a peer after its last readable census is

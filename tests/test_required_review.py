@@ -201,6 +201,23 @@ def test_a_protected_path_needs_a_review(drain):
     assert drain.run().merged
 
 
+@pytest.mark.parametrize('changed', [dict(draft=True), dict(labels=[dict(name='hold')])])
+def test_a_hold_that_waits_only_for_a_review_still_needs_it(drain, changed):
+    """The list's release line ends a hold on another forge. Here a person lifts
+    the draft and the label, and neither of the two is the review."""
+    drain.fake.commits(f'{pr_hold.RELEASE_LINE}\nroles/vpn_server/\n')
+    drain.fake.branch = f'wt/{WRITER}'
+    policy = dict(sources=['protected'], review_only=False, release=pr_hold.INDEPENDENT_REVIEW)
+    eph.write(drain.root, job(publication=dict(repo='owner/repo', pr=7, hold_policy=policy)))
+    not_landed(drain.run(), 'independent review required', PEERS,
+               f'job {WRITER} was launched or published with a hold')
+    record(drain.tracker, review('approve', REVIEWER))
+    drain.fake.changed = changed
+    not_landed(drain.run(), 'a person marks it ready and lifts the hold')
+    drain.fake.changed = {}
+    assert drain.run().merged
+
+
 def test_a_change_cannot_take_itself_off_the_list(drain):
     drain.fake.commits(f'{pr_hold.LIST}\nroles/vpn_server/\n', changed=pr_hold.LIST)
     not_landed(drain.run(), 'independent review required', pr_hold.LIST)
