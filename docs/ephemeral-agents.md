@@ -813,6 +813,13 @@ the members separately. For unfinished work, let the job checkpoint
 with `st haul handoff` as described below. Verify release and readiness
 before selecting those members again.
 
+For a manual task on a tracker that supports hauls, if the full comment read
+fails, spawn checks the exact item before deciding whether to bind a haul.
+If that read also fails, spawn refuses the submission. A manual haul ticket
+stores `haul_revisions` in order, starting with the haul itself and then each
+member in `bound_members`. Drain rejects changed or missing revisions,
+including older manual haul tickets without this evidence.
+
 If the drain cannot read the queued haul’s item snapshot, it keeps the ticket
 and member reservations under the original queue expiry. After the hold, a
 later drain reads the haul again. A confirmed change of type, membership or
