@@ -235,6 +235,52 @@ The receipt is local to the owner. Keep a single writer and preserve
 `dream-sprint.json` across host moves. The stop hook and failover sweeps
 do not start weekly retros.
 
+#### PR feedback review
+
+Every weekly report includes a review of the sprint's PR reviews. It covers all
+managed repositories in every lane and on every forge. The compile item carries
+the rules and this template. It also names the previous compile item if the
+local receipt has one.
+
+```markdown
+## PR feedback review
+Sprint: START to END. Previous report: LINK or none found.
+Evidence: SOURCE, HOST, read / partial / unknown (one entry per source).
+
+### Coverage
+| Repository | Forge | Lane | Coverage | PRs reviewed | PRs challenged | Heads challenged | Duplicate receipts |
+|---|---|---|---|---|---|---|---|
+
+### Comments
+| Repository | Forge | Required hold notes | Review chatter |
+|---|---|---|---|
+
+### Recurring findings
+| Rank | Finding class | Distinct PRs | Repositories | Example links | Earliest prevention step | Regression evidence | Owner | Work item (existing or new) |
+|---|---|---|---|---|---|---|---|---|
+
+### Previous sprint actions
+| Work item | Owner | State | Finding class: PRs before, PRs now | Merges | Escaped regressions |
+|---|---|---|---|---|---|
+```
+
+Coverage is `read`, `partial`, `unknown` or `no PRs`. Use `no PRs` only when a
+complete read found none, and `unknown` for any count that could not be read.
+Count each PR and each challenged head once. Repeated verdicts or comments for
+the same head are duplicate receipts. Hold notes required by policy are counted
+apart from review chatter.
+
+A finding class recurs when it appears on two or more distinct PRs. Each one
+needs example links, the earliest step that could have prevented it, regression
+evidence or `unknown`, one owner and a ranked work item. The next report checks
+those actions against its own findings, merges and escaped regressions.
+
+[Offline review outcomes](review-outcomes.md) can supply totals from a local
+copy of the state root. Its rows are anonymous and are not limited to the
+sprint, so repository coverage and sprint counts need the job and review
+records. The review uses records that already exist. It adds no polling, PR
+comments, gates or automatic writes. The report must not copy raw private text.
+
 ### Single-provider stop boundary
 
 Use this configuration for the original stop-driven event:
