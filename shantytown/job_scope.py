@@ -33,6 +33,8 @@ SETTLE_S = 1.0
 TERM_WAIT_S = 10.0
 KILL_WAIT_S = 2.0
 POLL_S = 0.05
+#: How long an environment may read empty before its process counts as unknown.
+ENV_WAIT_S = 0.5
 #: The ledger record is read on every scan. A fork storm must not bloat it.
 MAX_LISTED = 40
 
@@ -117,11 +119,23 @@ class _Marks(NamedTuple):
     socket_path: str | None
 
 
+def _environ(proc: Path) -> list[bytes]:
+    """A process shows no environment while it execs, for some milliseconds. Read
+    then, a left-over of the job looked like a foreign process: it was left running
+    and the receipt said nothing was left. Only a stable empty one is unknown."""
+    deadline = time.monotonic() + ENV_WAIT_S
+    while not (env := (proc / "environ").read_bytes()):
+        if time.monotonic() >= deadline:
+            raise ValueError("empty environment")
+        time.sleep(POLL_S)
+    return env.split(b"\0")
+
+
 def _marked(pid: int, marks: _Marks) -> bool:
     proc = Path(f"/proc/{pid}")
     if proc.stat().st_uid != os.getuid():
         return False
-    env = (proc / "environ").read_bytes().split(b"\0")
+    env = _environ(proc)
     if marks.agent not in env or marks.tmpdir not in env:
         return False
     # A separately launched pane can inherit both marks. Its own scope or

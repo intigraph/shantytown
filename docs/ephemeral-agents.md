@@ -1365,7 +1365,10 @@ server socket path and PID in `TMUX`. Launch records all three together because
 different servers can use the same pane number. Teardown spares foreign panes.
 If the identity is missing, conflicting or ambiguous, or the start time is
 unreadable, teardown lists the PID as unknown and skips it for the rest of
-the pass. Teardown pins each target with a pidfd before checking
+the pass. The environment of a process that is just starting a program reads
+empty for a moment, so teardown reads an empty one again for up to half a second.
+If it stays empty, the PID is unknown too, never foreign.
+Teardown pins each target with a pidfd before checking
 ancestry and checks again before signalling. If an ancestor disappears during
 either check, teardown spares the target and lists it as unknown unless the
 pidfd confirms the target itself has exited. This also covers a target whose

@@ -892,6 +892,73 @@ def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, 
     assert job_scope._marked(4242, marks) is (foreign == "neither")
 
 
+def _unscoped(monkeypatch, tmp_path, *pids):
+    """An ended job without a scope, on a host that runs only these processes."""
+    class Proc(type(Path())):
+        def iterdir(self):
+            assert self == Path("/proc")
+            return (self / str(pid) for pid in pids)
+
+    monkeypatch.setattr(job_scope, "Path", Proc)
+    return _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
+                process_scope={"scope": None, "pane_id": "%0", "server_pid": "123",
+                               "socket_path": "/a"}, result={"verdict": "done"})
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires /proc")
+def test_a_live_process_with_an_empty_environment_is_unknown(monkeypatch, tmp_path):
+    process = subprocess.Popen(["sleep", "60"], env={})
+    try:
+        receipt = job_scope.stop_left_over(_unscoped(monkeypatch, tmp_path, process.pid))
+        assert receipt["result"] == "unknown", receipt
+        assert receipt["unknown"] == [process.pid] and receipt["count"] == 0
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("last, expected", [
+    ("marks", True),                       # caught during its exec
+    (b"HOME=/\0", False),                  # exec'd without the marks: not the job's
+    (FileNotFoundError("gone"), FileNotFoundError),
+    (b"", ValueError),
+])
+def test_an_empty_environment_is_read_again_before_it_counts(monkeypatch, last, expected):
+    marks = job_scope._Marks(b"SHANTY_AGENT=test", b"TMPDIR=/job", "%42", "123", "/a")
+    if last == "marks":
+        last = b"\0".join([marks.agent, marks.tmpdir, b"TMUX=/a,123,0", b"TMUX_PANE=%42", b""])
+    early = [b"", b""]
+
+    def read():
+        if early:
+            return early.pop()
+        if isinstance(last, OSError):
+            raise last
+        return last
+
+    class Proc:
+        def __init__(self, name):
+            assert name == "/proc/4242"
+
+        def __truediv__(self, name):
+            assert name == "environ"
+            return SimpleNamespace(read_bytes=read)
+
+        def stat(self):
+            return SimpleNamespace(st_uid=os.getuid())
+
+    monkeypatch.setattr(job_scope, "Path", Proc)
+    monkeypatch.setattr(job_scope, "ENV_WAIT_S", 0.3, raising=False)
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
+    if isinstance(expected, bool):
+        assert job_scope._marked(4242, marks) is expected
+    else:
+        with pytest.raises(expected):
+            job_scope._marked(4242, marks)
+    assert not early
+
+
 @pytest.mark.parametrize("output, expected", [
     ("7 %42 123 /tmp/a b\n", "%42"), ("7 %42\n", None),
     ("7 %42 123 /tmp/a\n8 %99 123 /tmp/a\n", None),
