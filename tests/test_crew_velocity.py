@@ -23,6 +23,41 @@ NOW = 1_800_000_000
 
 # ---------------------------------------------------------------- lanes
 
+def _writer_totals(rows):
+    return (sum(row["live_eph"] for row in rows.values()),
+            sum(row["allowed"] for row in rows.values()))
+
+
+@pytest.mark.parametrize("rooms, live, paused, expected", [
+    ((12, 12), 5, False, (5, 8)),
+    ((1, 12), 5, False, (5, 8)),
+    ((0, 3), 5, False, (5, 3)),
+    ((0, 0), 5, False, (5, 0)),
+    ((12, 12), 5, True, (5, 0)),
+    ((12, 12), 8, False, (8, 8)),
+    ((12, 12), 9, False, (9, 8)),
+])
+def test_writer_counts_host_once(rooms, live, paused, expected):
+    caps = {"claude": 12, "codex": 12}
+    jobs = [{"harness": "codex"}] * live
+    rows = cv.lane_rows(jobs, caps, host_cap=8, governor_room=dict(zip(caps, rooms)),
+                        paused=paused)
+    assert _writer_totals(rows) == expected
+
+
+@pytest.mark.parametrize("urgent, host, cap, room, expected", [
+    (2, 10, 12, 12, 8),  # only the reserve occupied
+    (3, 10, 12, 12, 7),  # one P0 spills into ordinary capacity
+    (1, 10, 4, 12, 2),   # harness reserves independently
+    (2, 10, 12, 3, 1),   # governor has no reservation
+])
+def test_writer_excludes_reserved_occupants(urgent, host, cap, room, expected):
+    jobs = [{"harness": "codex", "priority": 0}] * urgent
+    rows = cv.lane_rows(jobs, {"codex": cap}, host_cap=host, priority_slots=2,
+                        governor_room={"codex": room})
+    assert _writer_totals(rows) == (0, expected)
+
+
 def test_lane_allowance_is_bounded_by_governor_room():
     live = [{"name": "eph-a", "harness": "claude"}, {"name": "eph-b", "harness": "codex"}]
     rows = cv.lane_rows(live, {"claude": 6, "codex": 4}, host_cap=8,
@@ -651,6 +686,49 @@ def test_config_refuses_bad_velocity_table(tmp_path, body):
 
 # ---------------------------------------------------------------- tend binding
 
+@pytest.mark.parametrize("limits, expected", [
+    ({"claude": 12, "codex": 12}, (5, 8)),
+    ({"claude": 4, "codex": 4}, (5, 7)),
+    ({"base": 7}, (5, 6)),
+    ({"base": 0}, (5, 0)),
+    ({"claude": 12}, None),
+])
+def test_tend_writer_utilization(tmp_path, monkeypatch, limits, expected):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral as eph
+
+    path = tmp_path / "v.json"
+    cfg = _load(tmp_path, f'[velocity]\ncensus = "{path}"\nrepos = ["github.com/o/r"]\n')
+    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents=10, priority_slots=2,
+                                         max_agents_by_harness={"claude": 12, "codex": 12}))
+    jobs = [dict(name=f"job-{i}", harness="codex" if i % 2 else "claude",
+                 priority=int(i != 0)) for i in range(6)]
+    (tmp_path / "dispatch-receipts").mkdir()
+    monkeypatch.setattr(eph, "live", lambda root: jobs)
+    monkeypatch.setattr(cli, "_tracker", lambda *a, **k: object())
+    monkeypatch.setattr(cli, "_priority_snapshot", lambda *a, **k: ([], []))
+    monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+    monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
+    monkeypatch.setattr(vf.Forges, "repo_events",
+                        lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S,
+                                                                 [], [], cutoff))
+    lead = SimpleNamespace(name="lead", role="lead", retired=False,
+                           effective_roles=lambda: ("lead",))
+    governors = dict.fromkeys(("base",) if "base" in limits else eph.BALANCE_HARNESSES, object())
+    verdicts = {name: SimpleNamespace(max_agents=limit, signal_lost=False)
+                for name, limit in limits.items()}
+    cli._crew_velocity(SimpleNamespace(root=str(tmp_path)), cfg, [lead], None, governors, verdicts)
+    data = json.loads(path.read_text())
+    if expected is None:
+        assert data["complete"] is False and "no governor reading" in data["why"]
+        return
+    assert data["complete"], data
+    live, allowed = _writer_totals(data["lanes"])
+    assert (live, allowed) == expected
+    if expected == (5, 8):
+        assert live / allowed == 0.625
+
+
 def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from shantytown import cli
@@ -683,7 +761,7 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
     data = json.loads((tmp_path / "out" / "v.json").read_text())
     assert data["complete"] is True and data["ready_p1"] == 1
     # The governor ceiling (7) less five persistent agents leaves two slots.
-    assert all(row["allowed"] <= 2 for row in data["lanes"].values())
+    assert _writer_totals(data["lanes"]) == (0, 2)
     assert data["idle_with_ready_seconds"] == {"owen": 0}
     assert writes == []
 
