@@ -49,8 +49,12 @@ def result(repo, pr, evidence, author, text, comments):
 
 def recorded(tracker, repo, pr):
     """Every review result of this pull request, oldest first; raises when unread."""
-    read = getattr(tracker, 'review_results', None)
-    answer = read(repo, pr) if read else None
+    from . import files
+    if isinstance(tracker, files.FilesTracker):
+        answer = files.review_results(tracker, repo, pr)
+    else:
+        read = getattr(tracker, 'review_results', None)
+        answer = read(repo, pr) if read else None
     if answer is None:
         raise ValueError('this tracker cannot list review results')
     return answer.exact()

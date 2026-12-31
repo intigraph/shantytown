@@ -124,7 +124,7 @@ def test_the_receipt_names_the_head_that_was_reviewed(drain):
 @pytest.mark.parametrize('fault', ['raises', 'no-reader', 'incomplete', 'malformed'])
 def test_an_unreadable_tracker_holds_until_it_can_be_read(drain, monkeypatch, fault):
     from shantytown.answer import Answer
-    def unread(self, repo, pr):
+    def unread(tracker, repo, pr):
         raise OSError('store down')
     bad = None
     with monkeypatch.context() as patch:
@@ -132,9 +132,9 @@ def test_an_unreadable_tracker_holds_until_it_can_be_read(drain, monkeypatch, fa
             bad = drain.tracker.create('x', parent='st-1', status='closed', close_reason='Completed run evidence',
                                        description='[ephemeral review owner/repo#7] words of someone')
         else:
-            patch.setattr(files.FilesTracker, 'review_results', dict(
-                raises=unread, incomplete=lambda *a: Answer.capped([], how='t', caveat='cut')).get(fault),
-                raising=False)
+            patch.setattr(files, 'review_results', {
+                'raises': unread, 'no-reader': lambda *a: None,
+                'incomplete': lambda *a: Answer.capped([], how='t', caveat='cut')}[fault], raising=False)
         held(drain.run(), 'UNKNOWN', unknown=True)
     if bad:
         (drain.root / 'items' / f'{bad.id}.json').unlink()

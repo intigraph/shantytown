@@ -367,24 +367,6 @@ class FilesTracker:
             revision=d.get('revision', 1),
         )
 
-    def review_results(self, repo: str, pr: int):
-        """Recorded review results of one pull request, oldest first (review_gate)."""
-        from . import review_gate
-        from .answer import Answer
-        out = []
-        if self.root.is_dir():
-            # The numeric id is the only creation order that this format keeps.
-            for path in sorted(self.root.glob("st-*.json"), key=lambda p: (len(p.stem), p.stem)):
-                row = json.loads(path.read_text())
-                text = row.get("description")
-                if (row.get("close_reason") != "Completed run evidence" or not isinstance(text, str)
-                        or not text.startswith(review_gate.result_prefix(repo, pr))):
-                    continue
-                parent = json.loads(self._path(row["parent"]).read_text())
-                bodies = [str(c.get("body") or c.get("text") or "") for c in parent.get("comments") or ()]
-                out.append(review_gate.result(repo, pr, path.stem, row.get("created_by"), text, bodies))
-        return Answer.complete_read(out, how="run evidence in the files tracker")
-
     def update(self, item_id: str, **fields) -> None:
         with self._item_lock(item_id):
             self._update_locked(item_id, **fields)
@@ -451,6 +433,27 @@ class FilesTracker:
 # the copy was "identical to beads._PLATE_RANK" — which was true, and is exactly
 # the arrangement that lets two backends drift apart without anything failing.
 # _PLATE_RANK is re-exported here because this module's readers refer to it.
+
+
+def review_results(tracker: FilesTracker, repo: str, pr: int):
+    """Recorded review results of one pull request, oldest first (review_gate).
+
+    A function for the reason that plate is one: Tracker stays three methods."""
+    from . import review_gate
+    from .answer import Answer
+    out = []
+    if tracker.root.is_dir():
+        # The numeric id is the only creation order that this format keeps.
+        for path in sorted(tracker.root.glob("st-*.json"), key=lambda p: (len(p.stem), p.stem)):
+            row = json.loads(path.read_text())
+            text = row.get("description")
+            if (row.get("close_reason") != "Completed run evidence" or not isinstance(text, str)
+                    or not text.startswith(review_gate.result_prefix(repo, pr))):
+                continue
+            parent = json.loads(tracker._path(row["parent"]).read_text())
+            bodies = [str(c.get("body") or c.get("text") or "") for c in parent.get("comments") or ()]
+            out.append(review_gate.result(repo, pr, path.stem, row.get("created_by"), text, bodies))
+    return Answer.complete_read(out, how="run evidence in the files tracker")
 
 
 def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
