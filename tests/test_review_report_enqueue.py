@@ -37,7 +37,7 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
     # Scope and signature are checked by the real job_review.confirmed above;
     # the controller path's native effect is exercised through a local forge.
     attempts = []
-    def arm(a, repo, pr, head):
+    def arm(a, repo, pr, head, **_):
         attempts.append((repo, pr, head))
         if fault == "lost":
             raise TimeoutError("lost acknowledgement")

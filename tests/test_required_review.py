@@ -337,7 +337,8 @@ def test_a_pull_request_that_changed_during_the_classifier_is_not_landed(drain, 
              'head': dict(head=dict(sha=OLD, repo=dict(full_name='owner/repo')))}[change]
     during_classify(drain, lambda: drain.fake.changed.update(moved))
     result = drain.run()
-    assert not result.merged and 'PR/head/hold binding unproved' in result.out
+    assert not result.merged and result.settled is None
+    assert ('PR/head/hold binding unproved' if change == 'head' else 'draft or carries a hold') in result.out
 
 
 # The words, and the preview.

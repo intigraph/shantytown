@@ -294,6 +294,8 @@ and its actor must be the login `st`'s own credentials act as. A hold
 that a person or anything else set, or set again after `st` set it, stays.
 So does a hold whose ownership `st` cannot prove, and a hold that a task job
 launched with `--hold` took over (see "A pull request that must wait").
+A draft that `st` opened with a hold that waits only for a review is released by
+the approve itself; see "An approve releases a hold that waits only for a review".
 
 A later approval can dismiss earlier `st` change reviews. Before each
 dismissal, `st` checks that the approved head is still the current PR head.
@@ -5062,7 +5064,8 @@ from that branch lands. See
 #### A pull request that must wait: `--hold`
 
 A new held pull request opens as a draft with the label `hold` and stays a draft:
-nothing can arm a merge on it. A person lifts the label and marks it ready. st
+nothing can arm a merge on it. A person lifts the label and marks it ready, except
+where the list of held paths leaves that to an independent review. st
 holds the pull request of a task job when one of these is true:
 
 - The job was launched with `--hold`.
@@ -5080,7 +5083,8 @@ label. The gate checks review exemptions against current evidence. An explicit
 hold stays manual even when its kind is `review`. The controller checks the
 base branch's protected paths independently and records both reasons when
 they overlap. A protected path without custom details gets a `security`
-explanation. Comment text never authorizes label removal.
+explanation, or the `review` one when its list asks only for a review. Comment
+text never authorizes label removal.
 
 A brief that said "label hold" did not work: a job has no command for
 labels, so the pull request stood open and unheld until a person set the label.
@@ -5188,11 +5192,43 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
 - On Forgejo the repository must define a label named `hold`; an organization
   label is not found, and the pull request then stays a draft.
 
+##### An approve releases a hold that waits only for a review
+
+On GitHub, a verified approve at the current head marks the draft ready, removes
+the hold and arms the pinned auto-merge or merge queue in one step. It does not
+wait for green checks: GitHub does that. st does this only when all of these are
+proved, and otherwise keeps draft and hold and names the reason in the result:
+
+- The hold record says `release: independent-review`. st writes that when it opens
+  the pull request, only for a path match on a list that has the release line.
+  `--hold`, "opens with hold", a requested draft, an unreadable list and older
+  records do not have it.
+- No job on this pull request was launched with `--hold` or recorded another hold.
+- st opened this pull request as a draft, against the same base, and the newest
+  `hold` labelling is the one it recorded, made by its own login. A label set
+  again, a `do-not-merge` label, a pull request that somebody made a draft again
+  and a newer `hold-v1` comment with another reason all keep the hold.
+- The approve comes from an agent other than the author, also in a repository
+  whose review mode is `none`.
+- Every other gate accepts the pull request. The release runs after the last of
+  them. A change under `.github/` needs a lead's workflow approval, so it stays held.
+
+Each step is read back. If st stops before the label is gone, the pull request is
+still held, and the next approve does only what is missing. If the head moves or a
+change request arrives while the label is being removed, st sets the label again as
+a review's own hold. If the forge refuses the arm afterwards, the pull request is
+ready and unheld, and the next ordinary pass or a lead arms it.
+
+On Forgejo an approve never releases a draft or a hold: there is no queue that
+takes a pinned head before its checks are green. The result says that a person does it.
+
 ##### The list of held paths
 
-`.github/hold-paths.txt` names the files whose pull requests wait for a person:
+`.github/hold-paths.txt` names the files whose pull requests are held:
 one pattern per line, with the rules of `.gitignore`, and `#` for comments.
 
+- The line `# release: independent-review` says that these paths wait for one
+  independent review and nothing else. Without it a person lifts every hold.
 - st compares it with the changed files when a task job's pull request opens,
   and again when the job pushes to a pull request on its own branch.
   A rename counts for the old and the new name. A crew member's own `st repo pr`

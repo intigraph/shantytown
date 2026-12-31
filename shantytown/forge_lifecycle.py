@@ -140,11 +140,15 @@ def _open_at(repo, pr, head, request):
     """The PR as the forge has it now: open at this head, no draft, no hold label."""
     info = request(f'repos/{repo}/pulls/{pr}')
     if (info.get('number') != pr or info.get('state') != 'open' or info.get('merged')
-            or info.get('draft') or (info.get('head') or {}).get('sha') != head
+            or (info.get('head') or {}).get('sha') != head
             or any((info.get(side, {}).get('repo') or {}).get('full_name') != repo
-                   for side in ('head', 'base'))
-            or {x.get('name') for x in info.get('labels', [])} & {'hold', 'do-not-merge'}):
+                   for side in ('head', 'base'))):
         raise eph.Refused('forge landing PR/head/hold binding unproved')
+    if info.get('draft') or {x.get('name') for x in info.get('labels', [])} & {'hold', 'do-not-merge'}:
+        # This forge has no head-pinned queue to hand the PR to, so an approve
+        # never releases a review hold here as it does on GitHub.
+        raise eph.Refused('forge landing refused: the PR is a draft or carries a hold; '
+                          'a person marks it ready and lifts the hold')
     return info
 
 
