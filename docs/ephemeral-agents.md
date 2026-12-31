@@ -2080,8 +2080,10 @@ configured tracker:
   `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
 - Open answers last an hour. A closure saves reads for at most six hours.
   A newer failed start or a listing showing the item open ends that wait early.
-  Once the closure expires, the item is UNKNOWN until checked again within
-  the same oldest-first read budget.
+- A closure is read again in its last 15 minutes, within the same limits and turns,
+  so that it does not expire between the reap and the metrics of one tend pass. If that
+  read fails, the closure still ends at six hours and is tried again on the next pass.
+  Once it expires, the item is UNKNOWN until a read succeeds.
 - An item that was not reached is UNKNOWN and is counted on its own line.
 
 Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain

@@ -53,6 +53,10 @@ QUIET_AFTER_JOB_S = 4 * 3600
 BOARD_STALE_S = 3600
 # A missed reopening must never silence a ticket indefinitely.
 CLOSURE_TTL_S = 6 * 3600
+#: How long before that a pass with reads renews a closure. Only the reap reads, and the
+#: metrics are pushed later in the same pass: a closure that ran out in between turned
+#: finished work into an urgent lost start until the next pass. Three passes of 5 minutes.
+CLOSURE_RENEW_S = 15 * 60
 #: Exact item reads of one run, and the seconds all of them may take together.
 ITEM_READS_PER_PASS = 20
 ITEM_READS_SECONDS = 10.0
@@ -323,10 +327,12 @@ def _parked(row: dict, now: float) -> bool:
 
 def turns(path: Path, unknown: list) -> dict[str, dict]:
     """name -> {"at": when it was last read, "facts": what that found}. Kept on disk, because a turn
-    counted in memory starts at the front of the list again after every restart."""
+    counted in memory starts at the front of the list again after every restart.
+    "tried" is there when a later read failed and the facts of "at" still hold."""
     try:
         rows = json.loads(path.read_text())
         if not all(_number(row["at"]) is not None and isinstance(row["facts"], dict)
+                   and _number(row.get("tried", row["at"])) is not None
                    for row in rows.values()):
             raise ValueError("malformed")
         return rows
@@ -340,7 +346,10 @@ def turns(path: Path, unknown: list) -> dict[str, dict]:
 def longest_ago(names, seen: dict) -> list:
     """The names in the order to read them. A fixed order gave the first ones every read
     of every pass, and the rest were never read at all."""
-    return sorted(names, key=lambda name: seen.get(name, {"at": 0.0})["at"])
+    def turn(name):
+        was = seen.get(name, {"at": 0.0})
+        return was.get("tried", was["at"])
+    return sorted(names, key=turn)
 
 
 def save_turns(root, path: Path, seen: dict, keep) -> None:
@@ -350,14 +359,21 @@ def save_turns(root, path: Path, seen: dict, keep) -> None:
         _write(root, path, {name: row for name, row in seen.items() if name in keep})
 
 
-def _merge_item_reads(root, path, before, answers, now, unknown):
-    """A concurrent listing may have cleared a closure while another item was read."""
+def _merge_item_reads(root, path, before, answers, now, unknown, renewing=frozenset()):
+    """A concurrent listing may have cleared a closure while another item was read.
+
+    `renewing` names the closures read before they expire. A failed read of one leaves it
+    as it was, with its old time: it must neither end the closure early nor extend it."""
     with _item_cache_lock(root):
         current = turns(path, unknown)
         listed_at, listing = _board(root, unknown)
         for item, facts in answers.items():
             previous = current.get(item)
             if previous and previous["at"] > now:
+                continue
+            if (not facts and item in renewing and previous
+                    and previous["facts"].get("status") in eph.CLOSED_STATUSES):
+                current[item] = dict(previous, tried=now)
                 continue
             if facts.get("status") in eph.CLOSED_STATUSES:
                 if previous is None and item in before:
@@ -687,17 +703,24 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
                and item not in failed and not replaced(row) and not decided(row)
                and done_at.get(item, 0.0) <= row["at"]]
     # Each item once, though a review can also be the latest failed task.
-    uncovered = [row for row in (*tasks, *(r for r in unread.values() if not r.get("closed")),
-                                 *waiting)
+    asked = [*tasks, *(r for r in unread.values() if not r.get("closed")), *waiting]
+    uncovered = [row for row in asked
                  if not (fresh and row["item"] in board) and not over(row)]
     if reads > 0:
+        due = [row for row in asked if over(row)
+               and now - seen[row["item"]]["at"] >= CLOSURE_TTL_S - CLOSURE_RENEW_S]
+        # An item can have a newer start that its closure does not cover. Then a failed
+        # read leaves it UNKNOWN, as for every other uncovered item.
+        renewing = {row["item"] for row in due} - {row["item"] for row in uncovered}
+        # Closures that are due take turns with the rest, inside the same limit.
+        wanted = uncovered + due
         # longest_ago is stable. Break equal read times by the oldest start,
         # then by item, so directory order cannot decide who gets the last read.
-        uncovered.sort(key=lambda r: (r["at"], r["item"]))
-        order = longest_ago(dict.fromkeys(row["item"] for row in uncovered), seen)[:reads]
+        wanted.sort(key=lambda r: (r["at"], r["item"]))
+        order = longest_ago(dict.fromkeys(row["item"] for row in wanted), seen)[:reads]
         if order:
             answers = _read_items(root, order)
-            seen = _merge_item_reads(root, seen_path, seen, answers, now, unknown)
+            seen = _merge_item_reads(root, seen_path, seen, answers, now, unknown, renewing)
     # Not reached yet, which is not the same as a read that failed. Both are UNKNOWN.
     unreached = {row["item"] for row in uncovered if not facts_for(row) and not (
         row["item"] in seen and not seen[row["item"]]["facts"]
