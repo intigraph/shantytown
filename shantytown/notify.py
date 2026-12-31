@@ -1141,6 +1141,10 @@ class IdleFleetAlerter:
             from .frozen import eligible
             active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
+            # Before the resumable read and the head choice below: both take a
+            # started item from this list without asking hauls().
+            from .plate_capacity import drop_gated
+            active = drop_gated(active, self._log)
         except Exception as exc:      # noqa: BLE001
             if census_only:
                 raise incomplete('anchors', exc) from exc

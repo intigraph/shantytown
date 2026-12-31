@@ -1475,7 +1475,8 @@ class SdTracker(BrTracker):
         return sorted(rows, key=key)
 
     def tend_rows(self, owners):
-        result = self.feed_rows(owners)
+        # The sweep reads its anchors separately and logs their gates there.
+        result = self.feed_rows(owners, log=lambda text: None)
         if result is None:
             return None
         ready, active = result
@@ -1515,7 +1516,10 @@ class SdTracker(BrTracker):
             proof, None, feed_owners=(owner,), active_only=True,
             include_waits=True, timeout=self.timeout).exact())
         # Active status proves neither closed dependencies nor a lapsed external
-        # gate. The shared readiness projection reobserves both each pass.
+        # gate. The shared readiness projection reobserves both each pass, but
+        # it drops a gated item without a word, so name those first.
+        from .plate_capacity import drop_gated
+        rows = drop_gated(rows)
         ready = self._candidate_ready(rows, proof)
         return Answer.complete_read(self._tend_order([r for r in rows if r["id"] in ready]),
                                     how="owner-scoped unblocked haul active anchors")
@@ -1541,7 +1545,7 @@ class SdTracker(BrTracker):
         from .seeds_plate import ready_count
         return ready_count(self.prove_store(), timeout=self.timeout)
 
-    def feed_rows(self, owners: list[str]) -> tuple[list[dict], list[dict]] | None:
+    def feed_rows(self, owners: list[str], *, log=None) -> tuple[list[dict], list[dict]] | None:
         """Complete Rule Zero fields scoped to idle workers and unassigned work.
 
         A failed native projection raises; it cannot authorize a hydration
@@ -1555,7 +1559,9 @@ class SdTracker(BrTracker):
                                     feed_owners=tuple(owners),
                                     timeout=self.timeout).exact())
         ready = [row for row in rows if row["status"] == "open"]
-        active = [row for row in rows if row["status"] == "in_progress"]
+        # Readiness drops a gated item without a word; name it here.
+        from .plate_capacity import drop_gated
+        active = drop_gated([row for row in rows if row["status"] == "in_progress"], log)
         ids = self._candidate_ready(ready + active)
         return ([row for row in ready if row["id"] in ids],
                 [row for row in active if row["id"] in ids])
