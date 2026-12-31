@@ -270,7 +270,7 @@ def test_what_a_person_changed_since_is_kept(tmp_path, approve, change):
     elif change == "removed":
         f.events.append(dict(f.labelled(50), event="unlabeled"))
     elif change == "redrafted":
-        f.events.append({"id": 50, "event": "converted_to_draft", "actor": {"login": "operator"}})
+        f.events.append({"id": 50, "event": "convert_to_draft", "actor": {"login": "operator"}})
     elif change == "explained":
         f.say(hold_words(kind="decision", reason="needs a maintainer decision", until="decision"))
     else:

@@ -39,6 +39,9 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 #: Issue events are read oldest first; past this many pages the latest
 #: labelling is unread, and an unread labelling cannot prove st's ownership.
 _EVENT_PAGES = 10
+#: The issue events API's own name. The webhook action is spelled differently
+#: (converted_to_draft), and matching that one here would never see anything.
+_REDRAFTED = "convert_to_draft"
 
 
 def _path(root, repo: str, pr: int) -> Path:
@@ -354,7 +357,7 @@ class ReviewRelease:
         if info["draft"] and not any((r.get("hold") or {}).get("draft") is True for r in opened):
             raise ValueError("st did not open it as a draft for this hold")
         events = list(_events(self.gh, repo, pr))
-        if any(event["event"] == "converted_to_draft" for event in events):
+        if any(event["event"] == _REDRAFTED for event in events):
             raise ValueError("somebody made it a draft again after st opened it")
         newest, own = _last_labelling(self.gh, repo, pr, events=events), _own_login(self.gh)
         if (newest is None or newest[1].casefold() != own.casefold()
