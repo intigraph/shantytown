@@ -1529,7 +1529,9 @@ Names are generated as `eph-<job>-<6 hex>`. Each agent has its own worktree on
 branch `wt/<name>` when `--repo` names a checkout. New worktree branches
 start without an upstream so parallel launches avoid writing shared Git
 configuration. Reusing an existing branch preserves its tracking settings.
-A review, merge or triage
+Launches sharing a Git common directory take turns running `git worktree add`
+so each sees complete worktree metadata. Independent repositories can add
+worktrees concurrently. A review, merge or triage
 job without `--repo` gets a scratch directory under the ledger; a task job
 without `--repo` is refused (below).
 
