@@ -1,4 +1,6 @@
 """The controller checks out an approved PR head before the job sees its kit."""
+import fcntl
+import os
 import subprocess
 from pathlib import Path
 
@@ -244,6 +246,7 @@ def test_parallel_task_branches_leave_shared_config_alone(store, tmp_path, monke
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
+    monkeypatch.setenv("HOME", str(tmp_path))
     first = cli._resolve_repo('o/n')
     base, _ = heads(first)
     second = first
@@ -260,13 +263,15 @@ def test_parallel_task_branches_leave_shared_config_alone(store, tmp_path, monke
     run = subprocess.run
 
     def rendezvous(args, *rest, **kwargs):
-        if args[3:5] == ['worktree', 'add']:
+        if not same_repo and args[3:5] == ['worktree', 'add']:
             ready.wait(timeout=10)
         return run(args, *rest, **kwargs)
 
     monkeypatch.setattr(subprocess, 'run', rendezvous)
 
     def prepare(repo, name):
+        if same_repo:
+            ready.wait(timeout=10)
         rec = dict(name=name, job='task', repo='o/n')
         return eph.prepare_source_worktree(repo, rec, ensure=workspace.ensure_worktree)
 
@@ -276,3 +281,69 @@ def test_parallel_task_branches_leave_shared_config_alone(store, tmp_path, monke
         assert git(tree, 'rev-parse', 'HEAD') == base
         assert git(tree, 'for-each-ref', '--format=%(upstream)', 'refs/heads/wt/') == ''
         assert (repo / '.git/config.lock').read_text() == 'busy'
+
+
+@pytest.mark.parametrize('linked', [False, True])
+def test_adds_exclude_other_writers_in_common_directory(store, tmp_path, monkeypatch, linked):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    repo = cli._resolve_repo('o/n')
+    second = repo
+    if linked:
+        second = tmp_path / 'linked'
+        git(repo, 'worktree', 'add', '--detach', str(second))
+
+    ready = Barrier(2)
+    contended = Event()
+    flock = fcntl.flock
+    run = subprocess.run
+
+    def observe(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            ready.wait(timeout=10)
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                contended.set()
+        return flock(fd, operation)
+
+    def check_add(args, *rest, **kwargs):
+        if args[3:5] == ['worktree', 'add']:
+            # Keep the winner inside add until the other caller actually
+            # encounters its lock, regardless of scheduler order.
+            assert contended.wait(timeout=10)
+        return run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(fcntl, 'flock', observe)
+    monkeypatch.setattr(subprocess, 'run', check_add)
+
+    def add(source, name):
+        workspace.git_worktree_add(source, tmp_path / name, name, 'HEAD')
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(add, [repo, second], ['one', 'two']))
+    for name in ['one', 'two']:
+        assert git(tmp_path / name, 'branch', '--show-current') == f'wt/{name}'
+
+
+def test_failed_add_releases_common_directory(store, tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    repo = cli._resolve_repo('o/n')
+    git(repo, 'branch', 'wt/existing')
+    git(repo, 'config', 'branch.wt/existing.remote', 'origin')
+    dest = tmp_path / 'occupied'
+    dest.mkdir()
+    (dest / 'keep').touch()
+    with pytest.raises(workspace.WorkspaceError, match='git worktree add for existing'):
+        workspace.git_worktree_add(repo, dest, 'existing', 'HEAD')
+
+    # Fail immediately on a leaked lock instead of hanging the next add.
+    fd = os.open(repo / '.git', os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+    workspace.git_worktree_add(repo, tmp_path / 'fresh', 'existing', 'HEAD')
+    assert git(repo, 'config', 'branch.wt/existing.remote') == 'origin'
