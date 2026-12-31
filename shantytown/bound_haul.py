@@ -17,7 +17,7 @@ def command(tracker, verb, item, *args):
         raise eph.Refused(f"sd haul {verb} unavailable or refused for {item}: {error}") from error
 
 
-def resolve(tracker, request, policy, *, expected=None):
+def resolve(tracker, request, policy, *, expected=None, manual_snapshot=None):
     from .job_context import acceptance_field
     data = command(tracker, "show", request.item)
     try:
@@ -47,10 +47,13 @@ def resolve(tracker, request, policy, *, expected=None):
         req = replace(request, harness=harness, max_context_k=window, bound_members=ids)
         eph.context_budget(req, policy, harness)
         rows, shown = [], {}
+        revisions = [manual_snapshot.revision] if manual_snapshot is not None else []
         for index, key in enumerate(ids):
             item, raw = tracker.show_with_comments(key)
             if item.id != key or raw["id"] != key or item.issue_type == "haul":
                 raise eph.Refused(f"unproved bound haul member {key}")
+            if manual_snapshot is not None:
+                revisions.append(item.revision)
             if expected is not None:
                 revision = expected[index]["revision"]
                 if type(item.revision) is not int or item.revision != revision:
@@ -68,6 +71,10 @@ def resolve(tracker, request, policy, *, expected=None):
                              title=item.title, description=item.description or "",
                              acceptance=acceptance_field(raw),
                              dependencies=deps))
+        if revisions:
+            if any(type(r) is not int or r < 1 for r in revisions):
+                raise eph.Refused("bound haul revisions unproved")
+            req = replace(req, haul_revisions=tuple(revisions))
         # The raw rows stay outside the group, which is saved in the job ledger.
         return req, first, dict(plan=plan, members=rows), shown
     except eph.Refused:

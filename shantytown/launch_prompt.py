@@ -25,7 +25,7 @@ def _literals(code):
 # prompt builder and fails when a text it uses is missing from these two lists.
 CONSTANTS = (
     "ephemeral._REPORT_RULE", "ephemeral._COMMON", "ephemeral._BOUND_COMMON", "ephemeral._STACK_BOUNDARY_REVIEW",
-    "ephemeral._BUILD_HOLD", "ephemeral._TASK_VALIDATION", "ephemeral._JOBS", "ephemeral._PR_TRIAGE",
+    "ephemeral._BUILD_HOLD", "ephemeral.REGRESSION_PASS", "ephemeral._TASK_VALIDATION", "ephemeral._JOBS", "ephemeral._PR_TRIAGE",
     "ephemeral._PROTECTED_TRIAGE", "ephemeral._SLIM_TASK", "ephemeral._SLIM_REPORT",
     "ephemeral.TEST_DEPS_LINE", "ephemeral.WORKER_READ_GUIDANCE", "ephemeral.VERDICTS",
     "read_only_job._JOB", "read_only_job._BRIEF_OPEN", "read_only_job._BRIEF_CLOSE",
