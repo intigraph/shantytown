@@ -7,7 +7,7 @@ import time
 
 import pytest
 from shantytown import seeds_plate as plate, seeds_read_cache as cache
-from test_seeds_read_singleflight import hold_failed_request_until_joined
+from test_seeds_read_singleflight import hold_request_until_joined
 from test_seeds_plate_projection import PROOF, fields, answer, change_answer
 from shantytown.owner_display_cache import display_reads
 
@@ -174,13 +174,13 @@ def test_plain_stale_scope_does_not_opt_decisions_into_owner_display(owner_wire)
         assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'fresh decision'
 
 
-def test_failed_owner_cohort_is_incomplete_and_never_cached_empty(owner_wire, monkeypatch):
-    hold_failed_request_until_joined(monkeypatch)
+@pytest.mark.parametrize('stalled', [False, True])
+def test_failed_owner_cohort_is_incomplete_and_never_cached_empty(owner_wire, monkeypatch, stalled):
+    admit = hold_request_until_joined(monkeypatch, stalled=stalled)
     owner_wire['fail'] = True
-    barrier = threading.Barrier(8)
     def read():
         with display_reads():
-            barrier.wait(timeout=5)
+            admit()
             return plate.owner_rows(PROOF, 'worker')
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: read(), range(8)))
