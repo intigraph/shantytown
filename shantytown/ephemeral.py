@@ -1589,6 +1589,16 @@ def reported_review_head(rec: dict) -> str | None:
             or rec.get("head"))
 
 
+def unposted_rejection(rec: dict) -> bool:
+    """A finished review that rejected its head, with no proof on the tracker.
+
+    Only `posted` is proof: a reporter that was killed leaves `creating`."""
+    result = rec.get("result")
+    return (rec.get("job") == "review" and isinstance(result, dict)
+            and result.get("verdict") in ("request-changes", "blocked")
+            and (rec.get("report_evidence") or {}).get("state") != "posted")
+
+
 def review_verdicts_at(root, repo, pr, head, *, forge=None,
                        superseded: str | None = None) -> list[str]:
     """Review jobs, archived ones included, that reported approve or

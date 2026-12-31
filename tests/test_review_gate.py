@@ -3,13 +3,14 @@
 A review job could not post its REQUEST CHANGES on the pull request, and the
 ci-green lane merged the rejected head 21 minutes later."""
 import json
+import subprocess
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from shantytown import (cli, ephemeral as eph, files, fleet_governor as fg, forge_lifecycle as lifecycle,
-                        job_evidence, peer_items, pr_events as pe, review_gate, seeds_plate)
+                        ephemeral_archive, job_evidence, peer_items, pr_events as pe, review_gate, seeds_plate)
 from shantytown.config import HostPeer
 
 from test_ephemeral import _st, store  # noqa: F401
@@ -119,6 +120,90 @@ def test_the_receipt_names_the_head_that_was_reviewed(drain):
     held(drain.run(), 'REQUEST-CHANGES')
 
 
+# 1b. A rejection of this head whose tracker write failed: only a job ledger has it.
+
+def end_unposted(root, verdict='request-changes', name=REJECTER, **over):
+    """The real ending of a review whose evidence write timed out."""
+    eph.write(root, live(name, administrator='boss', by='boss', **over))
+    def create(rec, body):
+        raise subprocess.TimeoutExpired('sd create', 60)
+    _, problems = eph.finish(root, name, verdict, 'the findings', 'report', now=time.time(),
+                             persist_event=lambda **kw: None, comment=lambda *a: None,
+                             create_evidence=create, schedule_teardown=lambda name: None)
+    assert any('evidence UNKNOWN' in problem for problem in problems)
+    assert eph.read(root, name)['report_evidence']['state'] == 'unknown'
+
+
+def tear_down(root, name=REJECTER):
+    eph.teardown(root, name, kill_session=lambda session: None)
+    assert eph.read(root, name)['state'] == eph.DONE
+
+
+@pytest.mark.parametrize('verdict', ['request-changes', 'blocked'])
+def test_a_rejection_whose_tracker_write_failed_holds_past_the_teardown(drain, verdict):
+    end_unposted(drain.root, verdict)
+    held(drain.run(), REJECTER, verdict.upper(), 'not proved on the tracker')
+    tear_down(drain.root)
+    held(drain.run(), REJECTER, verdict.upper(), 'not proved on the tracker')
+    assert drain.fake.calls == []
+    record(drain.tracker, review('approve', SECOND, head=OLD))
+    held(drain.run(), REJECTER)                              # an approval of another head does not lift it
+    record(drain.tracker, review('approve', SECOND))
+    assert drain.run().merged
+
+
+def test_an_unposted_rejection_is_not_archived(drain, monkeypatch):
+    """Every reader of the landing reads hot records only."""
+    monkeypatch.setattr(ephemeral_archive, 'result_event_delivered', lambda root, name: True)
+    end_unposted(drain.root)
+    tear_down(drain.root)
+    ephemeral_archive.archive_pass(drain.root, time.time() + 3 * 86400)
+    held(drain.run(), REJECTER, 'not proved on the tracker')
+    rec = eph.read(drain.root, REJECTER)
+    rec['report_evidence'] = dict(state='posted', kind='child', item='st-2')
+    eph.write(drain.root, rec)
+    ephemeral_archive.archive_pass(drain.root, time.time() + 3 * 86400)
+    assert ephemeral_archive.archived_path(drain.root, REJECTER)
+
+
+def test_an_earlier_approve_does_not_lift_an_unposted_rejection(drain):
+    record(drain.tracker, review('approve', SECOND))
+    time.sleep(0.02)                                         # file times are coarser than the clock
+    end_unposted(drain.root)
+    tear_down(drain.root)
+    held(drain.run(), REJECTER)
+
+
+def test_an_approve_of_unknown_age_does_not_lift_an_unposted_rejection(drain):
+    end_unposted(drain.root)
+    evidence = record(drain.tracker, review('approve', SECOND))
+    drain.tracker.update(evidence, title='changed since')
+    held(drain.run(), REJECTER)
+
+
+@pytest.mark.parametrize('state', [None, 'creating', 'created', 'posting', 'posted'])
+def test_only_posted_evidence_is_proof(drain, state):
+    """A reporter killed in the middle leaves the state that it had claimed."""
+    eph.write(drain.root, review('request-changes', report_evidence=state and dict(state=state)))
+    result = drain.run()
+    assert result.merged is (state == 'posted')
+
+
+def test_an_unposted_ending_without_a_rejection_holds_nothing(drain):
+    end_unposted(drain.root, 'approve', SECOND)
+    tear_down(drain.root, SECOND)
+    end_unposted(drain.root, 'failed')
+    tear_down(drain.root)
+    end_unposted(drain.root, name='eph-review-ddd444', head=OLD)
+    tear_down(drain.root, 'eph-review-ddd444')
+    assert drain.run().merged
+
+
+def test_an_unposted_rejection_names_the_head_that_was_reviewed(drain):
+    eph.write(drain.root, review('request-changes', head=OLD, reviewed_head=SHA))
+    held(drain.run(), REJECTER)
+
+
 # 2. UNKNOWN, or a review that still runs.
 
 @pytest.mark.parametrize('fault', ['raises', 'no-reader', 'incomplete', 'malformed'])
@@ -200,14 +285,35 @@ def test_a_review_that_runs_on_another_host_holds(drain, peer):
     assert drain.run().merged
 
 
-def test_a_host_whose_reviews_cannot_be_read_holds(drain, peer):
-    held(drain.run(), 'UNKNOWN on laptop (no census recorded)', unknown=True)
-    peer(without=['pr_reviews'])                             # an older st on that host
-    held(drain.run(), 'census carries no review list', unknown=True)
-    peer(age=peer_items.JOBS_MAX_AGE + 60)
-    held(drain.run(), 'census 16 min old', unknown=True)
-    peer()
+def test_an_unposted_rejection_on_another_host_holds(drain, peer, tmp_path):
+    end_unposted(tmp_path / 'peer')
+    tear_down(tmp_path / 'peer')
+    peer(age=3 * 86400)
+    held(drain.run(), f'{REJECTER} on laptop', 'not proved on the tracker')
+    record(drain.tracker, review('approve', SECOND))
     assert drain.run().merged
+
+
+@pytest.mark.parametrize('census', ['none', 'older-st', 'off', 'off-other-head'])
+def test_a_peer_that_is_off_does_not_hold_a_head_without_a_review(drain, peer, census):
+    if census == 'older-st':
+        peer(without=['pr_reviews'])
+    elif census != 'none':
+        peer(*[live(head=OLD)] * (census == 'off-other-head'), age=peer_items.JOBS_MAX_AGE + 60)
+    result = drain.run()
+    assert result.merged and result.rc == cli.OK
+
+
+def test_a_peer_that_is_off_with_a_started_review_of_this_head_holds(drain, peer):
+    peer(live(), age=3 * 86400)
+    held(drain.run(), f'{SECOND} on laptop', 'not finished')
+
+
+def test_an_unreadable_local_ledger_holds_when_every_peer_is_readable(drain, peer):
+    peer()
+    eph.write(drain.root, live(head=OLD))
+    eph.record_path(drain.root, SECOND).write_text('{')
+    held(drain.run(), 'running reviews UNKNOWN on this host', unknown=True)
 
 
 # 3. No review of this head: as before.

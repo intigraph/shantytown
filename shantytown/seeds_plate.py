@@ -419,7 +419,7 @@ def review_results(proof, repo: str, pr: int, *, timeout: int = 30) -> Answer[li
         timed.append((at, review_gate.result(
             repo, pr, unquote(row["item"].removeprefix(SEEDS + "item/")),
             unquote(row["author"].removeprefix(SEEDS + "principal/")), row["text"],
-            comments.get(row["of"], ()))))
+            comments.get(row["of"], ()), at.timestamp())))
     # Times are whole seconds: in a tie the rejection counts as the newer one.
     timed.sort(key=lambda pair: (pair[0], pair[1]["verdict"] in review_gate.BLOCKING))
     return Answer.complete_read([row for _, row in timed],

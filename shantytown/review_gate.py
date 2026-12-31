@@ -3,7 +3,8 @@
 A review job could not post its REQUEST CHANGES on the pull request. The only
 record was its result on the tracker, the landing read only the forge, and it
 merged the rejected head twenty minutes later. So the landing also reads what
-st wrote on the tracker, and which reviews still run on any declared host.
+st wrote on the tracker, which reviews still run on any declared host, and
+which rejections never reached the tracker.
 
 This only ever stops a landing. An APPROVE here lifts an earlier rejection of
 the same head; it is not proof of an independent review and grants nothing.
@@ -24,12 +25,12 @@ def result_prefix(repo, pr):
     return f'[ephemeral review {repo}#{pr}] '
 
 
-def result(repo, pr, evidence, author, text, comments):
-    """One evidence item and its parent's comments as {job, evidence, verdict, head}.
+def result(repo, pr, evidence, author, text, comments, at=None):
+    """One evidence item and its parent's comments as {job, evidence, verdict, head, at}.
 
     `head` is None when no st receipt names this evidence: the item and the
     receipt are two writes, and the second one can be lost. `author` is None on
-    a tracker that records none."""
+    a tracker that records none. `at` is when the evidence was written, or None."""
     match = _RESULT.match(text)
     if not match or (match[1], match[2]) != (repo, str(pr)):
         raise ValueError(f'review evidence {evidence} is unreadable')
@@ -44,7 +45,7 @@ def result(repo, pr, evidence, author, text, comments):
              and (found := _SHA.search(body))}
     if len(heads) > 1:
         raise ValueError(f'review evidence {evidence} names two heads')
-    return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None))
+    return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None), at=at)
 
 
 def recorded(tracker, repo, pr):
@@ -61,13 +62,17 @@ def recorded(tracker, repo, pr):
 
 
 def running(root, peers, repo, pr, forge):
-    """(rows, unknown): review jobs and tickets of this pull request on every
-    declared host, and each host whose reviews cannot be read."""
+    """(rows, unknown): the review_rows of this pull request on every declared
+    host, and this host when its own cannot be read.
+
+    A peer shows its last readable census, however old, and nothing when it has
+    none. A laptop that was off for 15 minutes held every landing here, with no
+    review of any of those heads. What an old census cannot show is a review
+    that started on that peer later."""
     from . import peer_items
-    rows, unknown = peer_items.cached_reviews(root, peers)
+    rows, _unread = peer_items.cached_reviews(root, peers, max_age=float('inf'))
     local = peer_items.review_rows(root)
-    if local is None:
-        unknown = ['this host (job ledger unreadable)', *unknown]
+    unknown = ['this host (job ledger unreadable)'] if local is None else []
     rows = [*(('this host', row) for row in local or ()), *rows]
     return ([(host, row) for host, row in rows
              if (row['forge'], row['repo'], str(row['pr'])) == (forge, repo, str(pr))], unknown)
@@ -97,8 +102,15 @@ def objection(repo, pr, head, *, root, tracker, peers, forge):
                 f"(evidence {unbound['evidence']})"), True
     # A saved census can still list a job whose result is already recorded.
     ended = {row['job'] for row in results}
-    waiting = [f"{row['name']} on {host} ({row['state']})" for host, row in jobs
-               if row['name'] not in ended and row['head'] in (None, head)]
+    jobs = [(host, row) for host, row in jobs if row['name'] not in ended and row['head'] in (None, head)]
+    # Here `newest` is an APPROVE or nothing. One of unknown age lifts nothing.
+    lifted_to = (newest and newest['at']) or 0
+    for host, row in jobs:
+        if 'verdict' in row and row['ended_at'] >= lifted_to:
+            return (f"review {row['name']} on {host} ended {row['verdict'].upper()} at "
+                    f"{'this' if row['head'] else 'an UNKNOWN'} head, and its result is not proved on the "
+                    "tracker; a later APPROVE of this head lifts it"), False
+    waiting = [f"{row['name']} on {host} ({row['state']})" for host, row in jobs if 'verdict' not in row]
     if waiting:
         return f"review of this head not finished: {', '.join(waiting)}", False
     if unknown:

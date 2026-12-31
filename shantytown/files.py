@@ -452,7 +452,10 @@ def review_results(tracker: FilesTracker, repo: str, pr: int):
                 continue
             parent = json.loads(tracker._path(row["parent"]).read_text())
             bodies = [str(c.get("body") or c.get("text") or "") for c in parent.get("comments") or ()]
-            out.append(review_gate.result(repo, pr, path.stem, row.get("created_by"), text, bodies))
+            # This format stores no creation time. The file's own is that time
+            # only until the first update; after it, the time is unknown.
+            at = path.stat().st_mtime if row.get("revision") == 1 else None
+            out.append(review_gate.result(repo, pr, path.stem, row.get("created_by"), text, bodies, at))
     return Answer.complete_read(out, how="run evidence in the files tracker")
 
 

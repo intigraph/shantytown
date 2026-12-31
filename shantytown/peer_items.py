@@ -248,19 +248,26 @@ REVIEWS_KEY = 'pr_reviews'
 
 
 def review_rows(root):
-    """This host's unfinished review jobs and tickets, or None when unreadable.
+    """This host's unfinished review jobs and tickets, and its finished reviews
+    whose rejection never reached the tracker; None when unreadable.
 
-    `head` is None while nobody has read it yet."""
+    `head` is None while nobody has read it yet. Only a finished review has
+    `verdict` and `ended_at`. Without those rows a rejection whose tracker write
+    timed out stopped the landing until the teardown, and then no more."""
     from . import ephemeral as eph
     try:
         unreadable = []
-        # Hot records only: an unfinished job is never archived.
-        found = [(r['name'], r) for r in eph.records(root, unreadable=unreadable, only=eph._is_live)]
+        # Hot records only: the archive takes neither kind (keep_reason).
+        found = [(r['name'], r) for r in eph.records(
+            root, unreadable=unreadable, only=lambda r: eph._is_live(r) or eph.unposted_rejection(r))]
         found += [(t['id'], t) for t in eph.tickets(root, strict=True)]
         if unreadable:
             return None
         return [dict(name=name, state=str(r.get('state') or 'queued'), forge=r.get('forge') or 'github',
-                     repo=r['repo'], pr=str(r['pr']), head=r.get('head') or r.get('seen_head'))
+                     repo=r['repo'], pr=str(r['pr']),
+                     **(dict(head=eph.reported_review_head(r), verdict=r['result']['verdict'],
+                             ended_at=float(r['result']['at'])) if eph.unposted_rejection(r)
+                        else dict(head=r.get('head') or r.get('seen_head'))))
                 for name, r in found if r.get('job') == 'review' and r.get('repo') and r.get('pr')]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, eph.Refused):
         return None
@@ -269,7 +276,9 @@ def review_rows(root):
 def _valid_review(row):
     return (isinstance(row, dict)
             and all(isinstance(row.get(key), str) for key in ('name', 'state', 'forge', 'repo', 'pr'))
-            and (row.get('head') is None or isinstance(row['head'], str)))
+            and (row.get('head') is None or isinstance(row['head'], str))
+            and ('verdict' not in row or (isinstance(row['verdict'], str)
+                                          and type(row.get('ended_at')) in (int, float))))
 
 
 # Every start a host made per item, whatever its kind or ending. The job and
@@ -334,7 +343,7 @@ def cached_starts(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
 
 
 def cached_reviews(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
-    """(rows, unknown): every peer's unfinished reviews, read as cached_starts."""
+    """(rows, unknown): every peer's review_rows, read as cached_starts."""
     return _cached_rows(root, peers, REVIEWS_KEY, _valid_review, 'review', now, max_age)
 
 

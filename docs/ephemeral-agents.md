@@ -2672,18 +2672,24 @@ incomplete, the original stays open.
   - The newest result for this head is REQUEST-CHANGES or BLOCKED: the landing
     prints `held` with the evidence item. A later APPROVE of the same head lifts
     it. A job that failed without a verdict changes nothing.
-  - A review job or ticket for this head is unfinished on this host, or in the
-    saved census of a declared peer: `held` until it ends.
-  - The tracker or the local job ledger cannot be read, a rejection has no comment
-    that names its head, or a declared peer has no census of the last 15 minutes
-    with a `pr_reviews` list: `held` as UNKNOWN, and the drain exits 2. So a peer
-    that is off, or that runs an older st, holds every `ci-green` landing here.
+  - A finished review rejected this head, but its result was never proved on the
+    tracker: `held`, also after its teardown, until a recorded APPROVE of the same
+    head that is newer. The job ledger has the only record, so it is not archived.
+    An APPROVE that was not recorded lifts nothing and holds nothing.
+  - A review job or ticket for this head is unfinished on this host: `held` until
+    it ends.
+  - A declared peer sends both kinds of row in the `pr_reviews` list of its census.
+    The last readable census counts, however old. So a peer that is off holds only
+    the heads whose review it had started; one without such a list holds nothing.
+  - The tracker or the local job ledger cannot be read, or a rejection has no
+    comment that names its head: `held` as UNKNOWN, and the drain exits 2.
   - No result and no unfinished review for this head: nothing changes. Results for
     other heads do not count.
 
   Nothing is settled while held, and the next drain asks again. This needs the
   Seeds server or the files tracker; another tracker cannot list results, which
-  is UNKNOWN. A review that starts on a peer after its last census is not seen.
+  is UNKNOWN. A review that starts on a peer after its last readable census is
+  not seen.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,
