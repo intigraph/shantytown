@@ -5423,6 +5423,28 @@ the first build. Then report done: a build hold is not a blocker, and a check it
 failure nor UNKNOWN evidence. This waives no CI, publication gate or refusal."""
 
 
+# Reviews found one variant per round: a parser fix met truncated input, then
+# ambiguous headers, then chunk framing, then folded headers, each on a new head.
+# Listing the earlier findings did not help, because each fix answered the last
+# example only. So the author looks for the siblings before anyone reviews.
+REGRESSION_PASS = """
+REGRESSION PASS, when your change alters behavior, before the first publication and every repair push:
+Reproduce the defect or missing behavior first. Name the boundary involved and every entrypoint that reaches it.
+Add regression tests for the sibling cases that apply (malformed, truncated, ambiguous, oversized, concurrent,
+another caller or harness) and for one valid control that must keep working.
+On a repair, reconcile all earlier in-scope blockers together before you push. Test each failure class
+across the affected callers, not only the last example.
+Put this evidence briefly in your normal report, never in a PR comment or checklist. It adds no gate, review
+or permission. Leave unrelated low-risk work out of the change and name it in the report."""
+
+
+def regression_pass(rec: dict) -> str:
+    """The author's own check, only for a job that may change source it has."""
+    fixes = source_job(rec) or (rec.get("job") == "triage" and not rec.get("uid_binding")
+                                and rec.get("work_class") != "dream")
+    return REGRESSION_PASS if fixes and rec.get("worktree_of") and not rec.get("read_only") else ""
+
+
 _TASK_VALIDATION = """{source}
 Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
 For repository-wide validation, run `{validate} -- just check`
@@ -5528,7 +5550,7 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
 3. A fix goes on your own branch and a PR, never main; small source defects only, otherwise describe it.
    Do not ACK/silence alerts, restart services or change live configuration. Missing read access is blocked,
    not a reason to request broader credentials or try an unrelated tool.
-4. Report --verdict done with the diagnosis and evidence, or blocked with the exact missing evidence.""",
+4. Report --verdict done with the diagnosis and evidence, or blocked with the exact missing evidence.{regression}""",
     "task": """JOB: do {item}'s acceptance criteria. Read it with `st work item show {item}`.
 """ + _TASK_VALIDATION + """If this job already names a PR, repair that PR: after validation is publication eligible, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
@@ -5863,6 +5885,7 @@ def prompt(rec: dict) -> str:
                    "Publication refuses if the PR branch or head has moved since launch.")
     if rec.get("worktree_of"):
         source += main_check_guidance()
+    source += regression_pass(rec)
     from .mini_dispatch import proposal_instructions
     source += proposal_instructions(rec)
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
@@ -5900,7 +5923,7 @@ def prompt(rec: dict) -> str:
                      "publish through --publish. Reuse this repair instead of redoing it.")
     from .job_item_status import instructions as item_statement
     fields = dict(rec, pr_metadata=metadata if rec["job"] == "task" and not slim_task(rec) else "",
-                  target=target, target_short=target, source=source,
+                  target=target, target_short=target, source=source, regression=regression_pass(rec),
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
                   report_args=report_args(rec, "<nonempty summary, under 1500 chars>"),
