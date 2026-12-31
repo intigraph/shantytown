@@ -5305,8 +5305,13 @@ REVIEW_COMMENT_STALE_S = 900
 REVIEW_COMMENT_LANDING_HELD = ("landing not run: the forge verdict comment is not posted, "
                                "and no landing runs on a verdict the PR does not carry")
 
-#: The item note when a queued APPROVE is posted later: still no landing step.
-REVIEW_COMMENT_QUEUED_APPROVE = "the APPROVE was queued, so st ran no landing step; a lead lands it"
+#: The item note when a queued APPROVE is posted and its job has not ended yet.
+REVIEW_COMMENT_QUEUED_APPROVE = ("the APPROVE was queued, so st has run no landing step yet; "
+                                 "it tries once when the review job has ended")
+
+#: The landing record between its claim and its outcome. A pass that stops there
+#: cannot say whether the forge acted, so no later pass repeats it.
+REVIEW_LANDING_CLAIMED = "review landing acknowledgement UNKNOWN, not retried"
 
 #: The REQUEST CHANGES note when the comment, the only Forgejo veto, is not posted.
 REVIEW_COMMENT_VETO_UNKNOWN = ("REQUEST CHANGES veto UNKNOWN until posted: the forge verdict "
@@ -5593,8 +5598,8 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
     """Post every queued Forgejo verdict comment with the controller's credential.
 
     Runs in the controller's reap pass, never in the job's report process. It
-    is the fallback for a verdict the report could not post first, so it runs
-    no landing step: an APPROVE posted here waits for a lead. A credential
+    is the fallback for a verdict the report could not post first. An APPROVE
+    lands once, after its comment is posted and its job ended. A credential
     that cannot be read sends nothing, so the comment stays queued for the next
     pass. An entry a stopped pass left "posting" may have been sent, so it is
     UNKNOWN and never sent again. One bad entry never stops the others."""
@@ -5602,7 +5607,7 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
     if not getattr(cfg.ephemeral, "forge_review_token_ref", None):
         return []
     now = time.time() if now is None else now
-    problems, notes, pending = [], [], []
+    problems, notes, pending, posted = [], [], [], []
     for name in sorted(eph.hot_names(a.root)):
         try:
             state, rec, note = _spawn_settle_review_entry(a.root, name, now)
@@ -5614,6 +5619,13 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
             notes.append((name, rec, note))
         elif state == "queued":
             pending.append(name)
+        elif (state == "posted" and isinstance(rec.get("landing"), dict)
+              and rec["landing"].get("error") == REVIEW_COMMENT_LANDING_HELD):
+            posted.append((name, rec))
+    # A verdict posted while its job was still reporting, or by a stopped pass.
+    for name, rec in posted:
+        if note := _spawn_land_queued_approval(a, name, problems):
+            notes.append((name, rec, note))
     if pending:
         if request is not None:
             sender = lambda rec: request  # noqa: E731
@@ -5639,7 +5651,8 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
                                 f"({type(error).__name__})")
                 continue
             if state != "refused" and _spawn_review_entry(rec).get("verdict") == "approve":
-                note += "; " + REVIEW_COMMENT_QUEUED_APPROVE
+                note += "; " + (_spawn_land_queued_approval(a, name, problems)
+                                or REVIEW_COMMENT_QUEUED_APPROVE)
             notes.append((name, rec, note))
     for name, rec, note in notes:
         if rec.get("item"):
@@ -5649,6 +5662,60 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
                 problems.append(f"{name}: verdict comment note not on the item "
                                 f"({type(error).__name__})")
     return problems
+
+
+def _spawn_land_approval(a, rec, head, *, review_job=None):
+    """The landing step of one verified approve, on the forge its record names."""
+    if providers.for_record(rec).native_landing:
+        from .forge_lifecycle import land
+        return land(rec["repo"], rec["pr"], head)
+    return _spawn_auto_merge(a, rec["repo"], rec["pr"], head, review_job=review_job, approval=rec)
+
+
+def _spawn_land_queued_approval(a, name, problems) -> str:
+    """Land an APPROVE whose comment was posted after its report. Never raises.
+
+    The report ran no landing step, and nothing did so later: every approve
+    posted by the controller waited for a lead. Returns the item note, or "" when
+    there is nothing to land (yet). The claim is saved before the attempt, so a
+    stopped pass never repeats it."""
+    from . import ephemeral as eph
+    try:
+        with eph.lock(a.root):
+            rec = eph.read(a.root, name) or {}
+            entry, landing = _spawn_review_entry(rec), rec.get("landing")
+            head = entry.get("head")
+            if (entry.get("state") != "posted" or entry.get("verdict") != "approve"
+                    or not isinstance(landing, dict) or landing.get("head") != head
+                    or landing.get("error") != REVIEW_COMMENT_LANDING_HELD
+                    or (rec.get("result") or {}).get("verdict") != "approve"
+                    or _spawn_review_only(a, rec)):
+                return ""
+            target = eph.review_target(a.root, name)
+            if any(type(value) is not type(target[key]) or value != target[key] for key, value in (
+                    ("forge", rec.get("forge")), ("repo", rec.get("repo")),
+                    ("pr", rec.get("pr")), ("head", head))):
+                raise eph.Refused("the record is not the review bound at launch")
+            rec["landing"] = {"state": "unproved", "head": head, "error": REVIEW_LANDING_CLAIMED}
+            eph.write(a.root, rec)
+    except Exception as error:  # noqa: BLE001 - reported, the pass continues
+        problems.append(f"{name}: queued approve not landed ({type(error).__name__})")
+        return ""
+    try:
+        state, receipt = _spawn_land_approval(a, rec, head)
+        outcome = {"state": state, "head": head, "receipt": str(receipt)[:600]}
+        note = str(receipt)
+    except Exception as error:  # noqa: BLE001 - the outcome is recorded, never retried
+        note = _spawn_landing_failure(error)
+        problems.append(f"{name}: {note}")
+        outcome = {"state": "unproved", "head": head, "error": note}
+    _spawn_record_landing(a.root, name, outcome)
+    return note
+
+
+def _spawn_landing_failure(error) -> str:
+    """Long enough for the reason and for what a person has to do about it."""
+    return f"auto-merge unproved ({type(error).__name__}): {str(error)[:480]}"
 
 
 #: Marks the GitHub reviews st posts for a review job's REQUEST CHANGES, so an
@@ -6119,7 +6186,7 @@ def _spawn_claim_review_landing(root, job, head, *, posted, comment_note):
             return notes
         # A crash after this point cannot prove whether the forge acted.
         current["landing"] = {"state": "unproved", "head": head,
-                              "error": "review landing acknowledgement UNKNOWN, not retried"}
+                              "error": REVIEW_LANDING_CLAIMED}
         eph.write(root, current)
         return ""
 
@@ -6233,8 +6300,11 @@ def _spawn_veto(a, repo, pr, node_id, head, *, gh, quipu=None):
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
-                      quipu=None, review_job=None, serial_read=None, serial_selected=None):
-    from . import pr_auto_merge
+                      quipu=None, review_job=None, serial_read=None, serial_selected=None,
+                      approval=None):
+    """`approval` is the record of the review job whose verified approve this
+    landing follows. Only then may a hold that waits for that review be released."""
+    from . import pr_auto_merge, review_hold
     import subprocess
     if why := _spawn_arming_job_refusal(a, review_job):
         raise pr_auto_merge.eph.Refused(why)
@@ -6298,7 +6368,13 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
             return None
         return exact(_tracker(a), record["item"]).priority
 
+    release = None if approval is None else review_hold.ReviewRelease(
+        a.root, approval, head, gh=gh, run=run or subprocess.run,
+        # Not the review mode: a repository without required reviews can still
+        # hold a path for one, and that hold needs its own proof of it.
+        approved=isinstance(verdict, dict) and verdict.get("approved") is True)
     state, receipt = pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
+                              review_release=release,
                               run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
                               release_bots=cfg.ephemeral.release_bots, root=a.root,
                               serial_read=serial_read, serial_selected=serial_selected,
@@ -7869,18 +7945,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                                    "receipt": REVIEW_ONLY_LANDING})
             elif landable:
                 try:
-                    if providers.for_record(job).native_landing:
-                        from .forge_lifecycle import land
-                        _state, receipt = land(job["repo"], job["pr"], a.head)
-                    else:
-                        _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
-                                                             review_job=job)
+                    _state, receipt = _spawn_land_approval(a, job, a.head, review_job=job)
                     landing = _state
                     summary += "\n\n" + receipt
                     problem = ""  # Signature diagnostics above are advisory after admission.
                     outcome = {"state": _state, "head": a.head, "receipt": str(receipt)[:600]}
                 except Exception as error:  # reporting and teardown remain mandatory
-                    problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
+                    problem = _spawn_landing_failure(error)
                     summary += "\n\n" + problem
                     outcome = {"state": "unproved", "head": a.head, "error": problem}
                 _spawn_record_landing(a.root, me, outcome)
@@ -12817,11 +12888,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 notes.append("\n".join(cleared + ([uncleared] if uncleared else [])))
                             head = result["review"]["head"]
                             try:
-                                state, receipt = _spawn_auto_merge(a, rec["repo"], rec["pr"], head)
+                                state, receipt = _spawn_land_approval(a, rec, head)
                                 landing = {"state": state, "head": head, "receipt": str(receipt)[:600]}
                                 notes.append(landing["receipt"])
                             except Exception as error:  # preserve reporting and teardown
-                                detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
+                                detail = _spawn_landing_failure(error)
                                 notes.append(detail)
                                 problems.append(f"{rec['name']}: {detail}")
                                 landing = {"state": "unproved", "head": head, "error": detail}

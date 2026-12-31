@@ -843,7 +843,8 @@ job's mailbox, the reap pass (`st fleet tend`) posts it before any landing step,
 using the summary as the job reported it, without the landing notes. A report
 that runs in the job's own process leaves the verdict on the job's record for
 the next reap pass instead. A verdict that is not posted first runs no landing
-step: an APPROVE waits for a lead, even after a later pass posts it, and a
+step. Once a later pass has posted an APPROVE and its job has ended, st tries the
+landing once, through the ordinary gates, and notes the outcome on the item. A
 REQUEST CHANGES says `veto UNKNOWN until posted` on the item, because on Forgejo
 the comment is the veto. The body is the same as before:
 `APPROVE|REQUEST CHANGES at head <sha>`, the findings, then `Independent review by

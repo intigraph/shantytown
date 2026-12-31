@@ -391,7 +391,8 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
                                   "set the hold label by hand")
             refused.needs_hold = True
             raise refused from error
-        comment = hold_comment.prepare(pr_hold.explanation(rec.get("hold_details"), because), interval)
+        comment = hold_comment.prepare(pr_hold.explanation(
+            rec.get("hold_details"), because, policy.get("release", "")), interval)
         outcome = rec.get("end_publication")
         if outcome is not None:
             # Finalization can fail even after the push and its read-back succeeded.
