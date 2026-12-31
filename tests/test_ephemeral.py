@@ -7161,7 +7161,7 @@ def bound_store(store, monkeypatch):
                              members=[dict(id="it-a", position=1, estimate_k=30),
                                       dict(id="it-b", position=2, estimate_k=30)])
             self.items = {key: WorkItem(key, title="Title " + key, priority=i,
-                                        issue_type="haul" if i == 2 else "task",
+                                        issue_type="haul" if i == 2 else "task", revision=i + 1,
                                         description="Description " + key)
                           for i, key in enumerate(("it-a", "it-b", "it-h"))}
 
@@ -7532,6 +7532,80 @@ def test_bound_haul_member_results(bound_store, monkeypatch, capsys):
         dict(id="it-b", outcome="blocked"),
         dict(id="it-c", outcome="done", context_before=500, context_after=700)]
     assert any(k == "it-c" and url in b for k, b in comments)
+
+
+@pytest.mark.parametrize("change", [None, "timeout", "revision", "member", "order", "missing", "legacy"])
+def test_manual_haul_queue_binding(bound_store, monkeypatch, capsys, change):
+    from dataclasses import replace
+
+    root, _, launched, sd = bound_store
+    sd.items["it-a"] = replace(sd.items["it-a"], priority=1)
+    args = ("--harness", "codex")
+    assert _bound_spawn(root, *args, "--dry-run") == cli.OK
+    preview = capsys.readouterr().out
+    assert "max_context_k=258" in preview
+    assert preview.index("Title it-a") < preview.index("Title it-b")
+    assert _st(root, "--pool", "pause") == cli.OK
+    assert _bound_spawn(root, *args, "--dry-run") == cli.OK
+    assert "(P1, codex" in capsys.readouterr().out
+    assert not eph.tickets(root)
+    if change == "timeout":
+        show = sd.show_with_comments
+
+        def miss_once(key):
+            monkeypatch.setattr(sd, "show_with_comments", show)
+            assert key == "it-h"
+            raise TimeoutError
+
+        monkeypatch.setattr(sd, "show_with_comments", miss_once)
+    assert _bound_spawn(root, *args) == cli.OK
+    receipt = capsys.readouterr().out
+    ticket, = eph.tickets(root)
+    assert _st(root, "--list", "--json") == cli.OK
+    listed, = json.loads(capsys.readouterr().out)
+    for row in (ticket, listed):
+        assert row["id"] == ticket["id"]
+        assert row.get("bound_members") == ["it-a", "it-b"]
+        assert (row["priority"], row["harness"], row["max_context_k"]) == (1, "codex", 258)
+    assert f"QUEUED {ticket['id']}" in receipt and "(P1, codex" in receipt
+    assert ticket["haul_revisions"] == [3, 1, 2]
+    assert not launched
+    if change == "legacy":
+        ticket.pop("haul_revisions")
+        with eph.lock(root):
+            eph.update_ticket_without_grant(root, ticket)
+    elif change == "revision":
+        sd.items["it-h"] = replace(sd.items["it-h"], revision=4)
+    elif change == "member":
+        sd.items["it-b"] = replace(sd.items["it-b"], revision=4)
+    elif change == "order":
+        sd.data["members"][0]["position"], sd.data["members"][1]["position"] = 2, 1
+    elif change == "missing":
+        sd.items["it-b"] = replace(sd.items["it-b"], revision=None)
+    assert _st(root, "--pool", "resume") == cli.OK
+    _st(root, "--drain")
+    assert not eph.tickets(root)
+    starts = [c for c in sd.calls if c[0] == "start"]
+    if change in (None, "timeout"):
+        rec, = eph.live(root)
+        assert rec["ticket"] == ticket["id"] and rec["bound_members"] == ticket["bound_members"]
+        assert rec["priority"] == 1 and rec["max_context_k"] == 258
+        assert len(launched) == 1 and starts == [("start", "--job", rec["name"])]
+    else:
+        assert not launched and not starts and not eph.records(root)
+
+
+def test_manual_haul_unproved_identity_never_queues_a_single(bound_store, monkeypatch):
+    root, _, launched, sd = bound_store
+    assert _st(root, "--pool", "pause") == cli.OK
+
+    def unavailable(key):
+        raise TimeoutError
+
+    monkeypatch.setattr(sd, "show_with_comments", unavailable)
+    monkeypatch.setattr(sd, "get", unavailable)
+    assert _bound_spawn(root, "--harness", "codex") == cli.REFUSED
+    assert not eph.tickets(root) and not launched and not eph.records(root)
 
 
 def test_bound_haul_queue_uses_first_member(bound_store, monkeypatch):
