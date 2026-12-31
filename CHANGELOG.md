@@ -51,6 +51,42 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.71.0](https://github.com/intigraph/shantytown/compare/v0.70.0...v0.71.0) (2026-12-31)
+
+
+### Features
+
+* **dream:** review PR feedback across repositories in weekly reports ([#1898](https://github.com/intigraph/shantytown/issues/1898)) ([02657a9](https://github.com/intigraph/shantytown/commit/02657a9cc8e5284ba61e3a3786eccd90ddb43fd8))
+* **pool:** batch refill requests for the configured triage planner ([#1887](https://github.com/intigraph/shantytown/issues/1887)) ([55d3a8f](https://github.com/intigraph/shantytown/commit/55d3a8f019cffd2177c2a345a67001bb940c72d3))
+
+
+### Bug Fixes
+
+* **queue:** guide lost Haul inspection when membership is unverified ([5a901d3](https://github.com/intigraph/shantytown/commit/5a901d312c133f7b4b924198ecb72223c54e104c))
+* **queue:** retain bound hauls when the item snapshot is unavailable ([#1888](https://github.com/intigraph/shantytown/issues/1888)) ([7c5122a](https://github.com/intigraph/shantytown/commit/7c5122a1e24c95a39b58b03fe9a3fb4d8c331359))
+* **queue:** show inspection guidance for lost Haul bindings ([#1893](https://github.com/intigraph/shantytown/issues/1893)) ([5a901d3](https://github.com/intigraph/shantytown/commit/5a901d312c133f7b4b924198ecb72223c54e104c))
+* **recruit:** keep the weekly lane preference when other lanes have no usage ([#1879](https://github.com/intigraph/shantytown/issues/1879)) ([457f494](https://github.com/intigraph/shantytown/commit/457f4944d85d296a5d5cc46bdb8132a161f974ed))
+* **recruit:** preserve ranked P0 slots across ordinary queue backlogs ([#1877](https://github.com/intigraph/shantytown/issues/1877)) ([e414708](https://github.com/intigraph/shantytown/commit/e414708e3dc12d3d2691fa83865b3d6bb2acea9c))
+* **recruit:** recheck the ready label before launching a ranked pick ([#1881](https://github.com/intigraph/shantytown/issues/1881)) ([dd1c8c0](https://github.com/intigraph/shantytown/commit/dd1c8c0755a9756b4cec5dfeba1bc54bd69c6a69))
+* **seeds:** reread projections when the ephemeral change feed is missing ([#1883](https://github.com/intigraph/shantytown/issues/1883)) ([e274bcf](https://github.com/intigraph/shantytown/commit/e274bcfec074cb13b67f890edd1c6eb1285813aa))
+* **startup:** redact launch incidents and route stalled pool alerts ([#1857](https://github.com/intigraph/shantytown/issues/1857)) ([c01c9f9](https://github.com/intigraph/shantytown/commit/c01c9f9ddacd4dbfd71b4ed433d6af3e58db9cbd))
+* **workspace:** serialize worktree adds sharing a Git common directory ([#1895](https://github.com/intigraph/shantytown/issues/1895)) ([337e1e8](https://github.com/intigraph/shantytown/commit/337e1e828b3e2e0dd669e1c81288a24197e99cc8))
+
+
+### Documentation
+
+* **haul:** distinguish queue receipts from verified startup ([#1890](https://github.com/intigraph/shantytown/issues/1890)) ([58947ed](https://github.com/intigraph/shantytown/commit/58947ed738a70ad8363160f210ec2f45438ec352))
+* **jobs:** explain how to verify uncertain result delivery ([#1892](https://github.com/intigraph/shantytown/issues/1892)) ([63f87e3](https://github.com/intigraph/shantytown/commit/63f87e3339be44c26f4daa52d08cde9418b84691))
+
+
+### Tests
+
+* **cache:** admit flight cohorts past the initial cache lock ([#1896](https://github.com/intigraph/shantytown/issues/1896)) ([e5cbb87](https://github.com/intigraph/shantytown/commit/e5cbb877d33a43f9685240f89d3e7eac74dd6b78))
+* **cli:** distinguish queued Haul membership from effective context ([#1891](https://github.com/intigraph/shantytown/issues/1891)) ([f00af08](https://github.com/intigraph/shantytown/commit/f00af089099781e74797e374325685fe49e0f120))
+* **notices:** cover uncertain task receipts across pane recovery ([#1889](https://github.com/intigraph/shantytown/issues/1889)) ([1503e18](https://github.com/intigraph/shantytown/commit/1503e18f18266ccdc2802f92a053b77dcf70a8a4))
+* **pool:** track refill notices across reserved and general releases ([#1884](https://github.com/intigraph/shantytown/issues/1884)) ([326d34b](https://github.com/intigraph/shantytown/commit/326d34bd037bd32b4c03b912d6e36e9c6c82d976))
+* **queue:** check assignment order for negative ranks a hundredth apart ([#1885](https://github.com/intigraph/shantytown/issues/1885)) ([7bd85ad](https://github.com/intigraph/shantytown/commit/7bd85ad0b8d2bc49b4155cf542b44366a8f73398))
+
 ## [0.70.0](https://github.com/intigraph/shantytown/compare/v0.69.0...v0.70.0) (2026-12-30)
 
 
