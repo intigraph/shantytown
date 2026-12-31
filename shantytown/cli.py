@@ -25325,11 +25325,21 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
         persistent = [c for c in agents if not eph.is_ephemeral_name(c.name)]
         charged = _live_by_governor(persistent, panes, cfg, governors, root)
         defaults = {a.harness: a.name for a in cfg.accounts.values() if a.default}
+        holders = eph.slot_holders(live)
+        occupied = {r.get("harness") for r in holders}
+        caps = {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES}
         room = {}
         owners = set()
-        for lane in eph.BALANCE_HARNESSES:
+        for lane, slots in caps.items():
             gov = defaults.get(lane, lane if lane in governors or lane in cfg.governor.by_harness else "base")
-            owners.add(gov)
+            # A job that outlives its lane's cap still spends its governor's room.
+            if slots > 0 or lane in occupied:
+                owners.add(gov)
+            if slots <= 0:
+                # No reading can open a lane switched off by its cap. Asking
+                # for one made every census partial on a host with one provider.
+                room[lane] = None
+                continue
             verdict = verdicts.get(gov)
             if verdict is None:
                 if governors or cfg.governor.active or cfg.accounts:
@@ -25341,9 +25351,9 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
                 cap = verdict.max_agents
                 room[lane] = None if cap is None else cap - charged.get(gov, 0)
         # Equal readings from independent governors are separate budgets.
-        shared = next(iter(room.values())) if len(owners) == 1 else None
-        return cv.lane_rows(eph.slot_holders(live),
-                            {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES},
+        shared = (next((room[h] for h in caps if caps[h] > 0), None)
+                  if len(owners) == 1 else None)
+        return cv.lane_rows(holders, caps,
                             host_cap=policy.max_agents, priority_slots=policy.priority_slots,
                             governor_room=room, shared_governor_room=shared,
                             paused=bool(pool["paused"] or pool["draining"]))

@@ -1315,7 +1315,8 @@ PRs over 169 hours and PR comments and reviews over six hours for every listed
 repository, and the stale-ready counts. It writes them as one JSON file and
 hands that file to `writer`. A blind governor, a truncated forge page or any
 failed read writes `complete: false` instead, so the consumer drops the sample
-rather than alerting on a number nobody could read. The idle clock only
+rather than alerting on a number nobody could read. A harness whose cap is 0
+has no capacity to govern, so it needs no governor reading. The idle clock only
 advances on complete passes.
 
 Sum `live_eph` and `allowed` across `lanes` for utilization. When the host
