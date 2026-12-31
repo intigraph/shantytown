@@ -1,7 +1,7 @@
 """A review result that is recorded only on the tracker stops the automatic landing.
 
-The review job of goldblum #2521 could not post its REQUEST CHANGES on the pull
-request, and the ci-green lane merged the rejected head 21 minutes later."""
+A review job could not post its REQUEST CHANGES on the pull request, and the
+ci-green lane merged the rejected head 21 minutes later."""
 import json
 import time
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ from test_ephemeral import _st, store  # noqa: F401
 from test_forge_lifecycle import SHA, Lane, ci_green_event, holds, paged  # noqa: F401
 
 OLD = 'c' * 40
-REJECTER, SECOND = 'eph-review-f4ab32', 'eph-review-aaa111'
+REJECTER, SECOND = 'eph-review-ccc333', 'eph-review-aaa111'
 PEER = HostPeer('laptop', 'user@example.test', '/remote')
 
 
@@ -74,7 +74,7 @@ def held(result, *words, unknown=False):
 
 # 1. A rejection of this head.
 
-def test_replay_2521_rejected_only_on_the_tracker(drain):
+def test_replay_a_head_rejected_only_on_the_tracker(drain):
     """Green, no hold, no comment on the pull request, REQUEST-CHANGES on the item."""
     rec = review('request-changes')
     rec['result']['summary'] += '\n\nforge verdict comment acknowledgement UNKNOWN: ForgejoError'
