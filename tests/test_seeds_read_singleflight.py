@@ -70,6 +70,15 @@ def hold_failed_request_until_joined(monkeypatch):
     joined = threading.Event()
     readers = set()
     lock = threading.Lock()
+    lookup = cache.stale_lookup
+    admission = threading.Lock()
+
+    def admit(*args, **kwargs):
+        # A reader that cannot take the cache lock within one second bypasses
+        # sharing, so a loaded host left the cohort waiting for a reader that
+        # never joined. Queue the readers here, where waiting has no deadline.
+        with admission:
+            return lookup(*args, **kwargs)
 
     def register(*args, **kwargs):
         # coalesce records the start before requesting the lock. Count each
@@ -84,6 +93,7 @@ def hold_failed_request_until_joined(monkeypatch):
         assert joined.wait(timeout=5), 'missing flight waiters'
         return send(*args, **kwargs)
 
+    monkeypatch.setattr(cache, 'stale_lookup', admit)
     monkeypatch.setattr(seeds_read_flight, 'flight', register)
     monkeypatch.setattr(seeds_plate, 'urlopen', wait_for_readers)
 
