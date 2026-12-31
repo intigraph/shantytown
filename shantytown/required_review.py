@@ -65,8 +65,12 @@ def _paths(git, info):
         raise Unread('the forge gave no base commit')
     # Not FETCH_HEAD: other programs fetch into this checkout at the same time.
     names = git('diff', '--no-renames', '--name-only', '-z', f'{base}...{head}')
-    hits = pr_hold.listed(git, base, [name for name in names.split('\0') if name])
-    return f'it changes {hits[0]}, listed in {pr_hold.LIST}' if hits else ''
+    why = pr_hold.path_reason(git, base, [name for name in names.split('\0') if name])
+    if why.startswith(pr_hold.LIST):
+        # A list that could not be used. For a new pull request that is a reason
+        # to hold; here it is a read to repair, and no review is started for it.
+        raise Unread(why)
+    return why
 
 
 def _held(name, *publications, hold=False):

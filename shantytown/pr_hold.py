@@ -99,23 +99,18 @@ def _matching(patterns, files):
     return [name.removeprefix("./") for name in done.stdout.split("\0") if name]
 
 
-def listed(read, base, files):
-    """The changed files on the base commit's list. `read` runs git in the checkout.
+def path_reason(read, base, files):
+    """Why these changed files need a hold, or "". `read` runs git in the checkout.
 
     The list comes from the base commit, so a change cannot take itself off it.
-    Raises when the list is there but cannot be used."""
-    if not read("ls-tree", "--full-tree", "-z", "--name-only", base, "--", LIST).strip("\0\n"):
-        return []
-    patterns = read("show", f"{base}:{LIST}")
-    if not any(line.strip() and not line.startswith("#") for line in patterns.splitlines()):
-        raise eph.Refused("it has no pattern")
-    return _matching(patterns, files)
-
-
-def path_reason(read, base, files):
-    """Why these changed files need a hold, or "". A list that cannot be used holds everything."""
+    A list that is there but cannot be used holds everything."""
     try:
-        hits = listed(read, base, files)
+        if not read("ls-tree", "--full-tree", "-z", "--name-only", base, "--", LIST).strip("\0\n"):
+            return ""
+        patterns = read("show", f"{base}:{LIST}")
+        if not any(line.strip() and not line.startswith("#") for line in patterns.splitlines()):
+            raise eph.Refused("it has no pattern")
+        hits = _matching(patterns, files)
     except Exception as error:  # noqa: BLE001 - an unread list must not read as "no match"
         return f"{LIST} could not be used ({_why(error)})"
     if not hits:
