@@ -691,6 +691,36 @@ def test_transient_unreadable_identity_is_never_retried(monkeypatch):
     assert receipt["unknown"] == [4242] and receipt["unknown_count"] == 1
 
 
+def _missing_marks(shell, *marks, wait_s=10):
+    """The marks the pane's environment still lacks when the wait ends.
+
+    tmux returns once it has forked the pane, not once the pane has exec'd. Until
+    then /proc shows the server's environment, and during the exec an empty one.
+    A single read there failed the order check on a loaded runner.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        env = Path(f"/proc/{shell}/environ").read_bytes().split(b"\0")
+        missing = [mark for mark in marks if mark not in env]
+        if not missing or time.monotonic() >= deadline:
+            return missing
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("wait_s, reads, missing", [
+    (10, [b"HOME=/server\0", b"", b"TMUX_PANE=%0\0TMUX=/a,1,0\0"], []),
+    (10, [b"TMUX_PANE=%0\0", b"TMUX_PANE=%0\0TMUX=/a,1,0\0"], []),
+    (0, [b""], [b"TMUX_PANE=%0", b"TMUX=/a,1,0"]),
+    (0.05, [b"TMUX_PANE=%0\0"], [b"TMUX=/a,1,0"]),
+])
+def test_pane_marks_are_awaited_and_their_absence_reported(monkeypatch, wait_s, reads, missing):
+    left = list(reads)
+    # The last read repeats, as it does for a pane that never changes again.
+    monkeypatch.setattr(Path, "read_bytes",
+                        lambda path: left.pop(0) if len(left) > 1 else left[0])
+    assert _missing_marks(4242, b"TMUX_PANE=%0", b"TMUX=/a,1,0", wait_s=wait_s) == missing
+
+
 @pytest.fixture(params=["fixture", "tmux"])
 def pane_servers(request, monkeypatch, tmp_path):
     if request.param == "fixture":
@@ -711,8 +741,7 @@ def pane_servers(request, monkeypatch, tmp_path):
         request.addfinalizer(lambda cmd=cmd: subprocess.run([*cmd, "kill-server"], timeout=5))
         shell, pane, pid, path = Tmux(socket).pane_identity("test")
         assert pane == "%0"
-        env = Path(f"/proc/{shell}/environ").read_bytes().split(b"\0")
-        assert b"TMUX_PANE=%0" in env and os.fsencode(f"TMUX={path},{pid},0") in env
+        assert not _missing_marks(shell, b"TMUX_PANE=%0", os.fsencode(f"TMUX={path},{pid},0"))
         servers.append((pid, path))
     assert servers[0][0] != servers[1][0] and servers[0][1] != servers[1][1]
     return servers
