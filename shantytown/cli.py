@@ -1259,8 +1259,10 @@ def _crew_account_governor(a):
     return CANNOT_TELL if fleet.errors else OK
 
 
-def _fleet_balance(a):
+def _fleet_balance(a, harnesses=None):
     """The balance verdict for tend, or None when it cannot be established.
+
+    `harnesses` limits the comparison to the lanes that serve them.
 
     FAIL-OPEN BY CONSTRUCTION. Every caller treats None as "no preference", so a
     governor that cannot be built, a single-lane fleet and a transport failure all
@@ -1282,7 +1284,11 @@ def _fleet_balance(a):
                                      hosts=[host]), {}, a.root)
         if fleet is None or len(fleet.governors) <= 1:
             return None
-        return fleet.balance()
+        lanes = None
+        if harnesses is not None:
+            lanes = ({fleet.lane(h) for h in harnesses}
+                     | {name for name, account in _cfg.accounts.items() if account.harness in harnesses})
+        return fleet.balance(lanes=lanes)
     except Exception:                      # noqa: BLE001 — never break the sweep
         return None
 
@@ -6534,8 +6540,13 @@ def _spawn_start_census(a, req, cfg):
 
 
 def _spawn_balance(a, cfg):
-    """An unpinned spawn can consume only its harness's default account."""
-    balance = _fleet_balance(a)
+    """An unpinned spawn can consume only its harness's default account.
+
+    Compare only the lanes such a job can run on. A governed lane that publishes
+    no weekly usage made every verdict UNRATED, so jobs kept going to the lane
+    far ahead of its weekly pace while the other had most of its week left."""
+    from . import ephemeral as eph
+    balance = _fleet_balance(a, harnesses=eph.BALANCE_HARNESSES)
     if balance is None or not balance.actionable:
         return balance
     account = cfg.accounts.get(balance.prefer)
@@ -8504,6 +8515,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if ticket and ticket.get("bound_members") != list(req.bound_members):
                     raise eph.Refused("queued bound haul membership changed")
             elif (ticket or {}).get("bound_members") or "ready_haul" in (ticket or {}):
+                if req.job == "task" and snapshot is None and ticket.get("bound_members"):
+                    # Keep the reservation until a later drain can check the haul afresh.
+                    raise eph.Passing("queued bound haul snapshot UNKNOWN")
                 raise eph.Refused("queued bound haul identity unproved")
             elif (req.job == "task" and policy.ready_hauls and ticket
                   and ticket.get("requester") == pool_requester):
@@ -12233,8 +12247,9 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
 
     if a.dry_run:
         with eph.lock(a.root):
-            free = recruit_mod.free_slots(a.root, policy)
-        print(f"would recruit into {max(0, free)} free slot(s) from ranked ready work")
+            total, ordinary = recruit_mod.slot_room(a.root, policy)
+        print(f"would recruit into {max(0, total)} free slot(s) from ranked ready work "
+              f"({max(0, total) - max(0, ordinary)} P0-only)")
         return OK
     has_credential = _recruit_forge_token(policy, cfg)
     result = recruit_mod.fill(
@@ -12495,7 +12510,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     through the full spawn path as its requester; see ephemeral.py for the
     crash semantics."""
     code = _code_stamp()       # first: an update after this is one this process missed
-    from . import drain_log, ephemeral as eph, queue_priority
+    from . import drain_log, ephemeral as eph, queue_priority, recruit
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
@@ -12604,9 +12619,11 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                       file=sys.stderr)
             continue
         seen.add(ticket["id"])
-        if refusal := eph.root_grant_refusal(a.root, ticket):
-            # Refused here, before the replayed --allow-root reaches plan(): it
-            # would admit the ticket's requester, whoever wrote the ticket.
+        # Refused here, before the replayed --allow-root reaches plan(): it
+        # would admit the ticket's requester, whoever wrote the ticket.
+        if refusal := (eph.root_grant_refusal(a.root, ticket)
+                       or recruit.label_refusal(ticket, policy.require_ready_label,
+                                                (a._drain_reads.get(ticket["item"]) or (None,))[0])):
             with eph.lock(a.root):
                 if eph.owns_claim(a.root, ticket):
                     print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time(), refused=True)}",

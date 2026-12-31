@@ -959,7 +959,10 @@ prevent configuration loading. Any prior job for the same item ID, including
 an archived failure or a completed read-only probe, prevents automatic
 refill for that ID even after edits. A running haul applies the same rules
 when deciding whether to yield to ranked work. If the archive changes during
-ranking, refill waits for the next trigger. Omit the key for the usual ranking
+ranking, refill waits for the next trigger. The drain checks the label again
+before it launches a ranked pick. If the label is gone, the ticket is dropped,
+that item is not picked again for 24 hours, and the next drain that starts
+ranks the ready work afresh. Omit the key for the usual ranking
 and retry rules. This option leaves Chaski events and manual launches unchanged
 and does not turn on recruitment by itself.
 
@@ -1528,6 +1531,14 @@ after accounting for planned starts, harness limits and task limits. Even
 a full pool requests work when two or fewer locally eligible tickets remain
 for later starts. Delayed and expired tickets do not count. The estimate
 does not check the tracker or authorize launches.
+
+When fewer than three successors remain, the drain also queues a planning
+request for the distinct local `[triage] recipient_role` holder if listed
+in `[notice_bundle] agents`. Each recipient opts in independently. A missing,
+retired, stopped or paused planner gets no request. If the planner's pane
+is down, the request waits for that planner to avoid a second escalation
+to the administrator. Three successors clear the planning request even
+when a P0-only opening keeps the administrator's request active.
 
 The drain never wakes a pane for this request. A turn or the usual bundle
 dispatch delivers it. A pending request updates in place. After delivery,

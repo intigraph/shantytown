@@ -8757,6 +8757,60 @@ def ready_haul(bound_store, monkeypatch):
     return root, launched, sd, deliver
 
 
+@pytest.mark.parametrize("grouped,change", [
+    (False, None), (False, "type"), (False, "order"), (True, None), (True, "revision"),
+])
+def test_queued_haul_snapshot_recovery(bound_store, request, monkeypatch, grouped, change):
+    from dataclasses import replace
+
+    root, _, launched, sd = bound_store
+    if grouped:
+        _, _, _, deliver = request.getfixturevalue("ready_haul")
+        assert deliver()
+    else:
+        assert _bound_spawn(root, "--dry-run") == cli.OK
+        assert _st(root, "--pool", "pause") == cli.OK
+        assert _bound_spawn(root) == cli.OK
+        assert _st(root, "--pool", "resume") == cli.OK
+    original, = eph.tickets(root)
+    show = sd.show_with_comments
+    reads = []
+
+    def miss_once(key):
+        if key == "it-h":
+            reads.append(key)
+            if len(reads) == 1:
+                raise TimeoutError
+        return show(key)
+
+    monkeypatch.setattr(sd, "show_with_comments", miss_once)
+    assert _st(root, "--drain") == cli.OK
+    held, = eph.tickets(root)
+    for field in ("id", "enqueued_at", "bound_members"):
+        assert held[field] == original[field]
+    assert held["not_before"] > time.time()
+    assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
+    assert not launched and not eph.records(root) and reads == ["it-h"]
+
+    if change == "type":
+        sd.items["it-h"] = replace(sd.items["it-h"], issue_type="task")
+    elif change == "order":
+        sd.data["members"][0]["position"], sd.data["members"][1]["position"] = 2, 1
+    elif change == "revision":
+        sd.items["it-h"] = replace(sd.items["it-h"], revision=4)
+    monkeypatch.setattr(time, "time", lambda: held["not_before"] + 1)
+    _st(root, "--drain")
+    assert not eph.tickets(root) and reads == ["it-h", "it-h"]
+    starts = [c for c in sd.calls if c[0] == "start"]
+    if change:
+        assert not launched and not starts and not eph.records(root)
+    else:
+        rec, = eph.live(root)
+        assert rec["ticket"] == original["id"]
+        assert [m["id"] for m in rec["bound_haul"]["members"]] == ["it-a", "it-b"]
+        assert len(launched) == 1 and starts == [("start", "--job", rec["name"])]
+
+
 def test_ready_haul_replay_and_restart(ready_haul):
     from shantytown import recruit
     root, launched, sd, deliver = ready_haul

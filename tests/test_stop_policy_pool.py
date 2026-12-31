@@ -609,3 +609,33 @@ def test_hand_start_needs_a_harness_with_account_room(tmp_path, monkeypatch, cap
         assert "1 dispatchable item(s) (item-1)" in reason
     else:
         assert not reason and "no task capacity" in err
+
+
+@pytest.mark.parametrize("holders, planned, general, reserve, successors", [
+    ([], 1, 1, 1, 0),
+    ([1, 1], 0, 0, 1, 1),
+    ([1, 1, 0], 0, 0, 0, 1),
+])
+def test_bound_haul_refill_counts_one_ticket(tmp_path, holders, planned, general, reserve, successors):
+    from shantytown import stop_pool
+
+    _deployment(tmp_path, POOL.format(size=3) + "priority_slots = 1\n")
+    cfg = config.load(tmp_path)
+    for n, priority in enumerate(holders):
+        _live(tmp_path, n, priority=priority)
+    members = ["item-a", "item-b"]
+    _ticket(tmp_path, 1, priority=1, bound_members=members)
+    ticket, = eph.tickets(tmp_path)
+    for item in [ticket["item"], *members]:
+        assert eph.task_holders(tmp_path, item) == [f"{ticket['id']} (queued ticket)"]
+        assert not eph.task_holders(tmp_path, item, ticket=ticket["id"])
+
+    now = time.time()
+    plan = eph.drain_plan([ticket], eph.live(tmp_path), now=now, **eph.routing(cfg.ephemeral))
+    assert plan == ([ticket] if planned else [])
+    pool = stop_pool.read(tmp_path, cfg, None, now=now)
+    assert (pool.queued, pool.planned, pool.ordinary, pool.p0) == (1, planned, general, general + reserve)
+    line = stop_pool.refill_line(tmp_path, cfg, now).line
+    assert f"{len(holders) + planned}/3 slots used or planned" in line
+    assert f"{general} general, {reserve} P0-only" in line
+    assert f"{successors} locally eligible successors, short by {3 - successors}" in line

@@ -250,6 +250,7 @@ class RefillLevel(IntEnum):
 class Refill:
     level: RefillLevel
     line: str = ""
+    short: int = 0
 
 
 def refill_line(root, cfg, now) -> Refill | None:
@@ -283,4 +284,5 @@ def refill_line(root, cfg, now) -> Refill | None:
         f"Refill job pool: {len(running)}/{policy.max_agents} slots used or planned, "
         f"open after harness and task limits: {general} general, {reserve} P0-only. "
         f"{remaining} locally eligible successors, short by {short} for a buffer of 3.",
+        short,
     )

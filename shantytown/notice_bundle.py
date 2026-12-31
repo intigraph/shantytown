@@ -241,6 +241,12 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
             rows = [r for r in rows if r["id"] not in consumed]
         if not rows and not turn:
             return
+        # A down planner may report to the administrator, who already
+        # receives a separate escalation. Keep the planning request local.
+        if destination != recipient:
+            rows = [row for row in rows if row["kind"] != "planner_refill"]
+            if not rows:
+                return
         bundle = list(bundle_entries(rows))
         if (not startup and not turn and urgent_id is None and recipient in policy.agents
                 and len(bundle) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
@@ -302,7 +308,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
             db.execute("DELETE FROM pane_receipts WHERE batch=? AND session IS NULL", (batch,))
             # Recovery cannot withdraw an in-flight UNKNOWN. On definite
             # failure discard it if another low period now owns the latch.
-            db.execute("""DELETE FROM notices WHERE batch=? AND kind='refill'
+            db.execute("""DELETE FROM notices WHERE batch=? AND kind IN ('refill','planner_refill')
                           AND NOT EXISTS (SELECT 1 FROM refill
                               WHERE recipient=notices.recipient AND notice=notices.id)""", (batch,))
         db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
@@ -353,6 +359,26 @@ def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
             print(f"notice_bundle: {key} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
+def _refill_planner(root, cfg, files, admin):
+    from .stopped import FilesStops
+    from .tier import find_role_recipient
+
+    if cfg.triage_recipient_role == "administrator":
+        return None
+    try:
+        name = find_role_recipient(files, cfg.triage_recipient_role)
+        if name == admin or name not in cfg.notice_bundle.agents:
+            return None
+        card = files.get(name)
+        if (card.host in (None, cfg.host_name) and not card.retired
+                and name not in cfg.ephemeral.paused_agents
+                and not FilesStops(root / "stopped").get(name)):
+            return name
+    except Exception as exc:
+        print(f"notice_bundle: refill planner UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    return None
+
+
 def pool_refill(root, cfg):
     """Observe only real drains. Never wait for another drain or dispatch a wake."""
     import fcntl
@@ -363,9 +389,8 @@ def pool_refill(root, cfg):
     try:
         if not cfg.notice_bundle.agents or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0:
             return
-        recipient, _ = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
-        if recipient not in cfg.notice_bundle.agents:
-            return
+        files = FilesRegistry(root / "crew")
+        admin, _ = _spawn_administrator(files, cfg)
         # Set a shared dirty bit before competing for the lock. Clear it
         # before sampling and check it AFTER unlock so even a drain racing
         # the handoff either becomes the reader or signals a fresh pass.
@@ -382,8 +407,18 @@ def pool_refill(root, cfg):
                     now = time.time()
                     reading = stop_pool.refill_line(root, cfg, now)
                     if reading is not None:
-                        with closing(connect(root, timeout=0)) as db:
-                            _refill_transition(db, recipient, reading, now)
+                        planner = _refill_planner(root, cfg, files, admin) if reading.short else None
+                        requests = {}
+                        if reading.line and admin in cfg.notice_bundle.agents:
+                            requests[admin] = ("refill", reading.line)
+                        if planner:
+                            requests[planner] = ("planner_refill", reading.line + (
+                                " Prioritize and rank ready work. Check existing tickets, then create"
+                                " and submit independent ready Seeds hauls to maintain 3 eligible"
+                                " successors. Respect P0-only slots and holds."))
+                        if requests or database(root).exists():
+                            with closing(connect(root, timeout=0)) as db:
+                                _refill_transition(db, requests, reading.level, now)
                 except Exception as exc:
                     print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
                 finally:
@@ -392,17 +427,18 @@ def pool_refill(root, cfg):
         print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
-def _refill_transition(db, recipient, reading, now):
+def _refill_transition(db, requests, admin_level, now):
     from .stop_pool import RefillLevel
 
+    # One snapshot governs both recipients. Withdraw obsolete pending work
+    # on recovery or role change without disturbing an in-flight receipt.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if reading.level == RefillLevel.HEALTHY:
-            db.execute("""DELETE FROM notices WHERE state='pending' AND id IN
-                          (SELECT notice FROM refill WHERE recipient=?)""", (recipient,))
-            db.execute("DELETE FROM refill_inflight WHERE recipient=?", (recipient,))
-            db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
-            return
+        for recipient, notice in db.execute("SELECT recipient, notice FROM refill").fetchall():
+            if recipient not in requests:
+                db.execute("DELETE FROM notices WHERE state='pending' AND id=?", (notice,))
+                db.execute("DELETE FROM refill_inflight WHERE recipient=?", (recipient,))
+                db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
 
         # Upgrade old latches under the writer lock. Only the minimum warning
         # is known for a legacy delivery, so it must not mask idle capacity.
@@ -410,37 +446,40 @@ def _refill_transition(db, recipient, reading, now):
             db.execute("ALTER TABLE refill ADD COLUMN level INTEGER DEFAULT 1")
             db.execute("ALTER TABLE refill ADD COLUMN prior INTEGER DEFAULT 0")
 
-        latch = db.execute("""SELECT notice, level, prior, state FROM refill
-                              LEFT JOIN notices ON notices.id=refill.notice
-                              WHERE refill.recipient=?""", (recipient,)).fetchone()
-        # A pending escalation can recede before its turn. Remember the level
-        # already attempted so we never send the earlier warning again.
-        prior = latch["level"] if latch else RefillLevel.HEALTHY
-        if latch and latch["state"] == "pending":
-            prior = latch["prior"]
-            if reading.level > prior:
-                db.execute("UPDATE notices SET line=? WHERE id=?", (reading.line, latch["notice"]))
-                db.execute("UPDATE refill SET level=? WHERE recipient=?", (reading.level, recipient))
-            else:
-                db.execute("DELETE FROM notices WHERE id=?", (latch["notice"],))
-                db.execute("UPDATE refill SET notice=NULL, level=prior WHERE recipient=?", (recipient,))
-            return
-        if reading.level <= prior:
-            return
+        for recipient, (kind, line) in requests.items():
+            # Only the administrator escalates as slots open during a shortage.
+            level = admin_level if kind == "refill" else RefillLevel.LOW_BUFFER
+            latch = db.execute("""SELECT notice, level, prior, state FROM refill
+                                  LEFT JOIN notices ON notices.id=refill.notice
+                                  WHERE refill.recipient=?""", (recipient,)).fetchone()
+            # A pending escalation can recede before its turn. Remember the level
+            # already attempted so we never send the earlier warning again.
+            prior = latch["level"] if latch else RefillLevel.HEALTHY
+            if latch and latch["state"] == "pending":
+                prior = latch["prior"]
+                if level > prior:
+                    db.execute("UPDATE notices SET kind=?, line=? WHERE id=?", (kind, line, latch["notice"]))
+                    db.execute("UPDATE refill SET level=? WHERE recipient=?", (level, recipient))
+                else:
+                    db.execute("DELETE FROM notices WHERE id=?", (latch["notice"],))
+                    db.execute("UPDATE refill SET notice=NULL, level=prior WHERE recipient=?", (recipient,))
+                continue
+            if level <= prior:
+                continue
 
-        # An escalation can overtake a sender before its receipt arrives.
-        # Keep its identity so only that period can roll back a definite miss.
-        if latch and latch["state"] == "UNKNOWN":
-            db.execute("INSERT OR IGNORE INTO refill_inflight VALUES (?,?,?,?)",
-                       (latch["notice"], recipient, latch["level"], latch["prior"]))
+            # An escalation can overtake a sender before its receipt arrives.
+            # Keep its identity so only that period can roll back a definite miss.
+            if latch and latch["state"] == "UNKNOWN":
+                db.execute("INSERT OR IGNORE INTO refill_inflight VALUES (?,?,?,?)",
+                           (latch["notice"], recipient, latch["level"], latch["prior"]))
 
-        # Sent and UNKNOWN batches retain their original line and receipt.
-        key = "refill:" + uuid.uuid4().hex
-        db.execute("""INSERT OR REPLACE INTO refill (recipient,notice,level,prior)
-                      VALUES(?,?,?,?)""", (recipient, key, reading.level, prior))
-        db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
-                      VALUES(?,?,'refill','Needs a decision',?,?,0)""",
-                   (key, recipient, reading.line, now))
+            # Sent and UNKNOWN batches retain their original line and receipt.
+            key = "refill:" + uuid.uuid4().hex
+            db.execute("""INSERT OR REPLACE INTO refill (recipient,notice,level,prior)
+                          VALUES(?,?,?,?)""", (recipient, key, level, prior))
+            db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
+                          VALUES(?,?,?,'Needs a decision',?,?,0)""",
+                       (key, recipient, kind, line, now))
 
 
 def needs_decision(rec, recorded):

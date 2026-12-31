@@ -695,6 +695,9 @@ def _retry_owner_projection(function):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}
                 if isinstance(changed, FieldReadTimeout):
                     kwargs = {**kwargs, "field_batch_size": changed.batch_size}
+                if "missing_sibling" in budget and isinstance(kwargs.get("shape_reads"), RenderShapeReads):
+                    # Repeat render admission inside the fresh global fence.
+                    kwargs["shape_reads"].supported.clear()
                 if isinstance(changed, seeds_read_cache.StoreChanged):
                     budget["store_changed"] = True
                     admission = kwargs.get("shape_reads")
