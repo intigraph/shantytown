@@ -838,12 +838,19 @@ def _one_line(text: str) -> str:
 
 
 def line(row: dict, now: float) -> str:
-    """One line per lost start, with the one command that starts it again."""
+    """One line per lost start, with a recovery step."""
     # The diagnostic can contain arbitrary launcher output. Keep it in the
     # evidence used for classification, out of the list and recurring Stop.
     reason = f"item {row['item']} is closed" if row.get("closed") else "startup failed"
     if row.get("grant_only"):
         reason = f"{row['source']} left only a grant, no job record or ticket"
+    diagnostic = " ".join(row["reason"].split()).removeprefix("launch refused: ")
+    # A fresh spawn cannot prove which members the dropped ticket bound.
+    if diagnostic.partition(";")[0] in ("queued bound haul membership changed",
+                                    "queued bound haul identity unproved"):
+        recovery = f"inspect Haul {row['item']} and queue ticket {row['source']} to verify membership"
+    else:
+        recovery = f"start again: {row['start']}"
     what = row["class"]
     if what == UNREVIEWED:
         what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
@@ -853,7 +860,7 @@ def line(row: dict, now: float) -> str:
         f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
         f"{reason}"
         + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
-        + f"  start again: {row['start']}")
+        + f"  {recovery}")
 
 
 def render(result: dict) -> list[str]:

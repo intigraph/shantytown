@@ -49,6 +49,7 @@
 - [Sleep / dream](dream.md)
 - [Scheduled & event jobs](jobs.md)
 - [Ephemeral agents](ephemeral-agents.md)
+- [Recover job evidence](job-evidence-recovery.md)
 - [Offline review outcomes](review-outcomes.md)
   - [Design: reports name the entities used](design/entities-used.md)
 - [Observe-only job grants](grants.md)

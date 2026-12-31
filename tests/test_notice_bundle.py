@@ -524,6 +524,44 @@ def test_unknown_pane_recovers_on_empty_turn_once(world):
         assert tuple(row) == ("UNKNOWN", "pane", NOW)
 
 
+def test_unknown_task_receipt_recovers_once_after_another_decision(world):
+    root, routes, sent = world
+    first = dict(name="first", job="task", item="task", repo="org/project", pr=41,
+                 result=dict(verdict="done"),
+                 report_evidence=dict(kind="child", state="unknown", item="record-1"))
+    second = dict(first, name="second", pr=42, report_evidence=dict(kind="child", state="unknown"))
+    control = dict(first, name="control", pr=43,
+                   report_evidence=dict(kind="child", state="posted", item="record-3"))
+
+    attempts = []
+    unconfirmed = (None, None, lambda _, body: attempts.append(body))
+    notices.result(root, POLICY, unconfirmed, "boss", first, recorded=False)
+    assert len(attempts) == 1
+    notices.time.time = lambda: NOW + 120
+    notices.result(root, POLICY, routes, "boss", second, recorded=False)
+    assert len(sent) == 1 and "earlier bundle" not in sent[0][1]
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 2 and "earlier bundle of 1 entries not confirmed" in sent[1][1]
+
+    for body, identity in [
+        (attempts[0], "#41 first"),
+        (sent[0][1], "#42 second"),
+        (sent[1][1], "#41 first"),
+    ]:
+        assert (f"Needs a decision\ntask org/project{identity} done "
+                "(item record UNKNOWN, inspect ledger)") in body
+        assert "record-1" not in body and " evidence " not in body
+
+    notices.result(root, POLICY, routes, "boss", control, recorded=True)
+    assert len(sent) == 2
+    notices.on_turn(root, "boss", routes[2])
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 3 and "Done\ntask org/project#43 control done evidence record-3" in sent[2][1]
+    delivered = "\n".join(body for _, body in sent)
+    assert delivered.count("#41 first") == delivered.count("#42 second") == 1
+    assert delivered.count("earlier bundle") == 1
+
+
 def test_interrupted_turn_releases_pane_evidence_after_grace(world):
     root, routes, sent = world
     quiet = (None, None, None)
