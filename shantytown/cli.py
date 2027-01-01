@@ -6952,8 +6952,6 @@ def _spawn_result_route(a, panes):
     spawner's card, whether its pane is live, and a live wake into that pane.
     Each one fails toward the administrator or toward "not delivered", never
     toward a silent success."""
-    from .attribution import ST_JOB_RESULT, attribute
-    from .tmux import PaneNotAgent, PaneSubmissionUnverified
     try:
         reg = _registry(a)
     except Exception:  # noqa: BLE001 -- no registry: result_recipient says UNKNOWN
@@ -6971,23 +6969,31 @@ def _spawn_result_route(a, panes):
     def wake(name, text):
         # text is eph.wake_text: st's own headline, no agent summary, so st
         # may sign it. Signing the summary would launder a PR-shaped string.
-        card = card_of(name)
-        if card is None or not is_up(card):
-            return False
-        try:
-            if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
-                text = " ".join(text.split())
-            else:
-                # A literal control character can submit each line separately.
-                text = text.replace("\n", "\u2028")
-            panes.send(card.pane, attribute(text, ST_JOB_RESULT))
-        except PaneSubmissionUnverified:
-            return None           # typed, submit unconfirmed: never resend
-        except PaneNotAgent:
-            # A shell, not an agent: typing would EXECUTE it (aegis-ikj4t).
-            return False
-        return True
+        return _wake_result_card(panes, card_of(name), text)
     return card_of, is_up, wake
+
+
+def _wake_result_card(panes, card, text, *, held=None):
+    """Nudge the exact card the caller selected, without resolving its name again."""
+    from .attribution import ST_JOB_RESULT, attribute
+    from .tmux import PaneNotAgent, PaneSubmissionUnverified
+    if card is None or not card.pane or not panes.exists(card.pane):
+        return False
+    try:
+        if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
+            text = " ".join(text.split())
+        else:
+            # A literal control character can submit each line separately.
+            text = text.replace("\n", "\u2028")
+        if held is not None and held():
+            return False
+        panes.send(card.pane, attribute(text, ST_JOB_RESULT))
+    except PaneSubmissionUnverified:
+        return None           # typed, submit unconfirmed: never resend
+    except PaneNotAgent:
+        # A shell, not an agent: typing would execute the message.
+        return False
+    return True
 
 
 def _spawn_keep_pane(a, panes, session, name):
@@ -7083,7 +7089,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
             eph.detached_teardown(a.root, n)
         else:
             eph.teardown(a.root, n, kill_session=kill, session_exists=getattr(panes, "job_alive", None))
-    rec = eph.read(a.root, name)
+    # Before the run, the result, the report and the teardown: all of them act on it.
+    rec = eph.read_for_ending(a.root, name)
     if rec is None:
         raise eph.Refused(f"no ephemeral job named {name}")
     if verdict is None:                   # an interrupted teardown: finish it only
@@ -8179,7 +8186,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(f"  {eph.cancel(a.root, a.stop, actor, time.time())}")
             return OK
         if a.stop:
-            rec = eph.read(a.root, a.stop)
+            rec = eph.read_for_ending(a.root, a.stop)
             if rec is None or rec.get("state") == eph.DONE:
                 raise eph.Refused(f"{a.stop} is not a live ephemeral job")
             if a.dry_run:
@@ -12833,26 +12840,41 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             return rc
 
 
-def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
+def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None, reclaim=True) -> int:
     """End dead or expired ephemeral jobs. Code-side: st fleet tend calls this
     every pass, so no agent ever polls for it (DIRECTIVE 10/9).
 
+    Ending a job takes its folders away; `reclaim` then deletes their files. tend
+    calls _spawn_reclaim itself, after it restarted the crew.
+
     One pass fetches each repository once, shared by the orphan walk and the
     ended-tree sweep, never once per job tree."""
-    from . import job_caller
+    from . import ephemeral as eph, job_caller
     from .event_cleanup import one_fetch_per_repository
     if not dry_run:     # before the mailbox and the merges, which come first in a pass
         job_caller.require(a.root, "clean up jobs")
     with one_fetch_per_repository():
-        result = _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
+        with eph.reap_pass():
+            lines, problems = _spawn_reap_pass(a, dry_run=dry_run, orphan_budget_s=orphan_budget_s)
+        if reclaim:
+            more, unproved = _spawn_reclaim(a, dry_run=dry_run)
+            lines, problems = lines + more, problems + unproved
+    _spawn_reap_say(lines + problems)
+    if not lines and not quiet:
+        print("  ephemeral: nothing to reap")
     from . import codex_retirement
     cfg, _ = config.load_or_default(Path(a.root))
     if line := codex_retirement.warning(cfg.ephemeral.runtime_warn_percent):
         print(f"  {line}", file=sys.stderr)
-    return result
+    return CANNOT_TELL if problems else OK
 
 
-def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
+def _spawn_reap_say(lines) -> None:
+    for line in lines:
+        print(f"  ephemeral: {line}", file=sys.stderr)
+
+
+def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[str], list[str]]:
     from . import ephemeral as eph
     from . import job_launch
     from .actor_identity import IdentityError
@@ -12990,7 +13012,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             _spawn_end(a, name, verdict, f"ended by st ({cause})" if cause else "", cause,
                        detached=False)
         except eph.Refused as error:
-            problems.append(f'{name}: termination unproven; lane retained ({type(error).__name__})')
+            why = str(error) if isinstance(error, eph.UntrustedRecord) else type(error).__name__
+            problems.append(f'{name}: termination unproven; lane retained ({why})')
             return False
     def prompting(pane):
         try:
@@ -13061,6 +13084,23 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap
         problems.append(f"queue TTL check unproved ({type(error).__name__})")
+    # After the reap, so a job it just ended settles its own mini first.
+    try:
+        lines += _spawn_mini_recovery(a, dry_run=dry_run)
+    except Exception as error:  # noqa: BLE001 — recovery must never stop the reap
+        problems.append(f"stranded-mini recovery unproved ({type(error).__name__})")
+    return lines, problems
+
+
+def _spawn_reclaim(a, *, dry_run=False) -> tuple[list[str], list[str]]:
+    """Give back the disk space of ended jobs, then ask whether a job fits now.
+
+    Apart from the reap, so that a fleet pass restarts its crew in between: none
+    of this is urgent, and any of it can be slow on a busy disk."""
+    from . import ephemeral as eph, event_cleanup, job_caller
+    if not dry_run:
+        job_caller.require(a.root, "reclaim ended jobs' disk space")
+    lines, problems = [], []
     # Keep size probes off the low-disk spawn path and ahead of optional cleanup.
     if not dry_run:
         from . import job_scratch
@@ -13074,9 +13114,19 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
     if not dry_run:
         try:
             cfg, _err = config.load_or_default(Path(a.root))
-            lines += _pressure_reap(a, eph.pooled(cfg.ephemeral, eph.pool_state(a.root)))
+            with event_cleanup.bounded(eph.TEARDOWN_PASS_S):
+                lines += _pressure_reap(a, eph.pooled(cfg.ephemeral, eph.pool_state(a.root)))
         except Exception as error:  # noqa: BLE001 — a sweep must never stop the reap
             problems.append(f"ended-tree sweep unproved ({type(error).__name__})")
+    # The files of the folders that the endings above and earlier passes took away.
+    # Before the kick, which asks whether there is room for a job now.
+    if not dry_run:
+        from . import discard
+        try:
+            with _measure_sweep('discarded-files'):
+                lines += discard.one_pass(a.root)
+        except Exception as error:  # noqa: BLE001 — the receipts stay for the next pass
+            problems.append(f"discarded files unproved ({type(error).__name__})")
     # Disk back above its floor (aegis-xa6w). No job end may come to drain a
     # queue the disk held -- a full disk is exactly when nothing launched -- so
     # the tend sweep kicks it, and only when a ticket could launch right now.
@@ -13084,18 +13134,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
         lines += _spawn_disk_kick(a, dry_run=dry_run)
     except Exception as error:  # noqa: BLE001 — a disk read must never stop the reap
         problems.append(f"disk floor check unproved ({type(error).__name__})")
-    # After the reap, so a job it just ended settles its own mini first.
-    try:
-        lines += _spawn_mini_recovery(a, dry_run=dry_run)
-    except Exception as error:  # noqa: BLE001 — recovery must never stop the reap
-        problems.append(f"stranded-mini recovery unproved ({type(error).__name__})")
-    for line in lines:
-        print(f"  ephemeral: {line}", file=sys.stderr)
-    for problem in problems:
-        print(f"  ephemeral: {problem}", file=sys.stderr)
-    if not lines and not quiet:
-        print("  ephemeral: nothing to reap")
-    return CANNOT_TELL if problems else OK
+    return lines, problems
 
 
 def _spawn_stranded_recipient(a):
@@ -13199,9 +13238,40 @@ def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
     retained trees rides `st agent spawn --reap` instead."""
     from . import disk as disk_mod
     reading = disk_mod.read(policy, a.root) if reading is None else reading
-    if reading.state != disk_mod.LOW:
+    if not getattr(policy, "cache_before_spawn", False):
+        return _pressure_reap(a, policy) if reading.state == disk_mod.LOW else []
+    if getattr(a, "dry_run", False):
         return []
-    return _pressure_reap(a, policy)
+    lines, _ = _admission_caches(a, policy, reading, reap=True)
+    return lines
+
+
+def _admission_caches(a, policy, reading, *, reap=False):
+    from . import disk as disk_mod, tool_caches
+    deadline = time.monotonic() + tool_caches.ADMISSION_BUDGET_S
+    try:
+        lines = tool_caches.before_spawn(a.root, policy, reading, deadline=deadline)
+    except Exception as error:  # noqa: BLE001 - the disk gate still decides admission
+        print(f"  disk: cache cleanup UNKNOWN ({type(error).__name__})", file=sys.stderr)
+        lines = []
+    if lines:
+        reading = disk_mod.read(policy, a.root)
+    if reap and reading.state == disk_mod.LOW:
+        lines.extend(_pressure_reap(a, policy))
+        reading = disk_mod.read(policy, a.root)
+
+    def deliver(text):
+        cfg, _ = config.load_or_default(Path(a.root))
+        admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if not admin:
+            raise RuntimeError("administrator UNKNOWN")
+        _inbox(a, default="beads").deliver(admin, text, frm="st-disk")
+
+    try:
+        tool_caches.low_notice(a.root, policy, reading, deliver, deadline=deadline)
+    except Exception as error:  # noqa: BLE001
+        print(f"  disk: notice UNKNOWN ({type(error).__name__})", file=sys.stderr)
+    return lines, reading
 
 
 def _reclaim_waiting(eph, policy, root) -> bool:
@@ -13223,6 +13293,8 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     cfg, _err = config.load_or_default(Path(a.root))
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     reading = disk_mod.read(policy, a.root)
+    if not dry_run and getattr(policy, "cache_before_spawn", False):
+        _, reading = _admission_caches(a, policy, reading)
     host = _host_verdict(cfg)
     if (reading.state == disk_mod.LOW and not host.refusal
             and _reclaim_waiting(eph, policy, a.root)):
@@ -15850,6 +15922,10 @@ def _cmd_doctor(a) -> int:
             g_rows = guard_mod.survey()
             print("\n" + guard_mod.render(g_rows))
             code = _fold_generic(code, guard_mod.worst_exit(g_rows))
+            yupana_code, yupana_text = doc.yupana_hooks(a.root)
+            if yupana_text:
+                print(yupana_text)
+                code = _fold_generic(code, yupana_code)
             code = _doctor_local_checks(a.root, code)
         return code
 
@@ -25711,18 +25787,51 @@ def _admission_denied_duties(a, cfg, reg, panes, runtime, verdict_for):
     return CANNOT_TELL
 
 
+def _tend_reclaims_last(tend):
+    """Delete ended jobs' files after the crew restarts, also when the pass ends early.
+
+    Before them, one job's 12 minutes of deletion were 12 minutes in which no
+    crashed session came back."""
+    @functools.wraps(tend)
+    def run(a, quiet: bool = False) -> int:
+        from . import ephemeral as eph
+        try:
+            with eph.storage_once(a.root):
+                rc = tend(a, quiet)
+        except Exception:
+            _tend_reclaim(a)
+            raise
+        _tend_reclaim(a)
+        return rc
+    return run
+
+
+def _tend_reclaim(a) -> None:
+    dry_run = getattr(a, "dry_run", False)
+    try:
+        from .event_cleanup import one_fetch_per_repository
+        with _measure_sweep('ephemeral-reclaim', enabled=not dry_run), one_fetch_per_repository():
+            lines, problems = _spawn_reclaim(a, dry_run=dry_run)
+        _spawn_reap_say(lines + problems)
+    except Exception as exc:  # noqa: BLE001 — the pass has its result already
+        print(f"  ⚠ ephemeral reclaim failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+
+
 @_tend_read_scope
+@_tend_reclaims_last
 def _tend_once(a, quiet: bool = False) -> int:
     from . import account_state
     # REAP FIRST, before every early return (a maintenance window, a hold, an
     # unreadable registry): an expired ephemeral job must not outlive its
     # deadline for as long as some unrelated hold lasts (aegis-c01c.2).
+    # Only the endings: their files are deleted after the crew restarts.
+    reap_started = time.monotonic()
     try:
         with _measure_sweep('ephemeral-reap', enabled=not getattr(a, "dry_run", False)):
-            # Leave room for terminal cleanup and pressure reclamation before
-            # admission. Rotate orphans between trees, never mid-proof.
+            # Leave room for terminal cleanup before admission. Rotate orphans
+            # between trees, never mid-proof.
             _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True,
-                        orphan_budget_s=6)
+                        orphan_budget_s=6, reclaim=False)
     except Exception as exc:  # noqa: BLE001 — a reap fault must not stop supervision
         print(f"  ⚠ ephemeral reap failed ({type(exc).__name__}: {exc})", file=sys.stderr)
     if (rc := _window_launch_gate(a)) is not None:
@@ -25734,7 +25843,8 @@ def _tend_once(a, quiet: bool = False) -> int:
     deferred: list[str] = []
     # Wall time of each sweep that ran (aegis-qc2). The deferral line names what was
     # shed; without these it cannot say what consumed the budget.
-    sweep_seconds: dict[str, float] = {}
+    # The reap is one of them: a 12-minute one was missing from that line.
+    sweep_seconds: dict[str, float] = {'ephemeral-reap': time.monotonic() - reap_started}
     panes = _panes(a)
     try:
         reg = _registry(a)

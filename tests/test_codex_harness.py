@@ -727,7 +727,7 @@ def test_NO_deployment_guard_still_means_NO_GUARD_COMMAND(monkeypatch):
     assert set(settings["hooks"]) == {"SessionStart", "Stop", "PreToolUse", "UserPromptSubmit"}
     cmds = [h["command"] for g in settings["hooks"]["PreToolUse"]
             if g["matcher"] == runtime_mod.BASH_MATCHER for h in g["hooks"]]
-    assert cmds == ["yupana hook pre-bash || exit 0"], cmds
+    assert cmds == [runtime_mod._YUPANA_TRACE], cmds
 
 
 @pytest.mark.parametrize("text,expected,why", [

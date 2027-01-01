@@ -102,6 +102,35 @@ is not "missing", it's "installed and nobody knows what's there"), and detect **
 (beads), and **refuses loudly when the toolchain is missing** rather than half-installing. Never
 `--break-system-packages` — this host is PEP-668, which is why `st` itself ships via pipx.
 
+### Yupana hooks on a host without yupana
+
+Every `yupana` hook line st renders starts with
+`command -v yupana >/dev/null 2>&1 || exit 0;`. On a host without the tool the hooks
+therefore print nothing and allow the call. Where the tool is installed the guard changes
+nothing: its output and its refusals pass through as before.
+
+A hook that is silent because its tool is missing looks the same as one that has nothing to
+say, so a full `st ops doctor` run names the missing tool. It does so only where the
+configuration expects yupana: a registered hook bundle that calls it,
+`SHANTY_BASH_GUARD_RUNS_YUPANA=1` with a Bash guard, `SHANTY_RANKER=policy`, or a `yupana`
+server in the agent kit.
+
+```
+  YUPANA HOOKS
+  ✗ no runnable `yupana` on PATH, so its hooks do nothing here: no edit guard, no action trace, no briefing
+      expected because hook bundle 'yupana' is registered
+      fix: install yupana, or put its directory on the agents' PATH
+```
+
+That is exit 1. If the kit cannot be read, the answer is "could not tell", exit 2. A host
+where nothing expects yupana gets no section. A `yupana` file that is on `PATH` but not
+executable counts as missing here. Its hooks still allow the call, but some shells, bash
+among them, find the file and report `Permission denied` each time.
+
+`st ops hooks check` and the settings renderer ignore this one prefix, in front of a yupana
+call only, when they compare hook commands. A bundle may carry its line with or without it
+and the hook still runs once.
+
 ## New-host acceptance
 
 `st ops doctor --deploy` checks local host identity, the exact graph Host node,

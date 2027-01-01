@@ -1165,6 +1165,8 @@ def test_a_slow_sweep_sheds_the_rest_of_the_pass_instead_of_wedging_respawn(
     # so a recurring deferral can be traced to a sweep instead of guessed at.
     slow = [line for line in err.splitlines() if "slowest sweeps this pass" in line]
     assert slow and "2160.0s" in slow[0], err
+    # The reap of ended jobs once took 709 s of a pass and was missing here.
+    assert "ephemeral-reap 0.0s" in slow[0]
 
 
 def test_the_budget_never_interrupts_a_sweep_in_flight(tmp_path, monkeypatch):
