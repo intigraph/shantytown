@@ -9,6 +9,7 @@ import sys
 from .item_status import KNOWN_STATUSES, NONTERMINAL, REVIEW_WAITS
 from .inbox import legacy_inbox_enabled, is_anchor, is_board_message, is_ops_record, _deferred_until_is_future
 from .ask_visibility import is_ask, label_names
+from .seeds_gates import describe
 
 MAX_ACTIVE = 10
 ACTIVE = frozenset({'open', 'hooked', 'in_progress', 'blocked'})
@@ -63,6 +64,10 @@ def waiting_label(row):
             or native_gate_wait(row))
 
 
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
 def native_gate_wait(row):
     """Only a validated future native gate frees capacity; UNKNOWN keeps it.
 
@@ -70,62 +75,107 @@ def native_gate_wait(row):
     wait. Read the lean ledger projection on both roster and fresh admission.
     Mixed external declarations need edge validation and remain conservative.
     """
-    raw = row.get('external_blocker_state')
-    if not isinstance(raw, str) or len(raw) > 65536:
-        return False
     try:
-        ledger = json.loads(raw)
-        required = {'version', 'blockers', 'managed_status', 'generation', 'events'}
-        if (not isinstance(ledger, dict) or not required <= ledger.keys()
-                or ledger.keys() - required - {'gates'}
-                or type(ledger['version']) is not int or ledger['version'] != 1
-                or ledger['blockers'] != {} or not isinstance(ledger['blockers'], dict)
-                or type(ledger['managed_status']) is not bool
-                or type(ledger['generation']) is not int or ledger['generation'] < 0
-                or not isinstance(ledger['events'], list)
-                or not isinstance(ledger.get('gates', []), list)):
-            return False
-        event_ids = set()
-        event_fields = {'event_id', 'issue_id', 'ready_generation', 'observed_at'}
-        for event in ledger['events']:
-            if (not isinstance(event, dict) or not event_fields <= event.keys()
-                    or event.keys() - event_fields - {'assignee', 'receipt'}
-                    or any(not isinstance(event[k], str)
-                           for k in ('event_id', 'issue_id', 'observed_at'))
-                    or any(event.get(k) is not None and not isinstance(event[k], str)
-                           for k in ('assignee', 'receipt'))):
-                return False
-            generation = event['ready_generation']
-            if (type(generation) is not int or not 0 <= generation <= ledger['generation']
-                    or event['issue_id'] != row.get('id')
-                    or event['event_id'] != f"seeds:unlock:{row.get('id')}:{generation}"
-                    or event['event_id'] in event_ids):
-                return False
-            event_ids.add(event['event_id'])
-        future = False
-        now = datetime.now(timezone.utc)
-        fields = {'who', 'reason', 'actor', 'created_at', 'recheck_at'}
-        for gate in ledger.get('gates', []):
-            if (not isinstance(gate, dict) or not fields <= gate.keys()
-                    or gate.keys() - fields - {'lapse_generation'}
-                    or any(not isinstance(gate[k], str) for k in fields)
-                    or not gate['who'].strip() or not gate['reason'].strip()):
-                return False
-            generation = gate.get('lapse_generation')
-            if generation is not None and (type(generation) is not int
-                    or not 0 <= generation <= ledger['generation']):
-                return False
-            instant = gate['recheck_at']
-            if len(instant) == 10:
-                deadline = datetime.combine(date.fromisoformat(instant), datetime.min.time(), timezone.utc)
-            else:
-                deadline = datetime.fromisoformat(instant.replace('Z', '+00:00'))
-                if deadline.tzinfo is None:
-                    return False
-            future |= deadline > now
-        return future
-    except (ValueError, TypeError, KeyError, OverflowError):
+        return (future_gate(row) is not None
+                and json.loads(row['external_blocker_state'])['blockers'] == {})
+    except ValueError:
         return False
+
+
+def future_gate(row):
+    """The latest gate still waiting for its recheck date, or None.
+
+    Raises ValueError when the row carries a ledger this parser cannot prove.
+    Resuming held work and hiding runnable work are both wrong answers, so the
+    caller must be able to tell "no gate" from "gate state UNKNOWN".
+    """
+    raw = row.get('external_blocker_state')
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw) > 65536:
+        raise ValueError('gate ledger exceeds bounded text shape')
+    try:
+        return _future_gate(json.loads(raw), row.get('id'))
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as error:
+        raise ValueError(f'gate ledger unreadable: {error}') from error
+
+
+def _future_gate(ledger, identifier):
+    required = {'version', 'blockers', 'managed_status', 'generation', 'events'}
+    if (not isinstance(ledger, dict) or not required <= ledger.keys()
+            or ledger.keys() - required - {'gates'}
+            or type(ledger['version']) is not int or ledger['version'] != 1
+            or not isinstance(ledger['blockers'], dict)
+            or type(ledger['managed_status']) is not bool
+            or type(ledger['generation']) is not int or ledger['generation'] < 0
+            or not isinstance(ledger['events'], list)
+            or not isinstance(ledger.get('gates', []), list)):
+        raise ValueError('unsupported ledger')
+    event_ids = set()
+    event_fields = {'event_id', 'issue_id', 'ready_generation', 'observed_at'}
+    for event in ledger['events']:
+        if (not isinstance(event, dict) or not event_fields <= event.keys()
+                or event.keys() - event_fields - {'assignee', 'receipt'}
+                or any(not isinstance(event[k], str)
+                       for k in ('event_id', 'issue_id', 'observed_at'))
+                or any(event.get(k) is not None and not isinstance(event[k], str)
+                       for k in ('assignee', 'receipt'))):
+            raise ValueError('unsupported event')
+        generation = event['ready_generation']
+        if (type(generation) is not int or not 0 <= generation <= ledger['generation']
+                or event['issue_id'] != identifier
+                or event['event_id'] != f"seeds:unlock:{identifier}:{generation}"
+                or event['event_id'] in event_ids):
+            raise ValueError('inconsistent event')
+        event_ids.add(event['event_id'])
+    latest, found = _utcnow(), None
+    fields = {'who', 'reason', 'actor', 'created_at', 'recheck_at'}
+    for gate in ledger.get('gates', []):
+        if (not isinstance(gate, dict) or not fields <= gate.keys()
+                or gate.keys() - fields - {'lapse_generation'}
+                or any(not isinstance(gate[k], str) for k in fields)
+                or not gate['who'].strip() or not gate['reason'].strip()):
+            raise ValueError('incomplete gate')
+        generation = gate.get('lapse_generation')
+        if generation is not None and (type(generation) is not int
+                or not 0 <= generation <= ledger['generation']):
+            raise ValueError('inconsistent gate lapse')
+        instant = gate['recheck_at']
+        if len(instant) == 10:
+            deadline = datetime.combine(date.fromisoformat(instant), datetime.min.time(), timezone.utc)
+        else:
+            deadline = datetime.fromisoformat(instant.replace('Z', '+00:00'))
+            if deadline.tzinfo is None:
+                raise ValueError('gate recheck lacks a timezone')
+        if deadline > latest:
+            latest, found = deadline, gate
+    return found
+
+
+def drop_gated(rows, log=None):
+    """Rows the haul may serve: started items without a gate that still waits.
+
+    The ready read applies gates to open items only. A started item never passes
+    through it, so the haul served one again on every pass although its gate was
+    weeks from its recheck. A row without a status comes from an in-progress
+    listing. An unreadable gate leaves its item out by name, as an unreadable
+    job record does: a wrong serve costs a full turn.
+    """
+    log = log or (lambda text: print(text, file=sys.stderr))
+    free = []
+    for row in rows:
+        why = None
+        if row.get('status', 'in_progress') == 'in_progress':
+            try:
+                gate = future_gate(row)
+                why = gate and describe(gate)
+            except ValueError as error:
+                why = f'gate state UNKNOWN ({error})'
+        if why:
+            log(f"haul: {row.get('id')} left out: {why}")
+        else:
+            free.append(row)
+    return free
 
 
 def _external_dependencies(tracker, seen, owner, *, admission=False):

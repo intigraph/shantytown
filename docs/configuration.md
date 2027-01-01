@@ -79,7 +79,8 @@ for the restrictions.
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
 | `[dream]` | spare-capacity reflection | [Sleep / dream](dream.md) |
 | `[hostmem]` | the host memory floor for admitting a launch | `SHANTY_HOSTMEM_FLOOR_GIB` in the table below |
-| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU and memory](ephemeral-agents.md) |
+| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU, disk IO and memory](ephemeral-agents.md) |
+| `[hostio]` | the disk IO pressure at which new work is held: the same keys as `[hostcpu]`, set separately | [host CPU, disk IO and memory](ephemeral-agents.md) |
 | `[escalation_poller]` | carrier records for an escalation poller | the paragraph above |
 
 It is `shantytown.toml`, never `shanty.toml` — `shanty` is a different program on the same PATH, for
@@ -92,6 +93,12 @@ read in that order, every one of them also settable as an env var:
 Every CLI command loads `[env]` after resolving its root. These values also reach
 child processes and readers that use the process environment directly. The CLI
 restores the caller's environment on return when invoked as a Python function.
+
+The governor's Pushgateway pushes, and the serial-landing metrics reader, authenticate as
+`ST_GOVERNOR_PUSHGATEWAY_USER` with the password read at push time from the absolute path in
+`ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE`. Neither has a built-in value: without the user the
+governor falls back to userinfo in the gateway URL, if any, and serial-landing admission is
+UNKNOWN (missing reader coordinates) rather than borrowing another install's account.
 
 Optional Desire Path metrics delivery uses the supported
 `DESIRE_PATH_METRICS_PUSHGATEWAY` and `DESIRE_PATH_METRICS_PASSWORD_FILE`
@@ -115,6 +122,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_WORKTREE_ROOT` | optional storage root for NEW project worktrees; must be paired with `SHANTY_WORKTREE_MOUNT` on a separate mounted filesystem. Existing trees are reused; invalid explicit selection refuses. See [mounted worktree storage](worktree-storage.md). | adjacent `<repository>-wt/<agent>`; or `worktree-storage.json` |
 | `SHANTY_WORKTREE_MOUNT` | required mount for `SHANTY_WORKTREE_ROOT`; both environment variables take precedence over the optional schema-1 config. Keep the configured root while external trees exist for enumeration. | unset |
 | `SHANTY_ROOT` | **which store `st` reads and writes** — the single most consequential setting. Precedence: `--root` > `$SHANTY_ROOT` > a `.shanty` found walking UP from the cwd > this box's pointer (`~/.config/shantytown/root`, written by `st fleet init`) > `cwd/.shanty`. The CLI and the Stop hook resolve it identically. The walk-up cannot help from a directory that is a SIBLING of the store rather than under it — an agent workspace, typically — which is what the pointer is for; with neither, `st` says so before the command runs rather than reporting "no such agent: &lt;your own name&gt;". | discovered; else `./.shanty` |
+| `SHANTY_CLAUDE_TRANSCRIPT_ROOTS` | the folders, shaped like `~/.claude/projects` and separated by `os.pathsep`, that `python -m shantytown.job_usage recount` reads Claude transcripts from, in order. Set it on a host that keeps hard links of older transcripts outside Claude Code's cleanup; it replaces the default, so list the projects folder too. Each session is counted once. `--transcript-root` wins. See [recounting earlier records](ephemeral-agents.md#recounting-earlier-records). | `~/.claude/projects` |
 | `SHANTY_CREW_COUNT_TTL` | seconds `st crew --count` reuses its last successful `busy/total` answer (cached under the store's `.shanty/cache/crew-count`). Its only consumer is a status bar, and each fresh answer is a crew-wide plate read. `0` disables the cache; an UNKNOWN answer is never cached. | `300` |
 | `SHANTY_MODEL` | Launch-generated provenance: exact resolved card/role/fleet model carried to client and tools; absent selection clears inherited metadata. Configure selection through cards or `[model]`, not this carrier. | resolved model; else unset |
 | `SHANTY_AGENT` | who you are, so `st anchor` needs no argument | — |
@@ -140,14 +148,21 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_SERIAL_AUTO_ENQUEUE` | Set to `1` to rank and enqueue one waiting Quipu approval per PR event drain. See [serial landing](serial-landing.md). | off |
 | `SHANTY_SERIAL_METRICS_URL` | Existing metrics server for Quipu serial auto-arm admission. Missing coordinates hold admission; see [serial landing](serial-landing.md). | unset |
 | `SHANTY_SERIAL_HOLD_FILE` | Existing operator hold file for Quipu serial admission. Missing declaration holds admission; an existing file refuses it. | unset |
+| `SHANTY_FLEET_SCRIPTS` | Absolute path of the deployment's own script checkout, the folder that holds `scripts/`. st reads three helpers from it: `scripts/pr-risk.py` (self-hosted forge landing and the classifier currency check), `scripts/mask-secrets.py` (pane advice, unless `SHANTY_PANE_MASKER` is set) and `scripts/lib/stack_repos.py` (legacy origins in PR preflight). A set value that is relative or does not hold the helper refuses and names this setting; it never falls back. | the former built-in folder under the data home; one notice gives its path when it is used |
+| `SHANTY_PREPUSH_LINT_TIMEOUT` | the deployment's pre-push hook budget in whole seconds, 1 to 3540. A push gets that value plus 60 seconds, and never less than 600. A malformed value refuses the push and never falls back. The former name `AEGIS_PREPUSH_LINT_TIMEOUT` is read, with one notice, only while this one is unset. | `120` |
+| `SHANTY_TRACKER_ID_PREFIXES` | tracker ID prefixes a pull request title must not contain, separated by spaces or commas (for example `task,ops`). It replaces the built-in list. `scripts/check-pr-title.py` reads it in CI from the repository variable of the same name; the event drain reads it on its host, so declare the same value in both places. Unset, empty or with any malformed entry, the built-in list stays in force and the output says so. | built-in list |
+| `SCRUB_PATTERNS_FILE` | the patterns file of the pre-push scrub guard and its installer. Unset, they read `~/.config/shantytown/scrub-patterns.conf` when it exists, else the former default `~/.config/aegis/scrub-patterns.conf` with a notice. A file at the new path that cannot be read or yields no `patterns=` refuses the push and arms nothing; the older file is not used in its place. With no file at all the guard warns loudly and does not scan. | `~/.config/shantytown/scrub-patterns.conf` |
+| `SHANTY_NATIVE_SOURCE_REFRESH_FD` | **set by `st`, not by you**: the descriptor number of the exclusive source lease, passed to the command of `native_source_pin refresh`. The former name `AEGIS_NATIVE_SOURCE_REFRESH_FD` carries the same number. | set by `st` |
+| `SERVICE_ADMISSION_GATE` | a GitHub repository variable, not an environment setting: the absolute path of the [service admission](service-admission.md) gate on its runner. The former name `AEGIS_SERVICE_ADMISSION_GATE` is read, with a notice in the run, only while this one is unset. | unset (the job fails) |
 | `SHANTY_SD_PREFIX` | REQUIRED for the seeds backend: the id prefix the seeds store must report (`sd where`). Unset or a mismatch refuses. | none (required) |
 | `SHANTY_SD_BIN` | the `sd` executable used by the `seeds` backend (`SHANTY_BACKEND="seeds"`, opt-in). | `sd` |
 | `SHANTY_BEADS_REPOS_EXTRA` | ADDITIONAL bead stores to read plates and hauls from, beyond `SHANTY_BEADS_REPO`. A `,`/newline/`os.pathsep`-separated list (a JSON array is also accepted). **In `shantytown.toml` write a STRING, not a TOML array** — `deployment_default()` is `str | None`, so an array value is silently dropped and the setting appears to do nothing. Set this when an agent's work lives in a repo's own embedded store: without it that agent can never **self-feed**, because `hauls()` cannot see its queue, so it never advances at its own stop *and* reads as having no work — landing back on the coordinator for a hand dispatch every cycle. Reads are unioned and **raise** if any listed store is unreadable (a partial union is indistinguishable from "no work"). Writes and the inbox still go to the primary store only. A malformed value degrades to single-store rather than failing. | none (single store) |
+| `SHANTY_JOB_TMUX_SIZE` | Initial detached size for new ephemeral jobs across harnesses. Use `WIDTHxHEIGHT` with 80–500 columns and 24–300 rows. Invalid values use the default. Each dimension keeps a larger `default-size` from the selected running tmux server. | `160x88` |
 | `SHANTY_TMUX_SOCKET` | the named tmux server your agents live on. **A `socket` declared under `[tmux]` in `<root>/shantytown.toml` wins over this** — a socket declared in the store is read from there, not from your shell's ambient env, so the answer cannot change with which pane you ran `st` from. | bare tmux |
 | `SHANTY_CODEX_ENTER_RETRY` | Experimental ephemeral Codex retry gate: off preserves the existing owned-composer Enter/Tab retry; exactly `1` restricts it to one Enter-only retry after a retained capture proves the complete owned body, idle pane and no queue. Never resends the body; see [launch observation](ephemeral-agents.md#codex-launch-observation). | off |
 | `SHANTY_HOST` | WHICH RIG HOST this deployment is, as the graph and the cards spell it (for example `server-1`, `laptop`). **A `name` declared under `[host]` in `<root>/shantytown.toml` wins over this.** Never inferred from `hostname(1)`: the value decides which cards `roles sync` may write and where an ephemeral `st inbox` is relayed (`[host.peers.<name>] ssh/root`). Unset = single-host deployment. | unset |
 | `SHANTY_CREEL_ADMISSION_PROBE` | path to Creel's headless `tools/creel-admission.js` reader. `st crew --governor` and `st fleet tend` pass their measured usage snapshot to this executable and display its canonical `controller_line`; they do not implement the controller. Missing Node/probe dependencies render an explicit `advisory unavailable`, never a zero recommendation. | unavailable |
-| `SHANTY_PANE_MASKER` | Fleet `mask-secrets.py` library for pane advice; missing or failed masking refuses inference. | `$XDG_DATA_HOME/aegis-exec-src/scripts/mask-secrets.py` |
+| `SHANTY_PANE_MASKER` | Fleet `mask-secrets.py` library for pane advice; missing or failed masking refuses inference. | `scripts/mask-secrets.py` under `SHANTY_FLEET_SCRIPTS` |
 | `SHANTY_JEV_CLIENT` | Canonical Camayoc `scripts/jev.py` file for the explicit `crew --pane-state` advisory. Missing client/key fails loudly; no inference is used by dispatch. | `$XDG_DATA_HOME/camayoc-src/camayoc/scripts/jev.py` (XDG defaults to `~/.local/share`) |
 | `SHANTY_BASH_GUARD` | a command emitted as a PreToolUse Bash hook in every role's settings — the deployment's host-policy guard (e.g. blocking another orchestrator's start verbs on a shared host). Claude Code contract: exit 2 blocks, else allows. Unset = no hook emitted; shantytown ships no guard and hardcodes no path. | — |
 | `SHANTY_ADMIN_ARTIFACT_GUARD` | Deployment publication guard for administrator Claude `Artifact` calls; exit 2 refuses publication. Unset emits no hook. | — |
@@ -155,7 +170,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_MCP_GUARD` | a command emitted as a PreToolUse hook on matcher `mcp__.*` in every role's settings — the deployment's policy guard for the MCP tool surface, which is otherwise entirely ungoverned (hook matchers match TOOL NAMES, and no edit/Bash matcher covers `mcp__*`). Matchers cannot see arguments, so the guard filters itself. Separate from `SHANTY_BASH_GUARD` because the payload shapes differ — a command string vs a tool name plus an arbitrary argument object. Claude Code contract: exit 2 blocks, else allows. Unset = no hook emitted; shantytown ships no guard and hardcodes no path. | — |
 | `SHANTY_CODEX_MCP_APPROVE` | MCP server names (comma- or space-separated) whose tools a **codex** worker may call without approval — rendered as `mcp_servers.<name>.default_tools_approval_mode = "approve"` in that role's `config.toml`. codex judges an MCP tool from its ANNOTATIONS (`destructive_hint`/`open_world_hint`, both defaulting to TRUE when absent), so a server that ships none has EVERY tool — read or write — judged approval-requiring, which under `approval_policy = never` is a flat refusal. A server named here but absent from the config is skipped, never created, and the key is merged into the existing table so a server definition is never replaced. Unset = nothing emitted. `writes` is deliberately not offered: without annotations it narrows nothing while looking as though it does. | — |
 | `SHANTY_PANEMEM_LOG` | file the launcher appends one line to for every pane memory-ceiling outcome, applied or refused (default `~/.local/log/panemem.log`). The stderr warning goes to whoever ran the launch, which for an interactive `st agent new <agent>` is a pane scrollback that is gone with the pane — so the reason a pane is unbounded was unrecoverable for most cases. This is the record that outlives the pane it describes. | `~/.local/log/panemem.log` |
-| `SHANTY_REMOTE_CONTROL` | whether sessions use Remote Control. Claude adds `--remote-control <agent>` for access through Anthropic's relay. Codex starts its managed standalone app-server and attaches the TUI; if the role's standalone payload is missing, it warns and launches locally until installed. Accepts `true`/`false` (and common boolean spellings); an invalid value refuses launch. See [harnesses](harnesses.md) for the Codex prerequisite and recovery. | Claude: `true`; Codex: `false` |
+| `SHANTY_REMOTE_CONTROL` | whether crew sessions use Remote Control. Bound jobs and headless reviews stay local. An existing `true` setting also opts AGY into Remote Control on the next interactive crew launch or resume. AGY adds only the session flag `--remote-control`. Claude adds `--remote-control <agent>` for access through Anthropic's relay. Codex starts its managed standalone app-server and attaches the TUI; if the role's standalone payload is missing, it warns and launches locally until installed. Accepts `true`/`false` (and common boolean spellings); an invalid value refuses launch. See [harnesses](harnesses.md) for the Codex prerequisite and recovery. | Claude: `true`; Codex and AGY: `false` |
 | `SHANTY_CODEX_SESSIONS_ROOT` | Opt-in absolute base for managed Codex session logs only, expanded to `<base>/<agent>/sessions`. Set together with the three admission fields below. The mount is checked before stopping a daemon and checked again during setup; failure refuses launch with no local fallback. Existing session directories or links to another location are preserved and refuse setup: migrate them only through a separately verified stopped-owner cutover. Runtime sockets, config, credentials and other XDG state stay in their existing locations. Unset all four fields preserves legacy durability behavior. | unset |
 | `SHANTY_CODEX_SESSIONS_MOUNT` | Required canonical mount point containing the session root (Linux only; configured use on other platforms refuses). It must be a mounted non-root, non-RAM filesystem. Setup writes relative to its pinned directory descriptor and rejects symlinked/nested-device destination components. | unset |
 | `SHANTY_CODEX_SESSIONS_DEVICE` | Required expected decimal `major:minor` device identity for that mount. Read it from the actual deployment's mounted filesystem; do not copy another host's value. | unset |
@@ -173,7 +188,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_JOB_BROKER_MAX_TTL` | Maximum lifetime in positive whole seconds for broker jobs, subject to the controller ceiling. Set on spawn and queue drain controllers at or below `shuttle-signer serve --max-ttl`. Other signing modes ignore it. | `21600` |
 | `SHANTY_JOB_RUNS` | whether each ephemeral job is one Shuttle workflow run. With default settings, `shuttle` (default) starts a run at spawn, claims it on delivery and ends it on the report, signing with the administrator's EXISTING registered key (`--require-existing-keys`; no per-job key); `broker` uses a run-scoped capability via `SHUTTLE_SIGNER_SOCKET` and records locally verified transitions without administrator fallback; `none` records no run. A host with no `shuttle` on PATH records why on the ledger's `shuttle_run` and the job still runs. See docs/ephemeral-agents.md. | `shuttle` |
 | `SHANTY_RECORD_JOB_RUNS` | Off by default. Set to `1` on the finishing controller to [publish finished Shuttle runs](finished-job-runs.md) through Camayoc. Requires access to the signed run ledger and a `cy record workflow-run` version that accepts the jobs pack’s `st:` AgentTypes. An unconfirmed write logs a warning and job teardown continues. | unset |
-| `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator. Ready items are counted after the same governor admission the haul applies, and asks and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
+| `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator. Both checks exclude items with open blocking dependencies, including ready work counted for a lead. Unreadable dependencies are logged when a notice is due and do not suppress it. Ready items are counted after the same governor admission the haul applies, and asks and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
 | `SHANTY_STALL_ESCALATE_MIN` | minutes a still-frozen anchor waits AFTER the self-heal nudge before tend escalates it to the coordinator. Default = `SHANTY_STALL_MIN`: the agent gets the same grace to act on the nudge that it got to be noticed. Any progress in the window re-arms the episode, so an agent that acts is never escalated; an anchor that `st work defer` refuses as an ask (by label, title or type), or any decision/blocked-labelled anchor, is never nudged or escalated at all. | `SHANTY_STALL_MIN` |
 | `SHANTY_GOVERNOR_WAKE` | **set by `st`, not by you** — the window name (`five_hour`\|`seven_day`) on the tend pass a governor reset-wake timer started. tend prints it when a tier is released, so the log says whether the crew came back via the one-shot wake or via the ordinary five-minute pass. Setting it by hand only mislabels a line; it changes no decision, because the timer never decides anything — it schedules a READING, and the reading releases the tier. Unset = an ordinary pass. | unset |
 | `SHANTY_DARK_AGENTS` | names (space/comma-separated) Rule Zero and tend must never count feedable — panes another orchestrator keeps respawning with this deployment's worker settings, which carry the stop-event wiring but route nothing here. The launch-stamp ownership gate excludes unstamped agents structurally; this list is the explicit override/belt for named ghosts. | the gastown-dark crew |
@@ -199,6 +214,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_SKILL_SOURCE_ROOT` | Absolute local toolkit source root used by `${SHANTY_SKILL_SOURCE_ROOT}/...` skill entries in the governed tooling manifest. Deployment `[env]` takes precedence over ambient environment; missing or relative roots refuse. | unset |
 | `CAMAYOC_SRC` | Absolute local Camayoc source root used by `${CAMAYOC_SRC}/...` skill entries. Declare it per deployment before selecting a portable tooling manifest. | unset |
 | `SHANTY_RULES_QUERY` | Name of the stored Quipu query that returns this deployment's crew process rules. When set, the session-start anchor tells every session to run it for its role and that a failed or empty read means the rules are UNKNOWN. Process rules then live in the graph, not in instruction files. | unset (no rules pointer) |
+| `SHANTY_SIGNED_ANSWERS` | Path of the trust settings for [signed Ask answers](work-context.md#signed-answers). Read from `[env]` only, never from the ambient environment. | unset (off) |
 | `SHANTY_ORPHAN_DIRECTIVES_QUERY` | Name of the stored Quipu query that returns operator directives no work item tracks (one row per directive, column `directive`). When set, the administrator's `st anchor` prints an ORPHAN DIRECTIVES section under DIRECTIVES with the exact count and the first names. A refused, truncated or overflowing read prints UNKNOWN, never zero. Other roles never read it. | unset (no section) |
 | `SHANTY_DIRECTIVE_LIST_QUERY` | Name of the stored Quipu query that lists operator Directives for the compliance check (column `directive`, optional `label`, `text`, `check`, `action`). Each tend pass evaluates them with any `[directives.<key>]` bindings; a listed directive with no check reports UNCHECKED. An unreadable list is reported UNKNOWN. | unset (config bindings only) |
 | `SHANTY_OPERATOR` | The operator's sender name in `st inbox`. A message sent by this name is captured verbatim as an `OperatorMessage` (see `st work directive` in cli.md) before it is delivered. Unset means no inbox capture: st never guesses who the operator is. The administrator's pane prompts are captured regardless. | unset |
@@ -208,6 +224,8 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_QUEUE_REQUESTER` | The declared operator whose explicit "now" quote permits Now promotion. No name is embedded in the library. Absence refuses promotion; unreadable configuration refuses rather than falling back. | unset (UNKNOWN) |
 | `SHANTY_BACKLOG_PICKUP` | `1` enables graph-ranked worker pickup after the current anchor ends. Requires the reviewed `seeds_work_rank_v2` stored query and the matching installed v2 consumer; there is no v1 fallback. Unknown query/revision/admission or active background custody prevents pickup. See [pickup gates](cli-dispatch.md#graph-ranked-pickup-after-an-anchor-ends). | unset (off) |
 | `SHANTY_BOARD_METRICS_QUERY` | Named query used by the fleet-owner ranking advisory for reconciled P0 created/closed counts across seven UTC calendar dates. Failed or incomplete coverage is UNKNOWN. | `seeds_board_metrics_v1` |
+| `SHANTY_METRICS_PREFIX` | the first word of every Prometheus series st writes (quiet-time, gaming and ephemeral storage textfiles). Alert rules and dashboards are keyed on series names, so a deployment that already alerts on them declares its existing prefix. A value that is not a valid metric-name start falls back to the default. Falling back, unset or invalid, is said once per process on stderr by the commands that write those textfiles, and as the `metrics prefix` row of `st ops doctor --deploy` (INCOMPLETE only when a declared value is unusable). | `shantytown` |
+| `SHANTY_FOREIGN_UNITS` | systemd user units of another launcher that supervises the same crew, whitespace- or comma-separated. `st fleet tend --install` refuses while one is active or enabled (masked units are ignored), and `--status` warns about it. | unset (no known competitor) |
 | `SHANTY_ONTO_CREW_CLASS` | the class local-name your graph uses for a crew member, resolved under `SHANTY_ONTO_NS`. Point st at your own vocabulary instead of adopting ours. | `CrewMember` |
 | `SHANTY_ONTO_REPORTS_PRED` | the predicate local-name for the supervisor edge. | `reports_to` |
 | `SHANTY_ONTO_STATUS_PRED` | the predicate local-name marking a non-live crew member (its ABSENCE means active, so a forgotten mark leaves a retiree visible rather than hiding a live agent). | `crewStatus` |
@@ -228,6 +246,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
 | `SHANTY_LANDING_AUTHOR` | `st agent spawn --drain-events`: the st agent name a Forgejo `ci-green` merge event is classified and landed as through `pr-risk.py` | unset (ci-green landings stay pending) |
+| `SHANTY_METRICS_PREFIX` | the first word of the stranded start ticket gauges (`PREFIX_eph_stranded_tickets{host}` and its companions, see [stranded start tickets](ephemeral-agents.md#stranded-start-tickets)). Alert rules are keyed on the series name, so a deployment that alerts under another prefix declares it in `[env]`. A value that is not a valid metric name falls back. | `st` |
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
 | `SHANTY_VERDICT_APPROVAL_SUPERSEDES` | Merge-gate verdicts: a trusted non-author APPROVE recorded after another reviewer's REQUEST CHANGES on the same head supersedes it (a tie keeps the veto). `0`/`off`/`false`/`no` restores "any reviewer's veto blocks" for rollback. | on |
@@ -390,6 +409,14 @@ when its handle is neither the configured one, one of its `handle_aliases`, nor
 listed in `ignore_handles`
 (for a crew name or a generic word such as `needs-review`); it exits 2 when the
 store or `[operator]` cannot be read.
+
+On each host with governor publication enabled, a local `st fleet tend` sweep
+checks both sets of spellings in one board query at most once every 24 hours.
+The next governor push and subsequent pushes include
+`st_unread_stored_spellings` for that instance. Zero means every stored spelling
+was recognized. A positive value can indicate a missing or incomplete
+`[operator]` table. Run `st ops doctor` for the individual spellings.
+A failed, incomplete, expired or missing observation produces no sample.
 
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
 the `directive_label` parameter. Reload the stored queries before installing a
@@ -699,6 +726,24 @@ on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
 `max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
 raise this limit. Other peers retain normal pool sizing and launch behavior.
 
+### Roles that may queue jobs
+
+`[ephemeral.spawn_roles]` names the crew roles that may start or queue a new job:
+`jobs` for task, review and triage, `apply` for apply jobs. Each is a list of
+`lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
+the administrator and leads. A list replaces that default, so name `lead` in it to
+keep leads. A role admitted only by this setting may not pass any `--despite-*`
+override, `--after-report`, `--max-context-k` or the memory caps, and may not put a job
+above the priority of its item. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+
+### Read gates on other hosts
+
+A job may not log in on another host. `[ephemeral.ssh_gates]` names the exceptions:
+each entry has exactly `login` (`user@host`) and `key` (an absolute or `~/` path),
+and a job reaches it as `ssh-gate NAME 'COMMAND'`. List only keys that the host pins
+to a forced command which allows reads: `st` does not check the command. The default
+is none. See [Other hosts](ephemeral-agents.md#other-hosts).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching
@@ -720,6 +765,42 @@ its identity, including completed and unreadable records, until retention remove
 it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
+
+#### Job notifications
+
+Under `[ephemeral]`, `legacy_job_wakes = false` keeps successful queued starts
+quiet and counts confirmed live result delivery at the next stop.
+Set it to `true` to restore start messages and stop reminders after live delivery.
+`paused_agents = []` lists agents whose job results should wait for their
+next stop even when their pane is available. Failed jobs and dropped tickets
+go to their supervisor. This list is independent of automatic feed holds.
+See [job notifications](ephemeral-agents.md#the-spawn-queue).
+
+#### Plain names
+
+`[ephemeral] plain_names = true` names every new job `<word>-<6 hex>`, for example
+`raptor-3f9a1c`, whatever its kind. The default is `false`.
+
+- The word and the token are both random. Nothing counts and nothing reads older
+  names, so hosts with separate records can launch at the same time. If this host
+  already uses a name (a record, a runtime home, a held name, a mini or a branch
+  `wt/<name>`), `st` draws again, at most 8 times, and then refuses the launch.
+- `names` may choose some of the built-in words shown above; without it, all 18
+  are used. Other words and an empty list are refused while the setting is on:
+  without a prefix, the built-in list is what tells a job from another name.
+- The name does not say the kind. The job's record does, and `st agent spawn
+  --list`, result lines, the job's own messages and its tmux window name show it
+  as a separate word (`UNKNOWN` when the record cannot be read). A check that
+  needs the kind and has no record gets no proof from a plain name.
+- A crew member cannot have a name of this shape, also while the setting is off:
+  `[crew.<name>]`, card writes and launches refuse it.
+- Older names stay valid, and jobs in flight keep theirs.
+
+Turn it on only when every tool that reads job names or `wt/<name>` branches
+knows this shape too. Each host sets it for itself, and setting it back to
+`false` is the way back: new jobs then get the older names at once. An `st`
+version from before this setting does not recognise a plain name as a job, so
+let those jobs end before you install one.
 
 ### Release bot authors
 
@@ -744,6 +825,71 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
+To let the controller add labels to new Forgejo task drafts, set
+`forge_review_token_ref` and list each allowed repository under
+`[ephemeral.forge_hold_labels]`. The list defaults to empty. Each entry names
+`hold` first and optionally one more required repository label.
+
+```toml
+[ephemeral.forge_hold_labels]
+"example/project" = ["hold"]
+"example/library" = ["hold", "do-not-merge"]
+```
+
+With the controller credential configured, task endings queue new holds for
+the next reap pass. An unlisted repository gets no controller write. Without
+the credential, the existing job-token path remains in use.
+
+`[ephemeral] forge_review_token_ref` optionally names a second credential, the
+controller's own, for Forgejo review verdicts and new draft holds. It is unset by
+default, and then the review job posts the comment with its own token, as before.
+When it is set, a Forgejo review job posts nothing. The controller posts the
+comment with this credential and reads it back. For a verified verdict in the
+job's mailbox, the reap pass (`st fleet tend`) posts it before any landing step,
+using the summary as the job reported it, without the landing notes. A report
+that runs in the job's own process leaves the verdict on the job's record for
+the next reap pass instead. A verdict that is not posted first runs no landing
+step. Once a later pass has posted an APPROVE and its job has ended, st tries the
+landing once, through the ordinary gates, and notes the outcome on the item. A
+REQUEST CHANGES says `veto UNKNOWN until posted` on the item, because on Forgejo
+the comment is the veto. The body is the same as before:
+`APPROVE|REQUEST CHANGES at head <sha>`, the findings, then `Independent review by
+st.`. Its login must be one the verdict readers count as inside the repository.
+The job token then needs only read access to issues. On Forgejo, issue write also
+allows adding and removing labels, so a job holding it could take a hold label
+off a pull request. The reference is resolved only in the controller and is never
+put in a job's environment, files or argv. `env:` references are refused,
+because jobs inherit the controller's environment, and so is the same reference
+as `forge_token_ref`. A sent request that is not acknowledged is recorded as
+`acknowledgement UNKNOWN` and is never sent again. A credential that cannot be
+read sends nothing and leaves the comment queued. A post that a stopped pass
+left half done is reported `acknowledgement UNKNOWN` on the item after 15
+minutes and is never sent again; that note reaches the item even when the
+credential cannot be read. The controller posts a queued entry only for a review
+job on Forgejo with an `approve` or `request-changes` verdict, because the job's
+user can write its own record; any other entry is marked `refused`, reported
+once and never posted.
+
+The comment goes only to the pull request the review was launched on. The launch
+writes that repository, PR number and head to
+`ephemeral/review-targets/<job>.json`, and no step of a job's normal run writes
+there. An entry is `refused` when the record names another repository or PR, when
+the verdict is for another head, or when no whole target was bound, which
+includes every review launched before this file existed. A malformed entry is
+marked once, `refused` or, when it may already have been sent, `acknowledgement
+UNKNOWN`, and the other entries are still posted. When the record changes while
+its comment is being built, nothing is sent: the entry stays queued, the pass
+reports it, and the next pass posts it from the current record. A review whose
+target cannot be written is refused at launch and frees its slot.
+
+The target file is protected by its place and mode, not by a signature. A
+finished record whose comment is still queued stays out of the ledger archive,
+and each archive pass names it. On a host where jobs run as the controller's own
+user, the job can still read the credential's file or secret command, and can
+still change the target file, a queued launch ticket or another review's record:
+there this stops mistakes, not a job that looks for it. Only a separate user for
+the jobs closes that.
+
 `[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
 branch after their first committed focused validation passes, preserve unfinished
 source as that pushed branch at every ending, and resume the most recent pushed
@@ -757,6 +903,19 @@ directory is owner-only (0700) and new records and bindings use 0600. Repairs
 keep the original branch owner's item, even when the repair has a different
 item. The controller refuses unsafe records, including group-writable legacy
 files. It does not backfill historical bindings.
+
+Set `[ephemeral] board_binding = true` to share verified final GitHub
+publications with merge workers on other hosts. This defaults to `false`.
+The publisher's closed result child gets two lines in its otherwise empty
+notes, a search key such as `binding-v1 github:owner/repo#245;` followed by
+the same document as the local file in compact JSON. A bound haul uses one
+existing result child of its first completed item. The controller checks the creator and
+revision before updating notes. Failed writes appear in `st agent spawn --list`
+and retry on the normal tick. Turning the switch off also stops pending retries.
+Existing different notes are never replaced. After an interrupted checkpoint,
+the controller recovers the pending document only if the local file still
+matches it. If sharing was off when the first completed haul member reported,
+the controller records the missing receipt and skips sharing for that haul.
 
 To link additional items, set a private controller table before the DONE report.
 Each quoted key combines the repository and original item. The ordered list
@@ -783,6 +942,12 @@ work while its governor admits; Codex takes P0 and P1 work when Claude is
 refused. Left on by default, the drain was a second recruiter beside Chaski and
 launched jobs no Chaski condition had fired for.
 
+When a ranked read fails, pool status shows `candidates UNKNOWN` with a
+category from the last read. A Seeds proof budget refusal shows `proof_budget`,
+an incomplete answer shows `partial`, invalid data shows `malformed`, and other
+read failures show `unavailable`. The pool stores only the category in
+`recruit.json`, queues nothing and waits for the next trigger.
+
 Set `ready_hauls = true` in `[ephemeral.pool]` to accept grouped Chaski
 ready-work events for existing Seeds hauls. The default is false. This requires
 `sd ready --hauls --json`, attended writable tasks and publish-first enabled.
@@ -793,6 +958,21 @@ and context window. Launch checks the current group again before starting.
 Turning the option off prevents queued grouped events from starting. Running
 hauls retain their usual handoff and yield rules.
 
+With `[ephemeral]` recruiting enabled (`recruit = true`), set
+`require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
+refill to explicit tasks carrying that exact, case-sensitive label. The value
+must be a nonempty string without surrounding whitespace. Invalid values
+prevent configuration loading. Any prior job for the same item ID, including
+an archived failure or a completed read-only probe, prevents automatic
+refill for that ID even after edits. A running haul applies the same rules
+when deciding whether to yield to ranked work. If the archive changes during
+ranking, refill waits for the next trigger. The drain checks the label again
+before it launches a ranked pick. If the label is gone, the ticket is dropped,
+that item is not picked again for 24 hours, and the next drain that starts
+ranks the ready work afresh. Omit the key for the usual ranking
+and retry rules. This option leaves Chaski events and manual launches unchanged
+and does not turn on recruitment by itself.
+
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
 The same table accepts `reserve`, a nonnegative number of slots withheld from
@@ -800,6 +980,27 @@ automatic task recruitment for reviews (default 0). At or above the effective
 pool size it stops new automatic task recruitment.
 Explicit launches and existing tickets are unaffected. See
 [Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
+
+An optional `[ephemeral.pool.ready_capacity]` table enables slot-release checks
+for new single-task ready-work events. Omit the table to keep this off. Only
+configure it after authorizing the installed read-only producer and its active
+board configuration. All fields are required.
+
+| Field | Value |
+| --- | --- |
+| `authorized` | Boolean true after operational approval |
+| `executable`, `config` | Absolute paths to the trusted producer and its active configuration |
+| `graph` | Exact producer board graph |
+| `policy` | Approved effective configuration hash, 64 lowercase hexadecimal characters |
+| `since` | Quoted UTC activation time, for example `"2030-01-01T00:00:00Z"` |
+| `rest_limit`, `rest_reserve` | Nonnegative integers for the release drain's GitHub REST budget and core reserve |
+
+The release limit must not exceed the event drain's GitHub REST limit, and
+the reserve must be at least as high, when the event drain specifies them.
+The pin identifies settings. Verify the executable separately. Changing the
+binding leaves existing waits inactive. No event can select the executable,
+configuration, board or pin.
+
 
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
 `["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
@@ -834,6 +1035,27 @@ its name, because those classes name estate-internal detail, and they skip the
 bare tracker-item proof and the opaque digest check: an operational digest is
 private detail only when the world can read it. Generic private-key and token
 checks still apply on every target. Public repositories enforce every class.
+
+For a release checksum that needs repository-specific verification, the
+owning project must independently verify the artifacts against authenticated
+release evidence and review how the source uses each checksum. An operator
+can then record that review in an external deployment's `shantytown.toml`.
+Set `SHANTY_ROOT` to the absolute deployment directory outside the checkout.
+A policy discovered by walking up the candidate tree cannot grant an exception.
+
+Each `[[publication.release_pins]]` table names one exact `forge`, `repo`
+(owner/name) and `path` (repository relative). Set `file_sha256` to the
+SHA-256 of the complete reviewed UTF-8 file with LF endings and `checksums`
+to a nonempty array of verified SHA-256 values, each appearing exactly once.
+Use lowercase hexadecimal. The guard checks staged and committed contents
+against the reviewed policy. A merge is checked against each parent. For
+configured paths the guard also checks newly reachable side commits, even
+when a later commit restores the file. History already published on the
+destination or verified upstream base is excluded. The guard scans the complete
+reviewed file even when Git marks it binary and omits the patch. Any change
+to that file requires fresh review. At that destination
+and path these proofs replace generic release heuristics. Other destinations
+retain the usual checks. Configured denylist patterns still apply.
 
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
@@ -1095,15 +1317,52 @@ runs and the doctor and the anchor print exactly what they printed before.
 ## Velocity census (`[velocity]`)
 
 Off unless `census` is set. On the fleet owner host, every tend pass reads one
-cutoff: live ephemeral jobs against each lane's allowance (the harness cap, the
-host cap and the governor ceiling less the persistent agents already charged to
-it), ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
+cutoff covering ordinary ephemeral slot holders and capacity, ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
 PRs over 169 hours and PR comments and reviews over six hours for every listed
 repository, and the stale-ready counts. It writes them as one JSON file and
 hands that file to `writer`. A blind governor, a truncated forge page or any
 failed read writes `complete: false` instead, so the consumer drops the sample
-rather than alerting on a number nobody could read. The idle clock only
+rather than alerting on a number nobody could read. A harness whose cap is 0
+has no capacity to govern, so it needs no governor reading. The idle clock only
 advances on complete passes.
+
+Sum `live_eph` and `allowed` across `lanes` for utilization. When the host
+or a shared governor limits the total below the sum of the harness allowances,
+one `shared` row replaces the harness rows. P0 jobs take reserved slots first
+at both host and harness level. They consume governor room alongside persistent
+agents and reduce ordinary capacity when they exceed a reservation. A pause or
+drain sets capacity to zero without hiding live ordinary jobs.
+
+The optional `repos[repo].work` and `lead_work[lead]` records share the census
+timestamp. A missing record leaves the original rate or idle signal in force.
+The pass reads the open GitHub inventory in one GraphQL request per repository
+(up to 50 PRs, 50 labels, 50 latest reviews and 100 check contexts per PR).
+Green or approved changes need a clean merge state. Each required check
+listed by branch protection must have one successful result on the head
+from the specified app, if any. A blocked merge or missing required result
+leaves eligibility unknown.
+Pending checks add one repository-wide read for the nearest-rank p95 duration
+of successful pull request workflows created in the last seven days, including
+queue time. More than 100 runs or any incomplete inventory leaves that
+repository unknown. A timed-out base GitHub read can retry once across the
+whole pass within the original 90 seconds.
+
+A locked or archived GitHub repository, or an archived Forgejo repository
+or one with pull requests disabled, reports a frozen queue. The counted
+Forgejo pull listing proves holds and drafts, including the extra hold
+label configured for that repository in `[ephemeral.forge_hold_labels]`. Other Forgejo changes leave
+the record unknown because the listing lacks head checks and reviews.
+The private `velocity/work.json` keeps continuous clocks by repository, PR,
+head and phase, and by lead and ready item. The first observation after
+release starts a fresh wait. A change from queued to running preserves it.
+Feed expiry uses the recorded deadline. An early clear records its actual
+release time beside the hold.
+After a gap of 15 minutes or more or an incomplete saved clock map, the
+first observation seeds wait clocks while raw alerting continues. Queue
+tickets must pass the job ledger reader. A symlink or unreadable ticket
+leaves raw idle in force across leads. An unreadable or conditional
+feed hold leaves raw idle in force. The producer reads the local job queue once and reuses live jobs and
+ready rows without further tracker requests.
 
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
 new ephemeral spawn, a crew dispatch, or a turn running in the lead's own pane.
@@ -1160,6 +1419,23 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 30-second limit that fits between a 12-minute tend interval and the consumer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
+
+On a `br` or `seeds` board the pass asks the tracker for its ready items only,
+in one exact read per store. It does not list in-progress items, because no
+census field uses them. A ready-items read that the tracker refuses with
+`reason=proof_budget` is read again after 5 seconds, at most twice, inside the
+same budget. A third refusal, a refusal with no time left for the wait, and any
+other error make the census incomplete.
+
+A pass held by a busy launch admission still reads one velocity census, with
+its own 90-second budget, after the held duty census has decided the pass's
+result. Its reads start only after the launch was refused, so they cannot
+delay or refuse a launch, and a failed or slow read never changes the pass's
+exit status. It is read-only: it never sends the stale-ready close, whatever
+`close_stale` says. A failure logs one line naming a fixed stage (`setup`,
+`lanes`, `ready`, `leads`, `idle`, `repositories`, `stale`, `assembly`) and a
+reason (`timeout`, `partial`, `unreadable`, `malformed`, `invalid`, `error`),
+with no exception text. A urllib connect timeout counts as `timeout`.
 
 A merge into `main` does not change, so each proven merge commit is kept in
 `velocity/merged-prs.json` under the state root and read again after 7 to 13
@@ -1232,3 +1508,111 @@ to the composed endpoint. Split reads bypass the local projection, cache,
 watermark and change feed. Multi-query owner projections repeat their queries
 to detect changed results. This costs additional requests and does not provide
 a pinned historical snapshot.
+
+## Bundling crew notices
+
+By default the usual stop events and live job wakes are unchanged. To opt in,
+name the recipients in `shantytown.toml` and refresh their workspaces on launch.
+Any role can opt in. Removing a name removes its hook on the next workspace refresh.
+
+```toml
+[notice_bundle]
+agents = ["coordinator", "team_lead"]
+minutes = 30
+count = 10
+```
+
+Both thresholds are positive integers. Claude and Codex prompt hooks attach
+pending notices to an existing turn. Otherwise the count threshold sends one
+pane message, and the first non-dry-run job reap at or after the age threshold
+does the same. A regular `st fleet tend` pass counts as a reap. With a pass every
+12 minutes, delivery can run up to 12 minutes past the threshold (up to 42
+minutes total at the default), assuming successful passes and an available
+pane. Run the reaper regularly on each host. Stopped recipients route
+to their supervisor. The existing remote stop relay remains in use across hosts.
+
+Job records remain immediate. Routine results, lead stops and dropped starts
+share a recipient queue. The first section, “Needs a decision”, includes change
+requests and blocked or failed jobs. A passed deadline or a known empty due
+date does not make a notice urgent.
+
+Lead stops always wait without a tracker lookup, and repeated stops by the
+same lead on the same item count once toward the threshold and appear on one
+line with the count and latest stop time.
+
+When the host administrator opts in, a successful queue drain can also
+queue a routine refill request. It reports general and P0-only openings
+after accounting for planned starts, harness limits and task limits. Even
+a full pool requests work when two or fewer locally eligible tickets remain
+for later starts. Delayed and expired tickets do not count. The estimate
+does not check the tracker or authorize launches.
+
+When fewer than three successors remain, the drain also queues a planning
+request for the distinct local `[triage] recipient_role` holder if listed
+in `[notice_bundle] agents`. Each recipient opts in independently. A missing,
+retired, stopped or paused planner gets no request. If the planner's pane
+is down, the request waits for that planner to avoid a second escalation
+to the administrator. Three successors clear the planning request even
+when a P0-only opening keeps the administrator's request active.
+
+The drain never wakes a pane for this request. A turn or the usual bundle
+dispatch delivers it. A pending request updates in place. After delivery,
+a low buffer can escalate once when general or P0-only capacity opens,
+and again when no slots are used or planned and work can start. A P0-only
+opening still requires P0 work. The alerts reset when all openings are
+covered and at least three successors remain. Recovery also withdraws a
+still-pending request and prevents a failed delivery from requeuing it.
+If a warning fails to send during escalation, the next drain can still
+request the earlier warning when the shortage recedes.
+Overlapping drains trigger a fresh local check without waiting for each
+other. A held or unreadable pool leaves the prior state alone.
+
+Terminal startup failures also go directly to the administrator, even without
+bundle configuration or a known priority. Each failed attempt leaves a durable
+event before the first pane wake. The administrator receives one classified
+incident per attempt. A confirmed duplicate task or review does not trigger
+an incident. Quoted refusal text alone cannot suppress an alert. Item comments,
+requester notices, lost-start lines and Stop reminders omit the original
+diagnostic, which stays in the job or dropped ticket. Further failures within a minute join the
+next turn or reaper batch. If staging fails, the job record or dropped ticket
+retains the retry without sending the diagnostic to the administrator. Consuming the
+event retires any pending wake. An unconfirmed wake is never typed again. A launch
+handed back to the queue does not trigger an incident. Check
+`st agent spawn --list` for current lost starts and replacement work before
+requeueing. The incident records the failure even after recovery.
+
+For P0, only recorded `done` and `approve` results that need no decision
+join the routine bundle, even when due within two hours. This leaves deadline
+alerts unchanged. Other P0 results and all P0 dropped starts bypass the wait,
+including approvals with a refused lifecycle action or unproved landing.
+
+For P1 through P4, deadlines in the next two hours bypass the wait.
+At every priority, unreadable priority or deadline, missing records,
+unproven authorship, review caps and first alerts bypass the wait.
+A blocked job, failed job or lost start on P1 also bypasses it unless a live or
+queued job covers the same target. Governance events and human questions retain
+their usual path.
+If a queue insert fails, the usual immediate path can deliver a notice twice
+because suppressing it could lose the notice.
+
+Inspect `notice-bundles.sqlite3` under the state root with
+`SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
+wake counts once per represented kind. Count distinct sent pane batches in
+`notices` for a combined total. Compare result IDs against the job ledger.
+Result IDs distinguish recipients and outcomes even when a job name repeats.
+A delivery interrupted after claim stays `UNKNOWN`. Each pane attempt carries
+a unique notice marker. The prompt hook records the receiving session in
+`pane_receipts` only when the destination and complete attributed prompt match
+that attempt. It reads up to 65,536 characters plus one for overflow detection
+and stores no prompt text. A matching receipt prevents a reminder across
+restarts, including for P0 results, without changing the transport state.
+Missing, oversized or partial evidence leaves recovery available.
+
+After two minutes, an existing
+turn for that recipient can show the full grouped entries from an unconfirmed
+pane wake, even with no new notices. A confirmed turn retires that reminder.
+No pane wake repeats those entries. For an interrupted turn, later bundles
+list only the count, attempt time and items until confirmed. Check its destination and
+attempt time against the pane transcript before intervening. A confirmed
+non-send remains pending. The reaper warns once after twice the age threshold.
+Remove the table to disable batching and reap to flush remaining notices.

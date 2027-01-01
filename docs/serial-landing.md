@@ -23,7 +23,7 @@ mismatched direct evidence waits; a witness alone is insufficient. A changed
 SHA or start resets the witness. Initial
 or missing witness remains waiting; this conservatively covers the five-minute
 settle plus thirty-minute watch. Preview reads never persist a witness. Metrics credentials use the existing private
-`ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE` setting. No new credential or trust root is
+`ST_GOVERNOR_PUSHGATEWAY_USER` and `ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE` settings. No new credential or trust root is
 created. The existing hold is selected by `SHANTY_SERIAL_HOLD_FILE`.
 `QUIPU_SERVER` and `SHANTY_SERIAL_METRICS_URL` supply service coordinates; missing
 coordinates hold admission. Deployment configuration stays in the private repo.

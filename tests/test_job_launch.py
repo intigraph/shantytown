@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from shantytown import job_launch as jobs
+from shantytown import ephemeral as eph, job_launch as jobs
 from shantytown.actor_identity import IdentityError
 from shantytown.ephemeral import Request
 
@@ -199,6 +199,44 @@ def test_unbound_shared_or_partial_capability_refuses(capability, change):
         jobs.load(spec['principal'])
 
 
+@pytest.mark.parametrize('harness, args', [
+    ('codex', ['--remote', 'unix:///example']),
+    ('codex', ['--remote=unix:///example']),
+    ('codex', ['remote-control', 'start']),
+    ('claude', ['--remote-control', 'example']),
+    ('claude', ['--remote-control=example']),
+    ('claude', ['--rc']),
+    ('claude', ['--rc=example']),
+    ('claude', ['--remote']),
+    ('claude', ['--remote=example']),
+    ('claude', ['remote-control']),
+    ('claude', ['rc']),
+    ('claude', ['bridge']),
+])
+def test_remote_job_manifest_refused_before_probe(capability, monkeypatch, harness, args):
+    import hashlib
+    spec, save, path = capability
+    save(dict(spec, harness=harness, argv=['/usr/bin/' + harness, *args]))
+    slots = jobs.BASE / "slots.json"
+    plan = json.loads(slots.read_text())
+    plan["slots"][spec["principal"]]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    slots.write_text(json.dumps(plan))
+    monkeypatch.setattr(jobs.subprocess, 'run', lambda *a, **kw: pytest.fail('started helper'))
+    with pytest.raises(IdentityError, match='Remote Control'):
+        jobs.select(Request('task', 'item-1', harness=harness),
+                    root=spec['controller_root'], harness=harness, used=set())
+
+
+@pytest.mark.parametrize('harness, switch', [('codex', '--remote'), ('claude', '--remote-control')])
+def test_local_job_manifest_preserves_prompt(capability, harness, switch):
+    spec, save, _ = capability
+    for args in ([], ['Explain --remote and --remote-control'], ['--', switch],
+                 ['--', 'remote-control'], [switch + '-example']):
+        argv = ['/usr/bin/' + harness, *args]
+        save(dict(spec, harness=harness, argv=argv))
+        assert jobs.load(spec['principal'])[0]['argv'] == argv
+
+
 @pytest.mark.parametrize('fault', ['used', 'wrong-request', 'wrong-controller', 'duplicate-uid',
                                    'failed-switch', 'missing-helper'])
 def test_no_fallback_or_privileged_attempt_for_bad_selection(capability, monkeypatch, fault):
@@ -310,7 +348,8 @@ def test_same_uid_spoofed_sudo_environment_never_reaches_loader(monkeypatch):
 
 @pytest.mark.parametrize('platform', ['darwin', 'linux'])
 @pytest.mark.parametrize('fails', [False, True])
-def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, fails):
+@pytest.mark.parametrize('provider', ['claude', 'codex'])
+def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, fails, provider, tmp_path):
     import ctypes
     import resource
     monkeypatch.setattr(jobs.sys, 'platform', platform)
@@ -337,6 +376,24 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
     monkeypatch.setenv('PRIVATE_CONTROLLER_CREDENTIAL', 'synthetic-not-issued')
     def execute(path, argv, environment):
         assert current == {'uid': 51001, 'gid': 51001, 'groups': []}
+        if provider == 'claude':
+            assert environment['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] == '1'
+            assert argv[1] == '--settings'
+            assert argv[3:] == ['--resume', 'session', '--', '--settings=prompt']
+            assert json.loads(Path(argv[2]).read_text()) == {
+                'autoMemoryEnabled': False, 'env': {'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1'}}
+            assert settings.read_text() == stale
+            from shantytown.launched import FilesLaunches
+            from shantytown.runtime import ClaudeRuntime
+            monkeypatch.setattr(jobs, 'for_card', lambda root, card: (spec, 'fixture'))
+            runtime = ClaudeRuntime(None, lambda card: None, root=tmp_path)
+            launches = FilesLaunches(tmp_path / 'launched')
+            stamp = launches.record(spec['principal'], runtime.settings_path(None))
+            assert stamp.settings == argv[2]
+            assert launches.snapshot(spec['principal']) == Path(argv[2]).read_bytes()
+        else:
+            assert argv[-8:] == ['-c', 'features.memories=false', '-c', 'memories.generate_memories=false',
+                                 '-c', 'memories.use_memories=false', '--', 'prompt']
         assert 'PRIVATE_CONTROLLER_CREDENTIAL' not in environment
         assert environment['SEEDS_PRIORITY'] == 'background'
         assert environment['SHANTY_TASK'] == 'eph-task-sample-1'
@@ -351,14 +408,32 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
     spec = dict(uid=51001, gid=51001, home='/private/job', username='_stjobs',
                 principal='eph-task-123abc', root='/private/job-store', controller_root='/private/control',
                 workspace='/private/job/work',
-                argv=['/usr/bin/true'], environment={},
+                harness=provider, argv=['/bin/' + provider, 'resume', 'session', '--', 'prompt'],
+                environment={'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '0'},
                 request={'job': 'task', 'item': 'sample-1'})
+    if provider == 'claude':
+        settings = tmp_path / 'job.json'
+        stale = '{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}'
+        settings.write_text(stale)
+        spec.update(settings=str(settings), argv=['/bin/claude', '--settings', 'stale.json',
+                    '--resume', 'session', '--settings=' + stale, '--', '--settings=prompt'])
     if fails:
         with pytest.raises(PermissionError): jobs.execute(spec)
         assert events == ['groups', 'gid', 'uid']
     else:
         jobs.execute(spec)
         assert events == ['groups', 'gid', 'uid', 'cwd', 'fds', 'exec']
+
+
+def test_isolated_claude_stamp_is_unknown_before_private_copy_exists(tmp_path, monkeypatch):
+    from shantytown.runtime import ClaudeRuntime
+    settings = tmp_path / 'job.json'
+    settings.write_text('{"autoMemoryEnabled":true}')
+    spec = dict(settings=str(settings), harness='claude', argv=['/bin/claude'])
+    monkeypatch.setattr(jobs, 'for_card', lambda root, card: (spec, 'fixture'))
+    runtime = ClaudeRuntime(None, lambda card: None, root=tmp_path)
+    assert runtime.settings_path(None) is None
+    assert list(tmp_path.glob('.claude-launch-*')) == []
 
 
 def test_preview_never_executes_a_privileged_probe(capability, monkeypatch):
@@ -966,3 +1041,37 @@ def test_renderer_slot_refuses_other_names(capability, name):
     with pytest.raises(IdentityError, match='invalid renderer slot reservation'):
         run()
     assert not output.exists()
+
+
+def test_renderer_refuses_a_plain_slot_name(capability):
+    # Its file is not one of the eph-* manifests, so the plan and the files differ.
+    *_, output, run = render_fixture(capability, 1, names=['raptor-3f9a1c'])
+    with pytest.raises(IdentityError, match='differ from reviewed inventory'):
+        run()
+    assert not output.exists()
+
+
+def test_a_plain_name_is_never_a_protected_slot(capability, monkeypatch):
+    """The reviewed slot plan names its jobs; the plain_names setting does not."""
+    import hashlib
+    spec, _, path = capability
+    assert [row['principal'] for row, _ in jobs.inventory()] == [spec['principal']]
+    plain = 'raptor-3f9a1c'
+    root = Path(spec['controller_root'])
+    card = SimpleNamespace(name=plain, dangerous=True, workspace=spec['workspace'], harness='codex')
+    # Without a slot, and with a binding copied from one, the launch refuses.
+    monkeypatch.setattr(eph, 'read', lambda *args: dict(name=plain, job='task'))
+    with pytest.raises(IdentityError, match='no protected launch binding'):
+        jobs.for_card(root, card)
+    binding = dict(uid=spec['uid'], sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    monkeypatch.setattr(eph, 'read', lambda *args: dict(name=plain, job='task', uid_binding=binding))
+    with pytest.raises(IdentityError, match='invalid registered job principal'):
+        jobs.for_card(root, card)
+    row = json.loads(path.read_text().replace(spec['principal'], plain))
+    with pytest.raises(IdentityError, match='invalid registered job principal'):
+        jobs.validate_manifest(row, plain)
+    plan = json.loads((jobs.BASE/'slots.json').read_text())
+    plan['slots'][plain] = dict(uid=51002, sha256='a' * 64)
+    (jobs.BASE/'slots.json').write_text(json.dumps(plan))
+    with pytest.raises(IdentityError, match='slot reservation'):
+        jobs.inventory()

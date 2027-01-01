@@ -239,6 +239,9 @@ class _LivePanes:
     def __init__(self, screens):
         self._screens = list(screens)
 
+    def cmdline(self, pane):
+        return "claude --settings /s/worker.settings.json"
+
     def exists(self, pane):
         return True
 

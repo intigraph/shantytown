@@ -99,6 +99,8 @@ def test_uninstall_removes_the_plist_it_wrote(tmp_path):
     la = tmp_path / "LA"
     supervisor.install_launchd(ST_BIN, tmp_path / "root", agents_dir=la, path_env="")
     ran = []
+    changed, msg = supervisor.uninstall_launchd(run=ran.append, agents_dir=la, uid=501, dry_run=True)
+    assert changed and "would remove" in msg and list(la.iterdir()) and not ran
     changed, _ = supervisor.uninstall_launchd(run=ran.append, agents_dir=la, uid=501)
     assert changed and not list(la.iterdir())
     assert ran[0][:2] == ["launchctl", "bootout"]

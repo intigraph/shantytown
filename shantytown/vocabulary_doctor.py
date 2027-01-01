@@ -72,6 +72,7 @@ def check(prove, *, read=stored_blocked_on, root=None) -> tuple[int, str]:
              f"  ! {len(missing)} stored blockedOn spelling(s) are read by nothing, "
              "so those blockers do not hold work back:"]
     lines += [f"      {iri}" for iri in missing]
+    lines.append("    If the [operator] table is missing, add it to shantytown.toml.")
     lines.append("    fix: add each namespace to [operator] vocabulary_aliases in shantytown.toml")
     return ACTIONABLE, "\n".join(lines)
 
@@ -92,15 +93,11 @@ _LABEL = re.compile(r"(?:blocked:)?(?:needs-(?P<needs>[a-z0-9-]+)|decision-(?P<d
 _GENERIC = frozenset({"decision", "authority", "needed", "hold", "lists"})
 
 
-def stored_operator_handles(proof, *, timeout: int = 30) -> dict[str, set[str]]:
-    """{kind: distinct stored spellings} that name an operator handle.
-
-    label: needs-/decision-/-directive labels; title: the handle of "ASK <h>"
-    titles; notes: the field prefix of "<p>_quote:" note lines."""
+def _operator_patterns():
     schema, notes = seeds_plate.SCHEMA, seeds_plate.SEEDS + "ontology/notes"
     # ASK classification uses a title prefix, with no required colon.
     ask = r"^\\s*ASK\\s+([A-Za-z][A-Za-z0-9-]*)"
-    queries = {
+    return {
         "label": ("LCASE(STR(?v))", f"?s <{schema}keywords> ?v",
                   'REGEX(STR(?v), "^(blocked:)?(needs|decision)-[A-Za-z0-9-]+$|^[A-Za-z0-9-]+-directive$", "i")'),
         "title": (f'LCASE(REPLACE(STR(?v), "{ask}[\\\\s\\\\S]*$", "$1", "i"))',
@@ -111,8 +108,15 @@ def stored_operator_handles(proof, *, timeout: int = 30) -> dict[str, set[str]]:
                   '"^[\\\\s\\\\S]*[^A-Za-z0-9_]([A-Za-z][A-Za-z0-9_]*)_quote\\\\s*:[\\\\s\\\\S]*$", "$1"))',
                   f"?s <{notes}> ?v", 'REGEX(STR(?v), "[A-Za-z0-9_]_quote\\\\s*:")'),
     }
+
+
+def stored_operator_handles(proof, *, timeout: int = 30) -> dict[str, set[str]]:
+    """{kind: distinct stored spellings} that name an operator handle.
+
+    label: needs-/decision-/-directive labels; title: the handle of "ASK <h>"
+    titles; notes: the field prefix of "<p>_quote:" note lines."""
     found: dict[str, set[str]] = {}
-    for kind, (value, pattern, keep) in queries.items():
+    for kind, (value, pattern, keep) in _operator_patterns().items():
         query = (f"SELECT DISTINCT ({value} AS ?value) WHERE {{ {{ {_branches(proof, pattern)} }} "
                  f"FILTER({keep}) }} LIMIT {MAX_HANDLES + 1}")
         rows = seeds_plate._query(proof, query, timeout)["rows"]
@@ -178,6 +182,7 @@ def check_naming(prove, *, read=stored_operator_handles, root=None) -> tuple[int
              f'name "{policy.name}" / notes "{policy.notes}", so those items are not read '
              "as operator asks or directives:"]
     lines += [f"      {entry}" for entry in stale]
+    lines.append("    If the [operator] table is missing, add it to shantytown.toml.")
     lines.append("    fix: set [operator] name / notes_prefix in shantytown.toml to the handle "
                  "these items use, or add it to [operator] handle_aliases when it is the "
                  "same operator; list a handle that is not the operator in "

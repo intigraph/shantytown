@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,16 @@ def real_directory(path):
     return '..' not in path.parts and path.is_dir() and all(not p.is_symlink() for p in (path, *path.parents))
 
 
+def directory_identity(path):
+    try:
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode) and real_directory(path):
+            return info.st_dev, info.st_ino
+    except OSError as error:
+        raise ValueError('directory identity unreadable') from error
+    raise ValueError('directory changed')
+
+
 def projected_skill_links(tree):
     """The skill links st's tooling projection made in `tree`, proven by its
     receipt: every recorded link points at its recorded target outside the
@@ -131,11 +142,12 @@ def projected_skill_links(tree):
                      if (tree / harness / 'skills' / name).is_symlink())
 
 
-def allocated(path, links=frozenset()):
+def allocated(path, links=frozenset(), *, uv_cache=False):
     """Allocated bytes, matching du; never follow links or cross mounts.
 
     `links` are proven projected kit links: counted as links, not followed.
-    Any other directory link or mount point refuses."""
+    A verified uv cache also contains wheel links to archive directories.
+    Elsewhere any other directory link or mount point refuses."""
     device = path.stat().st_dev
     seen = set()
     total = 0
@@ -152,7 +164,7 @@ def allocated(path, links=frozenset()):
                 seen.add(key)
         for d in dirs:
             p = Path(folder) / d
-            if p in links and p.is_symlink():
+            if (uv_cache or p in links) and p.is_symlink():
                 st = p.lstat()
                 if (st.st_dev, st.st_ino) not in seen:
                     total += st.st_blocks * 512
@@ -299,10 +311,11 @@ def ignored_directories(tree, run=git):
         p = tree / rel.rstrip('/')
         if not rel or not derived(p) or not real_directory(p) or not inside(p, tree) or p == tree:
             continue
+        identity = directory_identity(p)
         tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
         if tracked.returncode or tracked.stdout:
             continue
-        yield p
+        yield p, identity
 
 
 # What job_validation puts in `.work/validation-*`: clones of a committed head
@@ -320,12 +333,47 @@ def validation_copies(tree, run=git):
     if not real_directory(parent):
         return
     for p in sorted(parent.glob('validation-*')):
-        if not real_directory(p) or not {e.name for e in p.iterdir()} <= VALIDATION_PARTS:
+        if not real_directory(p):
+            continue
+        identity = directory_identity(p)
+        if not {e.name for e in p.iterdir()} <= VALIDATION_PARTS:
             continue
         tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
         if tracked.returncode or tracked.stdout:
             continue
-        yield p
+        yield p, identity
+
+
+CACHEDIR_SIGNATURE = b'Signature: 8a477f597d28d172789f06886806bc55'
+
+
+def job_tool_caches(tree, owner, rec, run):
+    """A fresh job path and a cache tag prove more than a directory name.
+
+    Git can collapse the ignored .work tree to one entry even when an
+    individual file below it has since been added to the index.
+    """
+    from .ephemeral import JOB_TOOL_ENV
+    path = tree / '.work' / 'job-env' / JOB_TOOL_ENV['UV_CACHE_DIR']
+    if (not rec or rec.get('name') != owner or rec.get('workspace') != str(tree)
+            or rec.get('job_uv_cache') != str(path) or not real_directory(path)):
+        return
+    identity = directory_identity(path)
+    tag = path / 'CACHEDIR.TAG'
+    try:
+        if tag.is_symlink() or not tag.is_file():
+            return
+        with tag.open('rb') as stream:
+            if stream.read(len(CACHEDIR_SIGNATURE)) != CACHEDIR_SIGNATURE:
+                return
+        tracked = run('-C', tree, 'ls-files', '-z', '--', str(path.relative_to(tree)))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError('job cache inventory unreadable') from error
+    if tracked.returncode or tracked.stdout != '':
+        raise ValueError('job cache tracked or inventory unreadable')
+    if directory_identity(path) != identity:
+        raise ValueError('job cache directory changed during inventory')
+    yield path, identity
 
 
 # Beside held work only output whose name or mark proves it is a cache: `build`
@@ -539,6 +587,12 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
     Caller must prove the lifecycle boundary; no periodic caller is installed.
     """
+    if not dry_run:
+        from . import job_caller
+        trees = tuple(trees)
+        if why := job_caller.refusal(root, 'clean up worktrees', owner=owner, trees=trees):
+            log(f'cleanup {trigger}: refused: {why}')
+            return [dict(path=str(root), bytes=0, reason='cleanup refused: ' + why)]
     busy = in_use if busy is None else busy
     rows = []
     state = Path(root) / 'cleanup'
@@ -585,7 +639,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
             return 'workspace retained: ' + reason if reason else ''
 
         blocked = set()
-        candidates = []
+        candidates = {}
         for tree in trees:
             if real_directory(tree):
                 listing = run('-C', tree, 'worktree', 'list', '--porcelain')
@@ -615,24 +669,32 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if trigger not in ENDED:
                         continue
                 try:
-                    candidates.extend((p, 'ignored build output')
-                                      for p in ignored_directories(tree, run)
-                                      if tree not in blocked or held_rebuildable(p))
+                    found = {p: ('ignored build output', identity)
+                             for p, identity in ignored_directories(tree, run)
+                             if tree not in blocked or held_rebuildable(p)}
                     if trigger in ENDED:
-                        candidates.extend((p, 'validation copy') for p in validation_copies(tree, run))
+                        for p, identity in validation_copies(tree, run):
+                            found[p] = ('validation copy', identity)
+                        for p, identity in job_tool_caches(tree, owner, rec, run):
+                            found[p] = ('job tool cache', identity)
+                    candidates.update(found)
                 except ValueError as error:
-                    # One unreadable inventory must not stop other trees.
+                    # Whole-tree removal must not bypass an unknown inventory.
+                    blocked.add(tree)
                     rows.append(dict(path=str(tree), bytes=0, reason=str(error)))
         for target in cfg['targets']:
             p, repo = Path(target['path']), Path(target['repo'])
             if (p in registered and real_directory(p) and real_directory(repo) and p != repo
-                    and not inside(repo, p) and (p / 'CACHEDIR.TAG').is_file()
-                    and not (p / 'CACHEDIR.TAG').is_symlink()):
+                    and not inside(repo, p)):
+                identity = directory_identity(p)
+                tag = p / 'CACHEDIR.TAG'
+                if not tag.is_file() or tag.is_symlink():
+                    continue
                 refusal = guard(root, owner, repo, run=run, rec=rec)
                 if refusal:
                     rows.append(dict(path=str(p), bytes=0, reason=refusal))
                     continue
-                candidates.append((p, 'declared cargo target'))
+                candidates.setdefault(p, ('declared cargo target', identity))
         # In-tree Cargo targets participate in the same per-repository
         # warm policy as external targets; other derived output is disposable.
         # An ended job's tree is never resumed in place, so keeping its own
@@ -643,12 +705,13 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
             common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
             if common.returncode:
                 continue
-            for path, _ in candidates:
+            for path in candidates:
                 if path.name == 'target' and inside(path, tree):
                     groups.setdefault(common.stdout.strip(), []).append(path)
         for targets in groups.values():
             keep.add(max(targets, key=lambda p: p.stat().st_mtime_ns))
-        for path, reason in dict(candidates).items():
+        for path, (reason, identity) in candidates.items():
+            job_cache = reason == 'job tool cache'
             repository = next((t for t in trees if inside(path, t)), None)
             if repository is None:
                 repository = next(Path(t['repo']) for t in cfg['targets'] if Path(t['path']) == path)
@@ -668,7 +731,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 rows.append(dict(path=str(path), bytes=0, reason='in use' if use else 'process state unknown'))
                 continue
             try:
-                size = allocated(path)
+                size = allocated(path, uv_cache=job_cache)
             except (OSError, ValueError) as error:
                 # A refused nested link/mount must not stop independent paths.
                 rows.append(dict(path=str(path), bytes=0,
@@ -681,8 +744,19 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
             # A second observation immediately before removal, under the
             # lock; uncertain process reads never count as an idle target.
             with held(state):
-                if not real_directory(path) or busy(path) is not False:
-                    rows.append(dict(path=str(path), bytes=0, reason='use changed or unknown'))
+                try:
+                    if busy(path) is not False:
+                        raise ValueError('use changed or unknown')
+                    if job_cache:
+                        fresh = list(job_tool_caches(repository, owner, rec, run))
+                        if fresh != [(path, identity)]:
+                            raise ValueError('job cache ownership or directory changed')
+                    if directory_identity(path) != identity:
+                        raise ValueError('directory changed')
+                except ValueError as error:
+                    # Removing the whole tree later would undo this refusal.
+                    blocked.add(repository)
+                    rows.append(dict(path=str(path), bytes=0, reason=str(error)))
                     continue
                 shutil.rmtree(path)
             rows.append(dict(path=str(path), bytes=size, reason=reason))

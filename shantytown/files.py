@@ -152,7 +152,10 @@ class FilesRegistry:
         the card and the hooks cannot disagree. Preserves fields the tier does
         not own (pane).
         """
+        from .ephemeral import reserved_name_refusal
         from .harness_options import validate
+        if why := reserved_name_refusal(self.root.parent, agent.name):
+            raise ValueError(why)
         options = validate(agent.harness_options)
         self.root.mkdir(parents=True, exist_ok=True)
         p = self.root / f"{agent.name}.json"
@@ -381,6 +384,10 @@ class FilesTracker:
         comment = fields.pop('transition_comment', None)
         selected = fields.pop("blocker_kind", None)
         reason = fields.pop("defer_reason", None)
+        added, removed = (tuple(fields.pop(verb + "_labels", ())) for verb in ("add", "remove"))
+        # Older updates stored CLI comma strings. Iterating one would erase every hold.
+        if (selected is not None or added or removed) and isinstance(d.get("labels"), str):
+            d["labels"] = [v.strip() for v in d["labels"].split(",") if v.strip()]
         if selected is not None:
             labels = [v for v in (d.get("labels") or [])
                       if v not in set(BLOCKER_KIND_LABELS.values())]
@@ -390,6 +397,8 @@ class FilesTracker:
             notes = (d.get("notes") or "").rstrip()
             d["notes"] = (merge_deferral_notes(notes, reason)[0]
                           if MARKER_PREFIX.search(reason) else f"{notes}\n{reason}".strip())
+        if added or removed:
+            d["labels"] = [v for v in d.get("labels") or [] if v not in {*added, *removed}] + list(added)
         d.update({k: v for k, v in fields.items() if v is not None})
         if comment is not None:
             d.setdefault('comments', []).append(dict(text=comment))
@@ -424,6 +433,30 @@ class FilesTracker:
 # the copy was "identical to beads._PLATE_RANK" — which was true, and is exactly
 # the arrangement that lets two backends drift apart without anything failing.
 # _PLATE_RANK is re-exported here because this module's readers refer to it.
+
+
+def review_results(tracker: FilesTracker, repo: str, pr: int):
+    """Recorded review results of one pull request, oldest first (review_gate).
+
+    A function for the reason that plate is one: Tracker stays three methods."""
+    from . import review_gate
+    from .answer import Answer
+    out = []
+    if tracker.root.is_dir():
+        # The numeric id is the only creation order that this format keeps.
+        for path in sorted(tracker.root.glob("st-*.json"), key=lambda p: (len(p.stem), p.stem)):
+            row = json.loads(path.read_text())
+            text = row.get("description")
+            if (row.get("close_reason") != "Completed run evidence" or not isinstance(text, str)
+                    or not text.startswith(review_gate.result_prefix(repo, pr))):
+                continue
+            parent = json.loads(tracker._path(row["parent"]).read_text())
+            bodies = [str(c.get("body") or c.get("text") or "") for c in parent.get("comments") or ()]
+            # This format stores no creation time. The file's own is that time
+            # only until the first update; after it, the time is unknown.
+            at = path.stat().st_mtime if row.get("revision") == 1 else None
+            out.append(review_gate.result(repo, pr, path.stem, row.get("created_by"), text, bodies, at))
+    return Answer.complete_read(out, how="run evidence in the files tracker")
 
 
 def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
@@ -503,3 +536,19 @@ def items(tracker: FilesTracker) -> list[WorkItem]:
     if not root.is_dir():
         return []
     return [tracker._read(p, p.stem) for p in sorted(root.glob("*.json"))]
+
+
+def handoff_statuses(tracker: FilesTracker, identifiers):
+    from .item_status import ITEM_STATUSES
+
+    statuses = dict.fromkeys(identifiers)
+    for ident in statuses:
+        if Path(ident).name != ident:
+            continue
+        try:
+            status = json.loads(tracker._path(ident).read_text())['status']
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        if status in ITEM_STATUSES:
+            statuses[ident] = status == 'closed'
+    return Answer.complete_read(statuses, how="local handoff status map")

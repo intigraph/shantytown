@@ -29,6 +29,7 @@ from pathlib import Path
 import sys
 import time
 
+from . import job_names
 from .protocols import SubmissionObserved
 
 
@@ -127,9 +128,9 @@ def _codex_launch_body(pane: str, text: str) -> bool:
     by the attributed sender and the completion marker launch delivery ends
     them with; an ordinary message never carries both.
     """
-    # Named-list jobs reuse a short name with a -N suffix once it is taken;
-    # without it, eph-task-dilo-3 got an unframed launch body.
-    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
+    # Every job-name shape: a narrower pattern gave eph-task-dilo-3 an unframed
+    # launch body.
+    if re.fullmatch('st-' + job_names.ANY, pane):
         return True
     last = text.rstrip('\n').rsplit('\n', 1)[-1]
     return (text.startswith('[from st startup] ')
@@ -163,7 +164,7 @@ def _codex_owned_input(screen: str, text: str) -> bool:
     retry. Never accept the dim suggestion as typed input.
     """
     from . import triage
-    if not text or triage.input_state(screen) != triage.INPUT_QUEUED:
+    if not text or triage.input_state(screen, for_submission=True) != triage.INPUT_QUEUED:
         return False
     framed = triage.codex_composer(screen)
     if framed is not None:
@@ -367,6 +368,8 @@ class PaneNotAgent(RuntimeError):
     message was not delivered.
     """
 
+    pending_custody: str | None = None
+
 
 class PaneTaskList(PaneNotAgent):
     """No existing task is selected, so message input would create a task."""
@@ -374,6 +377,15 @@ class PaneTaskList(PaneNotAgent):
 
 class PaneSubmissionUnverified(PaneNotAgent):
     """Keystrokes may have arrived; submission is not confirmed. Do not resend."""
+
+
+class PaneCodexSignedOut(PaneSubmissionUnverified):
+    """Codex shows its sign-in menu, not a composer; no Enter was sent.
+
+    A subclass of PaneSubmissionUnverified so every caller keeps its rule
+    against resending. Retrying is pointless anyway: only a person's
+    `codex login` brings the composer back (see codex_auth).
+    """
 
 
 class PaneBusyDeferred(PaneSubmissionUnverified):
@@ -471,6 +483,21 @@ class Tmux:
             return False
         return any(pane in line.split() for line in r.stdout.splitlines())
 
+    def live_agent_panes(self) -> dict[str, str]:
+        """Resolve unique live targets so session aliases cannot page the same pane."""
+        result = subprocess.run(self._cmd('list-panes', '-a', '-F',
+            '#{pane_id}\t#{session_name}\t#{pane_dead}\t#{pane_current_command}'),
+            capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            return {}
+        targets = {}
+        for line in result.stdout.splitlines():
+            pane, session, dead, command = line.split('\t')
+            live = dead == '0' and command in {'claude', 'codex', 'node'}
+            for target in (pane, session):
+                targets[target] = pane if live and target not in targets else None
+        return {name: pane for name, pane in targets.items() if pane}
+
     def owner_state(self, pane: str) -> str:
         """Checked process census for release policy; exists() hides read errors."""
         if not pane:
@@ -537,6 +564,40 @@ class Tmux:
             return None
         return hashlib.sha256(f'{pid}:{started}:{line}'.encode()).hexdigest()
 
+    def _runtime_pane_pid(self, pane, *, require_unique=False):
+        try:
+            r = subprocess.run(
+                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
+                capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        if require_unique:
+            # Discovery cannot attribute a flag to a session's first pane.
+            # Only the outer fields have fixed syntax. Keep session spaces intact.
+            explicit = re.fullmatch(r"%[0-9]+", pane)
+            match = None
+            for line in r.stdout.splitlines():
+                row = re.fullmatch(r"([0-9]+) (.+) (%[0-9]+)", line)
+                if not row:
+                    return None
+                pid, session, pane_id = row.groups()
+                if pane == (pane_id if explicit else session):
+                    if match is not None:
+                        return None
+                    match = pid
+            return match
+        pids = [ln.split()[0] for ln in r.stdout.splitlines()
+                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
+        if not pids:
+            return None
+        root = pids[0]
+        if not root.isdecimal():
+            return None
+        return root
+
     def _runtime_process(self, pane):
         """The launch command line of the AGENT PROCESS running in `pane`.
 
@@ -578,21 +639,8 @@ class Tmux:
         with its own environment and inheriting it here would let the checker's
         own CODEX_HOME answer a question about somebody else's agent.
         """
-        try:
-            r = subprocess.run(
-                self._cmd("list-panes", "-a", "-F", "#{pane_pid} #{session_name} #{pane_id}"),
-                capture_output=True, text=True, timeout=2,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if r.returncode != 0:
-            return None
-        pids = [ln.split()[0] for ln in r.stdout.splitlines()
-                if len(ln.split()) > 1 and pane in ln.split()[1:3]]
-        if not pids:
-            return None
-        root = pids[0]
-        if not root.isdecimal():
+        root = self._runtime_pane_pid(pane)
+        if root is None:
             return None
         # Darwin has neither GNU etimes nor --ppid. Enumerate only this
         # pane's immediate children, then ask ps for those explicit PIDs; never
@@ -827,11 +875,16 @@ class Tmux:
                             and observed.matches(pane, text)
                             and runtime and self.runtime_identity(pane) == runtime):
                         custody.submitted(observed, runtime)
-                except Exception:
+                except Exception as exc:
                     # A failed observation must not discard the original failure
                     # or its durable ownership record.
                     try:
                         custody.failed(self, multiline=True)
+                        # Only expose a durable handoff, never infer one from
+                        # the exception (a busy refusal can have no custody).
+                        if (isinstance(exc, PaneNotAgent) and custody.record
+                                and custody.record['state'] in ('queued', 'deferred')):
+                            exc.pending_custody = custody.record['id']
                     except Exception:
                         pass
                     raise
@@ -910,6 +963,14 @@ class Tmux:
                     claude_birth = self.session_created(pane)
             if codex:
                 from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
+                from .codex_auth import signed_out
+                if signed_out(before):
+                    # Keys typed into the sign-in menu move its selection, and
+                    # Enter would start a login that needs a person.
+                    _journal_send(pane, "<refused:codex-signed-out>")
+                    raise PaneCodexSignedOut(
+                        f"Codex is signed out in {pane} (sign-in screen, no composer); "
+                        f"nothing typed")
                 if (submit and custody is not None
                         and _codex_submission_busy(before)
                         and input_state(before) in (INPUT_EMPTY, INPUT_PLACEHOLDER)):
@@ -1039,7 +1100,6 @@ class Tmux:
             # composer (into its queued follow-ups) ends the wait instead, and
             # the checks after the key report what actually happened.
             strict = _codex_launch_body(pane, text)
-            seen_typed = False
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
@@ -1055,7 +1115,16 @@ class Tmux:
                 if not self._confirmed_codex(pane, self.foreground(pane)):
                     raise PaneSubmissionUnverified(
                         "UNVERIFIED: typed Codex input not observed before initial submission")
-                if triage.input_state(current) == triage.INPUT_QUEUED:
+                # Codex drew its composer, then swapped to the sign-in menu
+                # when its token refresh failed mid-paste. Stop at once, Enter
+                # unsent, instead of polling out the whole wait.
+                from .codex_auth import signed_out
+                if signed_out(current):
+                    raise PaneCodexSignedOut(
+                        f"Codex signed out in {pane} while its input was typed "
+                        f"(sign-in screen replaced the composer); Enter not sent")
+                state = triage.input_state(current, for_submission=True)
+                if state == triage.INPUT_QUEUED:
                     if not launch:
                         break
                     # Large pastes can keep repainting after the composer
@@ -1063,14 +1132,15 @@ class Tmux:
                     # Compare only the composer, so unrelated chrome cannot
                     # keep a settled paste waiting forever. This authorizes
                     # the first key only, never a retry of clipped input.
-                    seen_typed = True
                     composer = triage.codex_composer(current) or current
                     stable_polls = stable_polls + 1 if composer == previous_composer else 0
                     previous_composer = composer
                     if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
                         break
                 else:
-                    if seen_typed and not strict:
+                    # Losing sight of the composer cannot prove it emptied.
+                    if (previous_composer is not None and not strict
+                            and state in (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER)):
                         break
                     previous_composer = None
                     stable_polls = 0
@@ -1218,7 +1288,7 @@ class Tmux:
         was_busy = _codex_submission_busy(before)
         # The experiment adds a retained-frame gate; flag OFF preserves
         # the existing owned-composer retry for launches and crew alike.
-        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane))
+        launch = bool(re.fullmatch('st-' + job_names.ANY, pane))
         guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
@@ -1418,6 +1488,26 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "-l", "--", key),
                        check=True)
 
+    def _job_size(self) -> tuple[int, int]:
+        width, height = 160, 88
+        override = os.environ.get("SHANTY_JOB_TMUX_SIZE", "")
+        if re.fullmatch(r"[0-9]{1,3}x[0-9]{1,3}", override):
+            cols, rows = map(int, override.split("x"))
+            if 80 <= cols <= 500 and 24 <= rows <= 300:
+                width, height = cols, rows
+
+        # A cold server has no options to query yet. On a running server
+        # preserve each larger dimension without changing its other sessions.
+        try:
+            result = subprocess.run(self._cmd("show-options", "-gv", "default-size"),
+                                    capture_output=True, text=True, timeout=2)
+        except subprocess.TimeoutExpired:
+            return width, height
+        if result.returncode == 0 and re.fullmatch(r"[0-9]+x[0-9]+", result.stdout.strip()):
+            cols, rows = map(int, result.stdout.split("x"))
+            return max(width, cols), max(height, rows)
+        return width, height
+
     def new_session(self, name: str, cwd: str | None = None) -> str:
         """Create a DETACHED, EMPTY session; return its address (the name).
 
@@ -1438,7 +1528,12 @@ class Tmux:
         """
         if self.exists(name):
             raise RuntimeError(f"session {name!r} already exists — stop it first")
+        from .ephemeral import is_ephemeral_name
+        job = name.startswith("st-") and is_ephemeral_name(name[3:])
         argv = ["new-session", "-d", "-s", name]
+        if job:
+            width, height = self._job_size()
+            argv += ["-x", str(width), "-y", str(height)]
         if cwd and Path(cwd).is_dir():
             # Only when it EXISTS: tmux fails the whole new-session on a missing
             # -c, and a launch refused because a directory is not there yet is a
@@ -1461,8 +1556,7 @@ class Tmux:
             try:
                 subprocess.run(
                     self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-                from .ephemeral import is_ephemeral_name
-                if name.startswith('st-') and is_ephemeral_name(name[3:]):
+                if job:
                     # Preserve native exit facts until ordinary job teardown.
                     subprocess.run(self._cmd('set-option', '-w', '-t', name,
                         'remain-on-exit', 'on'), check=True)
@@ -1470,8 +1564,26 @@ class Tmux:
                 subprocess.run(self._cmd("kill-session", "-t", name),
                                capture_output=True, text=True)
                 raise
+        self._title_job(name)
         self._bound_memory(name)
         return name
+
+    def _title_job(self, name: str) -> None:
+        """Show the kind of a plain-named job in its window's name.
+
+        Display only. Every command addresses the session, whose name stays
+        `st-<name>`; the title does not start with it, so tmux cannot take the
+        window for the target. The harness owns the pane's own title and
+        overwrites it, hence the window. A title that fails never stops a launch.
+        """
+        from .job_names import is_plain
+        if not name.startswith("st-") or not is_plain(name[3:]):
+            return
+        from .ephemeral import display_title
+        title = display_title(self.delivery_root, name[3:])
+        for argv in (("rename-window", "-t", f"={name}:", title),
+                     ("set-option", "-w", "-t", f"={name}:", "allow-rename", "off")):
+            subprocess.run(self._cmd(*argv), capture_output=True, text=True)
 
     def _bound_memory(self, name: str) -> None:
         """Put a MemoryMax around the new pane (aegis-0j0n1n). Never fatal.
@@ -1538,6 +1650,18 @@ class Tmux:
                 fh.write(f"{stamp} pane={name} scope={scope} {verdict}\n")
         except Exception:
             pass                # a launch must never fail because a log could not be written
+
+    def pane_identity(self, name: str) -> tuple[str, str, str, str]:
+        """Read pane and server together because pane numbers are local to a server."""
+        result = subprocess.run(
+            self._cmd("list-panes", "-t", name, "-F",
+                      "#{pane_pid} #{pane_id} #{pid} #{socket_path}"),
+            capture_output=True, text=True,
+        )
+        match = re.fullmatch(r"([1-9][0-9]*) (%[0-9]+) ([1-9][0-9]*) (/[^\r\n]+)\n?", result.stdout)
+        if result.returncode or not match:
+            raise ValueError("missing or ambiguous launch pane")
+        return match[1], match[2], match[3], match[4]
 
     def pane_pid(self, name: str) -> str | None:
         """The pid of the pane's shell, or None when it cannot be read."""

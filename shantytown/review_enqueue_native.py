@@ -21,7 +21,15 @@ from .actor_identity import IdentityError
 from .recruit_store import _directory
 
 MAX_BINDING = 2 * 1024 * 1024
+# A fixed path, deliberately not configuration. Whatever names this file names
+# the controller's admission policy, and that value stays unwritten on every
+# host: an [env] or ambient override would let whoever starts the adapter pick
+# the policy it trusts. Moving it to a neutral path is a root-side migration.
 CONTROLLER_POLICY = Path('/etc/aegis/service-admission-controller.json')
+
+
+def controller_policy(root=None):
+    return CONTROLLER_POLICY
 
 
 def _read(directory, name, *, owner, maximum):
@@ -60,10 +68,10 @@ def _operator_file(path):
         os.close(parent)
 
 
-def controller_ready():
+def controller_ready(root=None):
     # Native queue transport otherwise preserves its legacy behavior when this
     # policy is absent. The new adapter must never take that fallback.
-    with os.fdopen(_operator_file(CONTROLLER_POLICY), 'rb') as stream:
+    with os.fdopen(_operator_file(controller_policy(root)), 'rb') as stream:
         if os.fstat(stream.fileno()).st_size > 4096:
             raise IdentityError('controller policy exceeds bound')
         value = json.loads(stream.read(4097), object_pairs_hook=custody._unique)
@@ -85,7 +93,7 @@ def checked_attempt(request, root):
     cfg, error = config.load_or_default(Path(root))
     if error or not cfg.ephemeral.review_enqueue_enabled:
         raise IdentityError('native Action configuration absent, off or unproved')
-    controller_ready()
+    controller_ready(root)
     with custody.Store(root) as store:
         intent = store.read(request['intent'])
     if (intent is None or intent['state'] != 'attempting'

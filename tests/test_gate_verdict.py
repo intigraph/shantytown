@@ -137,7 +137,7 @@ def test_signer_key_file_is_private_ring_pkcs8_and_round_trips(tmp_path):
 def test_a_signed_verdict_from_a_non_author_agent_approves_its_head(q):
     gv.write(_record(), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
     turtle, graph = q.knots[0]
-    assert graph == GRAPH and "aegis:GateApproval" in turtle and "aegis:Verdict" in turtle
+    assert graph == GRAPH and "st:GateApproval" in turtle and "st:Verdict" in turtle
     out = _approval(q)
     assert out["approved"] and out["author_agent"] == "lex"
     assert [a["by"] for a in out["approvals"]] == ["eph-review-aaaaaa"]
@@ -857,3 +857,41 @@ def test_a_verify_that_times_out_is_still_not_approved(monkeypatch):
     monkeypatch.setattr(gv.urllib.request, "urlopen", urlopen)
     with pytest.raises(gv.VerdictError, match="timed out"):
         gv.Quipu("http://q.invalid")._post("/verdict/verify", {}, {})
+
+
+def test_the_prefix_label_is_cosmetic_so_records_written_before_it_changed_read_the_same(q):
+    """The label in st's Turtle changed; the IRIs it abbreviates did not. A record
+    written under the old label and one written now are the same triples, so
+    stored approvals and authorship stay readable by every query."""
+    rdflib = pytest.importorskip("rdflib")
+    from rdflib.compare import isomorphic
+    gv.write(_record(), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=NODE, agent="lex")
+    for turtle, _ in q.knots:
+        assert "@prefix st: <%s>" % gv.ontology_base() in turtle
+        earlier = turtle.replace("st:", "legacylabel:")
+        now, then = rdflib.Graph().parse(data=turtle, format="turtle"), rdflib.Graph().parse(data=earlier, format="turtle")
+        assert len(now) > 0 and isomorphic(now, then)
+        assert all(str(p).startswith(gv.ontology_base()) for p in now.predicates() if str(p) != str(rdflib.RDF.type))
+    # A server may hand an agent back compacted under its own label.
+    assert gv._local("legacylabel:lex") == "lex" and gv._local(gv.ontology_base() + "Lex") == "lex"
+
+
+def test_replayed_scoped_approval_signs_original_comment_link(root, q, monkeypatch):
+    from shantytown import review_scope as scope
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=NODE, agent="lex")
+    rec = _rec(root, job="review", state=eph.LIVE, review_scope="save")
+    url = "https://github.com/o/n/pull/5#issuecomment-1"
+    summary = f"APPROVE\n{scope.IN}\n{scope.OUT}\nPrivate note"
+    posted = []
+    monkeypatch.setattr(cli, "_spawn_post_review_comment",
+                        lambda *args: posted.append(args[-1]) or (url, "posted"))
+    for _ in range(2):
+        evidence, _ = cli._spawn_direct_review_comment(root, rec, "approve", HEAD, summary)
+    assert len(posted) == 1 and "Private" not in posted[0]
+    assert evidence == url
+    _, problem = cli._spawn_write_verdict(
+        _args(root, "--report"), rec, "approve", HEAD, evidence,
+        gh=lambda path: _pr(), quipu=q, now=NOW)
+    assert not problem and _approval(q)["approved"]
+    assert any(url in turtle for turtle, graph in q.knots if graph == GRAPH)

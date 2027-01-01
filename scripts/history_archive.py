@@ -36,6 +36,14 @@ def _recaptured(path, target):
     return match.group(1) if match else None
 
 
+def _sync_directory(path):
+    directory = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _preserve(target, saved, expected):
     """Keep exact predecessor bytes, exclusively, before changing a citation."""
     try:
@@ -60,11 +68,7 @@ def _preserve(target, saved, expected):
             if _private_digest(saved) != expected:
                 raise ValueError("archive predecessor raced; retain it")
         Path(temporary).unlink()
-        directory = os.open(target.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(target.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -185,7 +189,7 @@ def _publication_lock(target):
         os.close(fd)
 
 
-def _publish_locked(path, writer, target, link):
+def _publish_locked(path, writer, target, link, durable=False):
     if link is not None and _recaptured(path, target):
         digest = _private_digest(target)
         origin = _origin(target)
@@ -196,27 +200,97 @@ def _publish_locked(path, writer, target, link):
     try:
         with os.fdopen(fd, 'wb') as stream:
             writer(stream)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
         # A retargeted citation must not redirect a publication already staged.
         current, current_link = destination(path)
         if current != target or current_link != link:
             raise ValueError(f"archive citation changed during publication: {path}")
         os.replace(temporary, target)
+        if durable:
+            _sync_directory(target.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
-def publish(path, writer):
+def publish(path, writer, durable=False):
+    """Replace a private leaf. `durable` returns only when it is on the disk.
+
+    A caller that then writes a record about this leaf needs that: a relocated
+    leaf can be on another filesystem, so after a crash the record could be
+    there without the bytes it describes.
+    """
     path = Path(path)
     target, link = destination(path)
     with _publication_lock(target):
         # The citation may have changed while selecting/acquiring its lock.
         if destination(path) != (target, link):
             raise ValueError(f'archive citation changed before publication: {path}')
-        _publish_locked(path, writer, target, link)
+        _publish_locked(path, writer, target, link, durable)
 
 
-def atomic_write(path, data):
-    publish(path, lambda stream: stream.write(data))
+def atomic_write(path, data, durable=False):
+    publish(path, lambda stream: stream.write(data), durable)
+
+
+def read_prefix(stream, size, digest):
+    """Hash the next `size` bytes; False when the stream is shorter."""
+    while size:
+        chunk = stream.read(min(size, 1 << 20))
+        if not chunk:
+            return False
+        digest.update(chunk)
+        size -= len(chunk)
+    return True
+
+
+def extend(path, keep, expected, data):
+    """Keep the first `keep` bytes of a private leaf and put `data` after them.
+
+    Returns the running sha256 of the kept bytes, or None when they are not the
+    `expected` ones; then nothing was written. Rewriting a whole derivative for a
+    few new records cost more than cleaning them. An interrupted append leaves
+    the kept prefix intact, so a later call can prove it and continue.
+
+    The data is on the disk when this returns. The caller's record of the append
+    is a small new file that reached the disk first: after a crash it called the
+    old, shorter derivative current, and the last records stayed missing.
+    """
+    path = Path(path)
+    target, link = destination(path)
+    with _publication_lock(target):
+        if destination(path) != (target, link):
+            raise ValueError(f'archive citation changed before publication: {path}')
+        with open(os.open(target, os.O_RDWR | os.O_NOFOLLOW), 'r+b') as stream:
+            digest = hashlib.sha256()
+            if not read_prefix(stream, keep, digest) or digest.hexdigest() != expected:
+                return None
+            info = os.fstat(stream.fileno())
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_nlink == 1 and not info.st_mode & 0o077
+                    and not (link is not None and _recaptured(path, target))):
+                stream.truncate(keep)
+                stream.seek(keep)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+                return digest
+
+            # Changing these bytes in place would change a second hard link, keep
+            # a public mode or lose a predecessor that has to be retained.
+            def write(outgoing):
+                stream.seek(0)
+                left = keep
+                while left:
+                    chunk = stream.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise ValueError(f'archive changed during publication: {path}')
+                    outgoing.write(chunk)
+                    left -= len(chunk)
+                outgoing.write(data)
+            _publish_locked(path, write, target, link, durable=True)
+            return digest
 
 
 def copy_archive(source, path):

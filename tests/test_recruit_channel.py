@@ -3,7 +3,8 @@ from dataclasses import replace
 import os
 import socket
 import threading
-import time
+import select
+from types import SimpleNamespace
 
 import pytest
 
@@ -118,10 +119,28 @@ def test_lost_response_does_not_retract_prepared_state(synthetic_peer):
         handoff.prepare(ctx.signed(), **ctx.kwargs)
 
 
-def test_late_admission_keeps_state_and_refuses_late_reply(synthetic_peer):
+@pytest.fixture
+def delay_reply(monkeypatch):
+    # A slow sender can exhaust the reply budget before preparation. Let
+    # the real socket become readable, then charge only the operation.
+    elapsed = 0.0
+
+    def wait(read, write, error, timeout):
+        return select.select(read, write, error, 30 if read else timeout)
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(channel, 'time', SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(channel, 'select', SimpleNamespace(select=wait))
+    return advance
+
+
+def test_late_admission_keeps_state_and_refuses_late_reply(synthetic_peer, delay_reply):
     ctx = synthetic_peer
     def slow_governor(_):
-        time.sleep(0.08)
+        delay_reply(0.08)
         return ''
     with pytest.raises(transport.DeliveryUnknown):
         connected(ctx, kwargs=ctx.kwargs | {'governor': slow_governor}, timeout=0.04)

@@ -50,6 +50,7 @@ from .inbox import (OperationClaimRefused, is_deploy_operation, is_anchor, is_de
                     is_ops_record, is_unfeedable)
 from .ask_visibility import is_ask
 from . import handoff_text
+from . import job_first
 
 
 def _root(argv: list[str]) -> Path:
@@ -133,7 +134,36 @@ def haul_hold_reason(root, agent: str) -> str:
     return gaming.read(Path(root)).refusal
 
 
-def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, strict=False) -> list[str]:
+class PaneUnknown(ValueError):
+    """A strict census could not tell a pane's state; never read as not idle.
+
+    `workers` maps each worker's name to a short reason code. Without the name
+    a voided count could not be traced to the pane that voided it. Never put
+    pane contents here: it reaches the failure note and the log."""
+
+    def __init__(self, message, workers=None):
+        super().__init__(message)
+        self.workers = dict(workers or {})
+
+
+def _pane_state(panes, pane, runtime, **bounded) -> str:
+    """One read of one pane, as a verdict. The screen itself stays in here."""
+    from . import triage as triage_mod
+    from .runtime import asks_a_question, auth_expired, limit_reached
+    screen = panes.capture(pane, attrs=True, **bounded)
+    plain = triage_mod.strip_attrs(screen)
+    # A login-expired pane, or one out of model budget, renders idle but cannot
+    # run a single call. Counted as free, it once blocked the coordinator's stop
+    # to go feed agents that could not work, so both have their own verdict.
+    return triage_mod.work_state(
+        screen, runtime.shows_ready_ui(plain),
+        awaiting=asks_a_question(runtime, plain),
+        auth_dead=auth_expired(runtime, plain),
+        limited=limit_reached(runtime, plain))
+
+
+def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, strict=False,
+                          looks=None) -> list[str]:
     """IDLE workers st can actually dispatch to — the same idle verdict `st crew`
     shows, gated on the `send` wiring so a dark worker is never counted as free.
     When `root` is given, additionally gated on the launch stamp: agents st did
@@ -162,11 +192,15 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
     wiring) and each was added because it was measured missing. Re-deriving them
     for leads is exactly the drift the paragraph above forbids — the two would
     agree until the night they don't.
+
+    `looks` (idle_work.PaneLooks) is passed by the idle census only. It reads an
+    UNSURE pane once more and collects in `looks.unknown` every worker whose
+    pane or wiring stayed unknown. `strict` raises for those once every pane has
+    been read; any other caller that counts must check `looks.unknown` itself.
     """
     from . import session_budget as _sb
     from . import triage as triage_mod
-    from .runtime import (asks_a_question, auth_expired, limit_reached,
-                          live_wiring)
+    from .runtime import live_wiring
     # tend owns the retirement predicate; imported HERE rather than at module
     # level to match this function's other deferred imports and to keep
     # feed_check free of a top-level dependency on the supervisor.
@@ -175,7 +209,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
 
     dark = dark_agents(root)
     stamped = st_launched_agents(root) if root is not None else None
-    out = []
+    cards = []
     for ag in reg.all().exact():
         if ag.role not in roles or not ag.pane or not panes.exists(ag.pane):
             continue
@@ -196,24 +230,16 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
         if stamped is not None and ag.name not in stamped:
             continue                     # no launch stamp -> not launched by st
                                          # -> not ours to feed (st_launched_agents)
-        screen = panes.capture(ag.pane, attrs=True)
-        plain = triage_mod.strip_attrs(screen)
-        # auth_dead (aegis-arma): a login-expired pane renders idle, and counting
-        # it feedable is the measured failure — the coordinator was BLOCKED from
-        # stopping to go feed nine agents none of which could run a single call.
-        # An auth-dead worker's verdict is AUTH_DEAD, not IDLE, so it falls out
-        # of `free` here — dead panes must never hold the coordinator hostage.
-        # A LIMITED worker's verdict is LIMITED, not IDLE, so it falls out of
-        # `free` here for the same reason an auth-dead one does: a pane whose
-        # model is out of budget cannot run a single call, and feeding it spends
-        # a dispatch to produce a banner.
-        state = triage_mod.work_state(
-            screen, runtime.shows_ready_ui(plain),
-            awaiting=asks_a_question(runtime, plain),
-            auth_dead=auth_expired(runtime, plain),
-            limited=limit_reached(runtime, plain))
-        if strict and state == triage_mod.UNSURE:
-            raise ValueError("pane state UNKNOWN")
+        cards.append(ag)
+    seen = [(ag, _pane_state(panes, ag.pane, runtime)) for ag in cards]
+    if looks is not None:
+        seen = looks.settle(
+            seen, lambda pane, **bounded: _pane_state(panes, pane, runtime, **bounded))
+    unknown = looks.unknown if looks is not None else {}
+    out = []
+    for ag, state in seen:
+        if state == triage_mod.UNSURE:
+            unknown.setdefault(ag.name, "pane_unclear")
         if state != triage_mod.IDLE:
             continue
         # AT ITS SESSION CEILING IS NOT FREE (aegis-qviejh). `st crew` already
@@ -227,11 +253,13 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
         if root is not None and _sb.at_ceiling(root, ag.name) is not None:
             continue
         wiring = live_wiring(ag.pane, panes.cmdline)
-        if strict and wiring is None:
-            raise ValueError("pane wiring UNKNOWN")
+        if wiring is None:
+            unknown.setdefault(ag.name, "wiring_unreadable")
         if wiring is None or "send" not in wiring.directions:
             continue                     # dark or unreadable -> not feedable
         out.append(ag.name)
+    if strict and unknown:
+        raise PaneUnknown("worker pane UNKNOWN", unknown)
     from . import busy_wait
     try:
         waiting = busy_wait.workers(root, reg, out, strict=strict)
@@ -246,7 +274,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
     return sorted(name for name in out if name not in waiting)
 
 
-def idle_haulable_leads(reg, panes, runtime, root=None, *, strict=False) -> list[str]:
+def idle_haulable_leads(reg, panes, runtime, root=None, *, strict=False, looks=None) -> list[str]:
     """IDLE LEADS, for the HAUL feed only — never for the Rule Zero alert.
 
     THE HOLE THIS CLOSES (aegis-n9f2pc). tend's haul advance considers exactly
@@ -288,10 +316,12 @@ def idle_haulable_leads(reg, panes, runtime, root=None, *, strict=False) -> list
     assigned beads are not a haul, and feeding them would put the person who
     dispatches work head-down in a bead.
     """
-    return free_feedable_workers(reg, panes, runtime, root=root, roles=("lead",), strict=strict)
+    return free_feedable_workers(reg, panes, runtime, root=root, roles=("lead",), strict=strict,
+                                 looks=looks)
 
 
-def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict=False) -> list[str]:
+def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict=False,
+                         looks=None) -> list[str]:
     """Idle Codex workers/leads that still own an active anchor.
 
     This is the belt under the Stop-hook fast path.  A blocked Codex Stop can
@@ -299,17 +329,18 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
     second Stop verdict.  Such an agent is excluded from Rule Zero precisely
     because its bead is in progress, so tend must recognize this narrow state
     explicitly.  It is *not* general lead capacity: only an existing anchor is
-    resumed and Claude remains untouched.
+    resumed and Claude remains untouched. `strict` and `looks` mean what they
+    mean in free_feedable_workers.
     """
     from . import harness as harness_mod
     from . import triage as triage_mod
-    from .runtime import (asks_a_question, auth_expired, limit_reached,
-                          live_wiring)
+    from .runtime import live_wiring
     from .tend import is_retired
 
     stamped = st_launched_agents(root) if root is not None else None
     names = sorted(hauls([], active_beads))
-    out = []
+    unknown = looks.unknown if looks is not None else {}
+    seen = []
     for name in names:
         try:
             card = reg.get(name)
@@ -325,24 +356,32 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
         try:
             if harness_mod.name_for(card, root=Path(root)) != "codex":
                 continue
-            screen = panes.capture(card.pane, attrs=True)
-            plain = triage_mod.strip_attrs(screen)
-            state = triage_mod.work_state(
-                screen, runtime.shows_ready_ui(plain),
-                awaiting=asks_a_question(runtime, plain),
-                auth_dead=auth_expired(runtime, plain),
-                limited=limit_reached(runtime, plain))
+            seen.append((card, _pane_state(panes, card.pane, runtime)))
+        except Exception:
+            if strict:
+                raise
+            unknown.setdefault(name, "pane_unreadable")
+    if looks is not None:
+        seen = looks.settle(
+            seen, lambda pane, **bounded: _pane_state(panes, pane, runtime, **bounded))
+    out = []
+    for card, state in seen:
+        if state == triage_mod.UNSURE:
+            unknown.setdefault(card.name, "pane_unclear")
+        if state != triage_mod.IDLE:
+            continue
+        try:
             wiring = live_wiring(card.pane, panes.cmdline)
         except Exception:
             if strict:
                 raise
-            continue
-        if strict and (state == triage_mod.UNSURE or
-                       (state == triage_mod.IDLE and wiring is None)):
-            raise ValueError("continuation pane UNKNOWN")
-        if (state == triage_mod.IDLE and wiring is not None
-                and "haul" in wiring.directions):
-            out.append(name)
+            wiring = None
+        if wiring is None:
+            unknown.setdefault(card.name, "wiring_unreadable")
+        elif "haul" in wiring.directions:
+            out.append(card.name)
+    if strict and unknown:
+        raise PaneUnknown("continuation pane UNKNOWN", unknown)
     return out
 
 
@@ -494,6 +533,7 @@ def haul_filter(root, log):
     judged once, however many candidate lists the stop asks about. A stop
     once repeated every ledger and forge read, and every log line, three times."""
     from . import ephemeral, quiet_waits
+    from .plate_capacity import drop_gated
     holds = None
     decided: dict[str, bool] = {}
 
@@ -525,7 +565,8 @@ def haul_filter(root, log):
             else:
                 fresh.append(row)
         if fresh:
-            served = {row.get("id") for row in quiet_waits.ready(fresh, root=root, log=log)}
+            served = {row.get("id") for row in quiet_waits.ready(
+                drop_gated(fresh, log), root=root, log=log)}
             for row in fresh:
                 decided[row.get("id")] = row.get("id") in served
         return [row for row in rows if decided.get(row.get("id"))]
@@ -534,7 +575,7 @@ def haul_filter(root, log):
 
 
 def haul_candidates(rows, *, root, log):
-    """Items in `rows` that nothing holds: no live job, no queued task, no pending CI wake."""
+    """Items in `rows` that nothing holds: no live job, no queued task, no gate, no pending CI wake."""
     return haul_filter(root, log)(rows)
 
 
@@ -568,11 +609,16 @@ def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str
     someone owns it would hide that; the fix is resetting the status to `open`.
     """
     out: dict[str, list[str]] = {}
-    rows = list(in_progress_beads) + list(ready_beads)
+    log = log or (lambda msg: print(msg, file=sys.stderr))
+    rows = [b for b in [*in_progress_beads, *ready_beads] if b.get("assignee")]
     # Occupancy-only callers have no deployment root and need no event I/O.
+    # A gate still counts for them: its ledger is in the row, and a worker with
+    # only gated items has no next work, so it must stay on the free list.
     if root is not None:
-        rows = haul_candidates([b for b in rows if b.get("assignee")], root=root,
-                               log=log or (lambda msg: print(msg, file=sys.stderr)))
+        rows = haul_candidates(rows, root=root, log=log)
+    else:
+        from .plate_capacity import drop_gated
+        rows = drop_gated(rows, log)
     for b in rows:
         assignee = b.get("assignee")
         # A message is not a queue; NEITHER is a decision-gated bead. A worker
@@ -676,8 +722,15 @@ def held_reason(free: list[str], held: list[tuple[str, str, str]]) -> str:
             f"work is untouched. Nothing here needs doing. Governor says: {why}")
 
 
-def _reason(free: list[str], ready: list[tuple[str, str]]) -> str:
+def _reason(free: list[str], ready: list[tuple[str, str]], *, pool: bool = False) -> str:
     top = "; ".join(f"{bid} {title}"[:70] for bid, title in ready[:3])
+    if pool:
+        return (
+            f"RULE ZERO — do not stop with ready work unstarted. {len(ready)} dispatchable "
+            f"item(s) ready and {len(free)} feedable worker(s) IDLE ({', '.join(free)}). "
+            f"Start ephemeral jobs before you stop, independent items at the same time "
+            f"({job_first.command()}). Give a worker (`st go <item> <worker>`) only what "
+            f"improves its lane or what no job can do. Top ready: {top}.")
     return (
         f"RULE ZERO — do not stop with the fleet idle. {len(free)} feedable "
         f"worker(s) IDLE ({', '.join(free)}) and {len(ready)} dispatchable item(s) "
@@ -763,9 +816,14 @@ def worker_governor_admissions(root, reg, workers):
 def admitted_haul(beads, card, verdict, log, *, root=None):
     """Keep refused work queued; both haul triggers use dispatch's own rule."""
     from .frozen import eligible
+    from . import dream_drain
+    maximum = dream_drain.limit(root, card)
     admitted = []
     for bead in eligible(beads, root=root, log=log):
         item = _Item(bead)
+        if maximum is not None and (item.priority is None or item.priority > maximum):
+            log(f"haul: {card.name} {item.id} parked by dream drain (P{maximum} or higher)")
+            continue
         if verdict is not None and verdict.admit_class:
             from .work_class import read_item
             item = read_item(root, item)
@@ -878,6 +936,15 @@ def gate_inputs(root, reg, panes, runtime, me: str | None = None, admits=None,
         else:
             held.append((bid, title, '; '.join(reasons)))
     return sorted(targets) if ok else free, ok, held
+
+
+def pool_inputs(root, reg, ready_beads):
+    """(ready items, HELD-BY-GOVERNOR items) for a job pool.
+
+    gate_inputs' filters without a worker in them: a pool slot starts work
+    whether or not a crew agent is free, so none is looked for and no pane read."""
+    ready_beads = startable_here(root, reg, ready_beads)
+    return throttle(dispatchable(set(), ready_beads), ready_beads, governor_admits(root))
 
 
 def _br_tracker(root, reg):
@@ -1191,7 +1258,8 @@ def main(argv: list[str] | None = None) -> int:
 
         # Both conditions hold, and we are certain: BLOCK, with an actionable
         # reason. This is the only path that prints anything.
-        print(json.dumps({"decision": "block", "reason": _reason(free, ready)}))
+        print(json.dumps({"decision": "block",
+                          "reason": _reason(free, ready, pool=job_first.pool(root))}))
         return 0
     except Exception as exc:
         # FAIL OPEN. Any error — registry, tmux, bd, parse — allows the stop.
@@ -1216,7 +1284,8 @@ if __name__ == "__main__":
 # claim, same handoff line — built here so the two can never drift.
 
 def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
-                      repeats: int = 0, advisory: str = "", *, examples=None) -> str:
+                      repeats: int = 0, advisory: str = "", *, examples=None,
+                      jobs: str = "") -> str:
     """The advance instruction: the specific next bead, claimed and named.
 
     The last line is the RELEASE affordance (aegis-tgvtg). The haul re-serves any
@@ -1239,6 +1308,10 @@ def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
     And a REPEAT is now visibly a repeat. Being handed the same bead back reads
     as an instruction to continue; it is actually just the re-serve rule, which
     means nothing at all. Saying so where it happens is the whole fix.
+
+    `jobs` is job_first.hint for the agent being fed: "" keeps "execute", and
+    otherwise the item goes to an ephemeral job, with the by-hand task boundary
+    named only as the fallback.
     """
     from .task_order import instruction
     from .tracker_examples import TrackerExamples
@@ -1253,15 +1326,17 @@ def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
     # No budget declared -> say nothing about headroom. A caveat with no number
     # behind it is noise to learn to skip.
     authority = f"Yours to work — {headroom}. " if headroom else "Yours to work. "
+    do = "hand it to a job, close" if jobs else "execute, close"
+    begin = _by_hand(jobs, instruction(nid))
     if not examples.argv:
         return ((f"{advisory}\n" if advisory else "")
-                + f"HAUL: {nid} ({t}), execute, close to advance ({rest} more). "
+                + f"HAUL: {nid} ({t}), {do} to advance ({rest} more). "
                 + again + authority + examples.diagnostic + " "
-                + instruction(nid) + handoff_text.deep_context_hint())
+                + begin + handoff_text.deep_context_hint())
     return (
         (f"{advisory}\n" if advisory else "")
-        + f"HAUL: {nid} ({t}) — `{examples.show(nid)}`, execute, close to advance "
-        f"({rest} more). {again}{authority}{instruction(nid)}"
+        + f"HAUL: {nid} ({t}) — `{examples.show(nid)}`, {do} to advance "
+        f"({rest} more). {again}{authority}{begin}"
         f"{handoff_text.deep_context_hint()}\n"
         f"CI/review wait: stay in_progress; record the exact wake on the item. "
         f"External non-CI gate: record a real dependency edge or blocked:external "
@@ -1273,7 +1348,15 @@ def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
         f"assignee only re-pools it.) Options: `st ops help haul`.")
 
 
-def haul_resume_message(nid: str, title: str, *, examples=None) -> str:
+def _by_hand(jobs: str, boundary: str) -> str:
+    """The job advice, then the task boundary for the case that stays by hand.
+
+    "Before task work, run ..." straight after a served item reads as the order to
+    begin, so with a pool it is stated as what it is: the by-hand case."""
+    return f"{jobs} If you do it by hand: {boundary}" if jobs else boundary
+
+
+def haul_resume_message(nid: str, title: str, *, examples=None, jobs: str = "") -> str:
     """Keep a Codex worker's active anchor moving across turn boundaries.
 
     Codex allows the stop after every completed model turn.  Without a new block
@@ -1286,18 +1369,24 @@ def haul_resume_message(nid: str, title: str, *, examples=None) -> str:
     from .tracker_examples import TrackerExamples
     examples = examples or TrackerExamples()
     t = (title or "")[:80]
+    begin = _by_hand(jobs, instruction(nid))
     if not examples.argv:
+        go = "Move it on now." if jobs else "Continue it now."
         return (f"HAUL RESUME: {nid} ({t}) is still your active anchor. "
-                f"Continue it now. {examples.diagnostic} {instruction(nid)}")
+                f"{go} {examples.diagnostic} {begin}")
+    go = (f"Move it on now (`{examples.show(nid)}`): give the remaining work to a job, "
+          f"verify the result, and close it" if jobs else
+          f"Continue it now (`{examples.show(nid)}`), execute the remaining work, "
+          f"verify it, and close it")
     return (
-        f"HAUL RESUME: {nid} ({t}) is still your active anchor. Continue it now "
-        f"(`{examples.show(nid)}`), execute the remaining work, verify it, and close it "
+        f"HAUL RESUME: {nid} ({t}) is still your active anchor. {go} "
         f"when done so the haul can advance. CI/review wait: stay in_progress; "
         f"record the exact wake on the item. External non-CI gate: record a real "
         f"dependency edge or blocked:external with the named event. Capacity hold: "
         f"record the existing hold and ask the lead for ready work; do not invent "
         f"a date defer or re-pool it. If it is not yours, clear the assignee. "
-        f"Do not stop merely because the previous model turn ended. {instruction(nid)}")
+        + ("If a job is still working on it, say so on the item and stop. " if jobs else
+           "Do not stop merely because the previous model turn ended. ") + begin)
 
 
 def haul_handoff_message(context_k: float, line_k: float) -> str:

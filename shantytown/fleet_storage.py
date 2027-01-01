@@ -41,6 +41,7 @@ import sys
 import time
 
 from .disk import GB, PRESSURE_HEADROOM_GB
+from .job_names import looks_like_job
 
 SCHEMA = 1
 HOUR = 3600
@@ -438,7 +439,7 @@ def inventory(mount: Path) -> list[tuple[Path, str]]:
                     elif repo.name.endswith("-wt"):
                         for t in sorted(repo.iterdir()):
                             if t.is_dir() and not t.is_symlink():
-                                units.append((t, "eph-worktree" if t.name.startswith("eph-")
+                                units.append((t, "eph-worktree" if looks_like_job(t.name)
                                               else "crew-worktree"))
                     else:
                         units.append((repo, "crew-worktree"))
@@ -504,7 +505,7 @@ def assess(path: Path, kind: str, *, rec, job, crew, opened, open_unknown, now,
         row.update(decision="keep", reason="preservation archive: owner releases it")
         return row
     if kind in ROOT_LANE:
-        row.update(decision="keep", reason="root lane owns deletion (harding)")
+        row.update(decision="keep", reason="root lane owns deletion")
         return row
     ttl = (rec or {}).get("ttl_s", TTL_S.get(kind)) if rec else TTL_S.get(kind)
     created = (rec or {}).get("created") or row["mtime"]
@@ -610,6 +611,9 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
     pressure it stops once free space is back above floor + headroom. Every
     deletion re-observes liveness and sync immediately before it acts."""
     import shutil
+    if not dry_run:
+        from . import job_caller
+        job_caller.require(st_root, "reclaim fleet storage")
     mount = Path(mount)
     usage = usage or shutil.disk_usage
     target = (floor_gb + PRESSURE_HEADROOM_GB) * GB
@@ -697,24 +701,26 @@ def _count(st_root, trigger, n):
 
 
 def metrics(st_root, rows=None) -> str:
-    """aegis_eph_reaped_bytes_total{trigger} and, given a scan, bytes by kind and decision."""
-    out = ["# TYPE aegis_eph_reaped_bytes_total counter"]
+    """<prefix>_eph_reaped_bytes_total{trigger} and, given a scan, bytes by kind and decision."""
+    from .deployment_values import metrics_prefix
+    p = metrics_prefix(st_root)
+    out = [f"# TYPE {p}_eph_reaped_bytes_total counter"]
     try:
         totals = json.loads((Path(st_root) / "storage" / "reaped.json").read_text())
     except FileNotFoundError:
         totals = {}
     except (OSError, ValueError):
-        return "# aegis_eph_reaped_bytes_total UNKNOWN\n"
+        return f"# {p}_eph_reaped_bytes_total UNKNOWN\n"
     for t in ("job-end", "pressure"):
-        out.append(f'aegis_eph_reaped_bytes_total{{trigger="{t}"}} {int(totals.get(t, 0))}')
+        out.append(f'{p}_eph_reaped_bytes_total{{trigger="{t}"}} {int(totals.get(t, 0))}')
     if rows is not None:
-        out.append("# TYPE aegis_eph_storage_bytes gauge")
+        out.append(f"# TYPE {p}_eph_storage_bytes gauge")
         agg = {}
         for r in rows:
             k = (r["kind"], r.get("decision", "keep"))
             agg[k] = agg.get(k, 0) + (r.get("bytes") or 0)
         for (kind, decision), n in sorted(agg.items()):
-            out.append(f'aegis_eph_storage_bytes{{kind="{kind}",decision="{decision}"}} {n}')
+            out.append(f'{p}_eph_storage_bytes{{kind="{kind}",decision="{decision}"}} {n}')
     return "\n".join(out) + "\n"
 
 
@@ -772,6 +778,10 @@ def managed_mount(policy, st_root) -> Path | None:
 
 def event(st_root, policy, *, job_end: bool, log=None) -> dict | None:
     """Best-effort hook for st's own events; a failure never blocks a spawn or a teardown."""
+    from . import job_caller
+    if why := job_caller.refusal(st_root, "reclaim fleet storage"):
+        print(f"  storage: refused: {why}", file=sys.stderr)
+        return None
     try:
         floor = int(getattr(policy, "disk_floor_gb", 0) or 0)
         mount = managed_mount(policy, st_root)

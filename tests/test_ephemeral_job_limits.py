@@ -138,19 +138,47 @@ def test_invalid_controller_ceiling(tmp_path, value):
         _load(tmp_path, f"[ephemeral]\nmax_lifetime_minutes = {value}\n")
 
 
-def test_ceiling_and_absolute_requeue_deadline(tmp_path, monkeypatch):
+def _planner(tmp_path, monkeypatch, body):
     monkeypatch.setenv("HOME", str(tmp_path))
-    policy = _load(tmp_path, "[ephemeral]\nmax_lifetime_minutes = 5\n"
-                             "[ephemeral.limits.task]\nlifetime_minutes = 10080\n")
-    def plan(now, ticket=None):
-        return eph.plan(eph.Request(job="task", item="work-1", repo="owner/repo"),
+    policy = _load(tmp_path, body)
+
+    def plan(now, ticket=None, item="work-1"):
+        return eph.plan(eph.Request(job="task", item=item, repo="owner/repo"),
                         root=tmp_path, policy=policy, actor=None, administrator="boss",
                         host=None, now=now, role_of=lambda _: "administrator", ticket=ticket)
-    ticket = {}
-    eph.carry_deadline(ticket, plan(1000))
-    assert ticket["deadline"] == plan(1100, ticket)["deadline"] == 1300
-    with pytest.raises(eph.Refused, match="expired"):
-        plan(1300, ticket)
+    return plan
+
+
+def test_ceiling_caps_the_job_lifetime(tmp_path, monkeypatch):
+    plan = _planner(tmp_path, monkeypatch, "[ephemeral]\nmax_lifetime_minutes = 5\n"
+                                           "[ephemeral.limits.task]\nlifetime_minutes = 10080\n")
+    assert plan(1000)["deadline"] == 1300
+
+
+def test_a_ticket_held_past_the_job_lifetime_launches_with_a_full_deadline(tmp_path, monkeypatch):
+    plan = _planner(tmp_path, monkeypatch, "[ephemeral.limits.review]\nlifetime_minutes = 60\n"
+                                           "[ephemeral.limits.task]\nlifetime_minutes = 60\n")
+    # Claimed at 1000, the launch found no capacity and handed the ticket back.
+    ticket = {"id": "q-000000000001", "enqueued_at": 1000.0}
+    eph.carry_scope(ticket, plan(1000))
+    assert "deadline" not in ticket
+    # Held 94 minutes, well past the 60-minute job lifetime, then admitted.
+    later = 1000 + 94 * 60
+    assert plan(later, ticket)["deadline"] == later + 60 * 60
+    # A ticket queued by an older controller still carries the stale deadline.
+    stale = dict(ticket, deadline=1000.0 + 60 * 60)
+    assert plan(later, stale)["deadline"] == later + 60 * 60
+    eph.carry_scope(stale, {"deadline": 1.0})
+    assert "deadline" not in stale
+
+
+def test_an_expired_terminal_window_names_that_limit(tmp_path, monkeypatch):
+    plan = _planner(tmp_path, monkeypatch,
+                    '[ephemeral.terminal_verifiers.work-1]\nend = 1200\n'
+                    'adapter = "x"\nspec = "y"\n')
+    assert plan(1000)["deadline"] == 1200
+    with pytest.raises(eph.Refused, match="terminal verification window ended"):
+        plan(1200)
 
 
 @pytest.mark.parametrize("value", ["800", "{claude = true}", "{claude = 0}", "{claude = 1.5}"])

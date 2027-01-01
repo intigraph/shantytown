@@ -49,7 +49,7 @@ from pathlib import Path
 from .protocols import Agent
 from .files import write_text_atomic
 from . import tooling
-from .workspace_kit import mcp_path, protected
+from .workspace_kit import LeavesWorkspace, mcp_path, protected
 from .kit_projection import record as record_projection
 
 
@@ -494,9 +494,18 @@ def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = 
             raise ProvisionError("job MCP projection requires job-owned Codex settings")
         for name, names in profile["mcp_tools"].items():
             servers[name] = dict(servers[name], enabled_tools=names)
+    if _job_root_denied(card, root):
+        from .job_ssh import without_remote_exec
+        servers = {name: without_remote_exec(server) for name, server in servers.items()}
     existing = config.read_text()
     if template is not None or profile is not None:
         current = tomllib.loads(existing)
+        if profile is not None:
+            from .job_tools import restrict_servers
+            try:
+                servers = restrict_servers(servers, current.get("mcp_servers", {}), profile)
+            except ValueError as exc:
+                raise ProvisionError(str(exc)) from exc
         current.pop("mcp_servers", None)
         existing = codex_mod.dumps(current)
     # THIS FILE NOW CARRIES THE BEARER (see _codex_servers), so it is written the
@@ -561,6 +570,29 @@ def preflight_credentials(card: Agent, root) -> None:
         raise ProvisionError(str(exc)) from None
 
 
+def _job_kit_constraints(card, root, servers, profile):
+    """Apply the same effective constraints at publication and manifest verification."""
+    if profile is None or card.harness != "codex":
+        return servers
+    from .job_tools import restrict_servers
+    settings = _codex_config(card, root)
+    if settings != Path(root) / "settings" / "codex" / f"agent-{card.name}" / "config.toml":
+        raise ProvisionError("job MCP projection requires job-owned Codex settings")
+    previous = tomllib.loads(settings.read_text()).get("mcp_servers", {})
+    if _job_root_denied(card, root):
+        from .job_ssh import without_remote_exec
+        servers = {k: without_remote_exec(v) for k, v in servers.items()}
+    result = restrict_servers(servers, previous, profile)
+    # First publication and re-projection must agree even when the manifest
+    # alone supplied restrictions before the runtime denial was added.
+    for name, entry in result.items():
+        if "disabled_tools" in entry:
+            result[name] = dict(entry, disabled_tools=sorted(set(entry["disabled_tools"])))
+    for name, names in profile["mcp_tools"].items():
+        result[name] = dict(result[name], enabled_tools=names)
+    return result
+
+
 def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) -> list[str]:
     ws = Path(card.workspace).expanduser()
     from .job_tools import selected as job_profile, filter_manifest
@@ -578,6 +610,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         from .crew_credentials import project as project_credentials
         rendered["mcpServers"] = project_credentials(
             rendered["mcpServers"], root, card.name, card.harness, materialize=False)
+        rendered["mcpServers"] = _job_kit_constraints(card, root, rendered["mcpServers"], spec)
     except (ProvisionError, ValueError):
         return ["tooling-source(unresolved credentials)"]
     gaps = []
@@ -771,6 +804,53 @@ def _consent_for_role(text: str, role: str) -> str:
             del cfg["permissions"]["deny"]
             if not cfg["permissions"]:
                 del cfg["permissions"]
+    return json.dumps(cfg, indent=2) + "\n"
+
+
+def _job_root_denied(card, root) -> bool:
+    from . import ephemeral as eph
+    if not eph.is_ephemeral_name(card.name):
+        return False
+    try:
+        return eph.root_denied(eph.read(root, card.name) or {})
+    except Exception:  # noqa: BLE001 -- unreadable is undeclared: deny
+        return True
+
+
+def _with_job_root_deny(text: str, card, root) -> str:
+    """Every ephemeral job's consent file denies root, whatever its kind.
+
+    The first version added the root denies only where st already wrote a
+    job's permissions (task, triage, review, merge); this is the one file
+    provisioning renders for every job it launches. Only the administrator's
+    --allow-root on the job record leaves them out. A record st cannot read
+    is a job without that declaration, so it is denied. Crew cards are not
+    jobs and are left alone."""
+    from . import ephemeral as eph, job_ssh
+    if not eph.is_ephemeral_name(card.name):
+        return text
+    try:
+        rec = eph.read(root, card.name) or {}
+    except Exception:  # noqa: BLE001 -- unreadable is undeclared: deny
+        rec = {}
+    deny = eph.root_deny(rec)
+    if not deny:
+        return text
+    try:
+        cfg = json.loads(text)
+    except ValueError:
+        raise ProvisionError(f"{card.name}: consent file is not JSON; root denies cannot be "
+                             "written, so the job is not launched") from None
+    perms = cfg.get("permissions", {}) if isinstance(cfg, dict) else None
+    if not isinstance(perms, dict) or not isinstance(perms.get("deny", []), list):
+        raise ProvisionError(f"{card.name}: consent permissions are not a JSON object with a "
+                             "deny list; root denies cannot be written")
+    # A server named in the user's own Claude config reaches a job too, so the
+    # one known to carry a remote-exec tool is denied even when the kit lacks it.
+    servers = cfg.get("enabledMcpjsonServers")
+    deny += job_ssh.mcp_deny(["homelab", *(servers if isinstance(servers, list) else [])])
+    have = list(perms.get("deny", []))
+    cfg["permissions"] = {**perms, "deny": have + [r for r in deny if r not in have]}
     return json.dumps(cfg, indent=2) + "\n"
 
 
@@ -1107,7 +1187,8 @@ def _workspace_capture(text: str, root, settings_path=None, *, card=None) -> str
                                 and hook.get("command") == owned_budget_command)]
             if commands:
                 kept.append({**group, "hooks": commands})
-        cfg["hooks"]["UserPromptSubmit"] = kept + budget
+        from .runtime import notice_prompt_hooks
+        cfg["hooks"]["UserPromptSubmit"] = notice_prompt_hooks(kept + budget, card.name, root)
     command = _capture_cmd(root)["command"]
     for event, groups in role_hooks.items():
         if not isinstance(groups, list):
@@ -1313,6 +1394,78 @@ def _refresh_opencode_bridge(card, root, settings_path):
         raise ProvisionError(f"cannot refresh OpenCode bridge: {exc}") from None
 
 
+def _skill_parent(link: Path, what: str) -> Path:
+    # First provision may lack runtime directories. Resolve the existing
+    # prefix strictly so a dangling link or inaccessible directory cannot
+    # masquerade as a missing directory on a non-strict resolve.
+    parent = link.parent
+    try:
+        while True:
+            try:
+                parent.lstat()
+            except FileNotFoundError:
+                if parent == parent.parent:
+                    raise
+                parent = parent.parent
+            else:
+                return parent.resolve(strict=True) / link.parent.relative_to(parent)
+    except (OSError, RuntimeError) as exc:
+        raise ProvisionError(f"{what} parent unavailable: {link.name}") from exc
+
+
+def _skill_ownership(card, link, projection, what):
+    parent = _skill_parent(link, what)
+    # Probe the recorded location itself, even when the final symlink
+    # resolves to a different repository path. Keep the lexical check too.
+    location = parent / link.name
+    owned = protected(card, location, projection=projection)
+    if location != link and not owned:
+        owned = protected(card, link, projection=projection)
+    return owned, parent
+
+
+def _retired_checks(card: Agent, retired, previous, roots):
+    """Check every retired skill link before any write: (link, owned, parent).
+
+    The receipt naming each retired link's target lives in the worktree, where
+    the job can write it. A target counts as st's own projection only under a
+    directory st projects skills from today (``roots``); any other target
+    keeps the resolved check and refuses. A refusal on any link leaves every
+    link, the first ones included, where it was.
+    """
+    keep = []
+    for link in retired:
+        target = previous.get(link.name)
+        projection = None
+        if isinstance(target, str) and Path(target).is_absolute():
+            resolved = Path(target).resolve()
+            if any(resolved != r and resolved.is_relative_to(r) for r in roots):
+                projection = resolved
+        try:
+            owned, parent = _skill_ownership(card, link, projection, "retired skill link")
+        except LeavesWorkspace:
+            raise ProvisionError(
+                f"retired skill link leaves workspace: {link.name}") from None
+        except ValueError as exc:
+            raise ProvisionError(f"{exc}: {link.name}") from None
+        keep.append((link, owned, parent))
+    return keep
+
+
+def _parent_unchanged(ws: Path, link: Path, first: Path, what: str) -> None:
+    """Refuse a link write whose parent no longer resolves where it was checked.
+
+    The ownership check runs before any write, and instruction updates and
+    earlier links are written between it and this link: a skills directory
+    swapped for a link outside in that interval put the unlink outside the
+    worktree. What remains is the interval between this resolve and the
+    mkdir, unlink or symlink call itself, which walk the path by name again.
+    """
+    now = _skill_parent(link, what)
+    if now != first or not now.is_relative_to(ws.resolve()):
+        raise ProvisionError(f"{what} parent changed before write: {link.name}")
+
+
 @record_projection
 def provision(card: Agent, root, *, secrets=None, settings_path=None,
               require_manifest=False) -> list[str]:
@@ -1424,15 +1577,28 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 tomllib.loads(config.read_text())
             except (OSError, ValueError):
                 raise ProvisionError("cannot project tooling: Codex config is unreadable") from None
+        parents = {}
         for name, src in manifest.sources(ws):
             if not (src / "SKILL.md").is_file():
                 raise ProvisionError(f"canonical skill source unavailable: {name}")
             for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
                 link = ws.joinpath(*runtime, name)
-                if protected(card, link):
+                try:
+                    owned, parents[link] = _skill_ownership(card, link, src, "skill link")
+                except LeavesWorkspace:
+                    # Not st's own projection: a link to some other place
+                    # outside the worktree is never written through.
+                    raise ProvisionError(f"skill destination leaves workspace: {name}") from None
+                except ValueError as exc:
+                    raise ProvisionError(f"{exc}: {name}") from None
+                if owned:
                     raise ProvisionError(f"repository-owned skill destination: {name}")
                 if link.exists() and not link.is_symlink():
                     raise ProvisionError(f"refusing to replace personal skill: {name}")
+        previous = (json.loads((ws / tooling.RECEIPT).read_text())["skills"]
+                    if retired else {})
+        roots = {src.resolve().parent for _, src in manifest.sources(ws)}
+        keep = _retired_checks(card, retired, previous, roots)
         for path, text in updates.items():
             if protected(card, path):
                 continue
@@ -1441,14 +1607,31 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         for name, src in manifest.sources(ws):
             for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
                 link = ws.joinpath(*runtime, name)
+                _parent_unchanged(ws, link, parents[link], "skill link")
                 link.parent.mkdir(parents=True, exist_ok=True)
+                _parent_unchanged(ws, link, parents[link], "skill link")
                 if link.is_symlink():
-                    if link.resolve() == src.resolve():
+                    try:
+                        target = link.resolve(strict=True)
+                    except FileNotFoundError:
+                        # A dangling link can be repaired. Other lookup errors
+                        # must never turn an unreadable link into a mismatch.
+                        target = None
+                    except (OSError, RuntimeError) as exc:
+                        raise ProvisionError(f"skill link target unavailable: {name}") from exc
+                    try:
+                        source = src.resolve(strict=True)
+                    except (OSError, RuntimeError) as exc:
+                        raise ProvisionError(f"canonical skill source unavailable: {name}") from exc
+                    if target == source:
                         continue
+                    _parent_unchanged(ws, link, parents[link], "skill link")
                     link.unlink()
+                _parent_unchanged(ws, link, parents[link], "skill link")
                 link.symlink_to(src)
-        for link in retired:
-            if not protected(card, link):
+        for link, owned, parent in keep:
+            if not owned:
+                _parent_unchanged(ws, link, parent, "retired skill link")
                 link.unlink()
         (ws / tooling.RECEIPT).write_text(json.dumps({"skills": {
             name: str(src) for name, src in manifest.sources(ws)}}) + "\n")
@@ -1498,7 +1681,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         config = _codex_config(card, root)
         if config is not None:
             before = config.read_text()
-            after = codex_mod.with_workspace_hooks(before, card.role, root)
+            after = codex_mod.with_workspace_hooks(before, card.role, root, agent=card.name)
             if after != before:
                 config.write_text(after)
 
@@ -1551,6 +1734,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         credential_kit = json.loads(rendered)
         credential_kit["mcpServers"] = project_credentials(
             credential_kit["mcpServers"], root, card.name, card.harness)
+        credential_kit["mcpServers"] = _job_kit_constraints(
+            card, root, credential_kit["mcpServers"], profile)
         rendered = json.dumps(credential_kit, indent=2)
     except (OSError, ValueError, TypeError) as exc:
         raise ProvisionError(f"invalid MCP containment policy: {exc}") from exc
@@ -1570,7 +1755,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             f"entry without headersHelper ({', '.join(bare)}). Quipu writes need a "
             f"bearer, and this shape either 401s or carries the secret in the file. "
             f"Route through the homelab proxy, or add a headersHelper that prints "
-            f"the header at connect time (aegis-g034ts, aegis-nvw6ye.1).")
+            f"the header at connect time.")
     target = mcp_path(ws, card.name)
     # Create privately BEFORE writing secret bytes, then atomically publish.
     # chmod after write leaves a newly created file readable for that window.
@@ -1605,14 +1790,14 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         out.mkdir(parents=True, exist_ok=True)
         text = canonical_consent if canonical_consent is not None else (render(consent.read_text(), {"SERVERS": ""}) if "${SERVERS}"
                 in consent.read_text() else consent.read_text())
-        final = _with_precompact_hook(
+        final = _with_job_root_deny(_with_precompact_hook(
             _with_stale_hook(
                 _with_untracked_hook(
                     _workspace_capture(_consent_for_role(text, card.role), root,
                                        settings_path, card=card),
                     card.role, root),
                 card.role, root),
-            card.role, root)
+            card.role, root), card, root)
         (out / CONSENT_TEMPLATE).write_text(final)
         _record_task_consent(card, root, ws, final)
     else:

@@ -191,7 +191,7 @@ stop with no shared answer; the full argument is in
 |---|---|---|
 | 0 | route + persist my own stop event upward | *side effect, never blocks* |
 | 1 | a pending event is **urgent** — an untracked-work alert, or one that rose past an unreachable lead | **BLOCK**: deliver |
-| 2 | **Rule Zero**: free feedable workers **and** dispatchable work both exist | **BLOCK**: dispatch |
+| 2 | **Rule Zero**: free feedable workers **and** dispatchable work both exist. With a job pool: a free slot that nothing queued will take, **and** dispatchable work; a free worker does not block | **BLOCK** once per unchanged first five items (and free workers): dispatch |
 | 3 | **hibernate** declines | **ALLOW**, loudly |
 | 4 | a **deliverable** pending event (sender not mid-flight) | **BLOCK**: deliver |
 | 5 | idle because a **governor tier** holds the whole queue | **ALLOW**, loudly |
@@ -434,7 +434,7 @@ with a 45-second wall deadline. Its default location is
 `$XDG_DATA_HOME/camayoc-src/camayoc/scripts/jev.py` (XDG defaults to
 `~/.local/share`). Set `SHANTY_JEV_CLIENT` to an installed canonical client file
 for other layouts. `SHANTY_PANE_MASKER` selects the fleet `mask-secrets.py`
-library (default `$XDG_DATA_HOME/aegis-exec-src/scripts/mask-secrets.py`). It must
+library (default `scripts/mask-secrets.py` under `SHANTY_FLEET_SCRIPTS`). It must
 export `mask(text)`; there is no unmasked fallback. Credentials stay with that client's file-first configuration;
 Shantytown does not fetch keys or add runtime dependencies. Peer commands use
 their own installed client/configuration and a 65-second SSH deadline.

@@ -84,6 +84,24 @@ def bridge_options(text: str) -> dict | None:
         return None
 
 
+def _remote_control(root=None):
+    from .config import load
+    from .harness import Unsupported
+
+    # A shell export from another pane cannot authorize a listener.
+    if root is None:
+        return False
+    try:
+        raw = load(root).env.get("SHANTY_REMOTE_CONTROL", "false").strip().lower()
+    except (ValueError, OSError):
+        raise Unsupported("Cannot verify OpenCode deployment settings") from None
+    if raw in ("false", "0", "no", "off"):
+        return False
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    raise Unsupported("Set [env] SHANTY_REMOTE_CONTROL to true or false")
+
+
 def make_harness(base):
     class OpenCodeHarness(base):
         name = "opencode"
@@ -99,6 +117,8 @@ def make_harness(base):
         stranded_markers = ()
         clear_command = None
         bypass_markers = ()
+
+        _remote_control = staticmethod(_remote_control)
 
         def settings_name(self, role):
             return f"opencode/{role}/opencode.json"
@@ -149,9 +169,21 @@ def make_harness(base):
                 env["ST_REPORTS_TO"] = card.reports_to
             if card.domain:
                 env["ST_ROLE_DOMAIN"] = card.domain
-            # Carry the exact launch selection to tools; absence must clear a
-            # stale parent model rather than claim another card's provenance.
-            line = "env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS " + " ".join(
+            from .job_names import looks_like_job
+            remote = (not looks_like_job(card.name)
+                      and not config.parent.name.startswith("job-")
+                      and self._remote_control(root))
+            if remote:
+                # A version probe cannot establish executable trust. The bridge
+                # also has no control over native tool subprocess environments.
+                raise Unsupported(
+                    "OpenCode remote control is disabled. Authenticated same-session "
+                    "attach requires a deployment-trusted executable outside workspace control "
+                    "and server credentials isolated from hooks and tool children."
+                )
+            # A nested launch must not inherit another card’s credentials or model.
+            line = ("env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS "
+                    "-u OPENCODE_SERVER_PASSWORD -u OPENCODE_SERVER_USERNAME ") + " ".join(
                 f"{k}={shlex.quote(v)}" for k, v in env.items())
             line += " opencode"
             if card.dangerous:

@@ -25,6 +25,8 @@ the card's own answer would pass a careless version of all of this:
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from shantytown import harness as harness_mod
@@ -89,9 +91,23 @@ def test_no_config_means_no_model_which_is_the_pre_existing_behaviour(tmp_path):
 
 # --- the flag, on BOTH programs ---------------------------------------------
 
+@pytest.fixture
+def model_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text("{}")
+    return str(path)
+
+
+def test_claude_rejects_malformed_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text("{")
+    with pytest.raises(json.JSONDecodeError):
+        harness_mod.get("claude").launch(Agent(name="ellie"), str(path), root=tmp_path)
+
+
 @pytest.mark.parametrize("harness_name", ["claude", "codex"])
 def test_both_harnesses_put_the_resolved_model_on_the_command(tmp_path,
-                                                              harness_name):
+                                                              harness_name, model_settings):
     root = _root(tmp_path, f"""
 [harness]
 default = "{harness_name}"
@@ -100,18 +116,18 @@ default = "{harness_name}"
 worker = "gpt-5.6-terra"
 """)
     card = Agent(name="ellie", role="worker", workspace=str(tmp_path))
-    line = harness_mod.get(harness_name).launch(card, "/dev/null", root=root)
+    line = harness_mod.get(harness_name).launch(card, model_settings, root=root)
     assert "--model gpt-5.6-terra" in line, line
 
 
 @pytest.mark.parametrize("harness_name", ["claude", "codex"])
-def test_no_model_anywhere_emits_no_model_flag(tmp_path, harness_name):
+def test_no_model_anywhere_emits_no_model_flag(tmp_path, harness_name, model_settings):
     card = Agent(name="ellie", role="worker", workspace=str(tmp_path))
-    line = harness_mod.get(harness_name).launch(card, "/dev/null", root=tmp_path)
+    line = harness_mod.get(harness_name).launch(card, model_settings, root=tmp_path)
     assert "--model" not in line, line
 
 
-def test_the_two_harnesses_agree_on_the_same_card(tmp_path):
+def test_the_two_harnesses_agree_on_the_same_card(tmp_path, model_settings):
     """A claude card and a codex card with the same role must resolve the SAME
     model. Two ladders that can disagree is the defect, not the feature."""
     root = _root(tmp_path, """
@@ -120,8 +136,8 @@ default = "gpt-5.5"
 """)
     card = Agent(name="ellie", role="worker")
     assert harness_mod.resolve_model(card, root) == "gpt-5.5"
-    claude_line = harness_mod.get("claude").launch(card, "/dev/null", root=root)
-    codex_line = harness_mod.get("codex").launch(card, "/dev/null", root=root)
+    claude_line = harness_mod.get("claude").launch(card, model_settings, root=root)
+    codex_line = harness_mod.get("codex").launch(card, model_settings, root=root)
     assert "--model gpt-5.5" in claude_line
     assert "--model gpt-5.5" in codex_line
 

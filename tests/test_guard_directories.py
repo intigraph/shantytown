@@ -15,7 +15,9 @@ def test_guard_paths_are_fresh_and_wired(_guard_directories, invocation):
     assert Path(os.environ['XDG_CONFIG_HOME']) == paths['xdg-isolated']
     assert plate_outcomes.path() == paths['plate-outcomes'] / plate_outcomes.FILENAME
     assert Path(steam_appinfo.DEFAULT_PATH) == paths['steam-isolated'] / 'appinfo.vdf'
-    assert len(set(paths.values())) == 4
+    assert Path(os.environ['GT_ROOT']) == paths['gt']
+    assert Path(os.environ['WORKSPACE_ROOT']) == paths['workspace']
+    assert len(set(paths.values())) == 6
     for path in paths.values():
         assert stat.S_IMODE(path.stat().st_mode) == 0o700
         sentinel = path / 'previous-test'

@@ -37,6 +37,23 @@ def test_candidate_below_an_unassigned_item_names_it():
     assert 't-top' in reason and 'ranks below unassigned' in reason
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+def test_negative_hundredths_choose_first_unblocked_item(reverse):
+    earlier = row('t-z', rank='-12.02')
+    later = row('t-a', rank='-12.01')
+    rows = [later, earlier] if reverse else [earlier, later]
+    candidate = row('t-1', rank='-12.00')
+
+    reason = queue_policy.assignment_refusal(candidate, rows, 'ellie')
+    assert 'ranks below unassigned t-z' in reason
+    assert 'ranks below unassigned t-z' in queue_policy.assignment_refusal(later, rows, 'ellie')
+
+    earlier['labels'] = ['blocked:human']
+    reason = queue_policy.assignment_refusal(candidate, rows, 'ellie')
+    assert 'ranks below unassigned t-a' in reason
+    assert not queue_policy.assignment_refusal(later, rows, 'ellie')
+
+
 def test_now_unassigned_outranks_any_next_candidate():
     rows = [row('t-now', lane='now', rank='9')]
     assert 't-now' in queue_policy.assignment_refusal(row('t-1', rank='0'), rows, 'ellie')

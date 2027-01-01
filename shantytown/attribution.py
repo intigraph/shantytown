@@ -41,6 +41,8 @@ Naming the sender of an AUTOMATED push matters as much as naming an agent. A
 """
 from __future__ import annotations
 
+import os
+
 # The automated supervisor sweeps (notify.py). Every one of them is constructed
 # in `st fleet tend` and nowhere else (verified: cli.py's `_sweep` block is the only
 # construction site of Notifier / CycleDriver / IdleFleetAlerter /
@@ -63,6 +65,17 @@ ST_EVENTS = "st quipu-events"
 ST_JOB_RESULT = "st ephemeral result"
 
 
+def _own_kind(sender: str) -> str:
+    """`(review job) ` when a job signs with its own plain name, which does not
+    say what kind of job it is. For the reader only: st set the class at launch
+    from the job's record, and nothing decides on this text."""
+    from .job_names import is_plain
+    if not is_plain(sender) or os.environ.get("SHANTY_AGENT") != sender:
+        return ""
+    source, _, kind = os.environ.get("QUIPU_AGENT_CLASS", "").partition("-")
+    return f"({kind} job) " if source == "eph" and kind.isalpha() else ""
+
+
 def attribute(text: str, sender: str | None) -> str:
     """Prefix `text` with its sender — but ONLY when the sender is KNOWN.
 
@@ -83,4 +96,4 @@ def attribute(text: str, sender: str | None) -> str:
         return text
     if text.startswith("[from "):
         return text
-    return f"[from {sender}] {text}"
+    return f"[from {sender}] {_own_kind(sender)}{text}"

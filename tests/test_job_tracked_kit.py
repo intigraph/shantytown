@@ -4,6 +4,8 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from shantytown import ephemeral as eph, provision as P
 from shantytown.protocols import Agent
 from shantytown.job_validation import validate
@@ -89,6 +91,7 @@ def test_repository_runtime_hooks_refuse_before_overwrite(root, ws):
     assert not git(ws, 'diff', '--name-only')
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 def test_publish_contains_only_candidate_source(root, ws):
     from test_pr_preflight_scratch import World
     world = World(ws)
