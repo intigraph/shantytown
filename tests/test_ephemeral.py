@@ -8657,6 +8657,29 @@ def test_bound_haul_guard_limits_plan(running_haul, harness, monkeypatch):
     assert "fits=no" in message and "stop" in message
 
 
+@pytest.mark.parametrize("harness", ["codex", "claude"])
+def test_bound_haul_guard_keeps_the_role_window_under_a_thresholds_only_agent(
+        running_haul, harness, monkeypatch):
+    # Reading the harness window here let a haul start a member past the line
+    # its role's smaller window sets.
+    from shantytown import bound_haul, session_budget
+    root, rec, _ = running_haul
+    rec["harness"] = harness
+    group = rec["bound_haul"]
+    group["plan"].update(window_k=1000, fraction_pct=85, reserve_pct=5)
+    raw = {"context_by_harness": {harness: {"context_window": 2000000}},
+           "context_by_role": {"worker": {"context_window": 900000}},
+           "context_by_agent": {rec["name"]: {"context_threshold_pct": 55}}}
+    monkeypatch.setattr(session_budget, "limits_for", lambda _: session_budget.parse(raw))
+
+    def report(used):
+        group.pop("context_stop", None)
+        group["members"][0].update(outcome="done", context_after=used)
+        return bound_haul.boundary(root, rec, group["members"][0], lambda *_: None)[0]
+    assert "fits=no" in report(700000), "75% of the role's 900000 is 675000"
+    assert "fits=no" not in report(100000)
+
+
 def test_bound_haul_unreported_and_missing_notes(running_haul, capsys):
     root, rec, _ = running_haul
     assert _handoff(root, "oversize", "--note", "it-a", "read", " ") == cli.REFUSED
