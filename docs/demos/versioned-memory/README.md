@@ -30,8 +30,8 @@ base into a disposable fixture; it creates no worktree or shared index. It
 clears deployment settings for the subprocesses and requires no credentials,
 network, service or crew session. Keep this small recording and its exact base
 reference with the source so the before/after remains reproducible after merge.
-The separate existing `crew-memory` demo continues to exercise the original
-read-only Codex startup bridge and is unchanged.
+The separate `crew-memory` demo checks that Codex startup and resume omit the
+private index.
 
 **Limits:** this probe demonstrates the real explicit CLI and complete local
 metadata scan. It does not exercise Quipu writes, installed Claude startup or

@@ -228,9 +228,10 @@ def test_tend_rate_limits_repeated_terminal_notice_without_losing_it(tmp_path,mo
 def test_unknown_fetch_retries_on_next_natural_tend_tick(tmp_path,monkeypatch):
     import subprocess
     from shantytown import cli
-    from tests.test_tend import _Args,_Panes,_roster
+    from tests.test_tend import _Args,_Panes,_roster,_wired
     _roster(tmp_path,{'worker':{'role':'worker','pane':'p-worker'}})
-    monkeypatch.setattr(cli,'Tmux',lambda *a,**kw:_Panes(live={'p-worker'}))
+    monkeypatch.setattr(cli, "Tmux", lambda *a, **kw: _Panes(
+        live={"p-worker"}, cmdlines={"p-worker": _wired(tmp_path / "settings.json")}))
     requests=cycle.Requests(tmp_path);requests.request('worker','checkpoint')
     calls=[]
     def timeout(*a,**kw):

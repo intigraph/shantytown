@@ -348,7 +348,8 @@ def test_same_uid_spoofed_sudo_environment_never_reaches_loader(monkeypatch):
 
 @pytest.mark.parametrize('platform', ['darwin', 'linux'])
 @pytest.mark.parametrize('fails', [False, True])
-def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, fails):
+@pytest.mark.parametrize('provider', ['claude', 'codex'])
+def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, fails, provider, tmp_path):
     import ctypes
     import resource
     monkeypatch.setattr(jobs.sys, 'platform', platform)
@@ -375,6 +376,24 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
     monkeypatch.setenv('PRIVATE_CONTROLLER_CREDENTIAL', 'synthetic-not-issued')
     def execute(path, argv, environment):
         assert current == {'uid': 51001, 'gid': 51001, 'groups': []}
+        if provider == 'claude':
+            assert environment['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] == '1'
+            assert argv[1] == '--settings'
+            assert argv[3:] == ['--resume', 'session', '--', '--settings=prompt']
+            assert json.loads(Path(argv[2]).read_text()) == {
+                'autoMemoryEnabled': False, 'env': {'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1'}}
+            assert settings.read_text() == stale
+            from shantytown.launched import FilesLaunches
+            from shantytown.runtime import ClaudeRuntime
+            monkeypatch.setattr(jobs, 'for_card', lambda root, card: (spec, 'fixture'))
+            runtime = ClaudeRuntime(None, lambda card: None, root=tmp_path)
+            launches = FilesLaunches(tmp_path / 'launched')
+            stamp = launches.record(spec['principal'], runtime.settings_path(None))
+            assert stamp.settings == argv[2]
+            assert launches.snapshot(spec['principal']) == Path(argv[2]).read_bytes()
+        else:
+            assert argv[-8:] == ['-c', 'features.memories=false', '-c', 'memories.generate_memories=false',
+                                 '-c', 'memories.use_memories=false', '--', 'prompt']
         assert 'PRIVATE_CONTROLLER_CREDENTIAL' not in environment
         assert environment['SEEDS_PRIORITY'] == 'background'
         assert environment['SHANTY_TASK'] == 'eph-task-sample-1'
@@ -389,14 +408,32 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
     spec = dict(uid=51001, gid=51001, home='/private/job', username='_stjobs',
                 principal='eph-task-123abc', root='/private/job-store', controller_root='/private/control',
                 workspace='/private/job/work',
-                argv=['/usr/bin/true'], environment={},
+                harness=provider, argv=['/bin/' + provider, 'resume', 'session', '--', 'prompt'],
+                environment={'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '0'},
                 request={'job': 'task', 'item': 'sample-1'})
+    if provider == 'claude':
+        settings = tmp_path / 'job.json'
+        stale = '{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}'
+        settings.write_text(stale)
+        spec.update(settings=str(settings), argv=['/bin/claude', '--settings', 'stale.json',
+                    '--resume', 'session', '--settings=' + stale, '--', '--settings=prompt'])
     if fails:
         with pytest.raises(PermissionError): jobs.execute(spec)
         assert events == ['groups', 'gid', 'uid']
     else:
         jobs.execute(spec)
         assert events == ['groups', 'gid', 'uid', 'cwd', 'fds', 'exec']
+
+
+def test_isolated_claude_stamp_is_unknown_before_private_copy_exists(tmp_path, monkeypatch):
+    from shantytown.runtime import ClaudeRuntime
+    settings = tmp_path / 'job.json'
+    settings.write_text('{"autoMemoryEnabled":true}')
+    spec = dict(settings=str(settings), harness='claude', argv=['/bin/claude'])
+    monkeypatch.setattr(jobs, 'for_card', lambda root, card: (spec, 'fixture'))
+    runtime = ClaudeRuntime(None, lambda card: None, root=tmp_path)
+    assert runtime.settings_path(None) is None
+    assert list(tmp_path.glob('.claude-launch-*')) == []
 
 
 def test_preview_never_executes_a_privileged_probe(capability, monkeypatch):

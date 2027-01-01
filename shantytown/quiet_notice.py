@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import fcntl
 import json
+import subprocess
 import time
 from pathlib import Path
 
 from .files import write_json_atomic
 
 LONG_HOLD_SECONDS = 1800
+UNKNOWN_PROBES = 3
+DELIVERY_SECONDS = 30
 # Every hold/lift notice carries this, so its custody can be told apart from mail.
 NOTICE_MARK = ' Re-check st fleet hold all --status before honouring hold notes;'
 
@@ -122,10 +125,45 @@ def _settle_ephemeral(root, panes, name, message, reason):
     return 'skipped-no-card'
 
 
+def _submission_target(reg, panes, name, now):
+    """Keep the original process binding so a later session cannot prove this send."""
+    if not callable(getattr(panes, 'observed_submission', None)):
+        return None
+    try:
+        pane = reg.get(name).pane
+        if not pane:
+            return None
+        session = panes.session_created(pane)
+        runtime = panes.runtime_identity(pane)
+    except (LookupError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if session is not None and runtime:
+        return dict(pane=pane, session=session, runtime=runtime, created=now)
+    return None
+
+
+def _submission_proven(panes, name, message, target):
+    from .attribution import ST_TEND, attribute
+    from .protocols import SubmissionObserved
+
+    # Older deferrals have no process binding. Missing evidence is still pending.
+    if not target:
+        return False
+    text = attribute(message, ST_TEND)
+    try:
+        pane = target['pane']
+        proof = panes.observed_submission(pane, text, target['session'],
+                                          target['created'], target['runtime'], name)
+    except (LookupError, AttributeError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+    return isinstance(proof, SubmissionObserved) and proof.matches(pane, text)
+
+
 def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
           push=None, page=None, log=print):
     from . import notify
     # Only the real pane push can say why it refused; an injected one is opaque.
+    deadline = time.monotonic() + DELIVERY_SECONDS
     reasoned = push is None
     push = push or notify.push_to_own_pane
     page = page or notify.push_to_admin
@@ -152,7 +190,6 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
         entries = getattr(status, 'entries', (('gaming', status),))
         unknown = any(value.state == 'unknown' for _, value in entries)
         builds = tuple(getattr(status, 'build_reasons', ()))
-        build_unknown = tuple(getattr(status, 'build_unknown', ()))
         # A builds-only hold is a transition crew must hear about (cargo will be
         # refused), and its end is a lift, but it never starts the long-hold page.
         key = ('held:' + ','.join(reasons) if status.held else
@@ -160,7 +197,13 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
                'builds:' + ','.join(builds) if builds else
                'clear')
         old = data.get('key', data.get('legacy_held'))
-        if key != old or 'key' not in data:
+        # Keep the announced key through a brief outage so recovery isn't
+        # mistaken for a lift. An upgraded ledger may already owe UNKNOWN.
+        data['unknown_probes'] = (data.get('unknown_probes', 0) + 1
+                                  if key == 'unknown' else 0)
+        waiting = (key == 'unknown' and old != key
+                   and data['unknown_probes'] < UNKNOWN_PROBES)
+        if not waiting and (key != old or 'key' not in data):
             data['held_since'] = (data.get('held_since', now)
                                   if status.held and str(old).startswith('held:') else now)
             data['key'] = key
@@ -168,7 +211,7 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
             data['warned'] = False
             # Initial clear is no event. A real lift reaches every live pane,
             # including workers who only saw another worker's hold notes.
-            if old is not None or status.held or key == 'unknown' or builds or build_unknown:
+            if old is not None or status.held or key == 'unknown' or builds:
                 cards = reg.all().exact()
                 data['pending'] = sorted(c.name for c in cards
                                          if c.pane and panes.exists(c.pane))
@@ -190,9 +233,11 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
             # A new notice owes a new delivery; an old deferral is not its age.
             data['deferred'] = {}
             data['receipts'] = {}
-            data['page_pending'] = unknown
-            data['page_kind'] = 'unknown'
-            data['page_message'] = 'quiet-time observation UNKNOWN; inspect scheduled probe and current hold status.'
+        # Administrator warnings follow detector health independently of
+        # crew transitions. Do not re-page when the third probe arrives.
+        if ((data.get('page_kind') == 'unknown' and not unknown)
+                or (data.get('page_kind') == 'long' and not status.held)):
+            data['page_pending'] = False
         if unknown and not data.get('unknown'):
             data['page_pending'] = True
             data['page_kind'] = 'unknown'
@@ -214,16 +259,36 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
         # unsent event delivered. Pane arrival remains the caller's acceptance.
         write_json_atomic(path, data)
         sent = []
-        if data.get('page_pending') and page(reg, panes, data['page_message']):
+        if (data.get('page_pending') and time.monotonic() < deadline
+                and page(reg, panes, data['page_message'])):
             data['page_pending'] = False
             if data.get('page_kind') == 'long':
                 data['warned'] = True
             write_json_atomic(path, data)
+        if waiting:
+            return sent  # don't retry a stale hold or lift during uncertainty
         deferred = data.setdefault('deferred', {})
         for name in list(data.get('pending', [])):
+            # Finish and journal an in-flight push before yielding the probe.
+            if time.monotonic() >= deadline:
+                break
             why = []
-            if (push(reg, panes, name, data['message'], deferred=why) if reasoned
-                    else push(reg, panes, name, data['message'])):
+            entry = deferred.setdefault(name, {'first_deferred': now})
+            if entry.get('reason') == 'submission-unverified':
+                delivered = _submission_proven(panes, name, data['message'], entry.get('target'))
+                why.append('submission-unverified')
+            elif reasoned:
+                # A restart between typing and saving the outcome must also
+                # reconcile instead of typing the same transition again.
+                entry['reason'] = 'submission-unverified'
+                target = _submission_target(reg, panes, name, now)
+                if target:
+                    entry['target'] = target
+                write_json_atomic(path, data)
+                delivered = push(reg, panes, name, data['message'], deferred=why)
+            else:
+                delivered = push(reg, panes, name, data['message'])
+            if delivered:
                 data['pending'].remove(name)
                 deferred.pop(name, None)
                 write_json_atomic(path, data)
@@ -244,8 +309,12 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
             # A slow busy-Codex confirmation kept this pending, and the pending
             # alert fired twice with nothing saying why: record when and why,
             # and say so on every retry.
-            entry = deferred.setdefault(name, {'first_deferred': now})
+            if reason != 'submission-unverified':
+                entry.pop('target', None)
             entry['reason'] = reason
+            # A slow refusal must not spend every probe's entire budget.
+            data['pending'].remove(name)
+            data['pending'].append(name)
             write_json_atomic(path, data)
             log(f'quiet-time transition deferred: {name} ({reason})')
         return sent

@@ -1,4 +1,5 @@
 """Controller-built PR and main-red reads; never accept API paths."""
+from . import publication_providers as providers
 import re
 import subprocess
 
@@ -65,13 +66,22 @@ def pr_run(run, repo, pr, head, branch):
             and run.get('head_branch') == branch)
 
 
+def github_review_ci(rec, kind):
+    """A GitHub review job may run the one CI read, so its verdict uses the same
+    superseded-run rule as every other reader instead of `gh pr checks` by hand."""
+    provider = providers.lookup(rec.get('forge', providers.DEFAULT))
+    return (kind == 'ci-runs' and rec.get('job') == 'review'
+            and provider is not None and provider.review_ci and not rec.get('uid_binding'))
+
+
 def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
+    provider = providers.lookup((rec or {}).get("forge", "github"))
     event = main_red_binding(rec)
     review_read = rec and eph.attended_review(rec) and (
-        rec.get('forge') == 'forgejo' or kind in ('pr-delta', 'pr-status'))
-    if (not rec or not (eph.source_job(rec) or review_read) or rec.get('uid_binding')
+        provider and provider.bound_review or kind in ('pr-delta', 'pr-status'))
+    if (not rec or not (eph.source_job(rec) or review_read or github_review_ci(rec, kind)) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
             or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):
@@ -92,7 +102,9 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
             raise eph.Refused('pr-delta requires full OLD_SHA..NEW_SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
-    if rec.get('forge', 'github') == 'forgejo':
+    if not provider:
+        raise eph.Refused('unknown job forge')
+    if provider.job_token:
         if event:
             raise eph.Refused('forge action-run identity is not admitted')
         if request is get:
@@ -102,9 +114,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
 
             def request(path):
                 return forge(path, raw=True) if path.endswith('.diff') else json.dumps(forge(path))
-    elif rec.get('forge', 'github') != 'github':
-        raise eph.Refused('unknown job forge')
-    if kind == 'ci-runs' and rec.get('forge') != 'forgejo':
+    if kind == 'ci-runs' and not provider.combined_status:
         transport = bounded_get if request is get else request
         budget = CI_TOTAL_BYTES
 
@@ -134,13 +144,13 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
             # A PR number adopted from the job's own receipt must still be on
             # the job's own branch at the forge.
             raise eph.Refused('PR head ref is not this job\'s own published branch')
-    if rec.get('forge') == 'forgejo' and kind in ('ci-run', 'ci-log'):
+    if provider.combined_status and kind in ('ci-run', 'ci-log'):
         return forge_ci(rec, kind, identifier, head, request, root=root)
     if kind == 'ci-runs':
         if identifier != head['sha']:
             raise eph.Refused('CI discovery is not the main-red head' if event else
                               'CI discovery is not the current job PR head')
-        if rec.get('forge') == 'forgejo':
+        if provider.combined_status:
             from .forge_lifecycle import commit_status
             status = commit_status(repo, identifier, counted)
             fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
@@ -159,7 +169,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     if kind == 'pr-status':
         return pr_status(rec, info, request, counted)
     if kind in ('pr-diff', 'pr-commits'):
-        if rec.get('forge') != 'forgejo':
+        if not provider.bound_review:
             raise eph.Refused('native PR evidence requires a self-hosted forge job')
         path = {'pr-diff': f'{prefix}/pulls/{pr}.diff',
                 'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100'}[kind]
@@ -168,7 +178,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
         if identifier != head['sha']:
             raise eph.Refused('commit is not the main-red head' if event else
                               'commit is not the current job PR head')
-        endpoint = 'git/commits' if rec.get('forge') == 'forgejo' else 'commits'
+        endpoint = provider.commit_endpoint
         path = f'{prefix}/{endpoint}/{identifier}'
     elif kind == 'ci-run':
         # The run's job list (to find a job id for ci-log), only for a run of
@@ -197,7 +207,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
             raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
                               'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/jobs/{identifier}/logs'
-    elif kind == 'review-comments' and rec.get('forge') == 'forgejo':
+    elif kind == 'review-comments' and provider.nested_comments:
         return forge_review_comments(prefix, pr, request)
     else:
         # review-comments: the inline review comments on the job's OWN PR
@@ -212,7 +222,7 @@ def pr_status(rec, info, request, counted):
     import json
     from .forge_lifecycle import commit_status
     repo, sha = rec['repo'], info['head']['sha']
-    if rec.get('forge') == 'forgejo':
+    if providers.for_record(rec).combined_status:
         status = commit_status(repo, sha, counted)
         checks = [(row['context'], row['status']) for row in status['statuses']]
     else:
@@ -499,15 +509,23 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
                               for key in ('id', 'name', 'status', 'conclusion')})
         workflow = run.get('workflow_id')
         output.append({'id': run_id, 'head_sha': head,
+                       'path': label(run.get('path')),
                        'workflow_id': workflow if type(workflow) is int and workflow > 0 else None,
                        'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
                        'jobs': projected})
     superseded, blocking = classify_runs(output)
+    jobs = classify_jobs(output)
     for run in output:
         if run['id'] in superseded:
             run['superseded_by'] = superseded[run['id']]
+        for job in run['jobs']:
+            if job['id'] in jobs['superseded']:
+                job['superseded_by'] = jobs['superseded'][job['id']]
     result = {'head_sha': head, 'complete': True, 'runs': output,
-              'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking}
+              'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking,
+              'superseded_job_ids': sorted(jobs['superseded']),
+              'blocking_job_ids': jobs['blocking'], 'pending_job_ids': jobs['pending'],
+              'hold': hold_state(output), 'ci_state': ci_state(output, blocking, jobs)}
     # Large matrices spend the reader budget on checks that still need attention.
     if sum(len(run['jobs']) for run in output) > CI_SUCCESS_JOB_LIMIT:
         omitted = 0
@@ -534,6 +552,31 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
 GREEN_CONCLUSIONS = ('success', 'neutral', 'skipped')
 
 
+def _hold_gate(run, job):
+    # A different workflow can use the same job name even on the same head.
+    workflow = run.get('workflow_id')
+    return (type(workflow) is int and workflow > 0
+            and run.get('path') == '.github/workflows/hold-gate.yml'
+            and job.get('name') == 'hold-gate')
+
+
+def hold_state(runs):
+    """Only a fresh successful gate proves release after a label change."""
+    gates = [(run['id'], job) for run in runs for job in run.get('jobs') or ()
+             if _hold_gate(run, job)]
+    if not gates:
+        return 'unknown'
+    _, gate = max(gates, key=lambda pair: pair[0])
+    if gate.get('status') != 'completed':
+        return 'unknown'
+    return {'failure': 'held', 'success': 'released'}.get(gate.get('conclusion'), 'unknown')
+
+
+def _hold_only(run):
+    jobs = run.get('jobs')
+    return bool(jobs) and all(_hold_gate(run, job) for job in jobs)
+
+
 def classify_runs(runs):
     """({superseded run id: newer run id}, [blocking run ids]) for one head's runs.
 
@@ -542,7 +585,7 @@ def classify_runs(runs):
     same workflow on the same head, while that newer run was still pending. A
     cancelled run with a newer run (higher id) of the same workflow on the same
     head is SUPERSEDED, whatever state the newer run is in; it never blocks. Every
-    other completed run that is not green blocks, including a cancelled run nothing
+    other completed non-green run except a hold failure blocks, including a cancelled run nothing
     replaced. A run whose workflow is unknown cannot be shown superseded, so it is
     judged on its own conclusion (fail closed)."""
     newest = {}
@@ -558,8 +601,57 @@ def classify_runs(runs):
                 and newer > run['id']):
             superseded[run['id']] = newer
         elif run.get('status') == 'completed' and run.get('conclusion') not in GREEN_CONCLUSIONS:
+            # A failed gate also turns its parent workflow red. Keep unrelated
+            # workflow errors and unreplaced cancellations blocking.
+            if (run.get('conclusion') == 'failure'
+                    and any(_hold_gate(run, job) and job.get('conclusion') == 'failure'
+                            for job in run.get('jobs') or ())
+                    and all(_hold_gate(run, job) or job.get('conclusion') in GREEN_CONCLUSIONS
+                            for job in run['jobs'])):
+                continue
             blocking.append(run['id'])
     return superseded, sorted(blocking)
+
+
+def classify_jobs(runs):
+    """Per-check verdicts: {'superseded': {job: newer run}, 'blocking': [...], 'pending': [...]}.
+
+    Reviewers read `gh pr checks`, which lists every check-run on the head, and
+    blocked on the order-independence aggregate of a run that a newer run on the
+    same head had cancelled: the aggregate runs under its own `if:` and
+    concluded FAILURE while its producers were cancelled (five PRs on
+    2026-12-25/26). The run-level rule never reached that check. Every check in
+    a superseded run is superseded, whatever its own conclusion, FAILURE
+    included. Apart from hold-gate, each other check stands on its own conclusion: completed and not
+    green blocks, not completed is pending."""
+    superseded_runs, _ = classify_runs(runs)
+    superseded, blocking, pending = {}, [], []
+    for run in runs:
+        for job in run.get('jobs') or ():
+            if run['id'] in superseded_runs:
+                superseded[job['id']] = superseded_runs[run['id']]
+            elif _hold_gate(run, job):
+                continue
+            elif job.get('status') != 'completed':
+                pending.append(job['id'])
+            elif job.get('conclusion') not in GREEN_CONCLUSIONS:
+                blocking.append(job['id'])
+    return {'superseded': superseded, 'blocking': sorted(blocking), 'pending': sorted(pending)}
+
+
+def ci_state(runs, blocking_runs, jobs):
+    """red, pending or green for the head; a superseded run or check never decides it.
+
+    A run with no checks yet, or one still in progress, keeps the head pending:
+    a newer run that has not finished never makes a superseded red green."""
+    if blocking_runs or jobs['blocking']:
+        return 'red'
+    superseded_runs, _ = classify_runs(runs)
+    runs = [run for run in runs if not _hold_only(run)]
+    if not runs or jobs['pending'] or any(
+            run['id'] not in superseded_runs and run.get('status') != 'completed' for run in runs):
+        return 'pending'
+    return 'green'
 
 
 def metadata_fields(path):
@@ -568,7 +660,7 @@ def metadata_fields(path):
     if '/actions/runs?' in path:
         return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
                                  'pull_requests', 'event', 'head_branch', 'status', 'conclusion',
-                                 'workflow_id')
+                                 'workflow_id', 'path')
     if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
         return 'jobs', ('id', 'run_id', 'head_sha', 'name', 'status', 'conclusion')
     return None, ()

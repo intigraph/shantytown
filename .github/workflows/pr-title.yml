@@ -24,4 +24,6 @@ jobs:
       - name: Conventional squash title
         env:
           GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+          # Unset or invalid keeps the script's built-in list, and its log says so.
+          SHANTY_TRACKER_ID_PREFIXES: ${{ vars.SHANTY_TRACKER_ID_PREFIXES }}
         run: python scripts/check-pr-title.py

@@ -531,7 +531,7 @@ def test_tend_pass_over_both_forges(tmp_path, monkeypatch, world):
         "github.com/o.r": ("github", [NOW - 9], []),
         "git.example/o.r": ("forgejo", [], [NOW - 3]), "o/quiet": ("forgejo", [], [])}
     # Two slots remain under the governor ceiling after five persistent agents.
-    assert all(lane["allowed"] <= 2 for lane in census["lanes"].values())
+    assert census["lanes"] == {"shared": {"live_eph": 0, "allowed": 2}}
     # The item's Forgejo PR is open; the merged GitHub namesake proves nothing.
     assert census["merged_on_main"] == 0 and ledger == {}
     # Once the Forgejo PR merges, the proof names that host.
@@ -610,7 +610,8 @@ def test_tend_pass_reads_hot_and_archived_jobs_for_nineteen_repositories(
     active = {n: (r["merges"], r["comments"]) for n, r in census["repos"].items()
               if r["merges"] or r["comments"]}
     assert active == {"o/hub0": ([NOW - 9], []), "o/forge0": ([NOW - 8], [NOW - 3])}
-    assert census["lanes"]["claude"]["live_eph"] == 1
+    # Of twelve hot and archived records only the live one holds a slot.
+    assert census["lanes"] == {"shared": {"live_eph": 1, "allowed": 2}}
     hub_proof, forge_proof = f"github.com/o/hub0#5@{A}", f"git.example/o/forge0#7@{B}"
     assert {i: (r["state"], r["why"], r.get("proof")) for i, r in ledger.items()} == {
         "w-hot": ("unverified", "scope acceptance UNKNOWN", hub_proof),
@@ -666,3 +667,43 @@ def test_late_success_cannot_prove_merge(world):
 
     with pytest.raises(cv.BudgetSpent):
         vf.github(budget, get=late).merged_commit("o/r", 5)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_timeout_retries_only_one_listing_in_pass(tmp_path, monkeypatch, world, persistent):
+    world.gh.add("o/r")
+    world.fj.add("o/r").add("o/quiet")
+
+    def timeout(path):
+        if not persistent:
+            world.gh.override.clear()
+        raise subprocess.TimeoutExpired("gh", 30)
+
+    world.gh.override = {r"/issues\?": timeout}
+    data, _ = _pass(tmp_path, monkeypatch, world)
+    assert world.gh.calls.count("repos/o/r") == 1
+    assert world.gh.calls[1] == world.gh.calls[2]
+    assert data["complete"] is not persistent
+    if persistent:
+        assert len(world.gh.calls) == 3 and "repos" not in data
+    else:
+        assert data["repos"]["github.com/o.r"]["merges"] == []
+
+
+def test_timeout_retry_shares_deadline_and_single_allowance():
+    now, calls = [0], []
+
+    def timeout(path, *, timeout):
+        calls.append(timeout)
+        now[0] += 30
+        raise subprocess.TimeoutExpired("gh", timeout)
+
+    provider = vf.github(vf.Budget(80, clock=lambda: now[0]), get=timeout)
+    with pytest.raises(cv.Unknown, match="TimeoutExpired"):
+        provider.read("o/r")
+    with pytest.raises(cv.BudgetSpent):
+        provider.read("o/s")
+    assert calls == [30, 30, 20]
+    with pytest.raises(cv.BudgetSpent):
+        vf.github(vf.Budget(10, clock=lambda: now[0]), get=timeout).read("o/r")
+    assert calls == [30, 30, 20, 10]

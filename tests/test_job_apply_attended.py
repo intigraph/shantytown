@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -245,7 +246,9 @@ def _start_refused(site, capsys, line):
     assert all(r["limit"] != "web" for r in eph.records(site.root))
     assert site.calls() == []
     ((item, text),) = site.comments
-    assert item == "it-1" and line in text
+    dropped, = eph.dropped(site.root, time.time())
+    assert line in dropped["reason"]
+    assert item == "it-1" and "startup failed" in text and line not in text
 
 
 def test_a_full_pool_queues_an_apply_that_starts_when_nothing_changed(queued, capsys):

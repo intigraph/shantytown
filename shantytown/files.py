@@ -435,6 +435,30 @@ class FilesTracker:
 # _PLATE_RANK is re-exported here because this module's readers refer to it.
 
 
+def review_results(tracker: FilesTracker, repo: str, pr: int):
+    """Recorded review results of one pull request, oldest first (review_gate).
+
+    A function for the reason that plate is one: Tracker stays three methods."""
+    from . import review_gate
+    from .answer import Answer
+    out = []
+    if tracker.root.is_dir():
+        # The numeric id is the only creation order that this format keeps.
+        for path in sorted(tracker.root.glob("st-*.json"), key=lambda p: (len(p.stem), p.stem)):
+            row = json.loads(path.read_text())
+            text = row.get("description")
+            if (row.get("close_reason") != "Completed run evidence" or not isinstance(text, str)
+                    or not text.startswith(review_gate.result_prefix(repo, pr))):
+                continue
+            parent = json.loads(tracker._path(row["parent"]).read_text())
+            bodies = [str(c.get("body") or c.get("text") or "") for c in parent.get("comments") or ()]
+            # This format stores no creation time. The file's own is that time
+            # only until the first update; after it, the time is unknown.
+            at = path.stat().st_mtime if row.get("revision") == 1 else None
+            out.append(review_gate.result(repo, pr, path.stem, row.get("created_by"), text, bodies, at))
+    return Answer.complete_read(out, how="run evidence in the files tracker")
+
+
 def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
     """The ONE thing on an agent's plate, or None. A module function, not a method.
 
@@ -512,3 +536,19 @@ def items(tracker: FilesTracker) -> list[WorkItem]:
     if not root.is_dir():
         return []
     return [tracker._read(p, p.stem) for p in sorted(root.glob("*.json"))]
+
+
+def handoff_statuses(tracker: FilesTracker, identifiers):
+    from .item_status import ITEM_STATUSES
+
+    statuses = dict.fromkeys(identifiers)
+    for ident in statuses:
+        if Path(ident).name != ident:
+            continue
+        try:
+            status = json.loads(tracker._path(ident).read_text())['status']
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        if status in ITEM_STATUSES:
+            statuses[ident] = status == 'closed'
+    return Answer.complete_read(statuses, how="local handoff status map")

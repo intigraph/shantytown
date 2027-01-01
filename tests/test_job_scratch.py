@@ -308,3 +308,89 @@ def test_real_use_is_seen(host):
     with (folder / "scratchpad/blob").open():
         assert event_cleanup.in_use(folder) is True
     assert event_cleanup.in_use(folder) in (False, None)
+
+
+def test_usage_waits_for_end_and_delivery_and_keeps_files(host, monkeypatch):
+    from shantytown import ephemeral_archive
+
+    name = "eph-task-aaaaaa"
+    folder = host.job(name)
+    live = "eph-task-bbbbbb"
+    host.job(live, state=eph.LIVE)
+    delivered = {live}
+    monkeypatch.setattr(ephemeral_archive, "result_event_delivered", lambda root, n: n in delivered)
+    monkeypatch.setattr(eph, "JOB_TMP_PARENT", host.tmp)
+    (folder / "node_modules").symlink_to(host.tmp, target_is_directory=True)
+    js.observe(host.root, home=host.home, scratch=host.scratch)
+    assert all("scratch_usage" not in eph.read(host.root, n) for n in (name, live))
+    delivered.add(name)
+    js.observe(host.root, home=host.home, scratch=host.scratch)
+    [row] = eph.read(host.root, name)["scratch_usage"]["folders"]
+    assert row["path"] == str(folder) and 65536 <= row["bytes"] < 1024**2
+    assert not row["over_500_mib"] and (folder / "scratchpad/blob").exists()
+
+
+def test_usage_timeout_is_unknown(host, monkeypatch):
+    from shantytown import ephemeral_archive
+
+    name = "eph-task-aaaaaa"
+    folder = host.job(name)
+    monkeypatch.setattr(ephemeral_archive, "result_event_delivered", lambda *_: True)
+    monkeypatch.setattr(eph, "JOB_TMP_PARENT", host.tmp)
+
+    # Exercise the actual subprocess timeout without depending on disk speed.
+    du = host.tmp / "du"
+    du.write_text("#!/bin/sh\nexec sleep 10\n")
+    du.chmod(0o755)
+    monkeypatch.setenv("PATH", str(host.tmp) + os.pathsep + os.environ["PATH"])
+    start = time.monotonic()
+    js.observe(host.root, home=host.home, scratch=host.scratch)
+    assert time.monotonic() - start >= 2
+    du.unlink()
+    js.observe(host.root, home=host.home, scratch=host.scratch)
+    [row] = eph.read(host.root, name)["scratch_usage"]["folders"]
+    assert row == dict(path=str(folder), bytes="unknown")
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_usage_flags_only_above_limit(tmp_path, monkeypatch, extra):
+    size = 500 * 1024 + extra
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=str(size)))
+    assert js._usage(tmp_path, 1)["over_500_mib"] is bool(extra)
+
+
+@pytest.mark.parametrize("elapsed", [3, 4.9])
+def test_usage_resumes_across_passes(host, monkeypatch, elapsed):
+    from shantytown import ephemeral_archive
+
+    name = "eph-task-aaaaaa"
+    first = host.job(name)
+    second = host.tmp / "second"
+    second.mkdir()
+    monkeypatch.setattr(ephemeral_archive, "result_event_delivered", lambda *_: True)
+    monkeypatch.setattr(eph, "job_tmpdir", lambda rec: second)
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(js, "time", SimpleNamespace(monotonic=lambda: clock.now, time=time.time))
+    calls = []
+
+    def probe(cmd, *, timeout, **kwargs):
+        calls.append((cmd[-1], timeout))
+        clock.now += timeout
+        return SimpleNamespace(stdout=b"1")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    folders = js.folders
+
+    def discover(*args):
+        clock.now = elapsed
+        return folders(*args)
+
+    monkeypatch.setattr(js, "folders", discover)
+    js.observe(host.root, home=host.home, scratch=host.scratch)
+    assert calls == ([(str(first), 2)] if elapsed == 3 else [])
+    assert "scratch_usage" not in eph.read(host.root, name)
+    monkeypatch.setattr(js, "folders", folders)
+    js.observe(host.root, home=host.home, scratch=host.scratch)
+    assert calls == [(str(first), 2), (str(second), 2)]
+    rows = eph.read(host.root, name)["scratch_usage"]["folders"]
+    assert [(r["path"], r["bytes"]) for r in rows] == [(str(first), 1024), (str(second), 1024)]

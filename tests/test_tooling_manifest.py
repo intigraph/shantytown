@@ -499,3 +499,28 @@ def test_codex_task_refuses_aliased_skill_directory(codex_task):
     with pytest.raises(P.ProvisionError, match="must not be a symlink"):
         P.provision(worker, root)
     assert list(source.iterdir()) == [source / "SKILL.md"]
+
+
+@pytest.mark.parametrize("manifest_only", [True, False])
+@pytest.mark.parametrize("removed", ["other", "batch_exec"])
+def test_codex_task_repeated_projection_still_detects_kit_drift(codex_task, kit, manifest_only, removed):
+    root, worker, home, _ = codex_task
+    _, ws, _, manifest, _ = kit
+    if manifest_only:
+        manifest["mcpServers"]["search"]["disabled_tools"] = ["other"]
+    else:
+        settings = home / "config.toml"
+        from shantytown import codex
+        data = tomllib.loads(settings.read_text())
+        data["mcp_servers"]["search"]["disabled_tools"] = ["other"]
+        settings.write_text(codex.dumps(data))
+    path = P.mcp_path(ws, worker.name)
+    for _ in range(2):
+        P.provision(worker, root)
+        actual = json.loads(path.read_text())
+        server = actual["mcpServers"]["search"]
+        assert set(server["disabled_tools"]) == {"batch_exec", "other"}
+        assert "mcp(Quipu drift)" not in P.missing_kit(worker, root)
+    server["disabled_tools"].remove(removed)
+    path.write_text(json.dumps(actual))
+    assert "mcp(Quipu drift)" in P.missing_kit(worker, root)

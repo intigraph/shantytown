@@ -249,7 +249,8 @@ def publish(tag, revision, output):
         prepared.mkdir(mode=0o700)
         archive = prepared / archive_name
         package(stage, archive)
-        (prepared / (archive_name + ".sha256")).write_text(digest(archive) + "  " + archive_name + "\n")
+        checksum = prepared / (archive_name + ".sha256")
+        checksum.write_text(digest(archive) + "  " + archive_name + "\n")
         proof = {
             "schema": "quipu.repository-share-producer/v1",
             "source_repository": share_repository(),
@@ -263,7 +264,8 @@ def publish(tag, revision, output):
             "quipu_server_sha256": digest(binary.with_name("quipu-server")),
             "destination": "outward",
         }
-        (prepared / (archive_name + ".provenance.json")).write_text(json.dumps(proof, sort_keys=True, indent=2) + "\n")
+        provenance = prepared / (archive_name + ".provenance.json")
+        provenance.write_text(json.dumps(proof, sort_keys=True, indent=2) + "\n")
         names = sorted(p.name for p in prepared.iterdir())
         if held():
             raise ValueError("publication held after preparation")
@@ -293,6 +295,12 @@ def publish(tag, revision, output):
                 *(arg for name in names for arg in ("--pattern", name)),
             ]
         )
+        # A successful download can match only some patterns. Report the
+        # entire gap in verifier order before comparing any bytes.
+        missing = [asset.name for asset in (archive, checksum, provenance)
+                   if not (downloaded / asset.name).is_file()]
+        if missing:
+            raise ValueError("incomplete repository pendant asset set; missing: " + ", ".join(missing))
         for name in names:
             if (downloaded / name).read_bytes() != (output / name).read_bytes():
                 raise ValueError("existing or newly published asset differs; never overwrite")

@@ -876,12 +876,17 @@ def test_lock_holder_writes_its_pid_and_clears_it(tmp_path):
 
 
 def test_a_long_hold_is_recorded_and_a_short_one_is_not(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    # Lock bookkeeping alone can exceed the short-hold threshold under load.
+    now = 0.0
+    monkeypatch.setattr(c, 'time', SimpleNamespace(monotonic=lambda: now, time=time.time))
     monkeypatch.setattr(c, 'HOLD_REPORT_S', 0.05)
     with c.held(tmp_path):
         pass
     assert not (tmp_path / 'holds.jsonl').exists()
     with c.held(tmp_path):
-        time.sleep(0.1)
+        now += 0.1
     row = json.loads((tmp_path / 'holds.jsonl').read_text())
     assert row['pid'] == os.getpid() and row['seconds'] >= 0.1 and row['command']
 
@@ -1398,7 +1403,6 @@ def test_refresh_preserves_legacy_ownership_order(repo, monkeypatch, both_legacy
 
 def test_publish_keeps_stale_evidence_without_waiting_for_refresh(repo, monkeypatch):
     import fcntl
-    import threading
     from shantytown import governor_metrics as gm
 
     root, _, tree = repo
@@ -1407,29 +1411,27 @@ def test_publish_keeps_stale_evidence_without_waiting_for_refresh(repo, monkeypa
     pushed = {}
     monkeypatch.setattr(gm, '_push', lambda url, job, instance, body, **kw:
                         pushed.update({job: body}))
-    probed = threading.Event()
+    def unexpected_probe(path):
+        pytest.fail("publish probed a workspace while preservation was locked")
 
-    def stalled(path):
-        probed.set()
-        time.sleep(1)
-        return False
-
-    monkeypatch.setattr(preservation, '_gone', stalled)
+    monkeypatch.setattr(preservation, '_gone', unexpected_probe)
     with (root / 'cleanup/preservation.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        # A regression must fail without hanging the test suite.
-        release = threading.Timer(1, fcntl.flock, (lock, fcntl.LOCK_UN))
-        release.start()
-        try:
-            started = time.monotonic()
-            gm.publish(root, [dict(lane='base', readings={}, live=1, blocked=0)],
-                       url='http://gw.invalid', instance='host-a', now=5000)
-            assert time.monotonic() - started < 0.5
-            assert preservation.refresh(root) == {}
-        finally:
-            release.cancel()
-            release.join()
-    assert not probed.is_set()
+        flock = fcntl.flock
+
+        def check_lock(file, operation):
+            # Host load can delay unrelated metrics. Check the contended
+            # operation directly so a blocking acquisition cannot hang CI.
+            fd = file if isinstance(file, int) else file.fileno()
+            if os.path.sameopenfile(fd, lock.fileno()) and operation != fcntl.LOCK_UN:
+                if not operation & fcntl.LOCK_NB:
+                    pytest.fail("blocking preservation lock acquisition")
+            return flock(file, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', check_lock)
+        gm.publish(root, [dict(lane='base', readings={}, live=1, blocked=0)],
+                   url='http://gw.invalid', instance='host-a', now=5000)
+        assert preservation.refresh(root) == {}
     series = _series(pushed[gm.JOB], 'worker')
     assert any('unpushed_work{' in line and line.endswith(' 1') for line in series)
     assert any('checked_timestamp_seconds{' in line and line.endswith(' 1000') for line in series)

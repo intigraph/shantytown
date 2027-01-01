@@ -117,3 +117,41 @@ def test_cli_injects_native_edge_writer_without_widening_tracker(tmp_path, monke
                          dependency_reason='Required tested code path')
     assert result.dependency == 'item-2'
     assert tracker.edge and tracker.row['status'] == 'open'
+
+
+def test_existing_edge_verifies_merged_notes_without_adding_again(tmp_path):
+    tracker = Seeds(dep_exit=5)
+    tracker.edge = True
+    tracker.row['notes'] = 'keep this\nresume_when: closed:item-3'
+    assert defer(tmp_path, tracker).dependency == 'item-2'
+    assert not any(call[:2] == ('dep', 'add') for call in tracker.calls)
+    item = tracker.defer_read('item-1')
+    assert item.status == 'open' and not item.defer_until
+    assert item.notes.startswith('keep this\nhistorical resume condition: closed:item-3')
+    assert 'resume_when: closed:item-2' in item.notes
+    assert '--notes=' + item.notes in tracker.writes[0]
+
+
+def test_release_cannot_confirm_lost_note_history(tmp_path, monkeypatch):
+    tracker = Seeds()
+    tracker.edge = True
+    tracker.row['notes'] = 'keep this'
+    run = tracker._bd_for
+
+    def lose_history(item_id, *args):
+        result = run(item_id, *args)
+        if args[0] == 'update':
+            tracker.row['notes'] = tracker.row['notes'].removeprefix('keep this\n\n')
+        return result
+
+    monkeypatch.setattr(tracker, '_bd_for', lose_history)
+    with pytest.raises(DeferUnconfirmed, match='readback unproven'):
+        defer(tmp_path, tracker)
+    assert len(tracker.writes) == 1
+
+
+def test_native_edge_rejects_explicit_deadline_before_writes(tmp_path):
+    tracker = Seeds()
+    with pytest.raises(DeferRefused, match='--until'):
+        defer(tmp_path, tracker, until='2030-01-01')
+    assert not tracker.edge and not tracker.writes

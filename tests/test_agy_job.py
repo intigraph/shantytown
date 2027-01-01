@@ -5,8 +5,8 @@ import pytest
 from shantytown import agy_job
 
 
-def stream(model='gemini-test',response=None,**result):
-    data={'status':'SUCCESS','response':response or json.dumps({'verdict':'APPROVE','summary':'No defects in supplied diff','findings':[]})}
+def stream(model='gemini-test', **result):
+    data={'status':'SUCCESS','response':json.dumps({'verdict':'APPROVE','summary':'No defects in supplied diff','findings':[]})}
     data.update(result)
     return '\n'.join(json.dumps(x) for x in [{'event':'init','init':{'model':model}},{'event':'result','result':data}])
 
@@ -102,3 +102,78 @@ def test_cancelled_job_kills_child_and_removes_temporary_auth(tmp_path,monkeypat
         agy_job.run_review('fixture','gemini-3.8-flash-low',tmp_path/'result',auth=auth,lock_root=tmp_path/'locks')
     assert captured['killed']==31337 and not captured['home'].exists()
     assert auth.read_text()=='fixture-only'
+
+
+MODEL = 'gemini-3.8-flash-low'
+
+
+def test_missing_auth_records_failure_without_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_job.subprocess, 'Popen', lambda *a, **kw: pytest.fail('child launched'))
+    directory = tmp_path/'result'
+    meta = agy_job.run_review('fixture', MODEL, directory, auth=tmp_path/'private-name',
+                              lock_root=tmp_path/'locks')
+    assert meta == json.loads((directory/'meta.json').read_text())
+    assert meta['verdict'] is None and meta['error'] == 'agy credential unavailable'
+    assert 'private-name' not in json.dumps(meta)
+    assert list(directory.iterdir()) == [directory/'meta.json']
+
+
+@pytest.mark.parametrize('output', [
+    None,
+    stream(MODEL, response=None),
+    stream(MODEL, response={'private': 'fixture-secret'}),
+    stream(MODEL, response=False),
+    stream(MODEL, response='fixture-secret'),
+    'invalid-json fixture-secret',
+    stream(MODEL) + '\n' + stream(MODEL).splitlines()[-1],
+    stream(MODEL),
+], ids=['missing-auth', 'null', 'object', 'boolean', 'bad-review', 'bad-event', 'duplicate', 'valid'])
+def test_advisory_cli_fails_closed(tmp_path, monkeypatch, capsys, output):
+    from shantytown import agy_usage
+    from shantytown.governor import Reading
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(agy_job.signal, 'signal', lambda *args: None)
+    if output is not None:
+        auth = tmp_path/'.gemini/antigravity-cli/antigravity-oauth-token'
+        auth.parent.mkdir(parents=True)
+        auth.write_text('fixture-secret')
+        auth.chmod(0o600)
+    head = 'a'*40
+    directory = tmp_path/'result'
+    launches = []
+    posts = []
+
+    def view(args, **kwargs):
+        assert output is not None
+        if args[1] == 'api':
+            return 'fixture diff'
+        return json.dumps(dict(state='OPEN', headRefOid=head, baseRefOid='b'*40,
+                               title='fixture', body=''))
+
+    def launch(args, **kwargs):
+        assert output is not None and args[0] == '/fixture/agy'
+        launches.append(Path(kwargs['env']['HOME']))
+        return SimpleNamespace(returncode=0, poll=lambda: 0,
+                               communicate=lambda *a, **kw: (output, 'fixture-secret'))
+
+    monkeypatch.setattr(agy_job.subprocess, 'check_output', view)
+    monkeypatch.setattr(agy_job.subprocess, 'Popen', launch)
+    monkeypatch.setattr(agy_job.shutil, 'which', lambda name: '/fixture/agy')
+    monkeypatch.setattr(agy_usage.AgyUsageReader, 'read_all',
+                        lambda self: {'seven_day': Reading(pct=0, ok=True)})
+    monkeypatch.setattr(agy_job, 'post_advisory', lambda *args: posts.append(args) or 'posted')
+    status = agy_job.main(['--repo', 'example/repo', '--pr', '1', '--head', head,
+                           '--model', MODEL, '--result-dir', str(directory), '--post'])
+    meta = json.loads((directory/'meta.json').read_text())
+    captured = capsys.readouterr()
+    assert 'fixture-secret' not in captured.out + captured.err + json.dumps(meta)
+    assert str(tmp_path) not in captured.out + captured.err + json.dumps(meta)
+    assert len(launches) == int(output is not None)
+    assert all(not home.exists() for home in launches)
+    if output == stream(MODEL):
+        assert status == 0 and meta['verdict'] == 'APPROVE'
+        assert (directory/'review.json').is_file() and len(posts) == 1
+    else:
+        assert status == 1 and meta['verdict'] is None and meta['error']
+        assert not (directory/'review.json').exists() and not posts
