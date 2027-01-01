@@ -18166,6 +18166,25 @@ def _priority_snapshot(a, *, tracker=None):
     return feed_check.queue_state(a.root, _registry(a), trk)
 
 
+def _ready_snapshot(a, tracker) -> list:
+    """The ready half of `_priority_snapshot`, without reading the active half.
+
+    The velocity census kept only the ready rows, yet on br and Seeds it also
+    paid for the in_progress listing, and a refusal of that unused listing
+    ended the census or had a good ready answer read again. Other backends
+    derive both halves from one reader, so they keep it.
+
+    `SdTracker.priority_rows` asks for fewer fields, but nothing proves it
+    returns the same set: it judges blockers in this package rather than in
+    Seeds, and may accept a readiness answer that is moments old. This census
+    can close items, so it keeps the tracker's own ready answer.
+    """
+    from .br import BrTracker, ready
+    if isinstance(tracker, BrTracker):
+        return ready(tracker)
+    return _priority_snapshot(a, tracker=tracker)[0]
+
+
 def _priority_go_note(a):
     from . import priority_advisory as pa
     try:
@@ -25502,7 +25521,7 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
 
     def ready_rows():
         snapshot["rows"] = list(cv.read_past_refusal(
-            lambda: tracker_call(_priority_snapshot, a, tracker=tracker), budget.timeout)[0])
+            lambda: tracker_call(_ready_snapshot, a, tracker), budget.timeout))
         return snapshot["rows"]
 
     def leads():
