@@ -9818,7 +9818,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
 def _spawn_job_prompt(rec):
     """The one prompt a dry run previews and a real startup delivers."""
     from .read_only_job import require_delivered
-    return require_delivered(rec, _spawn_prompt_text(rec))
+    from .refused_steps import start_text
+    return require_delivered(rec, _spawn_prompt_text(rec) + "\n\n" + start_text(rec))
 
 
 def _spawn_prompt_text(rec):

@@ -76,6 +76,10 @@ def intent(job: str, brief: str | None, read_only: bool | None, *, old=None):
     if read_only and not brief:
         raise _refused("--read-only needs --summary (or --summary-file): without a brief the job "
                        "would only have the item's own, broader instructions")
+    if read_only:
+        from .brief_orders import refusal
+        if why := refusal(brief):
+            raise _refused(why)
     return brief, bool(read_only)
 
 

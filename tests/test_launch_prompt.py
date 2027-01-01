@@ -71,6 +71,7 @@ def test_crew_launches_have_no_job_record_to_write(tmp_path):
 
 # Reached from the prompt builder, but not wording an agent reads.
 NOT_WORDING = {
+    "read_only_job.require_delivered": "refusals of a prompt that lost its brief; nothing is delivered",
     "alert_triage_job.alert_input": "refusals of a malformed alert; no prompt is built",
     "investigate_alert.job_identity": "refusals of an unbound alert; no prompt is built",
     "ephemeral.public_source": "an internal error, caught in the same function",
