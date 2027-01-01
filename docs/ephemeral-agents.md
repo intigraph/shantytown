@@ -3245,6 +3245,26 @@ a paused pool still apply, and a queued reclaim ticket gets a drain from the
 `st fleet tend` sweep. `--reclaim` is refused to a setting-only role, like the
 `--despite-*` overrides.
 
+**Cleanup before admission.** Set `[ephemeral] cache_before_spawn = true`
+(default false) with a positive `disk_floor_gb` to try cleanup before a spawn
+or drain queues work and during the tend disk check. Below `cache_target_gb`
+(default 30 GiB, at least the floor), one pass per six hours tries caches
+oldest directory modification time first. It stops when the watched filesystem
+reaches the target. The ordinary disk floor still decides admission.
+
+The pass runs `uv cache prune`, `npm cache clean --force`, `go clean -cache`,
+`brew cleanup --prune=all` (writes confined to downloads by `sandbox-exec`),
+and `pip cache purge` with a 60-second limit per command. Missing tools,
+unknown or busy processes, linked cache roots, other filesystems and paths
+outside `tool_cache_allowed_roots` are skipped. A tool starting after the
+process check may need to retry a download or rebuild its cache.
+The pass has 180 seconds total, including process checks, size readings and
+the notice scan; the one message of the day is sent after it. The pass replaces the shared cache sweep below, including its
+temp folder steps. It logs allocated bytes before and after each cleanup and
+free space to stderr. If space remains below the floor the host administrator
+gets one inbox notice per day with the five largest readable home folders.
+Dry runs and governor status reads do no cleanup.
+
 **Shared tool caches.** No job owns the Go build cache, uv's cache or the temp
 folders that test runs leave in the user's temp root, so neither the job-end
 cleanup nor the reap sweep removed them. `[ephemeral] tool_cache_margin_gb`
@@ -3392,6 +3412,22 @@ user, it removes legacy group and other write permissions through the open
 descriptor and reports the repair. It names and skips unsafe records without
 using a batch slot or touching their trees. Spawn admission still uses the
 disk reading after cleanup.
+
+A repaired mode does not prove the content. A repaired record serves for
+reports and cleanup lists only. The checks on the folder itself decide whether
+it goes: it must carry the job's name, be clean, be backed by a remote and be
+idle. The receipt names a listed folder that is not the job's own, and the
+folder stays. The scratch sweep also checks the record again, under the ledger
+lock, before it removes a folder.
+
+The record of a job that has not ended is never repaired. Stop and teardown
+check its owner, mode, link count, file type and job name first. If a check
+fails they stop no pane, move or remove nothing, leave the record unchanged and
+print the recovery step. The reaper never ends a job because of a file that
+names another job. Teardown checks the record again when it reads which folders
+to remove. An administrator compares the content with the job's item, pane and
+worktree, restores a regular file with one link, controller ownership and mode
+0600, and repeats the stop.
 
 Both the storage inventory and ended-job cleanup aim to restore 50 GiB
 above the admission floor plus 30 GiB for a measured 29.7 GiB build burst.

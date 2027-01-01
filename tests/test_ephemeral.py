@@ -8695,6 +8695,29 @@ def test_bound_haul_guard_limits_plan(running_haul, harness, monkeypatch):
     assert "fits=no" in message and "stop" in message
 
 
+@pytest.mark.parametrize("harness", ["codex", "claude"])
+def test_bound_haul_guard_keeps_the_role_window_under_a_thresholds_only_agent(
+        running_haul, harness, monkeypatch):
+    # Reading the harness window here let a haul start a member past the line
+    # its role's smaller window sets.
+    from shantytown import bound_haul, session_budget
+    root, rec, _ = running_haul
+    rec["harness"] = harness
+    group = rec["bound_haul"]
+    group["plan"].update(window_k=1000, fraction_pct=85, reserve_pct=5)
+    raw = {"context_by_harness": {harness: {"context_window": 2000000}},
+           "context_by_role": {"worker": {"context_window": 900000}},
+           "context_by_agent": {rec["name"]: {"context_threshold_pct": 55}}}
+    monkeypatch.setattr(session_budget, "limits_for", lambda _: session_budget.parse(raw))
+
+    def report(used):
+        group.pop("context_stop", None)
+        group["members"][0].update(outcome="done", context_after=used)
+        return bound_haul.boundary(root, rec, group["members"][0], lambda *_: None)[0]
+    assert "fits=no" in report(700000), "75% of the role's 900000 is 675000"
+    assert "fits=no" not in report(100000)
+
+
 def test_bound_haul_unreported_and_missing_notes(running_haul, capsys):
     root, rec, _ = running_haul
     assert _handoff(root, "oversize", "--note", "it-a", "read", " ") == cli.REFUSED
@@ -9191,6 +9214,231 @@ def test_a_queued_no_pr_ticket_ends_with_the_branch_only(store, monkeypatch):
     assert ending["state"] == "pushed" and ending["branch_only"] is True
 
 
+def _active_job(root, state=eph.LIVE):
+    rec = _rec(root, state=state)
+    card = root / "crew" / f"{rec['name']}.json"
+    plate = root / "crew" / rec["name"] / "plate.json"
+    plate.parent.mkdir(parents=True)
+    card.write_text("{}")
+    plate.write_text("{}")
+    return rec["name"], eph.record_path(root, rec["name"]), [card, plate]
+
+
+UNSAFE = ["owner", "mode", "hardlink", "symlink", "name", "malformed"]
+
+
+def _make_unsafe(monkeypatch, path, kind):
+    """Spoil one property of a record; returns what puts it back."""
+    alias, good = path.parent.parent / f"alias-{path.name}", path.read_bytes()
+    if kind == "owner":
+        # Only root can give a file away, so the kernel's answer is changed.
+        real, inode = os.fstat, path.stat().st_ino
+
+        def fstat(fd):
+            meta = real(fd)
+            if meta.st_ino != inode:
+                return meta
+            fields = {k: getattr(meta, k) for k in dir(meta) if k.startswith("st_")}
+            return types.SimpleNamespace(**dict(fields, st_uid=meta.st_uid + 1))
+        monkeypatch.setattr(os, "fstat", fstat)
+        return lambda: monkeypatch.setattr(os, "fstat", real)
+    if kind == "mode":
+        path.chmod(0o664)
+        return lambda: path.chmod(0o600)
+    if kind == "hardlink":
+        os.link(path, alias)
+        return alias.unlink
+    if kind == "symlink":
+        path.symlink_to(path.rename(alias))
+        return lambda: alias.replace(path)
+    path.write_bytes(json.dumps(dict(json.loads(good), name="eph-task-other")).encode()
+                     if kind == "name" else good[:-9])
+    return lambda: path.write_bytes(good)
+
+
+def _watch_removals(monkeypatch):
+    """Every rename and tree removal from here on, whichever way a folder goes."""
+    seen = []
+    for module, call in ((os, "rename"), (os, "replace"), (os, "rmdir"), (shutil, "rmtree")):
+        real = getattr(module, call)
+        monkeypatch.setattr(module, call, lambda path, *a, _r=real, **k: (seen.append(str(path)), _r(path, *a, **k))[1])
+    return seen
+
+
+@pytest.mark.parametrize("state", [eph.LAUNCHING, eph.LIVE, eph.ENDING])
+@pytest.mark.parametrize("unsafe", UNSAFE)
+def test_teardown_checks_the_record_before_it_stops_anything(tmp_path, monkeypatch, state, unsafe):
+    """A 0664 record lost its card and pane first and was refused only then."""
+    name, path, kept = _active_job(tmp_path, state)
+    _rec(tmp_path, name="eph-task-other", state=eph.LIVE)
+    other = eph.record_path(tmp_path, "eph-task-other").read_bytes()
+    restore = _make_unsafe(monkeypatch, path, unsafe)
+    before, mode, killed = path.read_bytes(), path.stat().st_mode, []
+    with monkeypatch.context() as patch:
+        removals = _watch_removals(patch)
+        with pytest.raises(eph.UntrustedRecord, match="nothing was stopped or removed. Recovery: an administrator"):
+            eph.teardown(tmp_path, name, kill_session=killed.append)
+    assert removals == [] and killed == [] and all(p.exists() for p in kept)
+    assert path.read_bytes() == before and path.stat().st_mode == mode
+    assert eph.record_path(tmp_path, "eph-task-other").read_bytes() == other
+
+    restore()
+    done = eph.teardown(tmp_path, name, kill_session=killed.append)
+    assert done["state"] == eph.DONE and killed == [f"st-{name}"]
+    assert not any(p.exists() for p in kept)
+
+
+@pytest.mark.parametrize("unsafe", UNSAFE)
+def test_teardown_checks_the_record_it_takes_the_folders_from(tmp_path, monkeypatch, unsafe):
+    """The first check says nothing about a record changed while the pane was stopped."""
+    monkeypatch.setattr("shantytown.event_cleanup.in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _synced(tmp_path, "eph-task-ending")
+    _rec(state, name=tree.name, state=eph.ENDING, workspace=str(tree), worktree_of=str(primary))
+    path = eph.record_path(state, tree.name)
+    with pytest.raises((eph.Refused, ValueError, OSError)):
+        eph.teardown(state, tree.name, kill_session=lambda _s: _make_unsafe(monkeypatch, path, unsafe))
+    assert (tree / "src").exists()
+
+
+@pytest.mark.parametrize("command", ["stop", "spawn"])
+@pytest.mark.parametrize("unsafe", UNSAFE)
+def test_stop_of_an_untrusted_live_record_changes_nothing(store, capsys, monkeypatch, command, unsafe):
+    root, panes, _ = store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (rec,) = eph.records(root)
+    name, tree = rec["name"], Path(rec["workspace"])
+    path, card = eph.record_path(root, name), root / "crew" / f"{name}.json"
+    restore = _make_unsafe(monkeypatch, path, unsafe)
+    before, mode, card_before = path.read_bytes(), path.stat().st_mode, card.read_bytes()
+    steps = []
+    for step in ("run_begin", "finish"):
+        real = getattr(eph, step)
+        monkeypatch.setattr(eph, step, lambda *a, _s=step, _r=real, **k: (steps.append(_s), _r(*a, **k))[1])
+
+    def stop(*extra):
+        if command == "spawn":
+            return _st(root, "--stop", name, *extra)
+        return cli.main(["--root", str(root), "agent", "stop", name, *extra])
+
+    capsys.readouterr()
+    for extra in (["--dry-run"], []):
+        code = stop(*extra)
+        captured = capsys.readouterr()
+        assert "would stop" not in captured.out
+        if command == "stop" and unsafe in ("symlink", "malformed"):
+            # Not readable at all: `agent stop` cannot tell a job from a member.
+            assert code == cli.CANNOT_TELL and "nothing was stopped" in captured.err
+        else:
+            assert code == cli.REFUSED
+            assert "Recovery: an administrator" in captured.err and str(path) in captured.err
+    assert steps == [] and panes.exists(f"st-{name}") and tree.is_dir()
+    assert path.read_bytes() == before and card.read_bytes() == card_before
+    assert path.stat().st_mode == mode
+    assert not FilesEvents(root / "events").pending("boss")
+
+    restore()
+    assert stop() == cli.OK
+    assert "finish" in steps
+    assert eph.read(root, name)["state"] == eph.DONE
+    assert not card.exists() and not panes.exists(f"st-{name}")
+
+
+@pytest.mark.parametrize("state", [eph.LIVE, eph.ENDING])
+def test_reaper_never_ends_the_job_another_file_names(tmp_path, state):
+    _rec(tmp_path, name="eph-task-healthy", state=eph.LIVE, deadline=NOW + 9999)
+    _rec(tmp_path, name="eph-task-spoiled", state=state, deadline=NOW - 1)
+    path, ended = eph.record_path(tmp_path, "eph-task-spoiled"), []
+
+    def reap():
+        return eph.reap(tmp_path, pane_alive=lambda _p: True, now=NOW,
+                        end=lambda name, *_a: ended.append(name))
+    good = path.read_text()
+    path.write_text(json.dumps(dict(json.loads(good), name="eph-task-healthy")))
+    lines = reap()
+    assert ended == []
+    assert "eph-task-spoiled: job record names another job; nothing was stopped or removed" in lines
+    path.write_text(good)
+    reap()
+    assert ended == ["eph-task-spoiled"]
+
+
+def test_reaper_keeps_an_untrusted_ending_job_and_names_the_recovery(store, capsys):
+    root, panes, _ = store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (rec,) = eph.records(root)
+    eph.write(root, dict(rec, state=eph.ENDING))
+    name, path = rec["name"], eph.record_path(root, rec["name"])
+    path.chmod(0o664)
+    before = path.read_bytes()
+    capsys.readouterr()
+    args = cli._parse_args(["--root", str(root), "agent", "spawn", "--reap"])
+    assert cli._spawn_reap(args) == cli.CANNOT_TELL
+    captured = capsys.readouterr()
+    assert "Recovery: an administrator" in captured.out + captured.err
+    assert panes.exists(f"st-{name}") and (root / "crew" / f"{name}.json").exists()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("unsafe", UNSAFE)
+@pytest.mark.parametrize("when", ["before the scan", "after the scan"])
+def test_sweep_of_ended_jobs_checks_the_record_before_the_tree(tmp_path, monkeypatch, unsafe, when):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state, now = tmp_path / "st", time.time()
+    primary, tree = _synced(tmp_path, "eph-task-ended")
+    _rec(state, name=tree.name, state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+         torn_down_at=now - 2 * eph.DIAGNOSIS_RETENTION_S)
+    path, scan = eph.record_path(state, tree.name), eph.records
+    restore = None
+    if when == "before the scan":
+        restore = _make_unsafe(monkeypatch, path, unsafe)
+    else:
+        def records(*a, **k):
+            nonlocal restore
+            rows = scan(*a, **k)
+            restore = restore or _make_unsafe(monkeypatch, path, unsafe)
+            return rows
+        monkeypatch.setattr(eph, "records", records)
+    trusted, real = [], event_cleanup.cleanup
+    monkeypatch.setattr(event_cleanup, "cleanup", lambda *a, **k: (
+        trusted.append(not path.stat().st_mode & 0o022), real(*a, **k))[1])
+    policy, usage = _ample(tmp_path)
+
+    def sweep(at=now):
+        return eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=at)
+    receipts = sweep()
+    if unsafe == "mode":        # the one legacy fault that an ended record may have
+        assert receipts and not tree.exists() and trusted == [True]
+        return
+    assert receipts == [] and trusted == [] and (tree / "src").exists()
+    restore()
+    assert sweep() and not tree.exists()
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o664])
+@pytest.mark.parametrize("tree", ["own", "own-dirty", "foreign"])
+def test_an_ended_record_alone_never_authorizes_removing_a_folder(tmp_path, monkeypatch, mode, tree):
+    """The mode repair restores no content. The folder's own checks decide, and a
+    clean pushed tree of another agent passed all of them but the name."""
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    make = _held_worktree if tree == "own-dirty" else _synced
+    primary, folder = make(tmp_path, "someone-else" if tree == "foreign" else "eph-task-ended")
+    now = time.time()
+    _rec(state, name="eph-task-ended", state=eph.DONE, workspace=str(folder), worktree_of=str(primary),
+         torn_down_at=now - 2 * eph.DIAGNOSIS_RETENTION_S)
+    path = eph.record_path(state, "eph-task-ended")
+    path.chmod(mode)
+    policy, usage = _ample(tmp_path)
+    (receipt,) = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now)
+    assert folder.exists() == (tree != "own")
+    assert (folder / "target").exists() == (tree == "foreign")
+    assert (f"kept {folder} (not this job's worktree)" in receipt["line"]) == (tree == "foreign")
+    assert not path.stat().st_mode & 0o022
+
+
 def test_report_retry_examples_and_finality(store, monkeypatch, capsys):
     from shantytown import review_scope
     root, rec = _attended_review(store, monkeypatch, legacy=False)
@@ -9657,6 +9905,35 @@ def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
     sandbox_file.write_text(sandbox_file.read_text().replace(str(disk), "/other"))
     with pytest.raises(eph.Refused):
         eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
+
+
+def test_admission_cleanup_starts_job_below_floor(store, monkeypatch, capsys):
+    from shantytown import tool_caches
+    root, _, launched = store
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 2\nunattended = false\nrequire_verified_identity = true\n"
+        "disk_floor_gb = 25\ncache_before_spawn = true\n")
+    state = _disk(monkeypatch, 22)
+    cache = root / "uv"
+    cache.mkdir()
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    original = tool_caches.shutil.which
+    monkeypatch.setattr(tool_caches.shutil, "which",
+                        lambda name, *a, **kw: "/fake/uv" if name == "uv" else original(name, *a, **kw))
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "pgrep":
+            return subprocess.CompletedProcess(cmd, 1)
+        if cmd[0] == "du":
+            return subprocess.CompletedProcess(cmd, 0, "8388608" if state["free"] == 22 else "0")
+        if cmd == ["/fake/uv", "cache", "prune"]:
+            state["free"] = 30
+        return subprocess.CompletedProcess(cmd, 0, str(cache) if cmd[0] == "/fake/uv" else "")
+
+    monkeypatch.setattr(tool_caches, "_run", run)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert len(launched) == 1 and not eph.tickets(root)
+    assert "freed=8589934592 bytes" in capsys.readouterr().err
 
 
 @pytest.fixture

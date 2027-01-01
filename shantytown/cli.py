@@ -6952,8 +6952,6 @@ def _spawn_result_route(a, panes):
     spawner's card, whether its pane is live, and a live wake into that pane.
     Each one fails toward the administrator or toward "not delivered", never
     toward a silent success."""
-    from .attribution import ST_JOB_RESULT, attribute
-    from .tmux import PaneNotAgent, PaneSubmissionUnverified
     try:
         reg = _registry(a)
     except Exception:  # noqa: BLE001 -- no registry: result_recipient says UNKNOWN
@@ -6971,23 +6969,31 @@ def _spawn_result_route(a, panes):
     def wake(name, text):
         # text is eph.wake_text: st's own headline, no agent summary, so st
         # may sign it. Signing the summary would launder a PR-shaped string.
-        card = card_of(name)
-        if card is None or not is_up(card):
-            return False
-        try:
-            if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
-                text = " ".join(text.split())
-            else:
-                # A literal control character can submit each line separately.
-                text = text.replace("\n", "\u2028")
-            panes.send(card.pane, attribute(text, ST_JOB_RESULT))
-        except PaneSubmissionUnverified:
-            return None           # typed, submit unconfirmed: never resend
-        except PaneNotAgent:
-            # A shell, not an agent: typing would EXECUTE it (aegis-ikj4t).
-            return False
-        return True
+        return _wake_result_card(panes, card_of(name), text)
     return card_of, is_up, wake
+
+
+def _wake_result_card(panes, card, text, *, held=None):
+    """Nudge the exact card the caller selected, without resolving its name again."""
+    from .attribution import ST_JOB_RESULT, attribute
+    from .tmux import PaneNotAgent, PaneSubmissionUnverified
+    if card is None or not card.pane or not panes.exists(card.pane):
+        return False
+    try:
+        if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
+            text = " ".join(text.split())
+        else:
+            # A literal control character can submit each line separately.
+            text = text.replace("\n", "\u2028")
+        if held is not None and held():
+            return False
+        panes.send(card.pane, attribute(text, ST_JOB_RESULT))
+    except PaneSubmissionUnverified:
+        return None           # typed, submit unconfirmed: never resend
+    except PaneNotAgent:
+        # A shell, not an agent: typing would execute the message.
+        return False
+    return True
 
 
 def _spawn_keep_pane(a, panes, session, name):
@@ -7083,7 +7089,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
             eph.detached_teardown(a.root, n)
         else:
             eph.teardown(a.root, n, kill_session=kill, session_exists=getattr(panes, "job_alive", None))
-    rec = eph.read(a.root, name)
+    # Before the run, the result, the report and the teardown: all of them act on it.
+    rec = eph.read_for_ending(a.root, name)
     if rec is None:
         raise eph.Refused(f"no ephemeral job named {name}")
     if verdict is None:                   # an interrupted teardown: finish it only
@@ -8179,7 +8186,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(f"  {eph.cancel(a.root, a.stop, actor, time.time())}")
             return OK
         if a.stop:
-            rec = eph.read(a.root, a.stop)
+            rec = eph.read_for_ending(a.root, a.stop)
             if rec is None or rec.get("state") == eph.DONE:
                 raise eph.Refused(f"{a.stop} is not a live ephemeral job")
             if a.dry_run:
@@ -12982,7 +12989,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             _spawn_end(a, name, verdict, f"ended by st ({cause})" if cause else "", cause,
                        detached=False)
         except eph.Refused as error:
-            problems.append(f'{name}: termination unproven; lane retained ({type(error).__name__})')
+            why = str(error) if isinstance(error, eph.UntrustedRecord) else type(error).__name__
+            problems.append(f'{name}: termination unproven; lane retained ({why})')
             return False
     def prompting(pane):
         try:
@@ -13191,9 +13199,40 @@ def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
     retained trees rides `st agent spawn --reap` instead."""
     from . import disk as disk_mod
     reading = disk_mod.read(policy, a.root) if reading is None else reading
-    if reading.state != disk_mod.LOW:
+    if not getattr(policy, "cache_before_spawn", False):
+        return _pressure_reap(a, policy) if reading.state == disk_mod.LOW else []
+    if getattr(a, "dry_run", False):
         return []
-    return _pressure_reap(a, policy)
+    lines, _ = _admission_caches(a, policy, reading, reap=True)
+    return lines
+
+
+def _admission_caches(a, policy, reading, *, reap=False):
+    from . import disk as disk_mod, tool_caches
+    deadline = time.monotonic() + tool_caches.ADMISSION_BUDGET_S
+    try:
+        lines = tool_caches.before_spawn(a.root, policy, reading, deadline=deadline)
+    except Exception as error:  # noqa: BLE001 - the disk gate still decides admission
+        print(f"  disk: cache cleanup UNKNOWN ({type(error).__name__})", file=sys.stderr)
+        lines = []
+    if lines:
+        reading = disk_mod.read(policy, a.root)
+    if reap and reading.state == disk_mod.LOW:
+        lines.extend(_pressure_reap(a, policy))
+        reading = disk_mod.read(policy, a.root)
+
+    def deliver(text):
+        cfg, _ = config.load_or_default(Path(a.root))
+        admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if not admin:
+            raise RuntimeError("administrator UNKNOWN")
+        _inbox(a, default="beads").deliver(admin, text, frm="st-disk")
+
+    try:
+        tool_caches.low_notice(a.root, policy, reading, deliver, deadline=deadline)
+    except Exception as error:  # noqa: BLE001
+        print(f"  disk: notice UNKNOWN ({type(error).__name__})", file=sys.stderr)
+    return lines, reading
 
 
 def _reclaim_waiting(eph, policy, root) -> bool:
@@ -13215,6 +13254,8 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     cfg, _err = config.load_or_default(Path(a.root))
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     reading = disk_mod.read(policy, a.root)
+    if not dry_run and getattr(policy, "cache_before_spawn", False):
+        _, reading = _admission_caches(a, policy, reading)
     host = _host_verdict(cfg)
     if (reading.state == disk_mod.LOW and not host.refusal
             and _reclaim_waiting(eph, policy, a.root)):
@@ -15842,6 +15883,10 @@ def _cmd_doctor(a) -> int:
             g_rows = guard_mod.survey()
             print("\n" + guard_mod.render(g_rows))
             code = _fold_generic(code, guard_mod.worst_exit(g_rows))
+            yupana_code, yupana_text = doc.yupana_hooks(a.root)
+            if yupana_text:
+                print(yupana_text)
+                code = _fold_generic(code, yupana_code)
             code = _doctor_local_checks(a.root, code)
         return code
 

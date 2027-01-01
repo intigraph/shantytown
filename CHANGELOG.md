@@ -23,6 +23,7 @@
 
 ### Bug Fixes
 
+* An agent's `[session_budget.context_by_agent]` table that sets only thresholds no longer hides the `context_window` its role declares. Capacity resolves on its own: agent, then role, then harness, then fleet. Thresholds are unchanged.
 * Acknowledging a message that `st inbox` listed from a message window is one `sd msg ack` instead of `sd msg show` plus `sd msg read`. An ID without a known window, or an `sd` without that verb, keeps the two calls. A lost answer stays UNKNOWN and reads nothing wider.
 * A job with a free slot is in it sooner. `st agent spawn` parsed every job record again for each of more than ten checks, much of it under the lock that other starts wait for, and read the fleet census one pane at a time after the forge. It now parses a record again only when its file changed, reads peers alongside local panes after forge checks when checking item holders, and reads the repository row once. Every check still runs before the agent does, on a ledger as fresh as before.
 * The transcript scrub at a turn end no longer reads sessions that did not change, and appends new records to the derivative instead of writing it again. A refused relocation was cleaned in full and parsed again at every stop; it is now refused before its transcript is read, and its residual count is kept until the file or the policy changes. A stop that overlaps an active archive worker makes that worker run once more, so the records of the last stop are not left out. Only one scrub runs at a time on a host. The capture of raw text never waits for it, and a scrub that waits more than 30 minutes (`ST_HISTORY_SCRUB_WAIT`) is logged as failed and tried again at the next stop. A derivative is on the disk before the record that calls it current.
@@ -50,6 +51,14 @@
 * `st ops hooks check` reports a harness with no evidence of use on the host (no running process, card pinned to the host, or recent session record, including the XDG codex rollout store) as `not-in-use` on the live and firing layers, distinct from `not-checked`, never ok and never holding exit 2 (aegis-9uq.2).
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
+
+## [0.73.3](https://github.com/intigraph/shantytown/compare/v0.73.2...v0.73.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **monitoring:** renew a saved closure before it expires ([#1916](https://github.com/intigraph/shantytown/issues/1916)) ([3f5ba5c](https://github.com/intigraph/shantytown/commit/3f5ba5cabeb86f79092784fb912a8b763a57e0b9))
+* **queue:** explain merged links from yielded Haul checkpoints ([#1878](https://github.com/intigraph/shantytown/issues/1878)) ([db7ffe5](https://github.com/intigraph/shantytown/commit/db7ffe545ae71c8f930c0a834a48f65e63607732))
 
 ## [0.73.2](https://github.com/intigraph/shantytown/compare/v0.73.1...v0.73.2) (2027-01-01)
 

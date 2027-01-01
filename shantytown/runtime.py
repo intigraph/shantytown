@@ -407,6 +407,38 @@ def _history_cmd(root=None) -> dict | None:
     return {"type": "command", "command": str(script), "timeout": 30}
 
 
+# THE PRESENCE GUARD every rendered yupana line starts with. `|| exit 0` allows
+# the call on a host without yupana, but the shell has printed "yupana: command
+# not found" by then, and it did so on every tool call. A missing tool now ends
+# the line before it is tried. Where yupana exists the rest of the line runs
+# unchanged, so a refusal stays a refusal.
+#
+# The guard also removes the only sign that yupana is missing, so `st ops doctor`
+# reports that where the deployment expects it (doctor.yupana_hooks).
+#
+# One literal, spelled as the tool's own installer spells it: hook comparison
+# ignores exactly this text and no other spelling.
+YUPANA_PRESENT = "command -v yupana >/dev/null 2>&1 || exit 0; "
+# What may follow for the guard to add nothing: a line whose FIRST program is
+# yupana, bare or inside the `out=$(VAR=x yupana ...)` capture.
+_RUNS_YUPANA = re.compile(r"(?:out=\$\()?(?:[A-Z_][A-Z0-9_]*=[\w./:-]* )*yupana ")
+
+
+def without_presence_guard(cmd: str) -> str:
+    """`cmd` without YUPANA_PRESENT, for COMPARING hook commands only.
+
+    The guard is dropped only in front of a yupana call, where both spellings do
+    the same work. In front of anything else it decides whether that other
+    command runs at all, so the two stay different commands."""
+    rest = cmd.removeprefix(YUPANA_PRESENT)
+    return rest if _RUNS_YUPANA.match(rest) else cmd
+
+
+def runs_yupana(cmd: str) -> bool:
+    """Whether this hook command is a yupana call, guarded or not."""
+    return bool(_RUNS_YUPANA.match(without_presence_guard(cmd)))
+
+
 def _yupana_post_tool_cmd() -> dict:
     """The PostToolUse advisory channel, including credential-output hygiene.
 
@@ -418,7 +450,7 @@ def _yupana_post_tool_cmd() -> dict:
     """
     return {
         "type": "command",
-        "command": 'out=$(yupana hook post-edit) || exit 0; printf %s "$out"',
+        "command": YUPANA_PRESENT + 'out=$(yupana hook post-edit) || exit 0; printf %s "$out"',
         "timeout": 5,
     }
 
@@ -448,7 +480,7 @@ def _yupana_action_outcome_cmd() -> dict:
     — a row that cannot be matched to anything is noise in the denominator the
     replay ladder counts."""
     return {"type": "command",
-            "command": "yupana hook post-bash || exit 0",
+            "command": YUPANA_PRESENT + "yupana hook post-bash || exit 0",
             "timeout": 5}
 
 
@@ -679,7 +711,7 @@ assert (
 )
 
 _YUPANA_BRIEF = (
-    "out=$("
+    YUPANA_PRESENT + "out=$("
     f"YUPANA_PROJECTION_HTTP_TIMEOUT_SECS={SESSION_START_PER_CALL_SECS} "
     f"YUPANA_PROJECTION_TOTAL_BUDGET_SECS={SESSION_START_TOTAL_BUDGET_SECS} "
     'yupana hook session-start) || exit 0; printf %s "$out"'
@@ -723,7 +755,8 @@ def _yupana_trace_cmd() -> dict:
 # agent, while every settings file still reported the guard as wired. That is
 # the could-not-fail failure class yupana's own docs put third in their incident
 # list, introduced by a rename nobody propagated. There is no error to notice:
-# the only symptom is that nothing is ever denied.
+# the only symptom is that nothing is ever denied. `st ops doctor` now names a
+# yupana that is expected and not runnable.
 #
 # So the guard's liveness cannot be inferred from this file. `yupana hook
 # pre-edit` emits a `pre_edit_invoked` record on the metrics spool BEFORE it
@@ -793,9 +826,9 @@ assert (
 
 # The env assignments ride INSIDE the command substitution rather than wrapping
 # it: `VAR=x cmd` is a plain command prefix, so the yupana#20 contract below —
-# bare command, no shell wrapper, stdout echoed only on exit 0 — is unchanged.
+# stdout echoed only on exit 0 — is unchanged.
 _YUPANA_GUARD = (
-    "out=$("
+    YUPANA_PRESENT + "out=$("
     f"YUPANA_PROJECTION_HTTP_TIMEOUT_SECS={PRE_EDIT_PER_CALL_SECS} "
     f"YUPANA_PROJECTION_TOTAL_BUDGET_SECS={PRE_EDIT_TOTAL_BUDGET_SECS} "
     'yupana hook pre-edit) || exit 0; printf %s "$out"'
@@ -809,28 +842,26 @@ def pre_edit_guard_command() -> str:
 
 
 def _guard_hook() -> dict:
-    """Emitted EXACTLY as yupana pinned it (yupana#20 contract, weaver 2026-07-19).
+    """The edit guard, under the yupana#20 contract.
 
-    Deliberately a bare command with no shell wrapper. An earlier version wrapped
-    it in `command -v <binary> ... || exit 0` to force fail-open; that is both
-    redundant and harmful under the pinned contract:
+    The line starts with YUPANA_PRESENT. That prefix is there for SILENCE on a
+    host without yupana, not for fail-open, and it never sees yupana's answer:
+    once the binary is found, the contract below decides alone.
 
-      - Exit 2 is Claude Code's ONLY blocking channel, and yupana never exits 2.
-        So no yupana crash — and no missing binary (127) — can hard-block an
-        agent. Fail-open is a property of the contract, not of a wrapper we
-        bolt on.
+      - Exit 2 is Claude Code's ONLY blocking channel. The capture launders any
+        nonzero exit into an allow, so no yupana crash can hard-block an agent.
       - ALLOW IS SILENCE: allow is exit 0 with EMPTY stdout. The guard must never
         emit permissionDecision:"allow", because that value SUPPRESSES the user's
         own permission prompt — a guard that emitted it would silently downgrade
         every agent's permission posture. The guard only ever SUBTRACTS permission.
-        A `|| exit 0` wrapper risks passing through partial stdout from a crashed
-        yupana, which is exactly the thing that must never be forged.
+        Stdout is therefore captured and echoed only on exit 0: partial output
+        from a crashed yupana must never be read as a decision.
 
     The cost of that contract, stated because it has already been paid once: a
     guard nothing can hard-block is also a guard whose ABSENCE is indistinguishable
-    from silence. `command -v` would have caught the executable rename; the
-    contract says not to use it, and it did not. Liveness is answered by
-    yupana's own `pre_edit_invoked` spool record, not by this file.
+    from silence. `st ops doctor` reports a yupana that is expected and not
+    runnable; whether the guard RAN is answered by yupana's own
+    `pre_edit_invoked` spool record, not by this file.
 
     DENY is exit 0 + hookSpecificOutput{permissionDecision:"deny", ...}.
     """
@@ -1157,14 +1188,15 @@ def bash_guard_group(root=None) -> dict | None:
 # the class of defect `read_bash_guard`'s three-state contract was built to
 # prevent. So the predicate lives here, once, beside the emitter, rather than as
 # a substring test copied into each harness's parser.
-_YUPANA_TRACE = 'yupana hook pre-bash || exit 0'
+_YUPANA_TRACE = YUPANA_PRESENT + 'yupana hook pre-bash || exit 0'
 
 
 def is_trace_command(cmd: str) -> bool:
     """Whether an emitted Bash hook is yupana's record-only action trace rather
     than a deployment guard. A recorder cannot refuse anything, so it must never
-    be counted as coverage."""
-    return cmd.strip() == _YUPANA_TRACE
+    be counted as coverage. Settings emitted before the presence guard carry the
+    bare line; that is the same recorder, not a deployment guard."""
+    return without_presence_guard(cmd.strip()) == without_presence_guard(_YUPANA_TRACE)
 
 
 def bash_group(root=None) -> dict:
