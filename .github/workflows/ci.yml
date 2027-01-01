@@ -270,6 +270,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # The repository's own lint stays in the test job: it also finds literal
+      # membership checks in Python, which the shared one does not. One 503
+      # from outside must not turn main red, so the fetch gets three tries.
+      - name: Lint direct forge comparisons with the pinned shared tool
+        run: |
+          set -eu
+          revision=$(cat .forge-lint-revision)
+          printf '%s\n' "$revision" | grep -Eqx '[0-9a-f]{40}'
+          tools=$(mktemp -d)
+          trap 'rm -rf "$tools"' EXIT
+          git init -q "$tools"
+          for pause in 2 5 none; do
+            if git -C "$tools" fetch -q --depth 1 https://github.com/intigraph/.github "$revision"; then
+              break
+            fi
+            if [ "$pause" = none ]; then
+              echo "::error::could not fetch the shared forge lint at $revision after 3 tries"
+              exit 1
+            fi
+            sleep "$pause"
+          done
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$tools" rev-parse HEAD)" = "$revision"
+          python3 "$tools/tools/forge_lint.py"
       - name: Install pinned RDF test parser
         run: python3 -m pip install rdflib==7.6.0
       - name: Test copied pointer and publication boundaries
