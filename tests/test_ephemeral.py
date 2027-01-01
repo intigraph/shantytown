@@ -10233,6 +10233,38 @@ def test_account_wait_cannot_return_a_replaced_claim(store, monkeypatch):
     assert _last_spawn_disposition(root) == "unknown"
 
 
+@pytest.mark.parametrize("unproved", [False, True])
+def test_haul_identity_fallback_reads_are_counted(bound_store, monkeypatch, unproved):
+    # A failed context read makes a manual haul read its identity once more.
+    root, _, launched, sd = bound_store
+    assert _st(root, "--pool", "pause") == cli.OK
+    reads, show, get = [], sd.show_with_comments, sd.get
+
+    def shown(key):
+        reads.append(("show", key))
+        if unproved or len(reads) == 1:
+            raise TimeoutError("private read failure")
+        return show(key)
+
+    def got(key):
+        reads.append(("get", key))
+        if unproved:
+            raise TimeoutError("private read failure")
+        return get(key)
+
+    monkeypatch.setattr(sd, "show_with_comments", shown)
+    monkeypatch.setattr(sd, "get", got)
+    assert _bound_spawn(root, "--harness", "codex") == (cli.REFUSED if unproved else cli.OK)
+    assert not launched and len(eph.tickets(root)) == (0 if unproved else 1)
+    assert ("get", "it-h") in reads
+    log = (eph.ledger_dir(root) / "spawn-attempts.jsonl").read_text()
+    start, end = map(json.loads, log.splitlines())
+    assert start["attempt_id"] == end["attempt_id"]
+    assert end["item_reads"] == len(reads)
+    assert end["disposition"] == ("refused" if unproved else "queued")
+    assert not any(text in log for text in ("it-h", "it-a", "Title", "Description", "private"))
+
+
 def test_lost_start_alert_is_independent_of_requester_receipt(tmp_path):
     rec = _rec(tmp_path, spawned_by="requester", state=eph.LAUNCHING)
     cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
