@@ -24,6 +24,8 @@ import time
 # Past this age "matches main" is a statement about an old main.
 MAX_FETCH_AGE = 2 * 3600
 _SHA = re.compile(r"[0-9a-f]{40}")
+# One line of FETCH_HEAD: commit, merge mark, ref, and the address it came from.
+_FETCHED = re.compile(r"([0-9a-f]{40})\t(not-for-merge)?\t((?:[a-z-]+ )*'\S+') of (.+)")
 # What the classifier loads besides its sibling scripts.
 _DATA = ("scripts/lib", "config/pr-risk", "config/stack-repositories.json")
 # Calls that run a file named by path: the position of that path.
@@ -329,17 +331,56 @@ def _why(error) -> str:
     return str(error) if type(error) is ValueError else type(error).__name__
 
 
+def _address(url: str) -> str:
+    """A remote address the way FETCH_HEAD writes it: no user, no `.git` ending."""
+    url = re.sub(r"^([a-z+]+://)?[^/@]*@", r"\1", url.strip())
+    return url.rstrip("/").removesuffix(".git").rstrip("/")
+
+
+def _fetched_main(root: Path, git, now) -> str:
+    """The commit that a recent, successful fetch of origin's main brought here.
+
+    The time of FETCH_HEAD alone proves nothing: a fetch that fails empties the
+    file, and a fetch of any other branch rewrites it, so both once made an old
+    origin/main look fresh. Its text names what was fetched. origin/main is no
+    substitute for it either, because a fetch into a private ref leaves it behind.
+
+    `git fetch --append` keeps old lines under a new time. One plain fetch names
+    each ref once, all from one address, and puts the ref to merge first; any
+    other text is refused. An append under a narrowed configured refspec can
+    still look like one fetch, and is not seen."""
+    where = Path(git(root, "rev-parse", "--absolute-git-dir").stdout.strip()) / "FETCH_HEAD"
+    origin = _address(git(root, "remote", "get-url", "origin").stdout)
+    with where.open(encoding="utf-8") as file:
+        # The time first: a fetch that lands in between then only looks older.
+        written = os.fstat(file.fileno()).st_mtime
+        text = file.read()
+    age = (time.time() if now is None else now) - written
+    if not -60 <= age <= MAX_FETCH_AGE:
+        raise ValueError(f"main was last fetched {age / 3600:.1f} h ago")
+    rows = [_FETCHED.fullmatch(line) for line in text.splitlines()]
+    if not rows or not text.endswith("\n") or not all(rows):
+        raise ValueError("the last fetch failed or is unreadable, so the age of main is unproved")
+    refs = [row[3] for row in rows]
+    if (len(set(refs)) != len(refs) or any(row[2] is None for row in rows[1:])
+            or any(_address(row[4]) != origin for row in rows)):
+        raise ValueError("the last fetches are mixed or not from origin, so the age of main is unproved")
+    if "branch 'main'" not in refs:
+        raise ValueError("the last fetch did not fetch main, so the age of main is unproved")
+    return rows[refs.index("branch 'main'")][1]
+
+
 def _prove(entry: Path, root: Path, folders, git, now) -> tuple[str, list[str], set[Path]]:
     """(revision, compared, installed) when what `entry` runs matches main; else raises."""
     paths, files, installed = _closure(entry, root, folders)
     head = git(root, "rev-parse", "HEAD").stdout.strip()
-    main = git(root, "rev-parse", "refs/remotes/origin/main").stdout.strip()
-    if not _SHA.fullmatch(head) or not _SHA.fullmatch(main):
+    known = git(root, "rev-parse", "refs/remotes/origin/main").stdout.strip()
+    if not _SHA.fullmatch(head) or not _SHA.fullmatch(known):
         raise ValueError("revision unreadable")
-    fetched = Path(git(root, "rev-parse", "--absolute-git-dir").stdout.strip()) / "FETCH_HEAD"
-    age = (time.time() if now is None else now) - fetched.stat().st_mtime
-    if not -60 <= age <= MAX_FETCH_AGE:
-        raise ValueError(f"main was last fetched {age / 3600:.1f} h ago")
+    main = _fetched_main(root, git, now)
+    # A fetch that writes no FETCH_HEAD, or a push, can move origin/main past it.
+    if git(root, "merge-base", "--is-ancestor", known, main, ok=(0, 1)).returncode:
+        raise ValueError(f"origin/main {known[:12]} is not part of the last fetched main {main[:12]}")
     if git(root, "status", "--porcelain", "--", *paths).stdout.strip():
         raise ValueError("the execution copy has local changes")
     # status says nothing about an ignored file, and Python runs it all the same.

@@ -489,6 +489,133 @@ def test_a_change_outside_the_scorer_folder_leaves_it_current(scorer):
     assert currency.read(_helper())[0]
 
 
+@pytest.fixture(params=["classifier", "scorer"])
+def checkout(request, scorer, copies):
+    """Either checkout on this host, with the file of it that a change touches."""
+    source, root = scorer if request.param == "scorer" else copies
+    return source, root, "scripts/rules.py" if request.param == "scorer" else "scripts/head_skips.py"
+
+
+def age_last_fetch(root, hours=9):
+    then = time.time() - hours * 3600
+    os.utime(root / ".git/FETCH_HEAD", (then, then))
+
+
+def failed_fetch(root, *argv):
+    result = subprocess.run(["git", "fetch", "-q", *argv], cwd=root, capture_output=True)
+    assert result.returncode
+
+
+@pytest.mark.parametrize("case,why", [
+    ("unreachable", "last fetch failed"), ("no-such-branch", "last fetch failed"),
+    ("other-branch", "did not fetch main"), ("tag-named-main", "did not fetch main"),
+    ("branch-ending-in-main", "did not fetch main"), ("remote-head", "last fetch failed"),
+    ("fork", "not from origin"), ("append-branch", "mixed"), ("append-tag", "mixed"),
+    ("append-after-all", "mixed"), ("cut-short", "last fetch failed"), ("garbled", "last fetch failed"),
+    ("not-text", "UnicodeDecodeError"), ("origin-moved", "not from origin"), ("no-origin", "not from origin")])
+def test_only_a_fetch_of_main_makes_main_fresh(checkout, case, why):
+    """main has changed, and the last thing that wrote FETCH_HEAD did not see it."""
+    source, root, path = checkout
+    git(source, "branch", "other")
+    git(source, "branch", "not/main")
+    git(source, "tag", "v1")
+    if case == "append-after-all":
+        git(root, "fetch", "-q", "origin")
+    age_last_fetch(root)
+    publish(source, path, "changed = 1\n")
+    record = root / ".git/FETCH_HEAD"
+    if case == "unreachable":
+        source.rename(source.parent / "moved")
+        failed_fetch(root, "origin", "main")
+    elif case == "no-such-branch":
+        failed_fetch(root, "origin", "absent")
+    elif case == "other-branch":
+        git(root, "fetch", "-q", "origin", "other")
+    elif case == "branch-ending-in-main":
+        git(root, "fetch", "-q", "origin", "not/main")
+    elif case == "tag-named-main":
+        git(source, "tag", "main", "other")
+        git(root, "fetch", "-q", "origin", "refs/tags/main")
+    elif case == "remote-head":
+        git(root, "fetch", "-q", "origin", "HEAD")
+    elif case == "fork":
+        fork = source.parent / "fork"
+        git(source.parent, "clone", "-q", str(source), str(fork))
+        git(fork, "reset", "-q", "--hard", "HEAD~1")
+        git(root, "fetch", "-q", str(fork), "main")
+    elif case == "append-branch":
+        git(root, "fetch", "-q", "--append", "origin", "other")
+    elif case == "append-tag":
+        git(root, "fetch", "-q", "--append", "origin", "refs/tags/v1")
+    elif case == "append-after-all":
+        git(root, "fetch", "-q", "--append", "origin", "other:refs/private/other")
+    elif case == "cut-short":
+        record.write_text(record.read_text().rstrip("\n"))
+    elif case == "garbled":
+        record.write_text("main\n" + record.read_text())
+    elif case == "not-text":
+        record.write_bytes(b"\xff\xfe\n")
+    elif case == "origin-moved":
+        os.utime(record)
+        git(root, "remote", "set-url", "origin", str(source.parent / "elsewhere"))
+    elif case == "no-origin":
+        os.utime(record)
+        git(root, "config", "--unset", "remote.origin.url")
+    assert time.time() - record.stat().st_mtime < 60  # fresh by its time alone
+    revision, line = currency.read(_helper())
+    assert revision is None and line.startswith("UNKNOWN") and why in line
+    if case == "unreachable":
+        (source.parent / "moved").rename(source)
+    git(root, "config", "remote.origin.url", str(source))
+    git(root, "fetch", "-q", "origin", "refs/heads/main")
+    assert "behind main" in currency.read(_helper())[1]
+
+
+def test_main_fetched_to_a_private_ref_is_the_main_that_counts(checkout):
+    """origin/main stays where it was, before and after the copy is updated."""
+    source, root, path = checkout
+    before = git(root, "rev-parse", "origin/main")
+    publish(source, path, "changed = 1\n")
+    git(root, "fetch", "-q", "--refmap=", "origin", "+refs/heads/main:refs/private/main")
+    assert git(root, "rev-parse", "origin/main") == before
+    revision, line = currency.read(_helper())
+    assert revision is None and "behind main" in line
+    git(root, "merge", "-q", "--ff-only", "refs/private/main")
+    assert git(root, "rev-parse", "origin/main") == before
+    assert currency.read(_helper())[0], currency.read(_helper())[1]
+
+
+def test_a_newer_origin_main_than_the_last_proved_fetch_is_unknown(checkout):
+    source, root, path = checkout
+    publish(source, path, "changed = 1\n")
+    git(root, "fetch", "-q", "--no-write-fetch-head", "origin", "main")
+    revision, line = currency.read(_helper())
+    assert revision is None and "not part of the last fetched main" in line
+
+
+@pytest.mark.parametrize("fetch", [
+    ["origin"], ["--all"], ["--tags", "origin", "main"], ["origin", "main:refs/private/main"]])
+@pytest.mark.parametrize("branch", ["main", "detached"])
+def test_an_ordinary_fetch_that_includes_main_is_proof(checkout, fetch, branch):
+    source, root, path = checkout
+    git(source, "branch", "another")
+    git(source, "tag", "v1")
+    if branch == "detached":
+        git(root, "checkout", "-q", "--detach")
+    age_last_fetch(root)
+    git(root, "fetch", "-q", *fetch)
+    assert currency.read(_helper())[0], currency.read(_helper())[1]
+
+
+@pytest.mark.parametrize("url,written", [
+    ("git@forge.example:o/n.git", "forge.example:o/n"), ("ssh://git@forge.example/o/n.git", "ssh://forge.example/o/n"),
+    ("https://user:secret@forge.example/o/n.git/", "https://forge.example/o/n"),
+    ("/srv/a@b/n/.git", "/srv/a@b/n/"), ("../n", "../n")])
+def test_an_address_matches_what_git_writes_for_it(url, written):
+    assert currency._address(url) == currency._address(written)
+    assert currency._address(url) != currency._address(written.replace("n", "m"))
+
+
 @pytest.mark.parametrize("value,current", [
     ("~/.local/share/model-src/model/scripts/model_mcp.py", True), ("", False),
     ("~/.local/share/model-src/model/scripts/client.py", False), ("/elsewhere/model_mcp.py", False)])

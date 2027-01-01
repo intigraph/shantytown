@@ -10635,7 +10635,10 @@ def _drain_events(a, discovery=None) -> int:
             from .forge_lifecycle import refresh_pause
             try:
                 refresh_pause(records_dir)
-            except OSError as error:
+            except Exception as error:
+                # Any error, not only OSError: a missing scripts folder raised
+                # Refused here, and no event of any forge was handled. The
+                # marker stays, so the pause keeps its time.
                 print(f"  classifier-currency: pause state UNKNOWN ({error})", file=sys.stderr)
                 rc = CANNOT_TELL
         reported = pe.malformed_seen(a.root)

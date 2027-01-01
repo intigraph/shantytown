@@ -2717,25 +2717,32 @@ incomplete, the original stays open.
   fetch or classify stays pending.
 - **Classifier currency.** Before `classify`, the drain checks that the
   execution copy of `pr-risk.py`, the scripts it loads, `scripts/lib` and its
-  configuration match `origin/main`, have no local changes, and that `main` was
-  fetched in the last two hours. Other commits do not matter. A package folder
+  configuration match `main` of `origin`, have no local changes, and that `main`
+  was fetched in the last two hours. The commit and the age of `main` come from
+  `FETCH_HEAD`, and only when it records a successful fetch of `main` from
+  `origin`. After a failed fetch, or a fetch of another branch only, the answer
+  is UNKNOWN until `main` is fetched again. Other commits do not matter. A package folder
   beside the script is compared as a whole. A link in the compared paths is
   refused, because git compares only the text of its target. A file that runs
   but that git does not track is refused too. The scorer comes from a second
   checkout, at the default path below the home folder that the script names. That
-  checkout must pass the same checks against its own `origin/main`, with the
+  checkout must pass the same checks against its own `main`, with the
   scorer's whole folder compared. If the script's environment variable names
   another file, if that checkout loads from a third one, or if a module name
   exists in both script folders, the answer is UNKNOWN. A script that loads code
   from any other path the check cannot read from the source is also not proved;
   the reason names the file and line, and landings stay paused until that script
-  changes. If any of this is
+  changes. One case is not seen: an import from a folder that a script adds to
+  `sys.path` is not compared, and not refused, unless that folder is already
+  compared as a whole. If any of this is
   not proved, the landing prints `held` with an UNKNOWN reason, settles nothing,
   and is offered again. The drain exits 2 with reason `classifier-currency`.
   Governor telemetry exports
   `st_forge_landing_paused_since_seconds{reason="classifier-currency"}`
   as the Unix time of the first pause across all PRs. A later live drain
-  clears it to zero once currency is proved, even if the PR has closed.
+  clears it to zero once currency is proved, even if the PR has closed. If that
+  check itself fails, the drain reports the pause state as UNKNOWN, keeps the
+  time, handles every other event and exits 2.
   Alert when the value is positive and at least two hours old.
   Jobs ask the same question with
   `python -m shantytown.classifier_currency` (exit 0 current, exit 2 UNKNOWN) and
