@@ -478,10 +478,14 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     admission_policy(repo, info, gh=gh)
     outer = veto
 
+    def standing():
+        # A queue failure can land between the gate reads above and the mutation.
+        return queue_refusal(repo, pr, head, run=run) or (outer() if outer is not None else "")
+
     def veto():
-        # Read with the caller's veto, immediately before any arm or queue jump:
-        # a queue failure can land between the gate reads above and the mutation.
-        if why := queue_refusal(repo, pr, head, run=run) or (outer() if outer is not None else ""):
+        # Immediately before any arm or queue jump, labels included. Not before a
+        # review release: there the hold it is about to remove is still set.
+        if why := standing():
             return why
         current = gh(f"repos/{repo}/pulls/{pr}")
         if (current.get("node_id") != node_id or current.get("number") != pr
@@ -538,7 +542,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
 
     if opened is None:
         return admit()
-    _vetoed(veto)
+    _vetoed(standing)
     note = review_release.perform()
     try:
         state, line = admit()
