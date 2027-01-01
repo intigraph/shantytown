@@ -25,7 +25,7 @@ import signal
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from subprocess import PIPE, Popen
 
 from .ephemeral import _lock_file, _order, ledger_dir
@@ -38,6 +38,8 @@ WAIT_S = 300
 # Allow the full wait, a final busy attempt and a remote admission hold
 # (120s). A normal admission timeout must still get to requeue its ticket.
 HANG_S = 480
+#: How long an expired launcher offers its own diagnostic before it exits anyway.
+REPORT_S = 1
 POLL_S = 0.1
 _TURN = "turn.lock"
 _PLACE = "place-"
@@ -144,9 +146,17 @@ def _bounded_launch():
 
     # Without a stable process handle only the launcher itself can safely
     # enforce the limit. A stopped process must resume for this timer to run.
+    def report():
+        with suppress(OSError):
+            os.write(2, f"launch line: hung launcher pid={pid} exceeded {HANG_S}s\n".encode())
+
+    # The write gets its own thread: a full stderr pipe that nobody drains blocks
+    # it for ever, and the launcher then kept both locks past its limit.
     def expired():
         try:
-            os.write(2, f"launch line: hung launcher pid={pid} exceeded {HANG_S}s\n".encode())
+            writer = threading.Thread(target=report, daemon=True)
+            writer.start()
+            writer.join(REPORT_S)
         finally:
             os._exit(1)
 

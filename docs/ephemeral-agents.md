@@ -1686,7 +1686,8 @@ An eight-minute limit (`launch_line.HANG_S`) covers the whole interval from
 joining the line through releasing admission. On expiry a watchdog reports
 the launcher's PID and terminates that launcher. The kernel releases its locks
 before a successor can enter. On systems without process handles the launcher
-uses a timer, which requires a stopped process to resume. The
+uses a timer, which requires a stopped process to resume. That timer ends the
+launcher even when nobody reads its stderr; the PID report is then lost. The
 lock covers the census, the checks that depend on it and the start of the
 runtime. It is released once the job's pane runs, so jobs wait for their harness
 and receive their prompt side by side. The order is per host: hosts that share an

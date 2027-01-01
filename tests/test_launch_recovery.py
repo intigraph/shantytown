@@ -2,6 +2,7 @@
 import errno
 import multiprocessing
 import os
+import select
 import signal
 import subprocess
 import time
@@ -46,11 +47,26 @@ def test_ready_recruit_respects_claimed_task_slot(tmp_path, shares):
         assert ticket and ticket["item"] == "ready", why
 
 
-def _hang_at_front(root, ready, unsupported):
+def _fill(fd):
+    """Leave no room at all, then restore the blocking writes a real stderr has."""
+    os.set_blocking(fd, False)
+    for size in (4096, 1):
+        try:
+            while True:
+                os.write(fd, b"x" * size)
+        except BlockingIOError:
+            pass
+    os.set_blocking(fd, True)
+
+
+def _hang_at_front(root, ready, unsupported, stderr=None):
     def unavailable(pid):
         raise OSError(errno.ENOSYS, "pidfd_open unavailable")
 
     launch_line.HANG_S = 1
+    if stderr is not None:
+        os.dup2(stderr.fileno(), 2)
+        _fill(2)
     if unsupported:
         os.pidfd_open = unavailable
     with (launch_line.turn(root, _entry(0, 1), time.monotonic() + 30),
@@ -96,6 +112,45 @@ def test_hung_front_releases_both_locks(tmp_path, capfd, unsupported):
             child.kill()
             child.join(timeout=4)
         child.close()
+
+
+@pytest.mark.parametrize("unsupported", [False, True], ids=["stopped", "enosys"])
+def test_undrained_stderr_cannot_keep_a_hung_launcher_alive(tmp_path, unsupported):
+    # The timer wrote its diagnostic before it exited. A reader that was alive but
+    # no longer reading blocked that write, and the launcher kept both locks.
+    if not unsupported:
+        fd = launch_line._launcher_handle(os.getpid())
+        if fd is None:
+            pytest.skip("requires a process handle")
+        os.close(fd)
+
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    reader, writer = ctx.Pipe(duplex=False)
+
+    def full():
+        return not select.select([], [writer], [], 0)[1]
+
+    child = ctx.Process(target=_hang_at_front, args=(tmp_path, ready, unsupported, writer))
+    child.start()
+    try:
+        assert ready.wait(5)
+        assert full()
+        # Below the child's own ten-second sleep: only the limit can free the line.
+        with launch_line.turn(tmp_path, _entry(1, 2), time.monotonic() + 8):
+            with fg._local_lock(tmp_path):
+                assert [e["id"] for e in launch_line.waiting(tmp_path)] == ["q-2"]
+                assert full()       # admitted although nobody read a byte
+        child.join(timeout=4)
+        assert child.exitcode == (1 if unsupported else -signal.SIGKILL)
+        assert full()
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(timeout=4)
+        child.close()
+        writer.close()
+        reader.close()              # ends a guard still waiting to write
 
 
 @pytest.mark.parametrize("remote", [False, True])
