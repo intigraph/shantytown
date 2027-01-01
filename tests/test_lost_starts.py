@@ -109,6 +109,32 @@ def test_each_refusal_has_its_class(root, reason, expected):
     assert f'st_eph_lost_starts{{priority="0",reason="{expected}"}} 1\n' in ls.metrics(root, now=NOW)
 
 
+@pytest.mark.parametrize("refusal", [
+    "queued bound haul membership changed; launcher log: /example/drain.log",
+    "queued bound haul identity unproved",
+])
+def test_lost_haul_points_to_inspection_until_resolved(root, refusal):
+    board(root, {"id": "it-1"})
+    ticket = drop(root, reason=f"launch refused: {refusal}", task_brief="work",
+                  despite_blocker="old exception")
+    for now in (NOW, NOW + 60):
+        line = ls.render(ls.evaluate(root, now=now))[0]
+        assert "it-1  LOST START" in line and "startup failed" in line
+        assert refusal not in line and "drain.log" not in line and "old exception" not in line
+        assert line.endswith(f"inspect Haul it-1 and queue ticket {ticket['id']} to verify membership")
+        assert "start again" not in line and "st agent spawn" not in line
+        assert "--despite" not in line and "--summary" not in line
+    job(root, spawned=NOW + 90)
+    assert lost(root, now=NOW + 120) == []
+
+
+def test_unrelated_queue_refusal_still_offers_restart(root):
+    drop(root, reason="launch refused: queued task missing its checkout")
+    line = ls.render(ls.evaluate(root, now=NOW))[0]
+    assert line.endswith("start again: st agent spawn --ephemeral --job task --item it-1 "
+                         "--repo o/n --pr 7")
+
+
 def test_a_limit_never_teaches_the_override(root):
     drop(root, reason="launch refused: governor: tier is engaged; pass --despite-governor REASON")
     assert "--despite" not in ls.evaluate(root, now=NOW)["lost"][0]["start"]
@@ -533,6 +559,56 @@ def test_silent_priority_work_needs_every_condition(root):
     assert "st_eph_silent_priority_unread 1\n" in text
 
 
+def test_silent_priority_resolves_only_blocking_links_at_board_refresh(root, monkeypatch):
+    from subprocess import CompletedProcess
+    from shantytown.sd import SdTracker
+
+    links = {"held": ("blocks", "open"), "released": ("blocks", "closed"),
+             "child": ("parent-child", "open"), "relation": ("relates-to", "open"),
+             "missing": ("blocks", "tombstone"), "unknown": ("blocks", None)}
+    base = dict(status="open", priority=1, labels=["directive"], dependency_count=1)
+    rows = [dict(base, id=item) for item in links] + [dict(base, id="parent", parent="p")]
+    details = [dict(base, id=item, dependencies=[
+        dict(id="target", dependency_type=kind, status=status)])
+        for item, (kind, status) in links.items()]
+    calls = []
+    def read(*args):
+        calls.append(args)
+        return CompletedProcess(args, 0, json.dumps(details))
+
+    tracker = SdTracker()
+    monkeypatch.setattr(tracker, "_bd", read)
+    ls.save_board(root, rows, now=NOW, tracker=tracker)
+    for _ in range(2):
+        assert silent(root) == (["child", "parent", "relation", "released"], ["missing", "unknown"])
+    assert calls == [("show", *sorted(links), "--comments-limit", "0", "--json")]
+
+
+def test_incomplete_or_failed_blocker_batch_never_reuses_a_clear_answer(root):
+    row = dict(id="pending", status="open", priority=0, labels=["directive"], dependency_count=1)
+    clear = dict(row, dependencies=[dict(id="other", dependency_type="blocks", status="closed")])
+    def failed(ids):
+        raise TimeoutError
+
+    tracker = SimpleNamespace(board_dependencies=lambda ids: [clear])
+    ls.save_board(root, [row], now=NOW, tracker=tracker)
+    assert silent(root) == (["pending"], [])
+    for read in (failed, lambda ids: [], lambda ids: [dict(clear, dependencies=[])],
+                 lambda ids: [clear, clear], lambda ids: [dict(clear, dependencies=[{}])]):
+        tracker.board_dependencies = read
+        ls.save_board(root, [row], now=NOW, tracker=tracker)
+        assert silent(root) == ([], ["pending"])
+
+
+def test_board_refresh_caps_the_single_detail_read(root):
+    calls = []
+    rows = [dict(id=f"item-{i}", status="open", priority=0, labels=["directive"],
+                 dependency_count=1) for i in range(130)]
+    ls.save_board(root, rows, now=NOW, tracker=SimpleNamespace(board_dependencies=calls.append))
+    assert len(calls) == 1 and len(calls[0]) == 125
+    assert len(silent(root)[1]) == 130
+
+
 def test_a_stale_listing_gives_no_silent_count(root):
     board(root, {"id": "quiet", "labels": ["directive"]}, at=NOW - 2 * HOUR)
     assert ls.evaluate(root, now=NOW)["silent"] is None
@@ -745,9 +821,9 @@ def test_the_seed_sweep_keeps_its_listing_and_a_failed_copy_costs_nothing(root):
     def sweep(listed):
         return NewSeedNotifier(root, None, None, push=lambda *a: "boss", rows=lambda: rows,
                                directive_reader=lambda r: {}, listed=listed).sweep()
-    sweep(lambda _rows: 1 / 0)
+    sweep(lambda _rows, tracker: 1 / 0)
     assert (root / "notify" / "new-seeds.json").exists()
-    sweep(lambda listed: ls.save_board(root, listed, now=NOW))
+    sweep(lambda listed, tracker: ls.save_board(root, listed, now=NOW, tracker=tracker))
     assert ls._board(root, [])[1] == {"it-1": {"status": "open", "priority": 1, "title": "t"}}
 
 
@@ -854,7 +930,7 @@ def test_equal_read_times_favor_the_oldest_start_before_item_name(root, exact_re
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
 def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
         root, monkeypatch, order):
-    from threading import Event
+    import threading
     tickets = [drop(root, f"it-{n}", n=n) for n in order]
     # Directory iteration need not follow creation order. Exercise both orders everywhere.
     kept = eph.kept_tickets
@@ -862,19 +938,45 @@ def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
         rows = kept(*args, **kwargs)
         return {t["id"]: rows[t["id"]] for t in tickets}
     monkeypatch.setattr(eph, "kept_tickets", ordered)
-    calls, release = [], Event()
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+    began = None
 
     def exact(tracker, item):
+        nonlocal began
         calls.append(item)
+        began = time.monotonic()
+        entered.set()
         release.wait(20)
         raise TimeoutError
-    monkeypatch.setattr(work_item, "exact", exact)
-    monkeypatch.setattr(ls, "ITEM_READS_SECONDS", 0.2)
-    began = time.monotonic()
-    result = ls.evaluate(root, now=NOW, reads=20)
-    took = time.monotonic() - began
-    release.set()
-    assert took < 5 and calls == ["it-0"]
+
+    # Tracker setup can take the entire budget. Start both the deadline
+    # clock and the real timed join only once the first read is in flight.
+    readers = []
+
+    class Reader(threading.Thread):
+        def start(self):
+            super().start()
+            readers.append(self)
+            assert entered.wait(10)
+
+    def elapsed():
+        return 0.0 if began is None else time.monotonic() - began
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work_item, "exact", exact)
+        patch.setattr(ls, "ITEM_READS_SECONDS", 0.2)
+        patch.setattr(ls, "time", SimpleNamespace(monotonic=elapsed, time=time.time))
+        patch.setattr(threading, "Thread", Reader)
+        try:
+            result = ls.evaluate(root, now=NOW, reads=20)
+            took = elapsed()
+        finally:
+            release.set()
+            for reader in readers:
+                reader.join(5)
+                assert not reader.is_alive()
+        assert 0.2 <= took < 5 and calls == ["it-0"]
     assert [row["state"] for row in result["lost"]] == ["unknown"] * 3
     assert result["items_unread"] == 2                     # the slow one had its turn
     monkeypatch.setattr(work_item, "exact", lambda _t, item: calls.append(item) or 1 / 0)
@@ -1019,3 +1121,25 @@ def test_a_torn_record_of_the_reads_is_named_and_repaired(root, exact_reads):
     assert result["unknown"] == ["item-reads"] and result["lost"][0]["state"] == "unknown"
     tend(root, NOW + 60)
     assert ls.evaluate(root, now=NOW + 60)["unknown"] == []
+
+
+def test_startup_incident_survives_recovery_but_no_longer_counts_as_lost(root):
+    from shantytown import startup_alert
+    from shantytown.events import FilesEvents
+
+    board(root, {"id": "it-1", "priority": None})
+    rec = job(root, spawned=NOW - 2 * HOUR, startup_incident=True, **ended("launcher died"))
+    assert startup_alert.stage(root, rec, "launcher died", NOW - HOUR, crashed=True)
+    assert lost(root) == ["it-1"]
+    job(root, name="eph-task-def456", spawned=NOW - 60)
+    startup_alert.flush(root, None)
+    assert lost(root) == []
+    incident, = FilesEvents(root / "events").pending("boss")
+    assert incident.frm == rec["name"] and "recovery" in incident.detail
+
+
+def test_crash_quoting_a_holder_refusal_still_counts_as_lost(root):
+    board(root, {"id": "it-1"})
+    drop(root, startup_incident=True, lost=True,
+         reason="launch crashed: PRIVATE 'already has a task job'")
+    assert lost(root) == ["it-1"]

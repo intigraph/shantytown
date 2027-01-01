@@ -9,10 +9,20 @@ import shlex
 import shutil
 import stat
 
-from .ephemeral import Refused
+from .ephemeral import PassingText, Refused
 
 class GovernorExclusion(str):
     """A measured optional-work exclusion, never an account/capacity refusal."""
+
+
+class GovernorHold(GovernorExclusion, PassingText):
+    """An exclusion by the usage tier: it ends when usage falls."""
+
+
+class FloorHold(GovernorHold):
+    """A priority floor's answer. It judges one item, so it says nothing about
+    the next ticket of the harness: a floor-held task used to close the lane for
+    a review that the governor admits."""
 
 
 GATES = ('credential', 'publication', 'governor')

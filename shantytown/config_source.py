@@ -78,9 +78,11 @@ def parse(text):
         if (key in (ENTITY_KEY, SERVER_KEY, FRAGMENT_CLASS_KEY)
                 or re.search(r"TOKEN|PASSWORD|SECRET|CREDENTIAL|API_KEY", key, re.I)):
             raise SourceError("configuration cannot carry credentials or bootstrap selectors")
-    if ("SHANTY_BACKEND" in env
-            and env["SHANTY_BACKEND"] not in ("files", "beads", "br", "seeds", "forgejo")):
-        raise SourceError("configuration declares an unknown tracker backend")
+    if "SHANTY_BACKEND" in env:
+        from .relay_doctor import BACKENDS
+        backend = env["SHANTY_BACKEND"]
+        if not isinstance(backend, str) or backend not in BACKENDS:
+            raise SourceError("configuration declares an unknown tracker backend")
     ids = set()
     for fragment in doc["fragments"]:
         if (not isinstance(fragment, dict)

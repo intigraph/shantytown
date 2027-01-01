@@ -86,12 +86,12 @@ st agent                      one agent
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the
-                              item, then is torn down. Over cap it QUEUES a ticket (--priority N)
+                              item, then is torn down. Over cap it QUEUES a ticket
                               that the job end paths drain, routed by harness cap and --track
                               share. Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
-                              --priority 0 on an item that is not P0 needs --priority-reason TEXT
-                              when the pool has slots only for P0.
+                              A queued job follows its item's priority. --priority N puts it above
+                              the item, needs --priority-reason TEXT, and is refused below it.
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
                               --reclaim REASON marks the job sent to free disk: one such job at a
@@ -105,6 +105,7 @@ st agent                      one agent
                               nothing is queued or launched. --list (lost starts first) · --list --stranded [--json] · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
+                              · --requeue TICKET (a dropped or cancelled ticket, with its text and overrides)
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
                               · --draft-jobs FILE --draft-jobs-forge github|forgejo --draft-jobs-outbox JSONL
@@ -470,6 +471,11 @@ an attached operator. `--no-in-place` forces a respawn when you want the process
 restarted as well as emptied — a wedged runtime, a settings file it must re-read,
 a new model on its card.
 
+While a harness change is pending, the waiter checks input and background
+shells using the process still running in the pane. The replacement launches
+with the harness on the card. A running shell or an unreadable process or
+shell count leaves the replacement request pending.
+
 Before a restart, cycle checks admission under the same account lock used by
 launches. A replacement reuses its own live local slot; at the cap that permits
 a replacement, but an already over-cap fleet still refuses it. A refused launch
@@ -730,9 +736,11 @@ non-success with read-back evidence and no automatic retry. An already-deferred
 item is only a no-op when all requested fields are present.
 
 On Seeds, `bead` requires `resume_when: closed:<blocker-id>` plus a
-`--dependency-reason`. It creates and reads back a native `sd dep add` edge
-with `--done-when closed`, then returns the item to `open`, clears its date
-deferral and removes old blocker-kind labels. The dependency controls readiness.
+`--dependency-reason`. It reuses an existing blocking edge or creates and
+verifies one with `sd dep add --done-when closed`. It returns the item to
+`open`, clears its date deferral, removes old blocker-kind labels and verifies
+the merged notes. The dependency controls readiness, so an explicit `--until`
+is refused before any write.
 A date-only bead request refuses before writing; no unchecked `blocked:bead`
 label is added. Dry runs validate the gate without writing either item or edge.
 
@@ -1139,7 +1147,8 @@ The contract, because a program depends on it:
   `quipu_read_budget.open_read`, which carries reads only; writes and interactive commands
   (`st anchor`, `st work item show`, `st go`) never carry it. A shed read is UNKNOWN with its retry
   time, never an empty or green value, and further background reads skip the network until
-  Retry-After expires (`quipu_busy`). The header has no effect until the server enables
+  Retry-After expires (`quipu_busy`). A deferral sweep stops immediately on a 429 or local busy
+  refusal. It releases nothing until a later sweep completes its read. The header has no effect until the server enables
   `read_admission_wait_ms`.
 
 The same background context sets `SEEDS_PRIORITY=background` for `sd` read

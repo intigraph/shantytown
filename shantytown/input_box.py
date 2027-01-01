@@ -82,21 +82,23 @@ class Report:
 
 def _codex_box(screen: str) -> tuple[str, str, str] | None:
     """Read only the bounded composer immediately above Codex's model footer."""
+    rows = screen.splitlines()
+    while rows and not triage.strip_attrs(rows[-1]).strip():
+        rows.pop()
+    if triage.conflicting_codex_prompts(rows):
+        return None
     composer = triage.codex_composer(screen)
     if composer is not None:
         state = _FROM_TRIAGE.get(triage.input_state(screen), UNKNOWN)
         text = triage.strip_attrs(composer).lstrip()[1:].strip()
         return state, composer, '' if state == EMPTY else text
-    rows = screen.splitlines()
-    while rows and not triage.strip_attrs(rows[-1]).strip():
-        rows.pop()
     plain = [triage.strip_attrs(row) for row in rows]
-    footers = [i for i in range(max(0, len(rows) - 8), len(rows))
+    footers = [i for i in range(max(0, len(rows) - triage._TAIL_LINES), len(rows))
                if re.match(r"\s*(?:GPT|gpt|codex)[\w.-]*(?:\s+\S+){0,3}\s+·\s+(?:~|/)", plain[i])]
     if not footers:
         return None
     end = footers[-1]
-    for start in range(end - 1, max(-1, end - 81), -1):
+    for start in range(end - 1, max(-1, end - triage._CODEX_COMPOSER_ROWS - 1), -1):
         if not plain[start].lstrip().startswith("›"):
             continue
         stop = triage.codex_body_end(rows, start, end)
@@ -229,7 +231,10 @@ def clear(panes, pane: str, awaiting: bool = False) -> Report:
             "REFUSED: a BLOCKING option-picker is up. Clearing would send C-u "
             "into a prompt that is waiting on a decision, and the ❯ on screen "
             "is the selected OPTION, not typed input. Answer it, or attach."))
-    if _codex_box(screen) is not None and _codex_busy(screen):
+    # A stripped capture can prove ongoing work even when it cannot
+    # identify a live composer. This is only a veto, never permission.
+    if _codex_busy(screen) and (_codex_box(screen) is not None or
+                                re.search(r"(?m)^\s*›", triage.strip_attrs(screen))):
         return Report(BUSY, raw, text, detail="REFUSED: Codex is busy; no editing keys sent.")
     if verdict == GHOST:
         return Report(verdict, raw, text, detail=(
@@ -255,6 +260,9 @@ def clear(panes, pane: str, awaiting: bool = False) -> Report:
         for _ in range(81):
             if _codex_busy(screen):
                 return Report(BUSY, raw, text, detail="REFUSED: Codex is busy; no further editing keys sent.")
+            if not triage._bold_codex_prompt(raw):
+                return Report(UNKNOWN, raw, text, detail=(
+                    "REFUSED: legacy prompt is visible but live Codex input is unverified."))
             before = _prompt_line(screen)
             previous_text = text
             for key in ("C-e", "C-u", "BSpace"):

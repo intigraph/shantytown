@@ -3,6 +3,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from pyshacl import validate
 from rdflib import Graph
 
+from shantytown import actor_identity
 from shantytown import decision_execution as de
 from shantytown.br import TrackerUpdateError, UpdateConflict, UpdateIndeterminate
 
@@ -142,6 +144,37 @@ class Tracker:
             self.comments.append({'author': self.author, 'created_at': AT, 'text': transition_comment})
         if self.error:
             raise self.error
+
+
+@pytest.fixture(autouse=True)
+def identity(tmp_path_factory, monkeypatch):
+    """Install a synthetic identity policy; the real verifier reads it.
+
+    The default is the trusted writer. `identity(None)` removes the policy, as
+    on a host that has none. The key check itself is a local stand-in for `sd`.
+    """
+    home = tmp_path_factory.mktemp('identity')
+    path, sd = home / 'identity.json', home / 'sd'
+    monkeypatch.setattr(actor_identity, 'POLICY_PATH', path)
+    monkeypatch.setattr(actor_identity, 'TRUSTED_POLICY_OWNER', os.getuid())
+    monkeypatch.setattr(actor_identity.os, 'geteuid', lambda: 51001)
+    for name in ('SHANTY_AGENT', 'SEEDS_ACTOR', 'QUIPU_AGENT'):
+        monkeypatch.delenv(name, raising=False)
+
+    def install(principal, /, **answer):
+        path.unlink(missing_ok=True)
+        if principal is None:
+            return
+        proof = {'authenticated': True, 'auth_class': 'attested_session', 'principal': principal,
+                 'key_id': 'sha256:' + 'a' * 64, 'session': 'synthetic', **answer}
+        sd.write_text(f"#!/bin/sh\ncat <<'END'\n{json.dumps(proof)}\nEND\n")
+        sd.chmod(0o700)
+        path.write_text(json.dumps({'version': 1, 'required': True, 'users': {'51001': {
+            'principal': principal, 'home': str(home), 'endpoint': 'https://graph.example',
+            'sd': str(sd)}}}))
+        path.chmod(0o600)
+    install('executor')
+    return install
 
 
 @pytest.fixture
@@ -345,7 +378,6 @@ def test_another_store_is_refused_before_any_write(signed):
 
 
 def test_policy_is_off_when_absent_or_disabled_and_strict_when_on(signed, tmp_path):
-    import os
     path = tmp_path / 'policy.json'
     load = lambda: de.load_policy(path, os.getuid())
     assert load() is None
@@ -366,19 +398,54 @@ def test_policy_is_off_when_absent_or_disabled_and_strict_when_on(signed, tmp_pa
         load()
 
 
-def test_the_command_is_off_without_a_policy_and_checks_its_writer(signed, monkeypatch, capsys):
+# (installed principal, sd's answer, declared SHANTY_AGENT, reason)
+UNTRUSTED = {
+    'absent': (None, {}, None, 'no protected identity policy'),
+    'declared-only': (None, {}, 'executor', 'declared agent name is not proof'),
+    'mismatched': ('someone-else', {}, None, 'admitted executor'),
+    'mismatched-but-declared': ('someone-else', {}, 'executor', 'SHANTY_AGENT differs'),
+    'trusted-but-declared-other': ('executor', {}, 'someone-else', 'SHANTY_AGENT differs'),
+    'key-names-another': ('executor', {'principal': 'someone-else'}, 'executor', 'does not match'),
+    'bearer-not-key': ('executor', {'auth_class': 'named_bearer'}, 'executor', 'does not match'),
+}
+
+
+@pytest.mark.parametrize('case', UNTRUSTED)
+def test_an_unproven_executor_is_refused_before_anything_is_touched(
+        signed, identity, monkeypatch, capsys, case):
+    principal, answer, declared, reason = UNTRUSTED[case]
+    identity(principal, **answer)
+    if declared:
+        monkeypatch.setenv('SHANTY_AGENT', declared)
+
+    class Untouchable:
+        def __getattr__(self, name):
+            pytest.fail(f'an unproven executor reached {name}')
+    # Direct callers get the same gate as the command.
+    with pytest.raises(de.Refused, match=reason):
+        signed(Untouchable(), Untouchable())
+    monkeypatch.setattr(de, 'load_policy', lambda: signed.policy)
+    assert de.main([RECEIPT, '--execute', '--root', str(signed.root)],
+                   tracker=Untouchable(), quipu=Untouchable()) == 1
+    assert reason in capsys.readouterr().err
+    assert not (signed.root / 'decision-execution').exists()
+
+
+def test_verifying_needs_no_writer_identity(signed, identity):
+    identity(None)
+    tracker = Tracker()
+    result, store = signed(tracker, dry_run=True)
+    assert (result['outcome'], tracker.updates, store.writes) == (None, 0, 0)
+
+
+def test_the_command_is_off_without_a_policy_and_runs_as_the_proven_writer(signed, monkeypatch, capsys):
     monkeypatch.setattr(de, 'load_policy', lambda: None)
     assert de.main([RECEIPT, '--execute']) == 1
     assert 'no decision executor policy' in capsys.readouterr().err
     monkeypatch.setattr(de, 'load_policy', lambda: signed.policy)
-    monkeypatch.setattr('shantytown.actor_identity.authenticated_actor', lambda: None)
     tracker = Tracker()
     store = Store(reply(signed.sign, signed.cose, challenge(signed.policy)))
     args = [RECEIPT, '--execute', '--root', str(signed.root)]
-    monkeypatch.setenv('SHANTY_AGENT', 'someone-else')
-    assert de.main(args, tracker=tracker, quipu=store) == 1
-    assert tracker.updates == 0
-    monkeypatch.setenv('SHANTY_AGENT', 'executor')
     assert de.main(args, tracker=tracker, quipu=store) == 0
     assert json.loads(capsys.readouterr().out)['outcome'] == 'succeeded'
 

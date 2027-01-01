@@ -1,4 +1,5 @@
 """Job credentials must not cross launch, forge or persistence boundaries."""
+from forge_fixtures import GITHUB
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -182,7 +183,7 @@ def test_real_shell_wrapper_always_launches(tmp_path, monkeypatch, state):
         # A directory deterministically fails read_text even when tests run as root.
         record.unlink()
         record.mkdir()
-    if state == 'github':
+    if state == GITHUB:
         subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
         subprocess.run(['git', '-C', str(tmp_path), 'remote', 'add', 'origin',
                         'https://github.com/example/project.git'], check=True)
@@ -214,7 +215,7 @@ def test_real_shell_wrapper_always_launches(tmp_path, monkeypatch, state):
     assert 'SHANTY_FORGE_TOKEN' not in captured
     assert 'SHANTY_FORGE_TOKEN_FILE' not in captured
     assert not any(k.startswith('SHANTY_FORGEJO_') for k in captured)
-    if state not in ('github', 'no-reference'):
+    if state not in (GITHUB, 'no-reference'):
         assert captured['SHANTY_FORGE_AUTH_ERROR'] == '1'
     else:
         assert 'SHANTY_FORGE_AUTH_ERROR' not in captured
@@ -316,10 +317,10 @@ action = "drain"
                               timeout=10, **kwargs)
 
     try:
-        tmux('new-session', '-d', '-s', 'fixture', 'bash --noprofile --norc -i', check=True)
-        tmux('send-keys', '-t', 'fixture', '-l',
-             'source ' + shlex.quote(str(launch_file)), check=True)
-        tmux('send-keys', '-t', 'fixture', 'Enter', check=True)
+        # Bash can flush queued keystrokes while initializing the terminal.
+        command = shlex.join(['bash', '--noprofile', '--norc', '-ic',
+                              'source ' + shlex.quote(str(launch_file))])
+        tmux('new-session', '-d', '-s', 'fixture', command, check=True)
         deadline = time.monotonic() + 10
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -344,7 +345,7 @@ def test_runtime_resolves_before_isolation(tmp_path, monkeypatch, host, repo, pr
     import subprocess
     import sys
     from shantytown import actor_identity, isolated_launch, job_launch, ephemeral
-    from shantytown import memory_lifecycle, job_tools
+    from shantytown import job_tools
     from shantytown.runtime import ClaudeRuntime
     from shantytown.tmux import NullPanes
 
@@ -361,7 +362,6 @@ def test_runtime_resolves_before_isolation(tmp_path, monkeypatch, host, repo, pr
     monkeypatch.setattr(ephemeral, 'read', lambda *a: rec)
     monkeypatch.setattr(job_launch, 'for_card', lambda *a: None)
     monkeypatch.setattr(account_auth, 'settings_path', lambda *a: '/example/settings')
-    monkeypatch.setattr(memory_lifecycle, 'prepare_launch', lambda *a: a[-1])
     monkeypatch.setattr(job_tools, 'prepare_settings', lambda *a: a[-1])
     monkeypatch.setattr(account_auth, 'wrap', lambda card, launch, root: launch)
     inner = shlex.join([sys.executable, '-c',
@@ -500,10 +500,10 @@ def test_real_launch_chain_foregrounds_agent(tmp_path, monkeypatch, program, mod
             return subprocess.run(base + list(args), capture_output=True, text=True,
                                   timeout=10, **kwargs)
         try:
-            tmux('new-session', '-d', '-s', 'fixture', 'bash --noprofile --norc -i', check=True)
-            tmux('send-keys', '-t', 'fixture', '-l',
-                 'source ' + shlex.quote(str(launch_file)), check=True)
-            tmux('send-keys', '-t', 'fixture', 'Enter', check=True)
+            # Bash can flush queued keystrokes while initializing the terminal.
+            command = shlex.join(['bash', '--noprofile', '--norc', '-ic',
+                                  'source ' + shlex.quote(str(launch_file))])
+            tmux('new-session', '-d', '-s', 'fixture', command, check=True)
             deadline = time.monotonic() + 10
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)

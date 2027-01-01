@@ -217,8 +217,9 @@ def test_a_branch_in_a_fork_names_no_job(lane):
 
 
 @pytest.mark.parametrize("verdict,head,again", [("approve", HEAD, False), ("approve", "b" * 40, True),
-                                                ("request-changes", HEAD, True), ("failed", HEAD, True)])
-def test_a_finished_approval_by_hand_is_the_one_review(lane, verdict, head, again):
+                                                ("request-changes", HEAD, False), ("request-changes", "b" * 40, True),
+                                                ("failed", HEAD, True)])
+def test_a_finished_verdict_by_hand_is_the_one_review(lane, verdict, head, again):
     eph.write(lane.root, dict(name="eph-review-ccc333", job="review", item="it-9", repo="o/n", pr=168, head=head,
                               state=eph.DONE, spawned_at=1.0, result=dict(verdict=verdict, at=2.0)))
     assert lane.drain() == cli.OK

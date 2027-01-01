@@ -11,6 +11,7 @@ import pytest
 
 from shantytown import cli, ephemeral as eph, pr_events as pe, pr_state_backstop as backstop
 from shantytown import pr_triage
+from forge_fixtures import FORGEJO
 from test_ephemeral import _st, store  # noqa: F401
 from test_pr_events import (  # noqa: F401
     HEAD, NEWER, _ev, _publication_binding, _write, no_discovery, offline_source_checkout)
@@ -77,7 +78,7 @@ def test_the_producers_own_ids_parse(forge_name, cls):
     ("forgejo", "unarmed", "merge", "ci-green"),
 ])
 def test_an_action_shares_the_key_of_the_lifecycle_step_it_repeats(forge_name, cls, job, reason):
-    over = {"forge": "forgejo"} if forge_name == "forgejo" else {}
+    over = {"forge": "forgejo"} if forge_name == FORGEJO else {}
     lifecycle = parse(_ev(job=job, reason=reason, **over))
     got = parse(line(cls, forge_name))
     assert (got["event_id"], got["job"], got["reason"]) == (lifecycle["event_id"], job, reason)
@@ -124,7 +125,7 @@ def test_the_backstop_never_recruits_a_second_finisher():
 @pytest.mark.parametrize("forge_name", ["github", "forgejo"])
 def test_a_ci_red_task_may_name_its_failing_checks(forge_name):
     """These lines were refused as "triage failing checks are invalid"."""
-    over = {"forge": "forgejo"} if forge_name == "forgejo" else {}
+    over = {"forge": "forgejo"} if forge_name == FORGEJO else {}
     ev = _ev(reason="ci-red", failing=["check:test"], **over)
     assert parse(ev)["failing"] == ["check:test"]
     # The names are evidence, not identity: one task per head, listed or not.

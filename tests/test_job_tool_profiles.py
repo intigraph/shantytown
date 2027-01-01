@@ -15,10 +15,10 @@ def profile(**kw):
     return jobs.validate_specs({"task": dict(mcp_servers=["bobbin"], skills=[], **kw)}, eph.JOBS)["task"]
 
 
-def record(root, ws, harness="claude", spec=None):
-    policy = config.Ephemeral(jobs={"task": spec or profile()})
-    rec = {"name": "eph-task-a1b2c3", "job": "task", "harness": harness,
-           "workspace": str(ws), "state": eph.LAUNCHING, "jobspec": jobs.bind(policy, "task")}
+def record(root, ws, harness="claude", spec=None, job="task"):
+    policy = config.Ephemeral(jobs={job: spec or profile()})
+    rec = {"name": f"eph-{job}-a1b2c3", "job": job, "harness": harness,
+           "workspace": str(ws), "state": eph.LAUNCHING, "jobspec": jobs.bind(policy, job, harness)}
     eph.write(root, rec)
     return rec, Agent(name=rec["name"], role="worker", harness=harness, workspace=str(ws))
 
@@ -69,10 +69,12 @@ def test_claude_profile_selects_private_settings_and_explicit_mcp_config(tmp_pat
     ws = tmp_path / "ws"; ws.mkdir()
     rec, card = record(tmp_path, ws)
     base = tmp_path / "shared.json"
-    base.write_text('{"hooks":{"Stop":[]},"permissions":{"deny":["Write"]}}')
+    base.write_text('{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"},"hooks":{"Stop":[]},"permissions":{"deny":["Write"]}}')
     before = base.read_bytes(), base.stat().st_mtime_ns
     target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
     data = json.loads(target.read_text())
+    assert data["autoMemoryEnabled"] is False
+    assert data["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert data["disableClaudeAiConnectors"] is True
     assert data["allowedMcpServers"] == [{"serverName": "bobbin"}]
     assert data["hooks"]["Stop"] == []
@@ -100,12 +102,14 @@ def test_codex_profile_and_provisioning_never_rewrite_shared_config(tmp_path, mo
     rec, card = record(tmp_path, ws, "codex", spec)
     base = tmp_path / "settings/codex/worker/config.toml"
     base.parent.mkdir(parents=True)
-    base.write_text('model="fixture"\n[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n'
+    base.write_text('model="fixture"\nfeatures.memories=true\nmemories.use_memories=true\n[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n'
                     '[mcp_servers.gmail]\nurl="http://gmail.invalid/mcp"\n')
     before = base.read_bytes(), base.stat().st_mtime_ns
     target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
     assert target != base
     data = tomllib.loads(target.read_text())
+    assert data["features"]["memories"] is False
+    assert data["memories"] == {"generate_memories": False, "use_memories": False}
     assert set(data["mcp_servers"]) == {"bobbin"}
     assert data["mcp_servers"]["bobbin"]["enabled_tools"] == ["search"]
     templates = tmp_path / "provision"; templates.mkdir()
@@ -314,6 +318,10 @@ ANON = {"type": "http", "url": "https://quipu.example.invalid/mcp",
         "headers": {"X-Quipu-Client": "st-job"}}
 
 
+def _attributed(name):
+    return dict(ANON, headers={"X-Quipu-Client": "st-job", "X-Quipu-Agent": name})
+
+
 def _job_server_spec(server=None, tools=("quipu_query",), job="task"):
     return jobs.validate_specs(
         {job: {"mcp_servers": ["quipu-read"], "mcp_tools": {"quipu-read": list(tools)}}},
@@ -332,8 +340,9 @@ def test_job_only_server_is_bound_into_the_spec_and_provisioned_without_the_crew
     (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
         "bobbin": {"type": "http", "url": "https://bobbin.example.invalid/mcp"}}}))
     assert provision.provision(card, tmp_path) == ["quipu-read"]
-    assert json.loads((ws / ".mcp.json").read_text())["mcpServers"] == {"quipu-read": ANON}
-    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": ANON}
+    assert json.loads((ws / ".mcp.json").read_text())["mcpServers"] == {
+        "quipu-read": _attributed(card.name)}
+    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": _attributed(card.name)}
 
 
 def test_unselected_job_server_is_never_bound():
@@ -417,23 +426,61 @@ def _task_job(tmp_path, item, server=None):
     return rec, card, ws
 
 
-def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path):
-    rec, card, ws = _task_job(tmp_path, "it-7")
+@pytest.mark.parametrize("job,item", [("task", "it-7"), ("review", "it-8"), ("task", None)])
+def test_codex_launch_keeps_native_quipu_headers(tmp_path, monkeypatch, job, item):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "codex", _job_server_spec(job=job), job)
+    if item:
+        eph.write(tmp_path, dict(rec, item=item))
+    base = tmp_path / "config.toml"
+    base.write_text('model="fixture"\n')
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
+        "bobbin": {"type": "http", "url": "http://bobbin.invalid/mcp"}}}))
+    assert provision.provision(card, tmp_path) == ["quipu-read"]
+    headers = {**ANON["headers"], "X-Quipu-Agent": rec["name"]}
+    if item:
+        headers["X-Quipu-Task"] = item
+    expected = {"quipu-read": {"url": ANON["url"], "enabled_tools": ["quipu_query"], "disabled_tools": ["batch_exec"],
+                               "http_headers": headers}}
+    assert tomllib.loads(target.read_text())["mcp_servers"]["quipu-read"]["http_headers"] == headers
+    # Launch filters the already provisioned job file again.
+    final = Path(jobs.prepare_settings(tmp_path, card, str(target)))
+    assert tomllib.loads(final.read_text())["mcp_servers"] == expected
+
+
+HTTP_ONLY = {"type": "http", "url": ANON["url"], "http_headers": ANON["headers"]}
+MIXED = dict(ANON, headers={"X-Quipu-Client": "claude", "Accept": "application/json"},
+             http_headers={"x-quipu-client": "codex", "Content-Type": "application/json"})
+MEDIA = {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+@pytest.mark.parametrize("server, expected", [
+    (ANON, ANON["headers"]), (HTTP_ONLY, ANON["headers"]),
+    (MIXED, {**MEDIA, "X-Quipu-Client": "claude"}),
+])
+def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path, server, expected):
+    rec, card, ws = _task_job(tmp_path, "it-7", server)
     templates = tmp_path / "provision"; templates.mkdir()
     (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
         "bobbin": {"type": "http", "url": "https://bobbin.example.invalid/mcp"}}}))
     provision.provision(card, tmp_path)
     kit = json.loads((ws / ".mcp.json").read_text())["mcpServers"]
-    assert kit == {"quipu-read": dict(ANON, headers={"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"})}
+    assert kit == {"quipu-read": dict(ANON, headers={
+        **expected, "X-Quipu-Agent": card.name, "X-Quipu-Task": "it-7"})}
     stored = eph.read(tmp_path, card.name)["jobspec"]
-    assert stored == rec["jobspec"] and stored["resolved"]["server_defs"] == {"quipu-read": ANON}
+    assert stored == rec["jobspec"] and stored["resolved"]["server_defs"] == {"quipu-read": server}
     assert provision.provision(card, tmp_path) == ["quipu-read"]  # a second pass admits its own kit
 
 
 @pytest.mark.parametrize("item", [None, "", "no_dash", "it-7\nX-Other: 1", "https://x.invalid/it-7", 7])
 def test_a_job_without_a_valid_item_id_sends_no_task_header(tmp_path, item):
     _, card, _ = _task_job(tmp_path, item)
-    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": ANON}
+    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": _attributed(card.name)}
 
 
 def test_the_task_header_goes_only_to_the_bound_quipu_server():
@@ -441,7 +488,7 @@ def test_the_task_header_goes_only_to_the_bound_quipu_server():
     spec = jobs.validate_specs({"task": {"mcp_servers": ["bobbin", "quipu-read"],
                                          "mcp_tools": {"quipu-read": ["quipu_query"]}}}, eph.JOBS,
                                jobs.validate_job_servers({"quipu-read": dict(ANON)}))["task"]
-    kit = jobs.filter_servers(crew, jobs._with_task_header(spec, "it-7"))
+    kit = jobs.filter_servers(crew, jobs._with_job_headers(spec, "it-7"))
     assert kit["bobbin"] == crew["bobbin"]
     assert kit["quipu-read"]["headers"]["X-Quipu-Task"] == "it-7"
     assert spec["server_defs"] == {"quipu-read": ANON}  # the input is not changed
@@ -449,13 +496,13 @@ def test_the_task_header_goes_only_to_the_bound_quipu_server():
 
 def test_the_task_header_joins_the_header_table_the_server_already_uses():
     server = {"url": ANON["url"], "http_headers": {"X-Quipu-Client": "st-job"}}
-    spec = jobs._with_task_header(_job_server_spec(server), "it-7")
+    spec = jobs._with_job_headers(_job_server_spec(server), "it-7")
     assert spec["server_defs"]["quipu-read"] == {
         "url": ANON["url"], "http_headers": {"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"}}
 
 
 def test_a_kit_from_before_the_header_is_admitted_but_another_items_kit_is_not():
-    spec = jobs._with_task_header(_job_server_spec(), "it-7")
+    spec = jobs._with_job_headers(_job_server_spec(), "it-7")
     assert jobs.filter_servers({"quipu-read": ANON}, spec) == spec["server_defs"]
     other = dict(ANON, headers=dict(ANON["headers"], **{"X-Quipu-Task": "it-8"}))
     with pytest.raises(ValueError, match="shadow"):
@@ -463,9 +510,10 @@ def test_a_kit_from_before_the_header_is_admitted_but_another_items_kit_is_not()
 
 
 @pytest.mark.parametrize("key", ["headers", "http_headers"])
-def test_an_operator_cannot_declare_the_task_header(key):
+@pytest.mark.parametrize("header", ["x-quipu-task", "X-QUIPU-Agent"])
+def test_an_operator_cannot_declare_job_headers(key, header):
     with pytest.raises(ValueError, match="set by st"):
-        jobs.validate_job_servers({"quipu-read": {"url": ANON["url"], key: {"x-quipu-task": "it-7"}}})
+        jobs.validate_job_servers({"quipu-read": {"url": ANON["url"], key: {header: "it-7"}}})
 
 
 def _git_repo(root):
@@ -532,6 +580,9 @@ def test_agy_profile_gates_mcp_tools_through_the_native_hook_adapter(tmp_path):
     assert jobs.selected_settings(tmp_path, card, str(base)) == str(target)
     assert (base.read_bytes(), base.stat().st_mtime_ns) == before
     assert target.stat().st_mode & 0o777 == 0o600
+    canonical = json.loads(target.read_text())
+    assert "autoMemoryEnabled" not in canonical
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in canonical.get("env", {})
     # The launch passes the job's own native file, and the workspace hooks
     # name the job's canonical file (agy SessionStart refuses a mismatch).
     assert json.loads(agy.native_settings_path(target).read_text()) == {"useG1Credits": False}
@@ -546,6 +597,123 @@ def test_agy_profile_gates_mcp_tools_through_the_native_hook_adapter(tmp_path):
     # A server outside the job kit never reaches the gate at all.
     with pytest.raises(ValueError):
         agy_hooks.dispatch("PreToolUse", _agy_call(ws, "gmail", "search"), str(target))
+
+
+@pytest.mark.parametrize("with_profile", [True, False])
+def test_saved_agy_read_only_task_refuses_before_settings_projection(tmp_path, with_profile):
+    rec, card = record(tmp_path, tmp_path / "ws", "agy")
+    if not with_profile:
+        del rec["jobspec"]
+    eph.write(tmp_path, dict(rec, read_only=True))
+    with pytest.raises(ValueError, match="not enforceable on harness agy"):
+        jobs.prepare_settings(tmp_path, card, "unused")
+    assert not jobs.settings_target(tmp_path, card).exists()
+
+
+@pytest.mark.parametrize("setting", ['[harness.by_role]\nworker = "agy"', '[harness]\ndefault = "agy"'])
+@pytest.mark.parametrize("preview", [True, False])
+def test_compose_refuses_inherited_agy_read_only_task_without_profile(
+        tmp_path, monkeypatch, setting, preview):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    (tmp_path / "shantytown.toml").write_text(setting)
+    rec, card = record(tmp_path, tmp_path / "ws", "agy")
+    del rec["jobspec"]
+    eph.write(tmp_path, dict(rec, read_only=True))
+    base = tmp_path / "base.json"
+    base.write_text("{}")
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+    monkeypatch.setattr(type(get_harness("agy")), "launch",
+                        lambda *a, **kw: pytest.fail("reached AGY launch"))
+    with pytest.raises(SettingsError, match="not enforceable on harness agy"):
+        runtime.compose(Agent(name=card.name, role=card.role, workspace=card.workspace),
+                        preview=preview)
+
+
+@pytest.mark.parametrize("job", [None, "review"])
+def test_compose_checks_plain_agy_read_only_record_before_job_kind(tmp_path, monkeypatch, job):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    card = Agent(name="raptor-3f9a1c", role="worker", harness="agy", workspace=str(tmp_path / "ws"))
+    rec = {"name": card.name, "harness": "agy", "read_only": True, "workspace": card.workspace}
+    if job is not None:
+        rec["job"] = job
+    eph.write(tmp_path, rec)
+    base = tmp_path / "base.json"
+    base.write_text("{}")
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+
+    class ReachedLaunch(Exception):
+        pass
+
+    def launch(self, card, settings_path, **kwargs):
+        assert settings_path == str(base)
+        raise ReachedLaunch
+
+    monkeypatch.setattr(type(get_harness("agy")), "launch", launch)
+    with pytest.raises(SettingsError, match="not enforceable on harness agy"):
+        runtime.compose(card)
+
+    eph.write(tmp_path, dict(rec, job="task", read_only=False))
+    with pytest.raises(ReachedLaunch):
+        runtime.compose(card)
+
+
+def test_agy_task_hook_rejects_input_past_limit_even_after_valid_json(tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+
+    _, card = record(tmp_path, tmp_path / "ws", "agy")
+    monkeypatch.setattr(sys, "argv", ["job_tools", "--root", str(tmp_path), "--job", card.name, "--agy-task"])
+    monkeypatch.setattr(jobs, "_AGY_LIMIT", 128)
+    raw = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {}})
+    for size in (128, 129):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw.ljust(size)))
+        jobs.main()
+        output = json.loads(capsys.readouterr().out)
+        if size == 128:
+            assert output == {}
+        else:
+            assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_agy_task_hook_rechecks_mode_on_every_native_action(tmp_path):
+    from shantytown import agy_hooks
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "agy", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "base.json"
+    base.write_text('{"hooks":{"Stop":[]}}')
+    target = jobs.prepare_settings(tmp_path, card, str(base))
+    (ws / ".agents/mcp_config.json").write_text(json.dumps({"mcpServers": {"bobbin": {}}}))
+
+    def decision(call):
+        return agy_hooks.dispatch("PreToolUse", call, target)["decision"]
+
+    calls = [_agy_call(ws, "bobbin", "search")]
+    for name, args in [
+        ("run_command", {"CommandLine": "git push"}),
+        ("write_file", {"Path": "out", "Content": "x" * (70 * 1024)}),
+        ("replace_file_content", {"TargetFile": "out", "ReplacementContent": "é" * 500_000}),
+        ("replace_file_content", {"TargetFile": "out"}),
+        ("multi_replace_file_content", {"TargetFile": "out"}),
+        ("view_file", {"AbsolutePath": "out"}),
+    ]:
+        calls.append({"workspacePaths": [str(ws)], "toolCall": {"name": name, "args": args}})
+    # These are permission decisions only. No synthetic action is executed.
+    assert all(decision(call) == "allow" for call in calls)
+    large_mcp = _agy_call(ws, "bobbin", "search")
+    large_mcp["toolCall"]["args"]["Arguments"] = {"query": "x" * (70 * 1024)}
+    assert decision(large_mcp) == "deny"
+    eph.write(tmp_path, dict(rec, read_only=True))
+    assert all(decision(call) == "deny" for call in calls)
+    assert decision(_agy_call(ws, "bobbin", "write")) == "deny"
+    for call in ({}, {"toolCall": {"name": "unknown"}},
+                 {"toolCall": {"name": "run_command", "args": ["bad"]}}):
+        with pytest.raises(ValueError):
+            decision(call)
+    eph.write(tmp_path, dict(rec, read_only="false"))
+    assert decision(calls[0]) == "deny"
 
 
 def test_agy_profiled_provision_replaces_a_stale_workspace_kit(tmp_path, monkeypatch):
@@ -970,7 +1138,7 @@ def test_quipu_review_provisioning_passes_launch_guard_and_refuses_extra_server(
     assert guard() == ""
     path = ws / ".mcp.json"
     data = json.loads(path.read_text())
-    assert data["mcpServers"] == {"bobbin": servers["bobbin"], "quipu-read": ANON}
+    assert data["mcpServers"] == {"bobbin": servers["bobbin"], "quipu-read": _attributed(card.name)}
     data["mcpServers"]["extra"] = {"command": "extra"}
     path.write_text(json.dumps(data))
     assert "outside the provisioned kit: extra" in guard()
@@ -995,3 +1163,232 @@ def test_projection_cannot_publish_or_receipt_an_extra_server(tmp_path, monkeypa
         provision.provision(card, tmp_path)
     assert not (ws / ".mcp.json").exists()
     assert "kit_mcp_sha256" not in eph.read(tmp_path, rec["name"])
+
+
+@pytest.mark.parametrize("server, expected", [
+    (ANON, ANON["headers"]), (HTTP_ONLY, ANON["headers"]),
+    (MIXED, {**MEDIA, "x-quipu-client": "codex"}),
+])
+def test_codex_launch_keeps_each_jobs_anonymous_read_headers(tmp_path, monkeypatch, server, expected):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    monkeypatch.setenv("QUIPU_AGENT", "ambient")
+    monkeypatch.setenv("QUIPU_TASK", "ambient-1")
+    base = tmp_path / "config.toml"
+    base.write_text('model="fixture"\n')
+    before = base.read_bytes(), base.stat().st_mtime_ns
+    spec = _job_server_spec(server)
+    targets = {}
+    for name in ("eph-task-example-2", "raptor-abc123"):
+        ws = tmp_path / name
+        ws.mkdir()
+        card = Agent(name=name, role="worker", harness="codex", workspace=str(ws))
+        eph.write(tmp_path, {"name": name, "job": "task", "item": "Work-7.2",
+                             "harness": "codex", "workspace": str(ws), "state": eph.LAUNCHING,
+                             "jobspec": jobs.bind(config.Ephemeral(jobs={"task": spec}), "task")})
+        target = jobs.prepare_settings(tmp_path, card, str(base))
+        targets[name] = Path(jobs.prepare_settings(tmp_path, card, target))
+    for name, path in targets.items():
+        assert tomllib.loads(path.read_text())["mcp_servers"] == {"quipu-read": {
+            "url": ANON["url"], "enabled_tools": ["quipu_query"],
+            "http_headers": {**expected, "X-Quipu-Agent": name,
+                             "X-Quipu-Task": "Work-7.2"}}}
+    assert (base.read_bytes(), base.stat().st_mtime_ns) == before
+    assert spec["server_defs"] == {"quipu-read": server}
+
+
+@pytest.mark.parametrize("identity", [None, 7, "bad\nheader", "eph-task-other-3"])
+def test_invalid_record_identity_never_borrows_an_agent(tmp_path, monkeypatch, identity):
+    rec, card, _ = _task_job(tmp_path, "it-7")
+    monkeypatch.setenv("QUIPU_AGENT", "ambient")
+    monkeypatch.setattr(eph, "read", lambda *_: dict(rec, name=identity, item="it-7"))
+    server = jobs.selected(tmp_path, card.name)["server_defs"]["quipu-read"]
+    assert server["headers"] == {"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"}
+
+
+def test_refilter_upgrades_old_kit_but_refuses_another_agent(tmp_path):
+    _, card, _ = _task_job(tmp_path, None)
+    spec = jobs.selected(tmp_path, card.name)
+    assert jobs.filter_servers({"quipu-read": ANON}, spec) == spec["server_defs"]
+    with pytest.raises(ValueError, match="shadow"):
+        jobs.filter_servers({"quipu-read": _attributed("eph-task-other-3")}, spec)
+
+
+@pytest.mark.parametrize("constraint", ['enabled=false', 'enabled_tools=["other"]',
+                                        'disabled_tools=["search"]'])
+def test_codex_profile_does_not_promise_a_disabled_tool(tmp_path, constraint):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "config.toml"
+    base.write_text('[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n' + constraint)
+    with pytest.raises(ValueError, match="bobbin"):
+        jobs.prepare_settings(tmp_path, card, str(base))
+
+
+def test_disabled_server_refused_before_kit_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile(mcp_tools={"bobbin": ["search"]}))
+    base = tmp_path / "settings/codex/worker/config.toml"
+    base.parent.mkdir(parents=True)
+    base.write_text('[mcp_servers.bobbin]\nurl="http://bobbin.invalid/mcp"\n')
+    jobs.prepare_settings(tmp_path, card, str(base))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
+        "bobbin": {"type": "http", "url": "http://bobbin.invalid/mcp", "enabled": False}}}))
+    with pytest.raises(provision.ProvisionError, match="disabled MCP server or tools: bobbin"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()
+
+
+@pytest.mark.parametrize("restriction", [{"enabled": False}, {"enabled_tools": ["quipu_ask"]},
+                                         {"disabled_tools": ["quipu_query"]}])
+def test_job_only_restrictions_survive_filtering_before_publication(tmp_path, monkeypatch, restriction):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", _job_server_spec())
+    source = dict(HTTP_ONLY, **restriction)
+    base = tmp_path / "config.toml"
+    from shantytown import codex
+    base.write_text(codex.dumps({"mcp_servers": {"quipu-read": source}}))
+    before = base.read_bytes()
+    with pytest.raises(ValueError, match="quipu-read"):
+        jobs.prepare_settings(tmp_path, card, str(base))
+    assert base.read_bytes() == before
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {"quipu-read": source}}))
+    with pytest.raises(provision.ProvisionError, match="quipu-read"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()
+
+
+def test_job_only_compatible_deny_list_and_attribution_survive_refiltering(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "codex", _job_server_spec())
+    base = tmp_path / "config.toml"
+    from shantytown import codex
+    source = dict(HTTP_ONLY, enabled_tools=["quipu_query", "quipu_ask"], disabled_tools=["other"])
+    base.write_text(codex.dumps({"mcp_servers": {"quipu-read": source}}))
+    for _ in range(2):
+        base = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+        server = tomllib.loads(base.read_text())["mcp_servers"]["quipu-read"]
+        assert server["enabled_tools"] == ["quipu_query"]
+        assert server["disabled_tools"] == ["other"]
+        assert server["http_headers"]["X-Quipu-Agent"] == rec["name"]
+
+
+@pytest.mark.parametrize("job_only,allowed", [(False, ["find_refs"]), (False, None),
+                                                (True, ["quipu_query"])])
+def test_projection_keeps_base_tool_constraints(tmp_path, monkeypatch, job_only, allowed):
+    from shantytown import codex
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    spec = _job_server_spec() if job_only else profile()
+    rec, card = record(tmp_path, ws, "codex", spec)
+    name = spec["mcp_servers"][0]
+    source = dict(HTTP_ONLY if job_only else {"url": "http://bobbin.invalid/mcp"},
+                  disabled_tools=["search"])
+    if allowed:
+        source["enabled_tools"] = allowed
+    base = tmp_path / "base.toml"
+    base.write_text(codex.dumps({"mcp_servers": {name: source}}))
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    kit = {} if job_only else {name: {"url": source["url"], "disabled_tools": ["other"]}}
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": kit}))
+    assert provision.provision(card, tmp_path) == [name]
+    for _ in range(2):
+        target = Path(jobs.prepare_settings(tmp_path, card, str(target)))
+        actual = tomllib.loads(target.read_text())["mcp_servers"][name]
+        assert actual.get("enabled_tools") == allowed
+        assert set(actual["disabled_tools"]) == ({"search", "batch_exec"} if job_only else
+                                                 {"search", "batch_exec", "other"})
+
+
+def test_server_permissions_intersect_without_importing_prior_endpoint():
+    old = {"bobbin": {"enabled_tools": ["find_refs", "search"], "url": "http://old.invalid"}}
+    new = {"bobbin": {"enabled_tools": ["other", "search"], "url": "http://new.invalid"}}
+    assert jobs.restrict_servers(new, old, profile()) == {
+        "bobbin": {"enabled_tools": ["search"], "url": "http://new.invalid"}}
+    assert old["bobbin"]["enabled_tools"] == ["find_refs", "search"]
+    assert new["bobbin"]["enabled_tools"] == ["other", "search"]
+    old["bobbin"]["disabled_tools"] = ["search"]
+    with pytest.raises(ValueError, match="No compatible"):
+        jobs.restrict_servers(new, old, profile())
+
+
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_runtime_deny_checked_before_kit_publication(tmp_path, monkeypatch, prior, mixed):
+    from shantytown import codex
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, card = record(tmp_path, ws, "codex", profile())
+    endpoint = {"url": "http://bobbin.invalid/mcp"}
+    allowed = ["batch_exec"] + (["find_refs"] if mixed else [])
+    base = tmp_path / "base.toml"
+    source = dict(endpoint, enabled_tools=allowed, disabled_tools=["other"])
+    base.write_text(codex.dumps({"mcp_servers": {"bobbin": source}}))
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    before = target.read_bytes()
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {"bobbin": endpoint}}))
+    kit = ws / ".mcp.json"
+    if prior:
+        kit.write_bytes(b'{"mcpServers": {}}\n')
+    if mixed:
+        assert provision.provision(card, tmp_path) == ["bobbin"]
+        actual = tomllib.loads(target.read_text())["mcp_servers"]["bobbin"]
+        assert set(actual["enabled_tools"]) - set(actual["disabled_tools"]) == {"find_refs"}
+    else:
+        with pytest.raises(provision.ProvisionError, match="No compatible enabled"):
+            provision.provision(card, tmp_path)
+        assert target.read_bytes() == before
+        if prior:
+            assert kit.read_bytes() == b'{"mcpServers": {}}\n'
+        else:
+            assert not kit.exists()
+
+
+def test_profile_preview_refuses_symlink_before_overwriting_settings(tmp_path):
+    from shantytown.runtime import ClaudeRuntime, SettingsError
+
+    _, card = record(tmp_path, tmp_path / "ws")
+    base = tmp_path / "shared.json"
+    base.write_text("{}")
+    target = jobs.settings_target(tmp_path, card)
+    target.parent.mkdir(exist_ok=True)
+    runtime = ClaudeRuntime(None, lambda _: str(base), root=tmp_path)
+    assert str(target) in runtime.compose(card, preview=True)
+    assert not target.exists()
+    target.symlink_to(base)
+    before = base.read_bytes(), base.stat().st_mtime_ns
+    with pytest.raises(SettingsError, match="must not alias"):
+        runtime.compose(card, preview=True)
+    assert target.readlink() == base
+    assert (base.read_bytes(), base.stat().st_mtime_ns) == before
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_profile_preview_uses_unwritten_capture_settings(tmp_path):
+    from types import SimpleNamespace
+    from shantytown import cli
+
+    _, card = record(tmp_path, tmp_path / "ws")
+    settings = tmp_path / "settings"
+    settings.mkdir(exist_ok=True)
+    marker = settings / f".operator-capture-{card.name}"
+    marker.write_text("previous")
+    runtime = cli._runtime(SimpleNamespace(root=tmp_path), None)
+    assert str(jobs.settings_target(tmp_path, card)) in runtime.compose(card, preview=True)
+    assert list(settings.iterdir()) == [marker]
+    assert marker.read_text() == "previous"

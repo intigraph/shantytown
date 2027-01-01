@@ -108,8 +108,11 @@ jobs:
 
       # THE GATE. Publishing over a red suite is how a broken harness reaches
       # every consumer with a version number that implies somebody checked.
+      # The same command as ci.yml, every test included. In one process the suite
+      # outgrew this job's 40 minutes: 0.72.0 was cancelled at 99 %, none red, and
+      # stayed a draft. tests/test_release_workflow.py fails if the two differ.
       - name: Test
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto --dist loadfile
 
       # A tag that disagrees with the declared version produces an artifact
       # whose own `--version` contradicts the release it ships under — the same

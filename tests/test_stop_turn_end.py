@@ -106,11 +106,10 @@ def test_the_same_stop_on_a_repository_item_with_a_free_slot_still_starts_a_job(
     assert "1. start a job for x-1, held by lee" in wf.prioritize(turn, pool=True).render()
 
 
-def test_the_workflow_reports_a_standing_item_instead_of_starting_a_job():
+def test_the_workflow_never_starts_a_job_for_a_standing_item():
     turn = [wf.Candidate("lee", "lead", wf.AgentState.TURN_ENDED, item=STANDING)]
     text = wf.prioritize(turn, pool=True).render()
     assert "start a job" not in text and "PRIORITIZE" not in text
-    assert "lee on ops-1 (labelled no-repo)" in text and "information only" in text
     rose = [wf.Candidate("lee", "lead", wf.AgentState.TURN_ENDED, item=STANDING,
                          rose=True)]
     assert "1. decide lee" in wf.prioritize(rose, pool=True).render()

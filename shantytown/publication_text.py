@@ -3,11 +3,14 @@
 # arming: library -- called by PR creation and both guarded push paths.
 """
 from collections import Counter
+from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import tomllib
 from urllib.parse import quote
 
 
@@ -477,7 +480,8 @@ def inventory_digests(read, commit):
         return ()
 
 
-def commits(read, base, head, *, item_exists=None, public=True):
+def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge="github",
+            public_base=None):
     """Scan branch-authored messages and additions, excluding imported history."""
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     if not re.fullmatch(sha, base or "") or not re.fullmatch(sha, head or ""):
@@ -488,11 +492,13 @@ def commits(read, base, head, *, item_exists=None, public=True):
             raise ValueError("ambiguous or missing merge base")
         span = ancestor + ".." + head
         # Following all parents imports main's messages and additions through a
-        # merge-forward. Only the branch's non-merge commits introduce work.
+        # merge-forward. Keep merge IDs for reviewed paths without importing
+        # a first-parent patch containing the other branch's changes.
         options = ("--first-parent", "--no-merges")
         messages = read("log", *options, "--format=%B%x00", span)
         # Forcing text makes binary assets fail the caller's UTF-8 decode.
-        patch = read("log", *options, "--format=%H", "--patch", "--unified=0",
+        patch = read("log", "--first-parent", "--diff-merges=off", "--format=%H",
+                     "--patch", "--unified=0",
                      "--no-ext-diff", "--no-textconv", "--no-renames", span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
@@ -504,10 +510,11 @@ def commits(read, base, head, *, item_exists=None, public=True):
             line[1:] for line in patch.splitlines() if line.startswith("+"))])
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists, public=public)
-    _scan_patch(read, patch, head, item_exists=item_exists, public=public)
+    _scan_patch(read, patch, head, item_exists=item_exists, public=public,
+                repo=repo, forge=forge, base=base, public_base=public_base)
 
 
-def staged(read, message, *, public):
+def staged(read, message, *, public, repo=None, forge="github"):
     """Use Git's index (including an alternate index for a partial commit)."""
     item_exists = item_checker()
     scan([("commit message", message)], item_exists=item_exists, public=public)
@@ -521,7 +528,8 @@ def staged(read, message, *, public):
         patch = _common_additions([patch] + [read("diff", "--cached", *options, parent)
                                              for parent in merging])
     # The empty revision makes post-image reads use :path from the same index.
-    _scan_patch(read, patch, "", item_exists=item_exists, public=public)
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public, merging=merging,
+                repo=repo, forge=forge)
 
 
 def _merge_heads(read):
@@ -569,7 +577,282 @@ def _common_additions(patches):
     return "\n".join(out)
 
 
-def _scan_patch(read, patch, head, *, item_exists, public):
+_SCRIPT_HASH = re.compile(r'\bhash[ \t]*=[ \t]*"sha256:([a-fA-F0-9]{64})"')
+
+
+# Only grant the exception for canonical PEP 440 forms we can prove.
+# Bound components below uv's integer limit and keep wildcards confined
+# to equality comparisons. Compatible releases need at least two parts.
+_NUMBER = r"[0-9]{1,18}"
+_RELEASE = rf"{_NUMBER}(?:\.{_NUMBER})*"
+_SCRIPT_VERSION = re.compile(
+    rf"(?:({_NUMBER})!)?({_RELEASE})"
+    rf"((?:(?:a|b|rc){_NUMBER})?(?:\.post{_NUMBER})?(?:\.dev{_NUMBER})?)"
+)
+_RELEASE_SPECIFIER = re.compile(
+    rf"(?:(?:<=?|>=?){_RELEASE}|(?:==|!=){_RELEASE}(?:\.\*)?|~={_NUMBER}\.{_RELEASE})"
+)
+
+
+_SCRIPT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_SCRIPT_MARKER = re.compile(rf"python_(?:full_)?version (?:==|!=|<=?|>=?) '{_RELEASE}'")
+
+
+def _script_specifiers(value):
+    return isinstance(value, str) and all(
+        _RELEASE_SPECIFIER.fullmatch(part.strip(" ")) for part in value.split(",")
+    )
+
+
+def _script_dependencies(entries, allowed):
+    if not isinstance(entries, list):
+        raise ValueError
+    for dep in entries:
+        if (not isinstance(dep, dict) or dep.keys() - allowed
+                or not _SCRIPT_NAME.fullmatch(dep["name"])):
+            raise ValueError
+        if "specifier" in dep and not _script_specifiers(dep["specifier"]):
+            raise ValueError
+        if "marker" in dep and not _SCRIPT_MARKER.fullmatch(dep["marker"]):
+            raise ValueError
+        if "extra" in dep:
+            extras = dep["extra"]
+            if (not isinstance(extras, list) or not extras
+                    or not all(_SCRIPT_NAME.fullmatch(name) for name in extras)):
+                raise ValueError
+
+
+def _script_targets(entries):
+    _script_dependencies(entries, {"name", "extra", "marker"})
+    names = {dep["name"] for dep in entries}
+    # uv rejects duplicate edges within a group. Leave repeated targets
+    # with different markers or extras outside this subset too.
+    if len(names) != len(entries):
+        raise ValueError
+    return names
+
+
+_SCRIPT_URL = re.compile(
+    r"https://files\.pythonhosted\.org/packages/"
+    r"(?:[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/)*([^/]+)"
+)
+# Python 3.14 can normalize 24:00:00 to midnight on the following day.
+_SCRIPT_UPLOAD = re.compile(
+    r"\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d(?:\.\d{1,3})?Z", re.ASCII
+)
+_PLATFORM = (
+    r"(?:win32|win_(?:amd64|arm64)|macosx_[0-9]{1,2}_[0-9]{1,2}_(?:x86_64|arm64)"
+    r"|(?:manylinux(?:1|2010|2014)|(?:manylinux|musllinux)_[0-9]{1,2}_[0-9]{1,2})"
+    r"_(?:x86_64|aarch64|i686))"
+)
+_SCRIPT_WHEEL = re.compile(
+    rf"-(?:(?:py2\.)?py3-none-any|(?P<cp>cp3[0-9]{{1,2}})-(?:abi3|(?P=cp)t?)-"
+    rf"{_PLATFORM}(?:\.{_PLATFORM})*)\.whl"
+)
+
+
+def _script_artifact(artifact, stem, urls, *, wheel):
+    """Accept normalized tarballs and pure Python or CPython wheels without build tags."""
+    if (artifact.keys() - {"url", "hash", "size", "upload-time"}
+            or not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", artifact["hash"])
+            or type(artifact["size"]) is not int or not 0 <= artifact["size"] < 2**63):
+        raise ValueError
+    if "upload-time" in artifact:
+        stamp = artifact["upload-time"]
+        if not _SCRIPT_UPLOAD.fullmatch(stamp):
+            raise ValueError
+        datetime.fromisoformat(stamp)
+
+    # Check raw path components before any URL normalization can hide empty
+    # segments, traversal or encoded separators.
+    match = _SCRIPT_URL.fullmatch(artifact["url"])
+    if not match or not match[1].startswith(stem) or artifact["url"] in urls:
+        raise ValueError
+    urls.add(artifact["url"])
+    suffix = match[1][len(stem):]
+    if wheel:
+        if not _SCRIPT_WHEEL.fullmatch(suffix):
+            raise ValueError
+    elif suffix != ".tar.gz":
+        raise ValueError
+    artifact["hash"] = False
+
+
+def _script_version_key(version):
+    """Compare the supported PEP 440 subset as uv does, excluding local versions."""
+    match = _SCRIPT_VERSION.fullmatch(version)
+    if not match:
+        raise ValueError
+    epoch, release, suffix = match.groups()
+    parts = [int(part) for part in release.split(".")]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    suffix = re.sub(r"[0-9]+", lambda m: str(int(m[0])), suffix)
+    return int(epoch or 0), tuple(parts), suffix
+
+
+def _script_hash_spans(text):
+    """Prove literal positions for the supported uv v1 revision 3 subset.
+
+    Require a manifest, release constraints, registry packages and at least
+    one artifact per package. Only allow signed TOML nonnegative sizes and
+    optional UTC timestamps with second or millisecond precision.
+
+    Require unique artifact URLs across the lock, even for identical records,
+    so no metadata conflict can be hidden by choosing one occurrence. Like
+    the uv 0.12.0 frozen reader, accept self references and requests for
+    undeclared extras. We check structure without resolving the manifest,
+    evaluating markers or verifying remote artifacts.
+    """
+    lock = tomllib.loads(text)
+    # Only supported marker comparisons need apostrophes inside a TOML string.
+    outside_markers = re.sub(rf'\bmarker[ \t]*=[ \t]*"{_SCRIPT_MARKER.pattern}"', "", text)
+    if ("#" in text or "\\" in text or '"""' in text or "'" in outside_markers
+            or lock.keys() - {"version", "revision", "requires-python", "manifest", "package"}
+            or type(lock["version"]) is not int or lock["version"] != 1
+            or type(lock["revision"]) is not int or lock["revision"] != 3
+            or not _script_specifiers(lock["requires-python"])
+            or lock["manifest"].keys() != {"requirements"}
+            or not isinstance(lock["package"], list) or not lock["package"]):
+        raise ValueError
+    _script_dependencies(lock["manifest"]["requirements"], {"name", "specifier", "marker", "extra"})
+    versions_by_name = {}
+    targets = set()
+    urls = set()
+    for package in lock["package"]:
+        if (package.keys() - {"name", "version", "source", "dependencies", "optional-dependencies",
+                              "sdist", "wheels"}
+                or not _SCRIPT_NAME.fullmatch(package["name"])
+                or package["source"] != {"registry": "https://pypi.org/simple"}):
+            raise ValueError
+        # uv keys packages by normalized name, version and source. Names
+        # are already canonical here and only one registry is admitted.
+        versions = versions_by_name.setdefault(package["name"], set())
+        version = _script_version_key(package["version"])
+        if version in versions:
+            raise ValueError
+        versions.add(version)
+        targets.update(_script_targets(package.get("dependencies", [])))
+        for name, deps in package.get("optional-dependencies", {}).items():
+            if not _SCRIPT_NAME.fullmatch(name):
+                raise ValueError
+            targets.update(_script_targets(deps))
+        wheels = package.get("wheels", [])
+        if not isinstance(wheels, list) or not (wheels or "sdist" in package):
+            raise ValueError
+        stem = package["name"].replace("-", "_") + "-" + package["version"]
+        for artifact in wheels:
+            _script_artifact(artifact, stem, urls, wheel=True)
+        if "sdist" in package:
+            _script_artifact(package["sdist"], stem, urls, wheel=False)
+
+    # Manifest requirements describe resolver inputs. Package edges omit
+    # version and source, so even a later record can make a target ambiguous.
+    if any(len(versions_by_name.get(name, ())) != 1 for name in targets):
+        raise ValueError
+
+    # tomllib has no source locations. Replacing just the candidate assignments
+    # must change exactly the validated leaves and nothing else in the tree.
+    if tomllib.loads(_SCRIPT_HASH.sub("hash = false", text)) != lock:
+        raise ValueError
+    return {match.span(1) for match in _SCRIPT_HASH.finditer(text)}
+
+
+def _scan_script_lock(read, commit, path, item_exists):
+    try:
+        script = path.removesuffix(".lock")
+        if (PurePosixPath(script).suffix != ".py"
+                or path.startswith("/") or ".." in PurePosixPath(path).parts):
+            raise ValueError
+        paths = ("--", ":(literal)" + script, ":(literal)" + path)
+        # An intent-to-add entry looks like a staged empty file in ls-files,
+        # but only a genuinely staged file survives in the commit tree.
+        tree = commit or read("write-tree").strip()
+        entries = read("ls-tree", "-z", tree, *paths)
+        modes = {}
+        for entry in entries.removesuffix("\0").split("\0"):
+            meta, name = entry.split("\t", 1)
+            mode, kind, oid = meta.split()
+            if mode not in ("100644", "100755") or kind != "blob" or name in modes:
+                raise ValueError
+            modes[name] = oid
+        if modes.keys() != {script, path}:
+            raise ValueError
+        if not commit and read("hash-object", "--no-filters", "--", path).strip() != modes[path]:
+            raise ValueError
+        text = read("show", f"{tree}:{path}")
+        spans = _script_hash_spans(text)
+    except Exception:
+        raise Refused("public publication refused: unproved script lock digest") from None
+
+    for field, kind, start, end in findings([("script lock", text)], item_exists=item_exists, spans=True):
+        if kind != "digest" or (start, end) not in spans:
+            line = text.count("\n", 0, start) + 1
+            column = start - text.rfind("\n", 0, start)
+            raise Refused(f"public publication refused: {field}: {kind} at {line}:{column}")
+    return text.splitlines()
+
+
+def _release_proofs(read, forge, repo):
+    # Walk-up discovery can find a policy supplied by the candidate itself.
+    root = os.environ.get("SHANTY_ROOT")
+    if not root or not Path(root).is_absolute() or not isinstance(repo, str):
+        return {}
+    proofs = {path: proof for (provider, target, path), proof
+              in getattr(policy(), "publication_release_pins", {}).items()
+              if provider == forge and target == repo}
+    if proofs:
+        from .config import config_path
+        try:
+            tree = Path(read("rev-parse", "--show-toplevel").strip()).resolve(strict=True)
+            if config_path(root).resolve().is_relative_to(tree):
+                raise ValueError
+        except Exception:
+            raise Refused("publication refused: release policy origin unproved") from None
+    return proofs
+
+
+def _release_lines(read, commit, path, proof, item_exists):
+    """Only an independently reviewed whole file can bind a checksum to its use."""
+    expected, checksums = proof
+    try:
+        # Freeze the index once so mode, size and contents describe one blob.
+        tree = commit or read("write-tree").strip()
+        entry = read("ls-tree", "-lz", tree, "--", ":(literal)" + path)
+        meta, name = entry.removesuffix("\0").split("\t")
+        mode, kind, oid, size = meta.split()
+        if name != path or mode not in {"100644", "100755"} or kind != "blob":
+            raise ValueError
+        text = read("show", oid)
+        data = text.encode("utf-8")
+        # Text-mode Git readers can normalize CRLF or strip a final newline.
+        if (len(data) != int(size)
+                or hashlib.sha256(data).hexdigest() != expected):
+            raise ValueError
+    except Exception:
+        raise Refused("public publication refused: release digest provenance unproved") from None
+    lines = {}
+    seen = set()
+    for number, line in enumerate(text.split("\n"), 1):
+        for match in _PATTERNS["digest"].finditer(line):
+            if match.group() in checksums:
+                if match.group() in seen:
+                    raise Refused("public publication refused: ambiguous release digest")
+                seen.add(match.group())
+                lines.setdefault(number, []).append((line, match.start() + 1))
+    if seen != checksums:
+        raise Refused("public publication refused: missing release digest")
+    # Attributes can suppress every hunk. The reviewed hash proves identity,
+    # but only the listed digest positions may escape the ordinary scan.
+    for _, kind, number, column in findings([("release file", text)], item_exists=item_exists):
+        if kind == "digest" and any(col == column for _, col in lines.get(number, ())):
+            continue
+        raise Refused(f"public publication refused: release file: {kind} at {number}:{column}")
+    return lines
+
+
+def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github",
+                merging=(), base=None, public_base=None):
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
@@ -579,8 +862,64 @@ def _scan_patch(read, patch, head, *, item_exists, public):
     new_line = 0
     proven_literals = set()
     post_images = {}
+    script_lines = None
+    pending_script = False
+    proofs = _release_proofs(read, forge, repo) if public else {}
+
+    def reviewed_lines(revision):
+        # Binary and mode-only changes have no +++ header. Ask Git which
+        # configured files changed even when there are no additions to scan.
+        if not proofs:
+            return {}
+        # A merge can agree with its first parent and differ from another.
+        # Use the union of parent diffs for both the index and recorded merges.
+        if revision:
+            commands = [("diff-tree", "--root", "-m", "-r", "--no-commit-id", revision)]
+        else:
+            commands = [("diff", "--cached"), *(("diff", "--cached", parent) for parent in merging)]
+        changed = set()
+        try:
+            for command in commands:
+                names = read(*command, "--name-only", "-z", "--no-renames", "--",
+                             *(":(literal)" + name for name in proofs))
+                if names and not names.endswith("\0"):
+                    raise ValueError
+                changed.update(names.split("\0"))
+        except Exception:
+            raise Refused("publication refused: release paths unreadable") from None
+        reviewed = {}
+        for name in proofs.keys() & changed:
+            reviewed[name] = _release_lines(read, revision, name, proofs[name], item_exists)
+            if revision != head:
+                _release_lines(read, head, name, proofs[name], item_exists)
+        return reviewed
+
+    # A side branch can restore a file before merging, leaving every parent
+    # diff empty. Walk the graph without path simplification for pins only.
+    # A local tracking ref cannot prove that a side commit is already public.
+    remaining = set()
+    if proofs and head:
+        try:
+            exclusions = ["^" + base]
+            published = public_base() if public_base else None
+            if published is not None and published != base:
+                if not re.fullmatch(sha, published):
+                    raise ValueError
+                exclusions.append("^" + published)
+            remaining = set(read("rev-list", head, *exclusions).splitlines())
+            if any(not re.fullmatch(sha, rev) for rev in remaining):
+                raise ValueError
+        except Exception:
+            raise Refused("publication refused: release history unreadable") from None
+
+    pin_lines = {} if head else reviewed_lines("")
 
     def prove_literal(value, number):
+        if path in proofs:
+            for line, column in pin_lines[path].get(number, ()):
+                if line == value:
+                    proven_literals.add((len(additions), column))
+            return
         literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
         if not literal:
             return
@@ -599,8 +938,12 @@ def _scan_patch(read, patch, head, *, item_exists, public):
             proven_literals.add((len(additions), literal.start(1) + 1))
 
     def flush():
+        # Empty and binary additions can have a diff header but no +++ line.
+        if pending_script:
+            raise Refused("public publication refused: missing script lock post-image")
         hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
-             workflow_checksums=workflow, release_checksums=True, public=public, test_vectors=test_path(path),
+             workflow_checksums=workflow, release_checksums=path not in proofs,
+             public=public, test_vectors=test_path(path),
              lockfile_checksums=lockfile_kind(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         hits = [hit for hit in hits
@@ -615,14 +958,25 @@ def _scan_patch(read, patch, head, *, item_exists, public):
         if re.fullmatch(sha, line):
             flush()
             commit = line
+            remaining.discard(commit)
+            pin_lines = reviewed_lines(commit)
             in_hunk = False
         elif line.startswith("diff --git "):
             flush()
             in_hunk = False
             workflow = False
             path = ""
+            script_lines = None
+            pending_script = public and line.endswith((".py.lock", '.py.lock"'))
+        elif pending_script and line.startswith("deleted file mode "):
+            pending_script = False
         elif not in_hunk and line.startswith("+++ b/"):
-            path = line[6:]
+            path = line[6:].removesuffix("\t")
+            if path in proofs and path not in pin_lines:
+                raise Refused("publication refused: release path mismatch")
+            if public and path.endswith(".py.lock"):
+                script_lines = _scan_script_lock(read, commit, path, item_exists)
+                pending_script = False
             workflow = (path.startswith(".github/workflows/")
                         and path.endswith((".yml", ".yaml")))
         elif line.startswith("@@ "):
@@ -631,18 +985,33 @@ def _scan_patch(read, patch, head, *, item_exists, public):
             new_line = int(hunk[1]) if hunk else 0
             in_hunk = True
         elif in_hunk and line.startswith("+"):
-            additions.append(line[1:])
-            prove_literal(line[1:], new_line)
+            if script_lines is not None:
+                if not 1 <= new_line <= len(script_lines) or line[1:] != script_lines[new_line - 1]:
+                    raise Refused("public publication refused: script lock patch mismatch")
+            else:
+                additions.append(line[1:])
+                prove_literal(line[1:], new_line)
             new_line += 1
         elif in_hunk and line.startswith(" "):
             new_line += 1
     flush()
+    for revision in remaining:
+        reviewed_lines(revision)
+
+
+def fetch_public_base(read, remote, revision):
+    """Fetch the exact forge-observed base even if local tracking refs lag."""
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision or ""):
+        raise Refused("publication refused: public base unproved")
+    read("fetch", "--no-tags", remote, revision)
+    return revision
 
 
 def check_push(checkout, urls, src, dst, *, run):
     """Check effective forge push destinations before any peer receives work."""
     from .forgejo import parse_remote
     from .pr_preflight import github, GitHubError
+    from .publication_providers import from_host
 
     def read(*args):
         rc, out = run(checkout, *args)
@@ -653,10 +1022,11 @@ def check_push(checkout, urls, src, dst, *, run):
     item_exists = item_checker()
     for url in urls:
         parsed = parse_remote(url)
-        if not parsed or parsed[0].lower() not in ("github.com", "www.github.com"):
+        if not parsed or not from_host(parsed[0]).cli_transport:
             continue
         repo = "/".join(parsed[1:])
-        public = public_target(github, repo, forge="github")
+        info = read_target(github, repo, forge="github")
+        public = target_visibility(info, repo, forge="github")
         head = read("rev-parse", "--verify", src + "^{commit}").strip()
         try:
             remote = github(f"repos/{repo}/commits/{quote(dst, safe='')}")
@@ -672,4 +1042,13 @@ def check_push(checkout, urls, src, dst, *, run):
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             raise Refused("publication refused: destination history unreadable")
         read("fetch", "--no-tags", url, base)
-        commits(read, base, head, item_exists=item_exists, public=public)
+
+        def public_base():
+            default = info.get("default_branch")
+            if not default or default == dst:
+                return None
+            ref = github(f"repos/{repo}/git/ref/heads/{quote(default, safe='/')}")
+            return fetch_public_base(read, url, ref["object"]["sha"])
+
+        commits(read, base, head, item_exists=item_exists, public=public, repo=repo,
+                forge=from_host(parsed[0]).name, public_base=public_base)

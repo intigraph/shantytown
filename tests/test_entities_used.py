@@ -158,12 +158,17 @@ def test_scoped_review_report_with_the_block_is_accepted_and_stored(store, monke
     monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
     inside = [] if verdict == "approve" else ["1. Data overwritten | lost work"]
-    summary = "\n".join([heading, review_scope.IN, *inside, review_scope.OUT,
+    followup = "2. Rename the button | unrelated to saving"
+    notes = ["CI unknown", followup, "Tier unknown"] if verdict == "approve" else [
+        followup, "SKIPPED: deployment check", "CI unknown"]
+    summary = "\n".join([heading, review_scope.IN, *inside, review_scope.OUT, *notes,
                          "```entities-used", *block, "```"])
     assert _st(root, "--report", "--verdict", verdict, "--head", "a" * 40,
                "--summary", summary) in (cli.OK, cli.CANNOT_TELL)
     result = eph.read(root, rec["name"])["result"]
     assert result["verdict"] == verdict and result["entities_used"]["state"] == state
+    assert result["summary"].startswith(summary)
+    assert review_scope.groups(summary) == (inside, [followup])
 
 
 def test_strip_removes_only_the_block():
@@ -276,3 +281,39 @@ def test_dry_run_close_does_not_warn(tmp_path, capsys):
     item, _ = _close(tmp_path, "no block", dry_run=True)
     assert item.status == "open"
     assert "entities-used" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", [
+    "Was publication recorded correctly?",
+    "Long description\r\n" * 4000 + "Was publication recorded correctly?  \r\n",
+    "```text\r\npublication recorded\r\n```\r\n",
+    "publication recorded; details",
+    "Publication recorded",
+    "publication recorded\nMore text",
+    "````\n```sample```\n```entities-used\nInternal reused\n```\n````",
+    "~~~ `example`\n```sample```\n```entities-used\nInternal reused\n```\n~~~",
+])
+def test_public_text_preserves_authored_lines(text):
+    assert eu.public_text(text) == text
+
+
+def test_public_text_removes_block_after_inline_code():
+    text = "```sample```\n```entities-used\nInternal reused\n```"
+    assert eu.public_text(text) == "```sample```"
+
+
+@pytest.mark.parametrize("closing", ["", "\n```"])
+def test_public_text_removes_real_block_after_example(closing):
+    example = "~~~\n```entities-used\n~~~"
+    text = example + "\n```entities-used\nInternal reused" + closing
+    assert eu.public_text(text) == example
+    assert eu.strip(text) == "~~~"
+
+
+@pytest.mark.parametrize("docs_only", [True, False])
+def test_public_text_removes_generated_receipt(docs_only):
+    from shantytown.publication_receipt import _delta_note
+    delta = dict(tested_head="a" * 40, published_head="b" * 40, delta_commits=2,
+                 docs_only=docs_only, delta_files=["example.md"])
+    text = "Was publication recorded correctly?\r\npublication recorded" + _delta_note(delta)
+    assert eu.public_text(text) == "Was publication recorded correctly?"

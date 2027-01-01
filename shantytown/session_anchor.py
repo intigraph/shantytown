@@ -179,16 +179,12 @@ def main(argv=None) -> int:
 
 def render(root: str, agent: str) -> str:
     """The same context for hook output and verified launch-time delivery."""
-    from .crew_memory import for_agent
     from .prime import primer, select
     try:
         orientation = select(primer(), "Stack orientation").rstrip()
     except Exception:  # damaged resources must not prevent a session starting
         orientation = "Stack primer UNKNOWN: run `st prime` and `st ops doctor`.\n" + DIRECTIVES
-    memory = for_agent(root, agent)
     suffix = "\n\n[st stack primer — stack-prime/1]\n" + orientation
-    if memory:
-        suffix += f"\n\n{memory}"
     try:
         rc, text = _run_anchor(root, agent)
     except Exception:  # noqa: BLE001 -- a failed lookup must not hide the launch

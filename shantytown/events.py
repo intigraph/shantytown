@@ -220,6 +220,19 @@ class FilesEvents:
         )
         return f"ev-{n}"
 
+    @staticmethod
+    def _key_id(key):
+        import hashlib
+        return "ev-key-" + hashlib.sha256(key.encode()).hexdigest()
+
+    def pending_key(self, me, key):
+        """Check one producer receipt without scanning unrelated event history."""
+        try:
+            event = self._read(self.root / (self._key_id(key) + ".json"))
+        except FileNotFoundError:
+            return False
+        return event.to == me and not event.delivered
+
     def persist(self, to: str, frm: str, reason: str | None, rose: bool,
                 shells: int | None = None, item: str | None = None,
                 item_status: str | None = None,
@@ -232,8 +245,7 @@ class FilesEvents:
         # A stable producer key makes a retried terminal notification idempotent,
         # including after its consumer has marked the first event delivered.
         if key is not None:
-            import hashlib
-            event_id = "ev-key-" + hashlib.sha256(key.encode()).hexdigest()
+            event_id = self._key_id(key)
         else:
             event_id = self._next_id()
         ev = StopEvent(id=event_id, to=to, frm=frm, reason=reason, rose=rose,
@@ -342,7 +354,8 @@ class FilesEvents:
             except _FILE_ERRORS as exc:
                 _warn_event(p, exc)
                 continue
-            if ev.to == me and not ev.delivered:
+            # The notice queue owns delivery, but activity readers still need the stop.
+            if ev.to == me and not ev.delivered and ev.kind != "bundled-stop":
                 mine.append(ev)
         return mine
 
@@ -397,6 +410,25 @@ class FilesEvents:
         A crash before confirmation releases the lock with the fallback intact.
         """
         return self._deliver(event, send)
+
+    def redirect_pending(self, event: StopEvent, recipients: list[str]) -> None:
+        """Move a pending event under the same lock used by receipt writers."""
+        path = self.root / f"{event.id}.json"
+        with path.open() as stream:
+            if not self._lock(stream, False, None):
+                return
+            data = self._load(path)
+            if data.get("delivered") or data["to"] != event.to:
+                return
+            # Never return to an earlier recipient. A stale drain waiting on
+            # the old inode must fail its destination check after replacement.
+            previous = data.setdefault("previous_recipients", [])
+            for name in recipients:
+                if name not in previous and name not in (event.to, data["frm"]):
+                    previous.append(event.to)
+                    data["to"] = name
+                    self._write_json(path, data)
+                    return
 
     def _deliver(self, event, send, *, wait=True, deadline=None):
         path = self.root / f"{event.id}.json"

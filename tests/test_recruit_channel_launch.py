@@ -15,6 +15,7 @@ from shantytown import recruit_channel as channel, recruit_transport as transpor
 from shantytown import cli, recruit_handoff as handoff, recruit_receiver, recruit_store as rs
 from shantytown import recruit_request as rr
 from shantytown.actor_identity import IdentityError
+from test_recruit_channel import delay_reply  # noqa: F401
 from test_recruit_launch import native, ctx, private_store  # noqa: F401
 
 LINUX_ONLY = pytest.mark.linux_only('the recruit controller state store (directory FDs) and SO_PEERCRED')
@@ -30,7 +31,7 @@ def event_driven_budget():
 
     The budgets also cover the in-process spawn, which took 0.3-0.5s here and
     overran a 1s budget under host load, so success-path tests failed with
-    expiry or DeliveryUnknown. Budget expiry keeps its own real-clock tests.
+    expiry or DeliveryUnknown. Reply expiry is tested separately.
     """
     def wait(read, write, error, _budget):
         return select.select(read, write, error, HANG_GUARD)
@@ -41,11 +42,11 @@ def event_driven_budget():
         yield
 
 
-def exchange(native, monkeypatch, *, envelope=None, timeout=1, real_clock=False):
-    if not real_clock:
+def exchange(native, monkeypatch, *, envelope=None, timeout=1, use_channel_budget=False):
+    if not use_channel_budget:
         with event_driven_budget():
             return exchange(native, monkeypatch, envelope=envelope,
-                            timeout=timeout, real_clock=True)
+                            timeout=timeout, use_channel_budget=True)
     monkeypatch.setattr(channel, '_peer_uid', lambda _: native.pin.uid)
     sender, receiver = socket.socketpair()
     observed = []
@@ -157,17 +158,17 @@ def test_lost_launch_reply_retains_live_attempt_and_replay_refuses(native, monke
 
 
 @LINUX_ONLY
-def test_late_native_launch_retains_attempt_after_response_budget(native, monkeypatch):
+def test_late_native_launch_retains_attempt_after_response_budget(native, monkeypatch, delay_reply):
     original = cli._launch
 
     def slow(*args, **kwargs):
         result = original(*args, **kwargs)
-        time.sleep(0.08)
+        delay_reply(0.08)
         return result
 
     monkeypatch.setattr(cli, '_launch', slow)
     with pytest.raises(transport.DeliveryUnknown, match='retain durable state'):
-        exchange(native, monkeypatch, timeout=0.04, real_clock=True)
+        exchange(native, monkeypatch, timeout=0.04, use_channel_budget=True)
     assert len(native.launched) == 1
     with rs.Store(native.pin) as store:
         assert store.db.execute('SELECT state FROM operations').fetchall() == [('launched',)]

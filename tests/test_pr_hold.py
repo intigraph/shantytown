@@ -1,8 +1,11 @@
 """--hold: a pull request that must wait shows the label before a merge can be armed.
 
 Every forge here is an in-memory fake; no test reaches a real one."""
+import io
 import json
+import urllib.error
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -11,6 +14,7 @@ import pytest
 
 from shantytown import hold_comment, cli, ephemeral as eph, pr_auto_merge, pr_hold, pr_preflight
 from shantytown import publication_text, review_hold, task_checkpoint, task_publication as pub
+from forge_fixtures import FORGEJO, GITHUB
 from test_ephemeral import _rec, _st, _task, _two_slots, store  # noqa: F401 - fixture
 from test_review_changes_binding import HEAD, JOB, ReviewForge
 from test_task_checkpoint import git, source  # noqa: F401 - fixture
@@ -41,7 +45,7 @@ class Forge:
             self._open(TITLE, False)
 
     def _open(self, title, draft):
-        url = (f"https://github.com/{self.repo}/pull/7" if self.forge == "github"
+        url = (f"https://github.com/{self.repo}/pull/7" if self.forge == GITHUB
                else f"{self.base}/{self.repo}/pulls/7")
         self.pull = dict(number=7, state="open", merged=False, draft=draft, title=title, body="b",
                          labels=[{"name": "keep"}], node_id="PR_node7", html_url=url,
@@ -64,7 +68,7 @@ class Forge:
         tail = urlsplit(path).path.removeprefix(f"repos/{self.repo}").strip("/")
         if path == "user":
             return {"login": "writer"}
-        if tail == ("issues/7/timeline" if self.forge == "forgejo" else "issues/7/events"):
+        if tail == ("issues/7/timeline" if self.forge == FORGEJO else "issues/7/events"):
             return self.events if "page=1" == path.split("&")[-1] else []
         if tail == "issues/7/comments":
             if body is None:
@@ -83,14 +87,14 @@ class Forge:
             return self._get(tail, path)
         if tail == "pulls":
             title = body["title"]
-            self._open(title, body["draft"] if self.forge == "github" else title.startswith("WIP:"))
+            self._open(title, body["draft"] if self.forge == GITHUB else title.startswith("WIP:"))
             self._write("create")
             if "create-lost" in self.faults:
                 raise OSError("reply lost")
             return dict(self.pull)
         if tail == "issues/7/labels":
             assert method in (None, "POST")          # additive: never a replacement
-            assert body == {"labels": ["hold" if self.forge == "github" else 41]}
+            assert body == {"labels": ["hold" if self.forge == GITHUB else 41]}
             if "label-call" in self.faults:
                 raise pr_preflight.GitHubError("POST", path, 1, 403, "forbidden")
             if "label-ignored" not in self.faults:
@@ -109,7 +113,7 @@ class Forge:
         for prefix in ("git/ref/heads/", "branches/"):
             if tail.startswith(prefix):
                 sha = self.shas[tail.removeprefix(prefix).replace("%2F", "/")]
-                return {"object": {"sha": sha}} if self.forge == "github" else {"commit": {"id": sha}}
+                return {"object": {"sha": sha}} if self.forge == GITHUB else {"commit": {"id": sha}}
         if tail == "pulls/7":
             return json.loads(json.dumps(self.pull))
         first = parse_qs(urlsplit(path).query).get("page") == ["1"]
@@ -157,9 +161,9 @@ def ending(source, monkeypatch):  # noqa: F811
             if details:
                 rec["hold_details"] = details
         eph.write(root, rec)
-        fake = (Forge if forge == "github" else ForgejoForge)(
+        fake = (Forge if forge == GITHUB else ForgejoForge)(
             rec["repo"], branch, head, rec["worktree_base_sha"], forge=forge, faults=faults)
-        origin = f"https://{'github.com' if forge == 'github' else 'git.example'}/{rec['repo']}.git"
+        origin = f"https://{'github.com' if forge == GITHUB else 'git.example'}/{rec['repo']}.git"
         real = pr_preflight.git
 
         def read_git(tree, *args):
@@ -186,8 +190,8 @@ def test_the_label_is_read_back_before_a_merge_can_be_armed(ending, forge):
     fake, note, rec = ending(forge=forge)
     assert fake.log == [("create", False), ("label", False), ("comment", False)]
     assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
-    assert fake.pull["title"] == (TITLE if forge == "github" else "WIP: " + TITLE)
-    assert rec["end_publication"]["hold"] == {"set": True, "draft": True}
+    assert fake.pull["title"] == (TITLE if forge == GITHUB else "WIP: " + TITLE)
+    assert rec["end_publication"]["hold"] == {"set": True, "draft": True, "event": 1, "actor": "writer"}
     assert "hold label set and read back; the PR is a draft until a person" in note, note
 
 
@@ -349,7 +353,7 @@ def existing(repair, monkeypatch):  # noqa: F811
 def test_existing_pr_is_labelled_and_disarmed_before_the_push(existing):
     result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
     assert existing.order == ["label", "disarm", "push"]
-    assert result["hold"] == {"set": True}
+    assert result["hold"] == {"set": True, "event": 1, "actor": "writer"}
     assert len(existing.forge.comments) == 1
     assert existing.info["labels"] == [{"name": "keep"}, {"name": "hold"}]
 
@@ -537,9 +541,11 @@ def test_hold_reaches_the_record_the_prompt_and_the_list(store, monkeypatch, cap
     assert _task(root, "it-2") == cli.OK
     held, plain = sorted(eph.live(root), key=lambda r: r["item"])
     assert held["hold"] is True and "hold" not in plain
+    assert held["hold_source"] == "manual"
+    assert plain["hold_source"] == "review-policy"
     assert "MERGE HOLD: st sets the hold label" in eph.prompt(held)
     assert "MERGE HOLD" not in eph.prompt(plain)
-    assert "waits for an independent review" in capsys.readouterr().out
+    assert "requires manual clearance after review" in capsys.readouterr().out
     assert _st(root, "--list") == cli.OK
     rows = {line.split()[2]: line for line in capsys.readouterr().out.splitlines() if "eph-task-" in line}
     assert " · hold" in rows["it-1"] and " · hold" not in rows["it-2"]
@@ -733,7 +739,7 @@ def test_default_comment_lost_reply(ending, forge):
     fake, note, _ = ending(forge=forge, faults=["comment-lost"])
     row, = fake.comments
     data = parse_hold(row["body"])
-    assert data["kind"] == "review" and data["reason"] == "waits for an independent review"
+    assert data["kind"] == "review" and data["reason"] == "requires manual clearance after review"
     posted = datetime.fromisoformat(row["created_at"])
     deadline = datetime.fromisoformat(data["until"]["time"])
     assert start + timedelta(hours=23, minutes=59) < deadline <= posted + timedelta(days=1)
@@ -790,10 +796,10 @@ def test_retry_ledger_clears_only_after_success(tmp_path, monkeypatch, reason):
     pending = {"through": datetime.now(timezone.utc).isoformat()}
     rec = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE,
                end_publication={"hold": {"set": True, "pending": pending, "reason": reason}})
-    monkeypatch.setattr(hold_comment, "retry_one", lambda *a: 1 / 0)
+    monkeypatch.setattr(hold_comment, "retry_one", lambda *a, **k: 1 / 0)
     assert hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
     assert eph.read(tmp_path, rec["name"])["end_publication"]["hold"]["pending"] == pending
-    monkeypatch.setattr(hold_comment, "retry_one", lambda *a: "verified")
+    monkeypatch.setattr(hold_comment, "retry_one", lambda *a, **k: "verified")
     assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
     expected = {"set": True, "comment": "verified"}
     if reason == "head unreadable":
@@ -824,9 +830,80 @@ def test_renew_command_dry_run(store, monkeypatch, capsys):  # noqa: F811
 
 def hold_event(forge, at, number=1, removed=False):
     row = dict(id=number, created_at=at.isoformat(), label={"name": "hold"})
-    if forge == "github":
+    if forge == GITHUB:
         return dict(row, event="unlabeled" if removed else "labeled", actor={"login": "writer"})
     return dict(row, type="label", body="" if removed else "1", user={"login": "writer"})
+
+
+@pytest.fixture
+def renewal(monkeypatch):
+    api = pr_preflight.ForgejoAPI("forge.example", environ={})
+    monkeypatch.setattr("shantytown.forgejo_auth.token", lambda _: None)
+    event = hold_event(FORGEJO, datetime.now(timezone.utc))
+    replies = {"timeline": [[event], []], "comments": [[]]}
+
+    def respond(request, timeout):
+        assert request.method == "GET"
+        url = urlsplit(request.full_url)
+        endpoint = url.path.split("/")[-1]
+        if endpoint == "7":
+            value = {"draft": True, "labels": [{"name": "hold"}]}
+        elif endpoint == "user":
+            value = {"login": "writer"}
+        else:
+            query = parse_qs(url.query)
+            assert query["limit"] == ["100"]
+            value = replies[endpoint][int(query["page"][0]) - 1]
+        if value is IncompleteRead:
+            raise IncompleteRead(b"private")
+        if value == 403:
+            raise urllib.error.HTTPError(request.full_url, 403, "private", {}, None)
+        if isinstance(value, bytes):
+            return io.BytesIO(value)
+        return io.BytesIO(json.dumps(value).encode())
+
+    monkeypatch.setattr(pr_preflight.urllib.request, "build_opener",
+                        lambda *_: SimpleNamespace(open=respond))
+
+    def preview():
+        values = dict(kind="decision", reason="needs a decision", until="decision")
+        return hold_comment.renew(api, "private/project", 7, values, forge=FORGEJO, dry_run=True)
+
+    return replies, preview
+
+
+def test_forgejo_renew_empty_pages(renewal):
+    replies, preview = renewal
+    assert preview().endswith("would post")
+    replies["timeline"] = [[]]
+    with pytest.raises(eph.Refused, match="hold event unreadable"):
+        preview()
+
+
+@pytest.mark.parametrize("endpoint", ["timeline", "comments"])
+@pytest.mark.parametrize("value,shape", [
+    (IncompleteRead, "truncated"), ("private", "scalar"),
+    (None, "null"), ({"private": 1}, "object"), (["private"] * 101, "oversized-list"),
+    (b'[{"private":', "invalid-json"), (403, "http-403"),
+])
+def test_forgejo_renew_page_refusal(renewal, endpoint, value, shape):
+    replies, preview = renewal
+    replies[endpoint][-1] = value
+    with pytest.raises(pr_preflight.Refused) as failure:
+        preview()
+    message = str(failure.value)
+    assert f"endpoint={endpoint} page={len(replies[endpoint])} shape={shape}" in message
+    assert "private" not in message + str(pr_preflight._github_detail(failure.value))
+    assert len(message) < 200
+
+
+@pytest.mark.parametrize("endpoint", ["timeline", "comments"])
+def test_forgejo_renew_repeated_page(renewal, endpoint):
+    replies, preview = renewal
+    row = {"id": 1, "body": "private"}
+    replies[endpoint] = [[row], [row]]
+    with pytest.raises(pr_preflight.Refused, match=f"endpoint={endpoint} page=2 shape=repeated-list"):
+        preview()
 
 
 @pytest.fixture(params=["github", "forgejo"])
@@ -870,7 +947,7 @@ def test_retry_respects_trusted_comments(held, association):
     else:
         assert hold_comment.retry_one(request, rec, pending) == "superseded"
         assert not fake.log
-    assert len(calls) == int(fake.forge == "forgejo")
+    assert len(calls) == int(fake.forge == FORGEJO)
 
 
 @pytest.mark.parametrize("age", ["same-second", "previous", "overdue"])
@@ -1061,7 +1138,8 @@ def test_failed_publication_keeps_explanation(existing, monkeypatch, tmp_path, f
 
     publish = pub.publish
     monkeypatch.setattr(pub, "publish",
-                        lambda rec, head, gh, git: publish(rec, head, gh=gh, git=git_call))
+                        lambda rec, head, gh, git, ending_public: publish(
+                            rec, head, gh=gh, git=git_call, ending_public=ending_public))
     rec = {**existing.rec, "item": "it-1", "spawned_at": 1}
     eph.write(tmp_path, rec)
     task_checkpoint.preserve(tmp_path, rec, api=existing.gh, verdict="done")
@@ -1099,3 +1177,237 @@ def test_hold_existing_rechecks_after_disarm(existing, monkeypatch, fault):
     assert held["set"] is False
     assert "final read-back" in held["reason"]
     assert "NOT HELD" in pr_hold.line(held)
+
+
+@pytest.mark.parametrize("fault", ["ok", "refused", "missing", "moved", "lost", "partial", "unlisted",
+                                    "single", "interrupted", "ready", "prefix", "other_draft",
+                                    "no_hold", "two_hold", "no_wait", "two_wait", "stop", "retry"])
+def test_controller_adds_only_configured_labels_to_verified_draft(ending, source, monkeypatch, fault):
+    from shantytown import config
+    root, ws, _ = source
+    token = f"fixture-{ws.parent.name}"
+    ref = root / "credential"
+    ref.write_text(token)
+    (root / "shantytown.toml").write_text(
+        f'[ephemeral]\nforge_review_token_ref = "file:{ref}"\n'
+        '[ephemeral.forge_hold_labels]\n"owner/repo" = ["hold", "wait"]\n')
+    cfg, error = config.load_or_default(root)
+    assert not error
+    fake, note, rec = ending(forge="forgejo")
+    assert fake.log == [("create", False)]
+    assert "queued" in note
+    assert rec["end_publication"]["hold"]["set"] is False
+    assert token not in json.dumps(rec)
+    assert not any(token.encode() in f.read_bytes() for f in ws.rglob("*") if f.is_file())
+    if fault == "other_draft":
+        fake.pull["number"] = rec["pr"] = rec["publication_binding"]["pr"] = rec["end_publication"]["pr"] = 8
+        fake.pull["base"]["ref"] = "release"
+        assert rec["publication"]["pr"] == 7
+    if fault == "unlisted":
+        cfg.ephemeral.forge_hold_labels.clear()
+    if fault == "single":
+        cfg.ephemeral.forge_hold_labels["owner/repo"] = ("hold",)
+    if fault == "interrupted":
+        rec["end_publication"]["hold"]["controller"] = "posting"
+    rec.update(result={"verdict": "done"}, spawned_by="boss", administrator="boss")
+    eph.write(root, rec)
+    if fault == "moved":
+        fake.pull["head"]["sha"] = "d" * 40
+    if fault == "ready":
+        fake.pull["draft"] = False
+    if fault == "prefix":
+        del fake.pull["draft"]
+    calls, labels, notices, credentials, attempts = [], [], [], [], []
+    inventory = [{"id": 81, "name": "hold"}, {"id": 90, "name": "wait"}]
+    if fault.startswith("no_"):
+        inventory = [row for row in inventory if row["name"] != fault[3:]]
+    if fault.startswith("two_"):
+        inventory.append({"id": 99, "name": fault[4:]})
+
+    def request(path, body=None, *, method=None):
+        calls.append((path, body, method))
+        if path == f"repos/owner/repo/pulls/{rec['pr']}":
+            return fake.pull
+        if path.startswith("repos/owner/repo/labels?"):
+            return inventory
+        assert path == "repos/owner/repo/issues/7/labels"
+        if body is None:
+            return labels
+        if fault in ("refused", "stop", "retry"):
+            raise PermissionError(token)
+        for row in [{"id": 81, "name": "hold"}, {"id": 90, "name": "wait"}]:
+            if row["id"] in body["labels"] and fault != "missing" and not (
+                    fault == "partial" and row["id"] == 90):
+                labels.append(row)
+        if fault == "lost":
+            raise OSError(token)
+
+    from shantytown import forge_lifecycle
+
+    def controller_api(record, github, *, environ):
+        credentials.append(True)
+        assert environ["SHANTY_FORGE_TOKEN"] == token
+        return request
+
+    monkeypatch.setattr(forge_lifecycle, "api", controller_api)
+    monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg: request)
+
+    def persist(**kw):
+        attempts.append(kw["key"])
+        if len(attempts) == 1:
+            if fault == "stop":
+                raise SystemExit
+            if fault == "retry":
+                raise OSError
+        notices.append(kw)
+
+    monkeypatch.setattr(cli, "FilesEvents", lambda path: SimpleNamespace(persist=persist))
+    args = SimpleNamespace(root=root)
+    if fault == "stop":
+        with pytest.raises(SystemExit):
+            cli._spawn_post_queued_holds(args, cfg)
+    elif fault == "retry":
+        assert cli._spawn_post_queued_holds(args, cfg)
+    if fault in ("stop", "retry"):
+        pending = eph.read(root, rec["name"])["end_publication"]["hold"]
+        assert pending["notice_pending"] and pending["controller"] == "settled"
+    for _ in range(2):
+        assert not cli._spawn_post_queued_holds(args, cfg)
+    saved = eph.read(root, rec["name"])
+    assert token not in json.dumps(saved)
+    held = saved["end_publication"]["hold"]
+    assert held["draft"] is True
+    assert held["set"] is (fault in ("ok", "lost", "single", "prefix"))
+    assert saved["result"]["verdict"] == "done"
+    assert "notice_pending" not in held
+    assert len(notices) == int(not held["set"])
+    if fault in ("stop", "retry"):
+        assert attempts == [f"ephemeral:{rec['name']}:hold"] * 2
+    if fault in ("no_wait", "two_wait"):
+        assert "wait" in notices[0]["detail"]
+    if notices:
+        assert notices[0]["to"] == "boss" and "hold missing" in notices[0]["detail"]
+    writes = [(path, body, method) for path, body, method in calls if body or method]
+    if fault in ("unlisted", "interrupted", "other_draft"):
+        assert not credentials
+        assert not calls
+    elif fault in ("moved", "ready"):
+        assert not credentials
+        assert not writes
+    elif fault in ("no_hold", "two_hold"):
+        assert not writes
+    else:
+        assert writes == [("repos/owner/repo/issues/7/labels", {"labels": [n]}, "POST")
+                          for n in ([81] if fault in ("refused", "missing", "single", "no_wait", "two_wait", "stop", "retry") else [81, 90])]
+        assert calls[-1] == ("repos/owner/repo/issues/7/labels", None, None)
+
+
+@pytest.mark.parametrize("draft,final,expected", [(True, True, "done"), (False, True, "blocked"),
+                                                  (True, False, "blocked")])
+def test_only_missing_forgejo_label_keeps_done_with_setting_off(tmp_path, monkeypatch, draft, final, expected):
+    rec = _rec(tmp_path, repo="o/n", workspace=str(tmp_path), forge="forgejo")
+    events = []
+
+    def preserve(root, current, **kwargs):
+        current["end_publication"] = dict(state="published", pr=7, final=final,
+                                          hold={"set": False, "draft": draft, "reason": "forbidden"})
+        eph.write(root, current)
+
+    monkeypatch.setattr(task_checkpoint, "preserve", preserve)
+    ended, _ = eph.finish(tmp_path, rec["name"], "done", SUMMARY, "report", now=5,
+                          persist_event=lambda **kw: events.append(kw), comment=lambda *a: None,
+                          schedule_teardown=lambda name: None)
+    assert ended["result"]["verdict"] == expected
+    if expected == "done":
+        from shantytown import job_evidence
+        assert "hold missing" in job_evidence.summary(ended, "evidence")
+        assert "hold missing" in ended["result"]["summary"]
+        assert len(events) == 1 and "hold missing" in events[0]["detail"]
+
+
+@pytest.mark.parametrize("labels", ['[]', '["other"]', '["hold", "HOLD"]', '["hold", "a", "b"]'])
+def test_controller_label_configuration_requires_hold_and_at_most_one_extra(tmp_path, labels):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f'[ephemeral.forge_hold_labels]\n"owner/repo" = {labels}\n')
+    cfg, error = config.load_or_default(tmp_path)
+    assert "forge_hold_labels" in error
+    assert not cfg.ephemeral.forge_hold_labels
+
+
+def test_review_explanation_does_not_prove_exclusive_review_ownership(ending):
+    # A single explanation must not hide either reason for keeping the draft.
+    fake, _, rec = ending(hold=True, listed=HOLD_LIST, files=GUARD_CHANGE)
+    assert parse_hold(fake.comments[0]["body"])["kind"] == "security"
+    policy = rec["end_publication"]["hold_policy"]
+    assert policy == rec["publication"]["hold_policy"]
+    assert policy["sources"] == ["manual", "protected"]
+    assert policy["review_only"] is False
+    assert pr_hold.LIST in policy["because"]
+    assert rec["end_publication"]["hold"] == {
+        "set": True, "draft": True, "event": 1, "actor": "writer",
+        "because": policy["because"],
+    }
+
+
+@pytest.mark.parametrize("details,expected_source", [
+    (None, "manual"),
+    (hold_comment.DEFAULT, "manual"),
+    (dict(kind="decision", reason="awaits a decision", until="decision"), "decision"),
+])
+def test_explicit_hold_cannot_mask_protected_path(ending, details, expected_source):
+    fake, note, rec = ending(listed=HOLD_LIST, files=GUARD_CHANGE, details=details)
+    policy = rec["publication"]["hold_policy"]
+    assert policy == rec["end_publication"]["hold_policy"]
+    assert policy["sources"] == [expected_source, "protected"] and not policy["review_only"]
+    assert pr_hold.LIST in note and fake.pull["draft"]
+    comment = parse_hold(fake.comments[0]["body"])
+    assert comment["kind"] == ("security" if expected_source == "manual" else "decision")
+    assert rec["publication"]["hold"]["actor"] == "writer"
+
+
+@pytest.mark.parametrize("path,exempt", [("module.py", False), ("docs/page.md", True)])
+def test_task_review_policy_to_queue_once(ending, source, monkeypatch, path, exempt):
+    import test_pr_auto_merge
+    root, _, job = source
+    job["repo"] = "o/n"
+    fake, _, rec = ending(hold=False, listed=HOLD_LIST, files=[path])
+    policy = rec["publication"]["hold_policy"]
+    assert policy["review_only"] and not policy["sources"]
+    assert policy["node_id"] == fake.pull["node_id"]
+    assert policy["base"] == fake.pull["base"]["sha"]
+    head = policy["head"]
+    assert head == rec["publication"]["head"]
+    assert not fake.events and not fake.comments
+    monkeypatch.setattr(test_pr_auto_merge, "HEAD", head)
+    forge = test_pr_auto_merge.Forge()
+    forge.info.update(fake.pull)
+    forge.node.update(id=policy["node_id"], headRefOid=head)
+    forge.changed = [{"filename": path, "status": "modified"}]
+    forge.after = "queue"
+    mode = cli._spawn_review_mode(SimpleNamespace(root=root), "o/n", reader=lambda *a, **k: [],
+                                  pr=7, head=head, gh=forge.gh)
+    assert (mode == "none") == exempt
+    if not exempt:
+        with pytest.raises(pr_auto_merge.ReviewRequired):
+            forge.arm(review_mode=mode)
+    verdict = None if exempt else {"approved": True}
+    for _ in range(2):
+        assert forge.arm(review_mode=mode, verdict=verdict)[0] == "enqueued"
+    assert len(forge.calls) == 1
+
+def test_explicit_repair_still_checks_protected_paths(existing, monkeypatch):
+    monkeypatch.setattr(pr_hold, "branch_reason", lambda *args: "path list unreadable")
+    receipt = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert receipt["hold_policy"]["sources"] == ["manual", "protected"]
+    assert receipt["hold_policy"]["because"] == "path list unreadable"
+    assert parse_hold(existing.forge.comments[0]["body"])["kind"] == "security"
+
+
+def test_protected_publication_takes_over_prior_review_label(reviewed):
+    del reviewed.rec["hold"]
+    reviewed.refuse()
+    reviewed.rec["publication"] = {"pr": 7, "hold": {"set": True, "because": "protected path"}}
+    eph.write(reviewed.root, reviewed.rec)
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()

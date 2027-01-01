@@ -91,8 +91,8 @@ able to answer "why did my coordinator not stop?" from this list alone.
 | # | condition | verdict | why this rank |
 |---|---|---|---|
 | 0 | *(side effect, never blocks)* route + persist my own stop event upward | — | survival before any decision; a verdict must not be able to lose the event |
-| 1 | a pending event is **urgent** — a governance alert, or one that ROSE past an unreachable lead | **BLOCK**: deliver | the alert's content is "an agent is working untracked right now"; a risen event means the tier already failed once. A **notice** (a queue ticket past the notice time) is never urgent (§3.4) |
-| 2 | **Rule Zero**: free feedable workers AND dispatchable work both exist, in a state not already blocked on | **BLOCK** once: dispatch | there is work to hand out. Sleeping through this is the stall the gate exists to prevent, and it OVERRIDES hibernate. Dispatchable leaves out items the rank 2a holdings hold (§3.1); the block gives the count, the first five item ids by priority and rank, and the command that lists the rest, never the board. It blocks once per state (§3.3). With a job pool and no free slot after this host's queue, a worker that reports to another lead is that lead's to feed and is not counted |
+| 1 | a pending event is **urgent** — a governance alert, or one that ROSE past an unreachable lead | **BLOCK**: deliver | the alert's content is "an agent is working untracked right now"; a risen event means the tier already failed once. A **notice** (a queue ticket past the notice time) is never urgent (§3.5) |
+| 2 | **Rule Zero**: free feedable workers AND dispatchable work both exist, in a state not already blocked on | **BLOCK** once: dispatch | there is work to hand out. Sleeping through this is the stall the gate exists to prevent, and it OVERRIDES hibernate. Dispatchable leaves out items the rank 2a holdings hold (§3.1); the block gives the count, the first five item ids by priority and rank, and the command that lists the rest, never the board. It blocks once per state (§3.3). With a job pool, a free slot that nothing queued will take stands in place of the free workers (§3.4) |
 | 2a | **P0 plate**: a ready P0 nobody is working on, or one whose job holdings are UNKNOWN, AND capacity to start it, in a state not already blocked on | **BLOCK** once: start, or re-rank or record a real blocker; milestone CI/review waits stay in_progress and say why | Rule Zero for the administrator's own plate and for ephemeral slots (§3.1). Yields to stood-down and over-capacity; overrides hibernate out loud |
 | 2b | **directive not followed**: the last `st fleet tend` evaluation has a FAIL or UNKNOWN directive, in evidence not already blocked on | **BLOCK** once: `DIRECTIVE NOT FOLLOWED: <key> "<excerpt>" \| evidence: … \| do: …` | the operator's standing instructions, checked (§3.2). Reads tend's record, never re-measures. Yields to stood-down and over-capacity |
 | 3 | **hibernate** declines (policy on, schedule not elapsed) | **ALLOW**, loudly | nothing to dispatch and nothing urgent: quiet is correct. Says how many events stay pending |
@@ -121,7 +121,7 @@ now means *passes the governor's priority floor* — computed by the governor's 
 `Verdict.admits`, the resolver `st go` gates on, so the gate can no longer demand
 a dispatch that dispatch will refuse.
 
-### 3.4 Turn ends and notices that are no reason to block
+### 3.5 Turn ends and notices that are no reason to block
 
 Measured on one host in one day: every turn a lead ended on its standing item
 (labelled `no-repo`, never closes) blocked the administrator with "start a job
@@ -186,6 +186,69 @@ Unassigned P0s that an unchanged Rule Zero already offered are not a second
 block at rank 2a. The administrator's own P0s are, because Rule Zero never
 names them.
 
+### 3.4 A job pool takes the place of the crew
+
+Where the deployment declares a job pool (`[ephemeral]` with `max_agents` above
+0), ready work is started by the pool and its queue, and crew agents work on
+their own lane. A free crew agent is then no reason to block a stop. Ranks 2 and
+2a look at the pool instead, and no pane is read for them:
+
+| the pool | ranks 2 and 2a |
+|---|---|
+| a task opening remains after the queue drains into available slots | **BLOCK** over ready work, once per unchanged first five items |
+| every slot is in use | allow: `Job pool full: 8 of 8 slot(s) in use, 12 ticket(s) queued` |
+| queued launches leave no task opening | allow, with the number of free slots, tickets and launches |
+| no job can start here: paused, draining, halted, below the disk floor, host pressure, no administrator card, no ready account for unattended jobs | allow, naming the hold and the number of tickets |
+| it fills its own slots (`recruit = true`) | allow, except for reopened work the recruiter skips |
+| its configuration, pool state file, a job record or a ticket cannot be read | allow: `Job pool UNKNOWN (<why>)` |
+
+With three usable slots and one runnable ticket, two openings remain.
+With one slot and four runnable tickets, one can launch and no opening
+remains. The gate predicts launches in drain order and counts each active
+claim without a job record once. Both queued tickets and ready tasks must fit the pool, harness
+and job limits at their priority. A harness waiting for an account is unavailable
+for hand starts as well as queued tickets until a later start clears the wait.
+With two slots, one reserved for P0
+(`priority_slots = 1`) and one ordinary job running, a P2 ticket cannot
+launch and a ready P2 cannot trigger a prompt. A ready P0 still can.
+
+A host that takes no job has no free slot, so its hold allows the stop: a job
+started by hand would only join the queue, and blocking would ask for something
+nobody can do. The line names the hold instead, because it is the thing to clear.
+
+The line is printed on the final allow (`job-pool` when no other rank decided).
+The administrator's own ready P0s still block at rank 2a while a self slot is
+free, because the pool does not start owned items. A host that declares no pool
+keeps the rule about free feedable workers. The number of free slots is not part
+of the state. A full pool skips the board read, so an item can start, enter
+review and reopen between idle stops. For each reopened item among the first
+five, Rule Zero remembers the reporting host, job name and settlement time.
+Each new settlement followed by reopening earns one fresh prompt. Later edits
+to the same open item do not.
+
+**A ticket that cannot launch takes no slot.** Every queued ticket used to count,
+and the gate allowed a stop beside a slot that then stayed empty. A ticket counts
+only when the drain could launch it now. It does not count when it
+
+- has reached the configured queue age limit after credit for holds and time
+  before capacity became available,
+- has exhausted recovery after the claimer died or launch grace elapsed,
+- is not due yet (`not_before`: a usage limit, the spacing of a merge lane);
+- waits for an account: the drain found no room on that harness, which the ticket
+  records as `account_wait`, and no job has started there since;
+- is over a harness or job limit that other jobs fill;
+- is an alert ticket, which only its own check launches; or
+- was claimed by a launch whose outcome is UNKNOWN.
+
+Stop checks a recoverable claim as if the drain had returned it to the queue.
+Only the drain releases or drops tickets. An absent pool state file leaves the
+configured limits in force. An unreadable or malformed file makes the pool UNKNOWN.
+
+The block names how many tickets wait and for what. This holds without a declared
+pool too. What only the launch itself finds out, such as an item closed since, is
+not known at Stop time, and such a ticket counts as launchable until the drain
+drops it.
+
 ### 3.2 Rank 2b — directive compliance
 
 Directives were recorded verbatim and nothing checked them. A directive can now
@@ -235,8 +298,8 @@ number rather than as a new rank:
 
 | source | starts | measured as |
 |---|---|---|
-| free crew | unassigned items | Rule Zero's free feedable workers (idle, unhauled) |
-| ephemeral slots | unassigned items | `shantytown.ephemeral.free_slots(root)`, which leaves out the slots reserved for P0 (`[ephemeral] priority_slots`), minus this host's queued tickets (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and the administrator is not asked to hand-spawn into them. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
+| free crew | unassigned items | Rule Zero's free feedable workers (idle, unhauled); none where a job pool is declared (§3.4) |
+| ephemeral slots | unassigned items | In a declared pool, P0 openings including reserved slots left after predicted launches (§3.4). Without a pool, `shantytown.ephemeral.free_slots(root)` minus this host's queued tickets that can launch now (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and rank 2a leaves reopened work to Rule Zero. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
 | self slots | the administrator's own items | `[fleet] admin_self_slots` (default 1) minus the administrator's own `in_progress` items — its in-flight (subagent) work is counted HERE, as occupancy |
 
 A coordinator is never told to execute unassigned work itself: a self slot
@@ -269,16 +332,30 @@ not read.
 **A finished job's report is work too.** A task job that ended with its own
 report still holds its item when that report is done or merged (in review or
 awaiting acceptance: the pool never recruits such an item again) or blocked
-within the spawn guard's window (`ephemeral.AFTER_REPORT_WINDOW_S`); a newer
-report of another verdict releases it. Each host's census carries these as
+within the spawn guard's window (`ephemeral.AFTER_REPORT_WINDOW_S`, by the clock
+of the stop and not of the census); a newer report of another verdict releases it. Each host's census carries these as
 `item_reports` beside `item_jobs`, so a peer's finished jobs are read from the
 same cache. A census without `item_reports` comes from an older `st`: the plate
 stays as before and the block says that host's finished jobs are UNKNOWN. A
 parent is held while a child (by the board rows' `parent`, never by the id's
-spelling) holds a job, ticket or report. Pull requests are not read at Stop
+spelling) holds a job, ticket or report. The jobs are read once per stop, but the
+parents come from every board row seen so far, so rank 2a also knows those that
+Rule Zero's rows did not name. Pull requests are not read at Stop
 time; the block says so. Measured: of 8 P0s a stop called unworked and a
 dry-run spawn would have queued, all 8 had a job that ended that day with a
 pull request in review or a result.
+
+**A reopened item is ready again.** A done report used to hold its item for as
+long as the ledger kept the record, also after its pull request was closed
+unmerged and the item was put back to open. The ledger records the status in which
+the job's ending left the item (`settled` in `item_reports`). When that was in
+review or closed, and the board now shows the item open with a later
+`updated_at`, someone reopened it and the report no longer holds it. Without that
+proof it does: a job from before statuses were recorded, a census from an older
+`st`, a board row without a time, or an item that the job itself left open. The
+pool's own recruiter does not read this and still skips the item, so a reopened
+item is started by hand. Rule Zero offers it even with recruitment enabled
+when a suitable slot is free and no queued ticket can launch.
 
 **Why unworked.** The block names what was read and found holding nothing for
 the listed items, and what could not be read, so the reader need not prove it

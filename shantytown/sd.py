@@ -61,6 +61,12 @@ class CreateRefused(RuntimeError):
     """Seeds refused create with exit 5; no new item was written."""
 
 
+class BlockerCommandError(RuntimeError):
+    def __init__(self, returncode):
+        self.returncode = returncode
+        super().__init__(f"selected Seeds blocker operation UNKNOWN (exit {returncode})")
+
+
 class StoreUnproven(RuntimeError):
     """sd could not be shown to read the configured store."""
 
@@ -242,24 +248,28 @@ class SdTracker(BrTracker):
             args.append(f"--recheck-at={deadline}")
         return change("gate", *args)
 
-    def defer_dependency(self, item_id, blocker, reason):
-        """Verify the native edge before releasing the active item to its gate."""
-        result = self._bd_for(item_id, "dep", "add", item_id, blocker,
-                              "--done-when", "closed", "--json")
-        # Even an error may follow commit. Observe the exact edge, never retry.
+    def _has_dependency(self, item_id, blocker):
         observed = self._bd_for(item_id, "dep", "list", item_id, "--json")
         if observed.returncode != 0:
             raise RuntimeError("dependency readback failed; edge outcome UNKNOWN")
         rows = json.loads(observed.stdout)
-        if not isinstance(rows, list) or not any(
-                isinstance(row, dict) and row.get("issue_id") == item_id
-                and row.get("depends_on_id") == blocker and row.get("type") == "blocks"
-                for row in rows):
-            raise RuntimeError("dependency edge not verified")
-        if result.returncode != 0:
-            from .br import redact_cause
-            cause = redact_cause(result.stderr.strip() or result.stdout.strip())
-            raise RuntimeError(f"sd dep add failed (exit {result.returncode}); edge observed: {cause}")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError("dependency list unreadable")
+        return any(row.get("issue_id") == item_id and row.get("depends_on_id") == blocker
+                   and row.get("type") == "blocks" for row in rows)
+
+    def defer_dependency(self, item_id, blocker, reason):
+        """Verify the native edge before releasing the active item to its gate."""
+        if not self._has_dependency(item_id, blocker):
+            result = self._bd_for(item_id, "dep", "add", item_id, blocker,
+                                  "--done-when", "closed", "--json")
+            # Even an error may follow commit. Observe the exact edge, never retry.
+            if not self._has_dependency(item_id, blocker):
+                raise RuntimeError("dependency edge not verified")
+            if result.returncode != 0:
+                from .br import redact_cause
+                cause = redact_cause(result.stderr.strip() or result.stdout.strip())
+                raise RuntimeError(f"sd dep add failed (exit {result.returncode}); edge observed: {cause}")
         current = self.defer_read(item_id)
         from .protocols import BLOCKER_KIND_LABELS
         notes, force = self._merged_notes(item_id, reason)
@@ -271,7 +281,7 @@ class SdTracker(BrTracker):
         updated = self._bd_for(item_id, *args)
         current = self.defer_read(item_id)
         if (updated.returncode != 0 or current.status != "open" or current.defer_until
-                or reason not in (current.notes or "")
+                or current.notes != notes
                 or set(current.labels) & set(BLOCKER_KIND_LABELS.values())):
             raise RuntimeError("dependency release update readback unproven")
 
@@ -981,7 +991,7 @@ class SdTracker(BrTracker):
     def _blocker_result(self, *args):
         result = self._bd("blockers", *args, "--json")
         if result.returncode:
-            raise RuntimeError("selected Seeds blocker operation UNKNOWN")
+            raise BlockerCommandError(result.returncode)
         value = json.loads(result.stdout)
         if not isinstance(value,dict):
             raise ValueError("invalid blocker response")
@@ -1045,6 +1055,12 @@ class SdTracker(BrTracker):
         value=self._blocker_result("ack",identifier,event_id,"--receipt",receipt)
         if "tx" not in value or (value["tx"] is not None and type(value["tx"]) is not int):
             raise ValueError("unlock ACK result UNKNOWN")
+
+    def board_dependencies(self, ids):
+        """One bounded detail read for links the open listing only counts."""
+        result = self._bd("show", *ids, "--comments-limit", "0", "--json")
+        result.check_returncode()
+        return json.loads(result.stdout)
 
     def blocked_alert_snapshot(self):
         """Keep dependency evidence local to one sweep. A correction can run between sweeps."""
@@ -1428,12 +1444,18 @@ class SdTracker(BrTracker):
         from .seeds_plate import pull_request_records
         return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
 
-    def closed_statuses(self, identifiers) -> Answer[dict[str, bool | None]] | None:
+    def review_results(self, repo: str, pr: int) -> Answer[list[dict]] | None:
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import review_results
+        return review_results(self.prove_store(), repo, pr, timeout=self.timeout)
+
+    def closed_statuses(self, identifiers, *, batch_size=25) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():
             return None
         from .seeds_plate import closed_statuses
         return Answer.complete_read(
-            closed_statuses(self.prove_store(), identifiers, timeout=self.timeout),
+            closed_statuses(self.prove_store(), identifiers, timeout=self.timeout, batch_size=batch_size),
             how="candidate condition map; every requested target present, unknown verdicts explicit")
 
     @staticmethod
@@ -1453,7 +1475,8 @@ class SdTracker(BrTracker):
         return sorted(rows, key=key)
 
     def tend_rows(self, owners):
-        result = self.feed_rows(owners)
+        # The sweep reads its anchors separately and logs their gates there.
+        result = self.feed_rows(owners, log=lambda text: None)
         if result is None:
             return None
         ready, active = result
@@ -1493,7 +1516,10 @@ class SdTracker(BrTracker):
             proof, None, feed_owners=(owner,), active_only=True,
             include_waits=True, timeout=self.timeout).exact())
         # Active status proves neither closed dependencies nor a lapsed external
-        # gate. The shared readiness projection reobserves both each pass.
+        # gate. The shared readiness projection reobserves both each pass, but
+        # it drops a gated item without a word, so name those first.
+        from .plate_capacity import drop_gated
+        rows = drop_gated(rows)
         ready = self._candidate_ready(rows, proof)
         return Answer.complete_read(self._tend_order([r for r in rows if r["id"] in ready]),
                                     how="owner-scoped unblocked haul active anchors")
@@ -1519,7 +1545,7 @@ class SdTracker(BrTracker):
         from .seeds_plate import ready_count
         return ready_count(self.prove_store(), timeout=self.timeout)
 
-    def feed_rows(self, owners: list[str]) -> tuple[list[dict], list[dict]] | None:
+    def feed_rows(self, owners: list[str], *, log=None) -> tuple[list[dict], list[dict]] | None:
         """Complete Rule Zero fields scoped to idle workers and unassigned work.
 
         A failed native projection raises; it cannot authorize a hydration
@@ -1533,7 +1559,9 @@ class SdTracker(BrTracker):
                                     feed_owners=tuple(owners),
                                     timeout=self.timeout).exact())
         ready = [row for row in rows if row["status"] == "open"]
-        active = [row for row in rows if row["status"] == "in_progress"]
+        # Readiness drops a gated item without a word; name it here.
+        from .plate_capacity import drop_gated
+        active = drop_gated([row for row in rows if row["status"] == "in_progress"], log)
         ids = self._candidate_ready(ready + active)
         return ([row for row in ready if row["id"] in ids],
                 [row for row in active if row["id"] in ids])

@@ -76,15 +76,28 @@ class Provider:
     short_page_ends = False
     pulls_filter = ""
     pull_path = "pulls"
+    # (host, path prefix) of pull request API links, when they differ from web links.
+    api_link: tuple[str, str] | None = None
 
     def __init__(self, host: str, hosts: Iterable[str], get: Callable, budget: Budget):
         self.host, self.hosts = host, frozenset(h.lower() for h in hosts)
         self._get, self.budget = get, budget
+        self._identity = {}
+
+    def work_timeout(self):
+        # Optional reads run last and must leave time to finish the base census.
+        left = self.budget.timeout() - 2
+        if left <= 0:
+            raise BudgetSpent("no time for work inventory")
+        return min(5, left)
+
+    def _request(self, path, timeout):
+        return self._get(path, timeout=timeout)
 
     def read(self, repo: str, tail: str = ""):
         timeout = self.budget.timeout()
         try:
-            result = self._get(f"repos/{repo}{tail}", timeout=timeout)
+            result = self._request(f"repos/{repo}{tail}", timeout)
         except Exception as exc:  # noqa: BLE001 — never echo a forge error body
             self.budget.timeout()  # a request cut short by the deadline says so
             status = getattr(exc, "status", None)
@@ -139,8 +152,8 @@ class Provider:
             link = row["pull_request_url"]
             url = urlsplit(link if isinstance(link, str) else "")
             hosts, root = self.hosts, ""
-            if self.forge == "github":
-                hosts, root = {"api.github.com"}, "/repos"
+            if self.api_link:
+                hosts, root = {self.api_link[0]}, self.api_link[1]
             expected = f"{root}/{repo}/pulls/{match[1]}"
             if url.hostname not in hosts or url.path.lower() != expected.lower():
                 raise Unknown(f"{self.host}/{repo}: pull request URL mismatch")
@@ -151,6 +164,10 @@ class Provider:
         if not isinstance(info, dict) or str(info.get("full_name")).lower() != repo.lower():
             raise Unknown(f"{self.host}/{repo}: repository identity unproved")
         self.bound(repo, info)
+        self._identity[repo] = info
+
+    def work(self, repo, stamp, previous, *, hold_labels=()):
+        raise NotImplementedError
 
     def inline_comments(self, repo: str, reviews: list, since: str) -> list[dict]:
         raise NotImplementedError
@@ -212,10 +229,222 @@ class Provider:
         return commit
 
 
+# Fetch the open set independently of the event window. A held change can
+# outlive that window. Every nested connection must prove its own coverage.
+_OPEN = """
+query($owner:String!, $name:String!) {
+  repository(owner:$owner, name:$name) {
+    nameWithOwner isArchived isLocked
+    pullRequests(first:50, states:[OPEN]) {
+      totalCount nodes {
+        number headRefOid isDraft mergeable mergeStateStatus reviewDecision updatedAt
+        baseRef {branchProtectionRule {requiredStatusChecks {context app {id}}}}
+        labels(first:50) {totalCount nodes {name}}
+        latestReviews(first:50) {totalCount nodes {state commit {oid}}}
+        commits(last:1) {nodes {commit {oid statusCheckRollup {
+          state contexts(first:100) {totalCount nodes {
+            ... on CheckRun {name status conclusion checkSuite {app {id}}}
+            ... on StatusContext {context state}
+          }}
+        }}}}
+      }
+    }
+  }
+}
+"""
+
+
+def gh_open(repo, *, timeout, run=subprocess.run):
+    owner, name = repo.split("/")
+    proc = run(["gh", "api", "--hostname", GITHUB_HOST, "graphql", "-f", f"query={_OPEN}",
+                "-f", f"owner={owner}", "-f", f"name={name}"],
+               capture_output=True, text=True, timeout=timeout, check=True)
+    result = json.loads(proc.stdout)
+    if result.get("errors"):
+        raise Unknown("partial open pull requests")
+    row = result["data"]["repository"]
+    if row["nameWithOwner"].casefold() != repo.casefold():
+        raise Unknown("open pull request repository mismatch")
+    return row
+
+
+def _nodes(connection):
+    rows = connection["nodes"]
+    if (not isinstance(rows, list) or type(connection["totalCount"]) is not int
+            or len(rows) != connection["totalCount"]):
+        raise Unknown("incomplete work inventory")
+    return rows
+
+
+def _flags(*values):
+    if not all(type(v) is bool for v in values):
+        raise Unknown("unknown work flag")
+    return any(values)
+
+
+def _held(labels, extra=()):
+    from .review_hold import HOLD_NAMES
+    if not isinstance(labels, list):
+        raise Unknown("missing labels")
+    names = {label["name"].casefold() for label in labels}
+    return bool(names & (HOLD_NAMES | {name.casefold() for name in extra}))
+
+
+def _require_coverage(row, checks):
+    # A successful rollup covers only contexts that have reported. A required
+    # check may still be absent, or a namesake may come from a different app.
+    if row["mergeStateStatus"] != "CLEAN":
+        raise Unknown("unresolved merge state")
+    rule = row["baseRef"]["branchProtectionRule"]
+    if rule is None:
+        return
+    required = rule["requiredStatusChecks"]
+    if not isinstance(required, list):
+        raise Unknown("unknown required checks")
+    for requirement in required:
+        name, app = requirement["context"], requirement["app"]
+        if not isinstance(name, str) or not name:
+            raise Unknown("invalid required context")
+        matches = [c for c in checks if c.get("name", c.get("context")) == name]
+        if len(matches) != 1:
+            raise Unknown("missing or ambiguous required check")
+        check = matches[0]
+        if check.get("state", check.get("conclusion")) != "SUCCESS":
+            raise Unknown("required check did not succeed")
+        if app is not None and (not app["id"] or check["checkSuite"]["app"]["id"] != app["id"]):
+            raise Unknown("wrong check provider")
+
+
+def _github_state(row):
+    if _held(_nodes(row["labels"])):
+        return "held"
+    if _flags(row["isDraft"]):
+        return "draft"
+    if row["mergeable"] == "CONFLICTING":
+        return "conflict"
+    if row["mergeable"] != "MERGEABLE":
+        raise Unknown("unresolved mergeability")
+    head = row["headRefOid"]
+    reviews = _nodes(row["latestReviews"])
+    decisions = {r["state"] for r in reviews if r["commit"] and r["commit"]["oid"] == head}
+    if "CHANGES_REQUESTED" in decisions:
+        return "changes_requested"
+    if row["reviewDecision"] == "CHANGES_REQUESTED":
+        raise Unknown("unbound review decision")
+    commit, = row["commits"]["nodes"]
+    if commit["commit"]["oid"] != head:
+        raise Unknown("checks on another head")
+    rollup = commit["commit"]["statusCheckRollup"]
+    if rollup is None:
+        if "APPROVED" in decisions and row["reviewDecision"] == "APPROVED":
+            _require_coverage(row, [])
+            return "approved"
+        raise Unknown("no check evidence")
+    checks = _nodes(rollup["contexts"])
+    if not checks:
+        raise Unknown("empty rollup")
+    states = set()
+    for check in checks:
+        if "state" in check:
+            states.add(check["state"])
+        elif check["status"] == "COMPLETED":
+            states.add(check["conclusion"])
+        else:
+            states.add(check["status"])
+    if states & {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"}:
+        return "failed"
+    if states - {"SUCCESS", "NEUTRAL", "SKIPPED", "IN_PROGRESS", "QUEUED", "PENDING",
+                 "WAITING", "REQUESTED"}:
+        raise Unknown("unknown check state")
+    if rollup["state"] == "PENDING":
+        if "IN_PROGRESS" in states:
+            return "running"
+        if states & {"QUEUED", "PENDING", "WAITING", "REQUESTED"}:
+            return "queued"
+    if (rollup["state"] == "SUCCESS" and "SUCCESS" in states
+            and states <= {"SUCCESS", "NEUTRAL", "SKIPPED"}):
+        _require_coverage(row, checks)
+        return "green"
+    raise Unknown("unresolved checks")
+
+
+def _work(stamp, frozen, pulls, previous, usual):
+    changes, clocks, seen = [], {}, set()
+    baseline = None
+    for number, head, state in pulls:
+        if (type(number) is not int or number <= 0 or number in seen
+                or not _OID.fullmatch(head)):
+            raise Unknown("invalid change identity")
+        seen.add(number)
+        change = {"number": number, "state": state}
+        pending = state in ("queued", "running")
+        if pending or state in ("approved", "green"):
+            # Queue -> running and green -> approved retain continuity.
+            # Exclusions, a freeze, or a head change retire the old clock.
+            key = f"{number}/{head}/{'pending' if pending else 'eligible'}"
+            since = previous.get(key, stamp)
+            if type(since) is not int or not 0 < since <= stamp:
+                raise Unknown("invalid change clock")
+            clocks[key] = change["since"] = since
+            if pending:
+                if baseline is None:
+                    baseline = usual()
+                change["usual_seconds"] = baseline
+        changes.append(change)
+    return dict(timestamp=stamp, complete=True, frozen=frozen, changes=changes), clocks
+
+
 class GitHub(Provider):
     forge = "github"
+    api_link = ("api.github.com", "/repos")
     pull_path = "pull"
     short_page_ends = True
+
+    def __init__(self, host, hosts, get, budget, *, open_pulls):
+        super().__init__(host, hosts, get, budget)
+        self.open_pulls = open_pulls
+        # One shared provider per sweep. A widespread outage must not double
+        # the request count across all the repository workers.
+        self._retry = threading.Lock()
+
+    def _request(self, path, timeout):
+        try:
+            return self._get(path, timeout=timeout)
+        except (subprocess.TimeoutExpired, TimeoutError):
+            if not self._retry.acquire(blocking=False):
+                raise
+            return self._get(path, timeout=self.budget.timeout())
+
+    def _usual(self, repo, stamp):
+        start = stamp - 7 * 86400
+        result = self._get(f"repos/{repo}/actions/runs?status=success&event=pull_request"
+                           f"&created={_iso(start)}..{_iso(stamp)}&per_page=100&page=1",
+                           timeout=self.work_timeout())
+        runs = result["workflow_runs"]
+        if (not isinstance(runs, list) or not runs or type(result["total_count"]) is not int
+                or len(runs) != result["total_count"] or len({r["id"] for r in runs}) != len(runs)):
+            raise Unknown("incomplete CI history")
+        durations = []
+        for run in runs:
+            self.bound(repo, run)
+            begin, end = _stamp(run["created_at"]), _stamp(run["updated_at"])
+            if run["conclusion"] != "success" or not start <= begin < end <= stamp:
+                raise Unknown("invalid successful run")
+            durations.append(end - begin)
+        return sorted(durations)[(95 * len(durations) - 1) // 100]
+
+    def work(self, repo, stamp, previous, *, hold_labels=()):
+        if self.open_pulls is None:
+            raise Unknown("no open pull request reader")
+        info = self.open_pulls(repo, timeout=self.work_timeout())
+        frozen = _flags(info["isArchived"], info["isLocked"])
+        pulls = []
+        if not frozen:
+            for row in _nodes(info["pullRequests"]):
+                if not 0 < _stamp(row["updatedAt"]) <= stamp:
+                    raise Unknown("pull request changed after cutoff")
+                pulls.append((row["number"], row["headRefOid"], _github_state(row)))
+        return _work(stamp, frozen, pulls, previous, lambda: self._usual(repo, stamp))
 
     def inline_comments(self, repo, reviews, since):
         rows = self.pages(repo, f"/pulls/comments?sort=created&direction=asc&since={since}")
@@ -232,6 +461,54 @@ class Forgejo(Provider):
     # The pulls listing computes merge state per row (4-6 s a page); the issue
     # listing answers the same question in a fraction of a second.
     pulls_filter = "&type=pulls"
+
+    def _open_pulls(self, repo):
+        # Merge-state computation is expensive. Allow one extra request and
+        # use the count to prove completion without an empty trailing page.
+        total = None
+        seen_ids = set()
+        for page in (1, 2):
+            rows, count = self._get(
+                f"repos/{repo}/pulls?state=open&page={page}&limit={self.page_size}",
+                counted=True, timeout=self.work_timeout())
+            self.work_timeout()  # A late response must leave the census reserve intact.
+            if (type(count) is not int or not 0 <= count <= 2 * self.page_size
+                    or (total is not None and count != total)):
+                raise Unknown("inconsistent pull count")
+            total = count
+            remaining = total - (page - 1) * self.page_size
+            if not isinstance(rows, list) or len(rows) != min(remaining, self.page_size):
+                raise Unknown("incomplete pull inventory")
+            for row in rows:
+                # _work also checks repository-local numbers across all pages.
+                if "id" in row:
+                    key = row["id"]
+                    if type(key) is not int or key <= 0 or key in seen_ids:
+                        raise Unknown("invalid pull identity")
+                    seen_ids.add(key)
+                yield row
+            if remaining <= self.page_size:
+                return
+
+    def work(self, repo, stamp, previous, *, hold_labels=()):
+        info = self._identity[repo]
+        frozen = _flags(info["archived"]) or not _flags(info["allow_pull_requests"])
+        pulls = []
+        if not frozen:
+            for row in self._open_pulls(repo):
+                self.check_pull(repo, row, row["number"])
+                if row["state"] != "open" or not 0 < _stamp(row["updated_at"]) <= stamp:
+                    raise Unknown("inconsistent pull inventory")
+                if _held(row["labels"], hold_labels):
+                    state = "held"
+                elif _flags(row["draft"]):
+                    state = "draft"
+                else:
+                    # Actions alone cannot prove review and required check
+                    # coverage for a Forgejo head. Keep rate alerting here.
+                    raise Unknown("missing head checks")
+                pulls.append((row["number"], row["head"]["sha"], state))
+        return _work(stamp, frozen, pulls, previous, None)
 
     def inline_comments(self, repo, reviews, since):
         # No repository-wide listing exists. A reply joins its original review,
@@ -264,8 +541,11 @@ def gh_get(path: str, *, timeout: float, run=subprocess.run):
     return json.loads(proc.stdout)
 
 
-def github(budget: Budget, *, get=gh_get) -> Provider:
-    return GitHub(GITHUB_HOST, (GITHUB_HOST,), get, budget)
+def github(budget: Budget, *, get=gh_get, open_pulls=None) -> Provider:
+    # An injected REST transport must never silently fall through to a live CLI.
+    if open_pulls is None and get is gh_get:
+        open_pulls = gh_open
+    return GitHub(GITHUB_HOST, (GITHUB_HOST,), get, budget, open_pulls=open_pulls)
 
 
 def forgejo(api, budget: Budget) -> Provider:
@@ -352,6 +632,11 @@ class Forges:
 
     def repo_events(self, source: Source, cutoff: int) -> dict:
         return self.provider(source.forge).repo_events(source.repo, cutoff)
+
+    def repo_work(self, source: Source, cutoff: int, previous: dict, forge_hold_labels: dict):
+        provider = self.provider(source.forge)
+        return provider.work(source.repo, cutoff, previous,
+                             hold_labels=forge_hold_labels.get(source.repo, ()))
 
     def _commit(self, link):
         forge, repo, number = link

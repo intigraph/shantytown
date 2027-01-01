@@ -91,7 +91,8 @@ def test_only_a_forgejo_job_with_the_reference_is_routed_to_the_controller():
 
 # --- the job never holds the controller credential ----------------------------
 
-def test_the_job_environment_lacks_the_controller_credential(tmp_path, monkeypatch):
+@pytest.mark.parametrize("job", ["review", "task"])
+def test_the_job_environment_lacks_the_controller_credential(tmp_path, monkeypatch, job):
     job_file = tmp_path / "job-token"
     job_file.write_text(JOB_TOKEN + "\n")
     controller_file = tmp_path / "controller-token"
@@ -99,7 +100,7 @@ def test_the_job_environment_lacks_the_controller_credential(tmp_path, monkeypat
     tmp_path.joinpath("shantytown.toml").write_text(
         '[env]\nSHANTY_FORGE_URL = "https://forge.example"\n[ephemeral]\n'
         f'forge_token_ref = "file:{job_file}"\nforge_review_token_ref = "file:{controller_file}"\n')
-    rec = dict(name="eph-review-abc123", repo="example/project", workspace=str(tmp_path))
+    rec = dict(name=f"eph-{job}-abc123", repo="example/project", workspace=str(tmp_path))
 
     def run(argv, **kwargs):
         assert argv[0] == "git", "only the job reference may be resolved"
@@ -249,7 +250,7 @@ class Reap:
         monkeypatch.setattr(eph, "live", lambda _: [self.rec])
         monkeypatch.setattr(eph, "reap", lambda *a, **kw: [])
         monkeypatch.setattr(job_launch, "poll", lambda *a: {})
-        monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1}, "s"))
+        monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1, "principal": name}, "s"))
         monkeypatch.setattr(job_review, "confirmed", lambda spec, result: True)
         monkeypatch.setattr(eph, "apply_mailbox", lambda *a: (self.result, None))
         monkeypatch.setattr(cli, "_spawn_end", lambda *a, **kw: self.endings.append(a))
@@ -269,7 +270,7 @@ class Reap:
             monkeypatch.setattr(cli, name, run)
         step("_spawn_clear_own_changes", ([], ""))
         step("_spawn_release_own_hold", ([], ""))
-        step("_spawn_auto_merge", ("armed", "auto-merge armed (read back)"))
+        step("_spawn_land_approval", ("armed", "auto-merge armed (read back)"))
         step("_spawn_request_changes", ([], ""))
 
     def run(self):
@@ -278,13 +279,24 @@ class Reap:
         return ending
 
 
+@pytest.mark.parametrize("fault", ["principal", "uid", "digest"])
+def test_bound_approval_requires_launch_identity(tmp_path, monkeypatch, quiet_items, fault):
+    from shantytown import job_launch
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    spec = {"uid": 2 if fault == "uid" else 1,
+            "principal": "other" if fault == "principal" else reap.rec["name"]}
+    monkeypatch.setattr(job_launch, "load", lambda name: (spec, "bad" if fault == "digest" else "s"))
+    assert reap.run()[2] == "blocked"
+    assert not reap.order and not reap.forge.calls
+
+
 def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt(
         tmp_path, monkeypatch, quiet_items):
     reap = Reap(tmp_path, monkeypatch, "approve")
     ending = reap.run()
     # The comment exists before any landing step reads the PR.
     assert reap.order == ["comment", "comment", "_spawn_clear_own_changes",
-                          "_spawn_release_own_hold", "_spawn_auto_merge"]
+                          "_spawn_release_own_hold", "_spawn_land_approval"]
     # The public body is the report as the job gave it, never the landing notes.
     assert reap.forge.body == cli._public_review_body(reap.rec, "approve", HEAD, "1. as found")
     assert "auto-merge" not in reap.forge.body
@@ -294,6 +306,28 @@ def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt
     assert stored["review_comment"]["state"] == "posted" and stored["reviewed_head"] == HEAD
 
 
+@pytest.mark.parametrize("lost", [False, True])
+def test_unconfirmed_comment_replay_preserves_landing(tmp_path, monkeypatch, quiet_items, lost):
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    if lost:
+        def timeout(*args):
+            reap.order.append("_spawn_land_approval")
+            raise TimeoutError("lost acknowledgement")
+        monkeypatch.setattr(cli, "_spawn_land_approval", timeout)
+
+    first = reap.run()
+    landing = eph.read(tmp_path, reap.rec["name"])["landing"]
+    assert landing["state"] == ("unproved" if lost else "armed")
+    assert ("lost acknowledgement" if lost else "auto-merge armed") in first[3]
+
+    reap.endings.clear()
+    monkeypatch.setattr(cli, "_spawn_controller_review_comment", lambda *a: ("unknown", "unconfirmed"))
+    replay = reap.run()
+    assert reap.order.count("_spawn_land_approval") == 1
+    assert eph.read(tmp_path, reap.rec["name"])["landing"] == landing
+    assert replay[3] == first[3]
+
+
 @pytest.mark.parametrize("failure", ["credential", "unacknowledged"])
 def test_an_approve_whose_comment_is_not_posted_runs_no_landing_step(
         tmp_path, monkeypatch, quiet_items, failure):
@@ -301,7 +335,7 @@ def test_an_approve_whose_comment_is_not_posted_runs_no_landing_step(
                 forge=Forge(fail=OSError("timed out")) if failure == "unacknowledged" else None)
     ending = reap.run()
     assert not {"_spawn_clear_own_changes", "_spawn_release_own_hold",
-                "_spawn_auto_merge"} & set(reap.order)
+                "_spawn_land_approval"} & set(reap.order)
     assert cli.REVIEW_COMMENT_LANDING_HELD in ending[3]
     stored = eph.read(tmp_path, reap.rec["name"])
     assert stored["landing"]["state"] == "unproved"
@@ -527,8 +561,9 @@ def test_archiving_a_record_drops_its_bound_target(tmp_path):
 def _beside_good_ones(root, entry, **extra):
     """A bad entry between two good ones, by the drain's own order."""
     good = [_job(root, name=name) for name in ("eph-review-aaaaaa", "eph-review-cccccc")]
-    for rec in good:
-        cli._spawn_queue_review_comment(root, rec["name"], "approve", HEAD, "1. sound")
+    # Keep both sends observable even when identical verdicts share a receipt.
+    for rec, verdict in zip(good, ("approve", "request-changes")):
+        cli._spawn_queue_review_comment(root, rec["name"], verdict, HEAD, "1. finding")
     bad = _job(root, name="eph-review-bbbbbb", **extra)
     eph.write(root, {**bad, "review_comment": entry})
     return [rec["name"] for rec in good], bad["name"]
@@ -732,3 +767,81 @@ def test_a_mailbox_approve_whose_record_changes_meanwhile_runs_no_landing_step(
     ending = reap.run()
     assert ran and reap.order == []
     assert cli.REVIEW_COMMENT_CHANGED in ending[3] and cli.REVIEW_COMMENT_LANDING_HELD in ending[3]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_scoped_comment_replay_across_jobs(tmp_path, quiet_items, fail):
+    from shantytown import review_scope as scope
+    forge = Forge(fail=OSError("timeout") if fail else None)
+    summary = "\n".join(["REQUEST CHANGES", scope.IN, "1. Fix save | loses data",
+                         "2. Restore it-1 | missing file", scope.OUT,
+                         "3. Private suggestion | later", "Private note"])
+    for name in ("eph-review-abc123", "eph-review-def456"):
+        _job(tmp_path, name, review_scope="save")
+        cli._spawn_queue_review_comment(tmp_path, name, "request-changes", HEAD, summary)
+        _drain(tmp_path, forge)
+        entry = eph.read(tmp_path, name)["review_comment"]
+        assert entry["state"] == ("unknown" if fail else "posted")
+        if not fail:
+            assert entry["id"] == 41
+    posts = [payload["body"] for _, payload in forge.calls if payload]
+    assert len(posts) == 1
+    assert posts[0].startswith(f"REQUEST CHANGES at head {HEAD}\n")
+    assert "Fix save" in posts[0] and "Restore [redacted]" in posts[0]
+    assert "Private" not in posts[0] and scope.OUT not in posts[0]
+
+
+def test_scoped_approval_receipt_and_uncertain_blockers():
+    from shantytown import review_scope as scope
+    rec = {"review_scope": "save"}
+    summary = f"APPROVE\n{scope.IN}\n{scope.OUT}\nOptional note"
+    assert cli._public_review_body(rec, "approve", HEAD, summary) == (
+        f"APPROVE at head {HEAD}\n\nIndependent review by st.\n")
+    broken = f"REQUEST CHANGES\n{scope.IN}\npossible loss\n{scope.OUT}\nCheck files"
+    assert broken in cli._public_review_body(rec, "request-changes", HEAD, broken)
+    legacy = f"REQUEST CHANGES\n{scope.IN}\n1. Save | loss\n{scope.OUT}\nCheck files"
+    assert legacy in cli._public_review_body({}, "request-changes", HEAD, legacy)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_optional_filing_after_landing_is_private(tmp_path, monkeypatch, quiet_items, verified):
+    from shantytown import job_launch, job_review, review_scope as scope
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    reap.rec.update(review_scope="Save edits", head=HEAD)
+    eph.write(tmp_path, reap.rec)
+    reap.result["summary"] = (f"APPROVE\n{scope.IN}\n{scope.OUT}\n"
+                              "1. [P3 low-risk] Private finding | Cosmetic. Check label.")
+    spec = dict(uid=1, principal=reap.rec["name"], request=reap.rec, review=reap.rec)
+    monkeypatch.setattr(job_launch, "load", lambda name: (spec, "s"))
+    monkeypatch.setattr(job_review, "confirmed", lambda *a: verified)
+
+    def unavailable(_):
+        reap.order.append("filing")
+        raise PermissionError
+    monkeypatch.setattr(cli, "_tracker", unavailable)
+    ending = reap.run()
+    if verified:
+        assert reap.order[-2:] == ["_spawn_land_approval", "filing"]
+        assert "Private finding" not in reap.forge.body
+        assert ending[2] == "approve" and "Private finding" in ending[3]
+        assert "auto-merge armed" in ending[3]
+    else:
+        assert ending[2] == "blocked" and not reap.order
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_changed_public_blocker_across_jobs(tmp_path, quiet_items, fail):
+    from shantytown import review_scope as scope
+    forge = Forge(fail=OSError("timeout") if fail else None)
+    for i, finding in enumerate(("save", "load", "save", "load")):
+        name = f"eph-review-abc12{i}"
+        summary = f"REQUEST CHANGES\n{scope.IN}\n1. Fix {finding} | loss\n{scope.OUT}\nPrivate {i}"
+        _job(tmp_path, name, review_scope="save")
+        cli._spawn_queue_review_comment(tmp_path, name, "request-changes", HEAD, summary)
+        _drain(tmp_path, forge)
+        entry = eph.read(tmp_path, name)["review_comment"]
+        assert entry["state"] == ("unknown" if fail else "posted")
+    posts = [payload["body"] for _, payload in forge.calls if payload]
+    assert len(posts) == 2
+    assert "Fix save" in posts[0] and "Fix load" in posts[1]
+    assert all("Private" not in body for body in posts)

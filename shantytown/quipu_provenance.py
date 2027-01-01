@@ -11,18 +11,25 @@ _hook_session = ContextVar('quipu_hook_session', default=None)
 
 
 @contextmanager
-def hook_session(session):
+def hook_session(session, *, allow_fallback=True):
     """Carry the native hook identity through synchronous publication only.
 
     Hooks receive their session in JSON even when the harness exports no session
     environment. Do not mutate process environment or retain a previous hook's ID.
     """
     value = session if isinstance(session, str) and session.strip() else None
-    token = _hook_session.set(value)
+    # A deferred record with unknown provenance must not inherit the drainer's ID.
+    token = _hook_session.set(value if allow_fallback else value or "")
     try:
         yield
     finally:
         _hook_session.reset(token)
+
+
+def harness_name(env):
+    return env.get('QUIPU_HARNESS') or (
+        'claude' if env.get('CLAUDECODE') == '1' else 'codex' if env.get('CODEX_HOME') else 'cli'
+    )
 
 
 def headers() -> dict[str, str]:
@@ -35,15 +42,15 @@ def headers() -> dict[str, str]:
     def get(key):
         return os.environ.get(key) or None
 
-    harness = get('QUIPU_HARNESS')
-    if not harness:
-        harness = 'claude' if get('CLAUDECODE') == '1' else 'codex' if get('CODEX_HOME') else 'cli'
+    harness = harness_name(os.environ)
     in_session = get('CLAUDECODE') == '1' or bool(get('CODEX_HOME'))
-    session = _hook_session.get() or get('QUIPU_SESSION')
-    if not session and harness == 'codex':
-        session = get('CODEX_SESSION_ID') or get('CODEX_THREAD_ID')
-    elif not session and harness == 'claude':
-        session = get('CLAUDE_CODE_SESSION_ID')
+    session = _hook_session.get()
+    if session is None:
+        session = get('QUIPU_SESSION')
+        if not session and harness == 'codex':
+            session = get('CODEX_SESSION_ID') or get('CODEX_THREAD_ID')
+        elif not session and harness == 'claude':
+            session = get('CLAUDE_CODE_SESSION_ID')
     fields = {
         'Agent': get('QUIPU_AGENT') or (get('SHANTY_AGENT') if in_session else 'shantytown'),
         'Agent-Class': get('QUIPU_AGENT_CLASS'),
