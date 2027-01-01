@@ -2260,6 +2260,9 @@ Check them in this order:
 3. `priority` — The ceiling admits P0 and P1 here. A fresh P2 task with
    `sprint` stops here, before checks for holds, claims and open PRs.
 
+The velocity census applies the same filters on every pass and reports P0 and P1
+separately. See [refill demand](configuration.md#refill-demand-beside-the-raw-ready-counts).
+
 Chaski ready-work events share the priority ceiling but skip the ranked
 label and attempt checks. Check the separate local admission line for event
 activity. With `ready_hauls` enabled, only a grouped event can recruit a haul.

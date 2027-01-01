@@ -1369,6 +1369,81 @@ leaves raw idle in force across leads. An unreadable or conditional
 feed hold leaves raw idle in force. The producer reads the local job queue once and reuses live jobs and
 ready rows without further tracker requests.
 
+### Refill demand beside the raw ready counts
+
+`ready_p0` and `ready_p1` count every ready item at that priority, whoever owns
+it and whether or not the pool may take it. `refill_demand` applies the filters
+of [ranked refill](ephemeral-agents.md#the-pool-recruits-from-ready-work) to the
+same ready rows. It changes neither count, and nothing dispatches from it.
+
+```json
+"refill_demand": {
+  "complete": true, "timestamp": 1800000000,
+  "recruit": true, "label_required": true,
+  "room": {"total": 2, "ordinary": 0},
+  "p0": {"eligible": 1, "attempted": 1, "ineligible": 3, "unknown": 0,
+         "reasons": {"attempted": 1, "ineligible": 2, "open-pr": 1}},
+  "p1": {"eligible": 0, "attempted": 0, "ineligible": 4, "unknown": 0,
+         "reasons": {"ineligible": 4}}
+}
+```
+
+Each distinct item is counted once, at its own priority:
+
+| Field | Meaning |
+| --- | --- |
+| `eligible` | no recruiter filter refuses the item; `null` when `unknown` is above zero |
+| `eligible_at_least` | present only beside a `null`, when some items were proven eligible |
+| `attempted` | `require_ready_label` is set, the item passes it, and an earlier job named the item |
+| `ineligible` | a filter gave a definite no; `reasons` says which |
+| `unknown` | the inputs could not settle the item |
+| `reasons` | the first matching reason per item, with the names pool status uses |
+
+The reason `ineligible` means the label rule: no `task` type or no required
+label. The field `ineligible` holds every definite refusal, so read the reason
+to find missing sprint labels. `recruit` says whether ranked refill is switched
+on. `room` is the recruiter's free slots after the queue, the review reserve
+and the P0 reserve. P1 needs `ordinary` room. Room never changes the demand.
+
+**Unknown is never zero.** `complete` is false when any P0 or P1 item is
+unknown. A priority without unknown items still has an exact count. When a whole
+input fails, the record holds only `complete: false`, the `timestamp` and a
+`reason` from the fixed failure set. That covers an unreadable job record,
+ticket or pool file, an archived job missing from its index, and an extra ready
+store that could not be read. The raw counts are published as before. A partial
+census, or one from an older release, has no `refill_demand` at all.
+
+**Coverage.** The record adds no tracker or forge request. It reads the local
+job ledger, its archive and the queue, and reuses the open pull requests the
+pass already listed. Its limits are:
+
+- An item in a repository outside `[velocity] repos` is `pr-unknown`. So is one
+  whose repository had no complete listing in this pass: more than 50 open pull
+  requests on GitHub, a Forgejo listing that stopped before its last page, or a
+  frozen repository.
+- The forge comes from `forge_by_repo` or else from `[velocity] repos`. The
+  recruiter reads the checkout's origin instead.
+- With `ready_hauls` on, an item that passes every filter is `haul-unknown`,
+  because only the grouped listing shows which items a haul has bound.
+- An item without a priority is in neither level, as in the raw counts.
+- Governor admission, harness caps, disk space, jobs on peer hosts and the checks
+  at launch are not applied. An eligible item can still be refused there.
+- It describes ranked refill only. Ready-work events and manual launches do not
+  use the label or the one-attempt rule.
+- It describes one moment. An item can be eligible in one pass and launched
+  before the next.
+
+For an alert on unused slots, keep the raw backlog visible and add this record
+as the explanation. Only a number in `eligible` is evidence:
+
+| Reading, with the raw count above zero | Meaning |
+| --- | --- |
+| `eligible` is 0, mostly the reason `ineligible` | sprint supply is missing: ready work lacks the label |
+| `eligible` is 0, mostly `attempted` | the labelled work has had its automatic attempt and needs a person |
+| `eligible` stays above 0 with `recruit` on and room for that priority | eligible demand is stuck |
+| `eligible` is above 0 without room | the pool is full, paused or reserved |
+| `eligible` is `null`, or the record is absent or failed | unknown: alert on the raw count as before |
+
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
 new ephemeral spawn, a crew dispatch, or a turn running in the lead's own pane.
 A turn that waits for a deploy or another long command is a running turn. A
