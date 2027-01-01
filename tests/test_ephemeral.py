@@ -9686,6 +9686,35 @@ def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
         eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
 
 
+def test_admission_cleanup_starts_job_below_floor(store, monkeypatch, capsys):
+    from shantytown import tool_caches
+    root, _, launched = store
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 2\nunattended = false\nrequire_verified_identity = true\n"
+        "disk_floor_gb = 25\ncache_before_spawn = true\n")
+    state = _disk(monkeypatch, 22)
+    cache = root / "uv"
+    cache.mkdir()
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    original = tool_caches.shutil.which
+    monkeypatch.setattr(tool_caches.shutil, "which",
+                        lambda name, *a, **kw: "/fake/uv" if name == "uv" else original(name, *a, **kw))
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "pgrep":
+            return subprocess.CompletedProcess(cmd, 1)
+        if cmd[0] == "du":
+            return subprocess.CompletedProcess(cmd, 0, "8388608" if state["free"] == 22 else "0")
+        if cmd == ["/fake/uv", "cache", "prune"]:
+            state["free"] = 30
+        return subprocess.CompletedProcess(cmd, 0, str(cache) if cmd[0] == "/fake/uv" else "")
+
+    monkeypatch.setattr(tool_caches, "_run", run)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert len(launched) == 1 and not eph.tickets(root)
+    assert "freed=8589934592 bytes" in capsys.readouterr().err
+
+
 @pytest.fixture
 def codex_report(store, monkeypatch):
     root, panes, _ = store
