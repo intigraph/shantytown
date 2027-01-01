@@ -47,6 +47,10 @@ features that verify signatures do not work. A controller that needs them needs 
 runtime that ships it in the standard library directory, because `-S` keeps
 `site-packages` off the import path.
 
+This build does not check that the standard library or the shared libraries are
+complete. That is for the runtime builder's own verification. If a module is
+missing, the controller refuses to start.
+
 ## Build
 
 ```sh
@@ -95,6 +99,8 @@ All of this happens before it imports any application code, except the last row.
 uses the agent name from the environment. The controller has no such fallback.
 It also replaces inherited `PYTHON*` settings, so helpers that `st` starts with
 the same interpreter load the pinned application and not the current directory.
+A helper started with `-I` ignores those settings. It does not find the
+application, and fails.
 
 The controller adds these gates in front of `st`. It replaces none: the launcher
 still checks the catalog, the digest and the caller's UID for every operation,

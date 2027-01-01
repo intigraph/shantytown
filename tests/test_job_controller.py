@@ -189,6 +189,23 @@ def test_a_runtime_changed_after_its_pin_refuses(own, tmp_path, change, reason):
         jc.build(*arguments(own), tmp_path / 'out')
 
 
+@pytest.mark.parametrize('fault,reason', [
+    ('hard-link', 'single-link'), ('large', 'exceeds its bound'), ('many', 'exceeds its bound'),
+    ('linked-root', 'runtime directory required')])
+def test_an_unbounded_or_redirected_runtime_refuses(own, tmp_path, monkeypatch, fault, reason):
+    if fault == 'hard-link':
+        os.link(own.runtime / 'launcher', tmp_path / 'second-name')
+    elif fault == 'large':
+        monkeypatch.setattr(jc.bounded, '__defaults__', (len(ELF) - 1,))
+    elif fault == 'many':
+        monkeypatch.setattr(jc, 'MAX_ENTRIES', 10)
+    else:
+        (tmp_path / 'link').symlink_to(own.runtime)
+        own.runtime = tmp_path / 'link'
+    with pytest.raises(jc.Refused, match=reason):
+        jc.build(*arguments(own), tmp_path / 'out')
+
+
 @pytest.mark.parametrize('pin', ['', '0' * 64, 'A' * 64])
 def test_a_wrong_runtime_pin_refuses(inputs, tmp_path, pin):
     with pytest.raises(jc.Refused, match='pin|SHA256'):
@@ -217,10 +234,11 @@ def test_a_tree_is_not_a_source_commit(inputs, tmp_path):
 
 @pytest.mark.parametrize('fault,reason', [
     ('module', 'lacks a required controller module'), ('link', 'regular files only'),
-    ('shebang', 'fixed isolated interpreter'), ('bound', 'one unbound BINDING line')])
-def test_an_unsuitable_source_commit_refuses(inputs, tmp_path, fault, reason):
+    ('shebang', 'controller must use the fixed'), ('bound', 'one unbound BINDING line'),
+    ('launcher', 'launcher must use the fixed')])
+def test_an_unsuitable_source_commit_refuses(own, tmp_path, fault, reason):
     repo = tmp_path / 'repo'
-    subprocess.run(['git', 'clone', '-q', inputs.repo, repo], check=True, capture_output=True)
+    subprocess.run(['git', 'clone', '-q', own.repo, repo], check=True, capture_output=True)
     controller = repo / 'scripts/st-job-controller'
     text = controller.read_text()
     if fault == 'module':
@@ -229,10 +247,14 @@ def test_an_unsuitable_source_commit_refuses(inputs, tmp_path, fault, reason):
         (repo / 'shantytown/alias.py').symlink_to('cli.py')
     elif fault == 'shebang':
         controller.write_text(text.replace(' -BIS', '', 1))
+    elif fault == 'launcher':
+        for path in (repo / 'scripts/st-job-launcher', own.runtime / 'launcher'):
+            path.write_text('#!/usr/bin/python3\n')
+        own.pin = seal(own.runtime)
     else:
         controller.write_text(text.replace('BINDING = None', 'BINDING = {}'))
     with pytest.raises(jc.Refused, match=reason):
-        jc.build(repo, commit(repo), inputs.runtime, inputs.pin, ARCH, tmp_path / 'out')
+        jc.build(repo, commit(repo), own.runtime, own.pin, ARCH, tmp_path / 'out')
 
 
 def test_a_replace_ref_cannot_substitute_the_commit(inputs, tmp_path, built):
@@ -344,7 +366,8 @@ def installed(inputs, built, tmp_path, monkeypatch):
 
 
 def test_the_pinned_installation_is_admitted(installed):
-    installed.scope['admit']()
+    from shantytown import cli
+    assert installed.scope['admit']() is cli.main
     assert installed.scope['sys'].path[0] == str(installed.root / 'app')
     assert installed.environment == {
         'HOME': '/fixture', 'PYTHONPATH': str(installed.root / 'app'), 'PYTHONSAFEPATH': '1',
@@ -360,6 +383,7 @@ def test_the_pinned_installation_is_admitted(installed):
     ('sys', 'base_prefix', '/usr', 'private interpreter'),
     ('sys', 'executable', '/usr/bin/python3', 'private interpreter'),
     ('sys', 'path', [''], 'ambient'),
+    ('sys', 'path', ['lib/python3.12'], 'outside the private runtime'),
     ('sys', 'path', ['/usr/lib/python3/dist-packages'], 'outside the private runtime'),
     ('os', 'getresuid', lambda: (0, 0, 0), 'unprivileged controller'),
     ('os', 'getresuid', lambda: (51000, 51000, 0), 'unprivileged controller'),
@@ -377,7 +401,7 @@ def test_a_wrong_process_refuses_before_any_application_import(installed, where,
 @pytest.mark.parametrize('fault,reason', [
     ('unbound', 'unbound'), ('receipt', 'another runtime'), ('altered', 'file differs'),
     ('module', 'missing or extra'), ('extra', 'missing or extra'), ('link', 'missing or extra'),
-    ('launcher', 'launcher differs'), ('writable', 'mutable'), ('writable-self', 'mutable'),
+    ('launcher', 'launcher differs'), ('large', 'unbounded'), ('writable', 'mutable'), ('writable-self', 'mutable'),
     ('foreign', 'mutable')])
 def test_a_changed_installation_refuses_before_any_application_import(installed, fault, reason):
     module = installed.root / 'app/shantytown/job_apply.py'
@@ -396,6 +420,8 @@ def test_a_changed_installation_refuses_before_any_application_import(installed,
         (installed.root / 'app/alias').symlink_to('/tmp')
     elif fault == 'launcher':
         installed.launcher.write_text('#!/usr/bin/python3\n')
+    elif fault == 'large':
+        installed.scope['MAX_FILE'] = 1
     elif fault == 'writable':
         module.chmod(0o666)
     elif fault == 'writable-self':
@@ -437,6 +463,15 @@ def test_the_real_file_refuses_under_the_host_interpreter(built, flags):
                             capture_output=True, text=True, timeout=30)
     assert (answer.returncode, answer.stdout) == (1, '')
     assert answer.stderr.startswith('refused: ') and 'Traceback' not in answer.stderr
+
+
+def test_a_missing_module_is_a_refusal_not_a_traceback(built, tmp_path):
+    source = (built[0] / 'controller').read_text()
+    assert source.count('\n    check_process()\n    check_runtime()\n') == 1
+    path = tmp_path / 'controller'  # no application on its import path
+    path.write_text(source.replace('\n    check_process()\n    check_runtime()\n', '\n'))
+    answer = subprocess.run([sys.executable, '-BIS', path], capture_output=True, text=True, timeout=30)
+    assert (answer.returncode, answer.stderr) == (1, 'refused: ModuleNotFoundError\n')
 
 
 def test_children_load_the_pinned_application_not_the_working_directory(installed, tmp_path):

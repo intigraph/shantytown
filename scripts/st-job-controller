@@ -114,22 +114,23 @@ def check_identity():
 
 
 def admit():
-    """Every gate, in order; nothing of the application is imported before the
-    runtime that holds it is verified."""
+    """Every gate in order, then `st` itself. Nothing of the application is
+    imported before the runtime that holds it is verified."""
     check_process()
     check_runtime()
     isolate_children()
     sys.path.insert(0, str(ROOT / 'app'))
     check_identity()
+    from shantytown.cli import main
+    return main
 
 
 if __name__ == '__main__':
     try:
-        admit()
+        main = admit()
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
             ImportError) as error:
         reason = error if isinstance(error, Refused) else type(error).__name__
         print(f'refused: {reason}', file=sys.stderr)
         raise SystemExit(1)
-    from shantytown.cli import main
     raise SystemExit(main())
