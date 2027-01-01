@@ -1,5 +1,5 @@
-"""A job's report says who refused a call: kind, source and, if the harness names
-it, the rule. Made-up transcripts only, and never a word of the command."""
+"""A job's report says who refused a call: kind and source, and that the rule is
+unknown. Made-up transcripts only, and never a word of the command."""
 import json
 import os
 
@@ -59,24 +59,19 @@ def test_a_rule_denial_without_an_identifier_says_unknown(collect):
 
 
 @pytest.mark.parametrize("named", [
-    {"rule": RULE}, {"matched": {"toolName": "Bash", "ruleContent": "gh api:*"}}])
-def test_a_rule_the_harness_names_is_reported(collect, named):
+    {"rule": RULE},                                       # equals a rule st writes
+    {"reason": "Write"}, {"toolName": "Write"},           # a bare tool name is one too
+    {"matched": {"toolName": "Bash", "ruleContent": "gh api:*"}},
+    {"rule": {"toolName": "Write"}},
+    {"rule": RULE, "other": "Bash(gh pr merge:*)"},
+    {"rule": f"Bash({COMMAND_TEXT})"}, {"rule": [RULE]}, {"rule": 7}])
+def test_no_undocumented_field_is_taken_for_the_rule(collect, named):
     found = collect(_line(**named))
-    assert found["groups"][0]["rule"] == RULE
-    assert f"rule={RULE}" in _report(found)
-
-
-@pytest.mark.parametrize("named", [
-    {"rule": f"Bash({COMMAND_TEXT})"},                                  # not a rule st writes
-    {"rule": RULE + " " + COMMAND_TEXT},
-    {"rule": {"toolName": "Bash", "ruleContent": COMMAND_TEXT}},
-    {"rule": {"toolName": COMMAND_TEXT, "ruleContent": ["x"]}},
-    {"rule": [RULE]}, {"rule": 7},
-    {"rule": RULE, "other": "Bash(gh pr merge:*)"}])              # two rules: ambiguous
-def test_an_identifier_st_cannot_prove_is_unknown_and_not_copied(collect, named):
-    found = collect(_line(**named))
-    assert found["groups"][0]["rule"] == "unknown"
-    assert COMMAND_TEXT not in json.dumps(found) + _report(found)
+    assert found["groups"] == [{"kind": "permission-rule", "source": "localSettings",
+                                "rule": "unknown", "count": 1}]
+    assert "rule=unknown" in _report(found)
+    for text in (COMMAND_TEXT, RULE, "Write"):
+        assert text not in json.dumps(found) + _report(found)
 
 
 @pytest.mark.parametrize("bad", [COMMAND_TEXT, "rm -rf x", "a" * 33, "", {"x": COMMAND_TEXT}, 3])
@@ -105,6 +100,63 @@ def test_allowed_calls_only_is_a_known_zero_and_adds_nothing_to_the_report(colle
     assert _report(found) == ""
 
 
+@pytest.mark.parametrize("decision", [
+    "deny", "Reject", "cancelled", "", None, 3, ["reject"], {"decision": "reject"}, COMMAND_TEXT])
+def test_an_unfamiliar_decision_without_a_kind_is_never_no_denials(collect, decision):
+    found = collect(_line(decision="accept"), _line("toolu_2", decision=decision, kind=None))
+    assert found["state"] == "unknown"
+    assert _report(found).startswith("Denied calls: UNKNOWN (")
+    assert "does not recognise" in _report(found)
+    assert COMMAND_TEXT not in json.dumps(found) + _report(found)
+
+
+@pytest.mark.parametrize("value", [None, {}, [], "reject", COMMAND_TEXT, {"source": "config"}])
+def test_a_decision_record_in_another_shape_is_not_no_denials(collect, value):
+    odd = _line("toolu_2", kind=None)
+    odd["permissionDecision"] = value
+    found = collect(_line(decision="accept"), odd)
+    assert found["state"] == "unknown" and "does not recognise" in _report(found)
+    assert COMMAND_TEXT not in json.dumps(found) + _report(found)
+
+
+def test_a_known_denial_stays_beside_an_unfamiliar_decision(collect):
+    found = collect(_line(decision="accept"), _line("toolu_2"),
+                    _line("toolu_3", decision="deny", kind=None, message=COMMAND_TEXT))
+    assert (found["state"], found["count"]) == ("partial", 1)
+    report = _report(found)
+    assert "harness: 1 or more" in report and "Coverage is incomplete" in report
+    assert "- 1x kind=permission-rule, source=localSettings, rule=unknown" in report
+    assert "does not recognise" in report
+    assert COMMAND_TEXT not in json.dumps(found) + report
+
+
+def test_every_reason_for_incomplete_coverage_is_named(collect):
+    odd, cut = _line("toolu_2", decision="deny", kind=None), json.dumps(_line("toolu_3"))[:-9]
+    for lines, state in (((odd, cut), "unknown"), ((_line(), odd, cut), "partial")):
+        found = collect(*lines)
+        assert found["state"] == state
+        assert "does not recognise" in _report(found) and "unreadable" in _report(found)
+
+
+def test_a_denial_kind_counts_whatever_the_decision_word_is(collect):
+    odd = _line(decision="deny", kind=None)
+    odd["toolDenialKind"] = "permission-rule"
+    assert (collect(odd)["state"], collect(odd)["count"]) == ("known", 1)
+
+
+@pytest.mark.parametrize("extra", [{}, {"reasonType": None, "ruleSource": None}])
+def test_recognised_decisions_leave_no_note_on_coverage(collect, extra):
+    found = collect(_line(decision="accept", **extra), _line("toolu_2", kind=None))
+    assert (found["state"], found["count"]) == ("known", 1)
+    assert "incomplete" not in _report(found) and "or more" not in _report(found)
+
+
+def test_a_denial_without_a_call_id_is_still_counted(collect):
+    bare = _line()
+    del bare["message"], bare["uuid"]
+    assert collect(bare, bare)["count"] == 2
+
+
 def test_the_field_names_inside_a_command_or_its_output_are_not_a_denial(collect):
     quoted = _line(decision="accept")
     quoted["message"]["content"][0]["content"] = json.dumps(_line())
@@ -124,6 +176,21 @@ def test_what_st_cannot_read_is_unknown_never_none(collect):
     assert "unreadable" in _report(collect(cut))
     old = {k: v for k, v in _line().items() if k not in ("permissionDecision", "toolDenialKind")}
     assert "records no permission decisions" in _report(collect(old))
+
+
+@pytest.mark.parametrize("cut", [True, False])
+def test_an_interrupted_last_result_is_not_no_denials(collect, tmp_path, cut):
+    """Cut before its decision, the line holds no word that marks a denial."""
+    whole = json.dumps({k: v for k, v in _line("toolu_2").items() if k != "toolDenialKind"})
+    last = whole[:whole.index('"permissionDecision"') - 2] if cut else whole
+    path = _write(tmp_path / "home", tmp_path / "ws" / "eph-task-a1b2c3",
+                  _line(decision="accept"), last)
+    path.write_text(path.read_text().rstrip("\n"))
+    found = collect()
+    if not cut:             # only the newline is missing: the denial is readable
+        assert (found["state"], found["count"]) == ("known", 1)
+    else:
+        assert found["state"] == "unknown" and "unreadable" in _report(found)
 
 
 def test_a_truncated_line_beside_a_readable_denial_says_the_count_may_be_low(collect):
@@ -187,9 +254,3 @@ def test_a_reader_that_fails_never_stops_the_ending(tmp_path, monkeypatch):
     bodies = _end(tmp_path, rec)
     assert "Denied calls: UNKNOWN" in bodies[0] and COMMAND_TEXT not in "".join(bodies)
     assert eph.read(tmp_path, rec["name"])["result"]["verdict"] == "blocked"
-
-
-def test_the_deny_rules_a_job_gets_can_all_be_named():
-    job = {"job": "task", "harness": "claude"}
-    assert set(eph._task_deny(job)) <= job_denials.st_deny_rules()
-    assert set(eph._DENY) <= job_denials.st_deny_rules()

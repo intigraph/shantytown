@@ -4346,20 +4346,31 @@ This says who decided, not whether the refusal was right.
 - `kind`: what refused the call, such as a permission rule, a hook or the classifier.
 - `source`: where that decision came from. `localSettings` is the settings file
   that st writes into the job's workspace.
-- `rule`: the deny rule, only when the harness names it and it equals a deny rule
-  that st writes. Otherwise it is `unknown`. Claude Code 2.1.358 names no rule in
-  its record, so expect `unknown`. st does not compare the command with its rules
-  to find a likely one: that would be a guess reported as a fact.
+- `rule`: always `unknown`. The published documentation of Claude Code names no
+  field that says which rule refused a call. st does not take a value that merely
+  equals one of its deny rules for the answer, and does not compare the command
+  with its rules to find a likely one: both would be a guess reported as a fact.
 
 The record and the report never hold the command, the tool input or the message
 the job saw. A denial is not shown to be wrong because its rule is unknown: the
 refusal stands, and the job still stops and reports it.
 
-A job with no refused call has no such paragraph. When st cannot tell, the report
-says `Denied calls: UNKNOWN` with the reason: no transcript, an unreadable one, or
-a harness version that records no decisions. Only Claude jobs are read; for any
-other harness the record is `state: "unsupported"` and the report has no
-paragraph, which does not mean that nothing was refused.
+st recognises two decision words, `accept` and `reject`, and the harness's own
+denial kind. Any other decision without a denial kind, such as `deny`, could be a
+refusal under another name. It is never read as "nothing was refused":
+
+- With no recognised refusal, the report says `Denied calls: UNKNOWN` with the
+  reason. The same holds for a missing or unreadable transcript, and for a harness
+  version that records no decisions.
+- With recognised refusals, they stay in the report. The count then reads
+  `1 or more. Coverage is incomplete:`, followed by the reason.
+
+A job whose calls were all recognised and allowed has no such paragraph.
+
+Two things are not read, so a report without the paragraph does not cover them:
+
+- Transcripts of subagents. Only the job's own sessions are read.
+- Harnesses other than Claude. Their record is `state: "unsupported"`.
 
 ## Entities used in the end report
 

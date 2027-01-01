@@ -7,17 +7,18 @@ reads the harness's own decision metadata once, when the result is recorded, and
 keeps three facts per denial: kind, source and rule.
 
 It never keeps the command, the tool input, the message the model saw, or any
-other free text. Kind and source must look like the harness's fixed labels. A
-rule is kept only when it equals a deny rule that st writes, so a transcript
-cannot put its own words into a report that way.
+other free text. Kind and source must look like the harness's fixed labels.
 
 Claude Code writes the metadata on the line of the tool result (seen in 2.1.358;
 the transcript format is not a published interface):
 - ``toolDenialKind``, for example ``permission-rule``;
 - ``permissionDecision``: ``decision``, ``source``, ``reasonType``, ``ruleSource``.
-None of these names the rule, so the rule is normally "unknown". It is never
-worked out by comparing the command with the rules: that would be st's guess at
-the harness's matcher, written down as if the harness had said it.
+
+The rule is always "unknown". The published documentation names no field that says
+which rule refused a call, and st does not fill the gap. An earlier version took
+any value equal to one of st's deny rules for the rule, so a bare tool name such
+as "Write" passed as one: equal text does not show that the harness meant a rule.
+Comparing the command with the rules would be a guess at the harness's matcher.
 """
 from __future__ import annotations
 
@@ -30,6 +31,11 @@ MAX_GROUPS = 10
 #: The harness's labels are short words: permission-rule, localSettings,
 #: user_reject. Digits, spaces and punctuation are what commands and tokens have.
 _LABEL = re.compile(r"[A-Za-z][A-Za-z_-]{0,31}")
+#: The decision words the monitoring reference documents. Any other word may be a
+#: denial under a new name, so it is a gap in the coverage and never "allowed".
+ALLOWED, REJECTED = "accept", "reject"
+UNREADABLE = "part of the job transcript is unreadable"
+UNRECOGNISED = "the transcript holds permission decisions that st does not recognise"
 
 
 def _label(*values) -> str:
@@ -38,30 +44,6 @@ def _label(*values) -> str:
         if isinstance(value, str) and _LABEL.fullmatch(value):
             return value
     return UNKNOWN
-
-
-def st_deny_rules() -> frozenset:
-    """Every Claude deny rule st itself writes into a job's settings."""
-    from . import ephemeral, read_only_job
-    return frozenset([*ephemeral._DENY, *ephemeral._TASK_DENY, *ephemeral.ROOT_DENY,
-                      *read_only_job.CLAUDE_DENY])
-
-
-def _named_rule(decision: dict, rules) -> str:
-    """The rule the harness named, or "unknown".
-
-    No version seen names one, so no field name can be relied on: any field of
-    the decision counts, as rule text or in the ``toolName``/``ruleContent`` form
-    the hooks reference documents. Two different rules are ambiguous: unknown."""
-    named = set()
-    for value in decision.values():
-        if isinstance(value, dict) and isinstance(value.get("toolName"), str):
-            content = value.get("ruleContent")
-            value = (f"{value['toolName']}({content})" if isinstance(content, str)
-                     else value["toolName"])
-        if isinstance(value, str) and value in rules:
-            named.add(value)
-    return named.pop() if len(named) == 1 else UNKNOWN
 
 
 def _call_key(record: dict, fallback):
@@ -74,39 +56,47 @@ def _call_key(record: dict, fallback):
     return record["uuid"] if isinstance(record.get("uuid"), str) else fallback
 
 
-def _read(paths, rules) -> dict:
-    denied, results, decisions, unreadable = {}, 0, 0, 0
+def _read(paths) -> dict:
+    denied, results, decisions, gaps = {}, 0, 0, set()
     for path in paths:
         try:
             lines = Path(path).open(encoding="utf-8", errors="replace")
         except OSError:
-            unreadable += 1         # the other sessions' denials still count
+            gaps.add(UNREADABLE)    # the other sessions' denials still count
             continue
         with lines:
             for number, line in enumerate(lines):
                 results += '"tool_result"' in line
-                if '"permissionDecision"' not in line and '"toolDenialKind"' not in line:
+                # A result whose write was interrupted can end before its decision,
+                # and would read as allowed: an unfinished line is parsed too.
+                unfinished = '"tool_result"' in line and not line.endswith("\n")
+                if not unfinished and ('"permissionDecision"' not in line
+                                       and '"toolDenialKind"' not in line):
                     continue
                 try:
                     record = json.loads(line)
                 except (ValueError, RecursionError):
-                    unreadable += 1
+                    gaps.add(UNREADABLE)
                     continue
                 # Only the line's own fields count. The same words inside a
                 # command or its output are the job's text, not a decision.
-                if not isinstance(record, dict):
+                if not isinstance(record, dict) or not (
+                        "permissionDecision" in record or "toolDenialKind" in record):
                     continue
+                decisions += 1
                 decision = record.get("permissionDecision")
                 decision = decision if isinstance(decision, dict) else {}
-                decisions += bool(decision)
-                if decision.get("decision") != "reject" and not record.get("toolDenialKind"):
+                word = decision.get("decision")
+                if word != REJECTED and not record.get("toolDenialKind"):
+                    if word != ALLOWED:
+                        gaps.add(UNRECOGNISED)
                     continue
                 denied[_call_key(record, (str(path), number))] = (
                     _label(record.get("toolDenialKind"), decision.get("reasonType")),
-                    _label(decision.get("ruleSource"), decision.get("source")),
-                    _named_rule(decision, rules))
-    if not denied and unreadable:
-        return {"state": UNKNOWN, "reason": "part of the job transcript is unreadable"}
+                    _label(decision.get("ruleSource"), decision.get("source")))
+    reason = "; ".join(sorted(gaps))
+    if not denied and gaps:
+        return {"state": UNKNOWN, "reason": reason}
     if not denied and results and not decisions:
         # An older harness writes no decisions: that is no answer, not "none".
         return {"state": UNKNOWN, "reason": "this harness version records no permission decisions"}
@@ -114,9 +104,10 @@ def _read(paths, rules) -> dict:
     for facts in denied.values():
         groups[facts] = groups.get(facts, 0) + 1
     ordered = sorted(groups.items(), key=lambda entry: (-entry[1], entry[0]))
-    return {"state": "partial" if unreadable else "known", "count": len(denied),
-            "groups": [{"kind": kind, "source": source, "rule": rule, "count": count}
-                       for (kind, source, rule), count in ordered[:MAX_GROUPS]],
+    return {"state": "partial" if gaps else "known", "count": len(denied),
+            **({"reason": reason} if gaps else {}),
+            "groups": [{"kind": kind, "source": source, "rule": UNKNOWN, "count": count}
+                       for (kind, source), count in ordered[:MAX_GROUPS]],
             "groups_omitted": max(0, len(ordered) - MAX_GROUPS)}
 
 
@@ -129,7 +120,7 @@ def collect(rec: dict, *, home: Path | None = None) -> dict:
         paths = claude_transcripts(rec, Path(home) if home is not None else Path.home())
         if not paths:
             return {"state": UNKNOWN, "reason": "no transcript found for the job workspace"}
-        return _read(paths, st_deny_rules())
+        return _read(paths)
     except OSError:
         # The error text can hold a private path; its class says enough.
         return {"state": UNKNOWN, "reason": "the job transcript could not be read"}
@@ -145,9 +136,9 @@ def report_lines(rec: dict) -> str:
         return f"Denied calls: UNKNOWN ({found['reason']})."
     if not found.get("count"):
         return ""
+    partial = found["state"] == "partial"
     lines = [f"Denied calls recorded by the harness: {found['count']}"
-             + (" or more (part of the transcript is unreadable)."
-                if found["state"] == "partial" else ".")]
+             + (f" or more. Coverage is incomplete: {found['reason']}." if partial else ".")]
     lines += [f"- {g['count']}x kind={g['kind']}, source={g['source']}, rule={g['rule']}"
               for g in found["groups"]]
     if found.get("groups_omitted"):
