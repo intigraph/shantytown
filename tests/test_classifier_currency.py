@@ -1,5 +1,6 @@
 """The PR classifier's answer counts only from a current execution copy."""
 import os
+import runpy
 import subprocess
 import sys
 import time
@@ -294,10 +295,12 @@ def test_the_private_package_form_runs_the_file_that_is_compared(private_package
     source, root = private_package
     publish(source, "scripts/lib/operations.py", "class Operations:\n    where = __file__\n")
     pull(root)
-    code = (f"import runpy; print(runpy.run_path({str(root / 'scripts/lib/helper.py')!r})"
-            "['operations']().where)")
-    ran = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
-    assert ran.stdout.strip() == str(root / "scripts/lib/operations.py")
+    try:
+        made = runpy.run_path(str(root / "scripts/lib/helper.py"))["operations"]()
+    finally:
+        for name in ("_private_operations", "_private_operations.operations"):
+            sys.modules.pop(name, None)
+    assert made.where == str(root / "scripts/lib/operations.py")
     files = currency._closure(_helper(), root, {root / name for name in currency._DATA})[1]
     assert "scripts/lib/operations.py" in files
 
