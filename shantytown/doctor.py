@@ -494,6 +494,53 @@ def report(healths: list[Health], *, plans: list[InstallPlan] | None = None) -> 
     return "\n".join(lines)
 
 
+# --- yupana hooks: silent where the tool is missing, so said here, once ---------
+
+def yupana_expected(root) -> list[str]:
+    """What in this deployment's configuration counts on yupana. Empty = nothing.
+
+    The rendered hooks are no evidence: st renders them for everybody. Local
+    declarations come first; the kit's server list can be a graph read, so it is
+    asked only when none of them answers. Raises what that read raises."""
+    from . import hook_bundles
+    from .deployment import deployment_default
+    from .runtime import runs_yupana
+    why = [f"hook bundle {b.name!r} is registered" for b in hook_bundles.load(root).bundles
+           if any(runs_yupana(h.command) for h in b.hooks)]
+    if (deployment_default(root, "SHANTY_BASH_GUARD_RUNS_YUPANA") == "1"
+            and deployment_default(root, "SHANTY_BASH_GUARD")):
+        why.append("SHANTY_BASH_GUARD_RUNS_YUPANA=1")
+    if deployment_default(root, "SHANTY_RANKER") == "policy":
+        why.append("SHANTY_RANKER=policy")
+    if not why:
+        from .provision import expected_servers
+        if "yupana" in expected_servers(root):
+            why.append("the agent kit names a yupana MCP server")
+    return why
+
+
+def yupana_hooks(root, *, which=_which, expected=yupana_expected) -> tuple[int, str]:
+    """(exit code, rendered block). An empty block means nothing to say.
+
+    The rendered hook lines are silent on a host without yupana, and a hook that
+    never answers looks exactly like one that allows. So the missing tool is
+    named here, and only where the configuration expects it."""
+    if which("yupana") is not None:
+        return 0, ""
+    head = "\n  YUPANA HOOKS\n"
+    try:
+        why = expected(root)
+    except Exception as e:  # noqa: BLE001 — doctor reports uncertainty, never dies
+        return 2, (f"{head}  ? no runnable `yupana` on PATH, and could not tell whether this "
+                   f"deployment expects it: {type(e).__name__}: {e}")
+    if not why:
+        return 0, ""
+    return 1, (f"{head}  ✗ no runnable `yupana` on PATH, so its hooks do nothing here: no edit "
+               f"guard, no action trace, no briefing\n"
+               f"      expected because {'; '.join(why)}\n"
+               f"      fix: install yupana, or put its directory on the agents' PATH")
+
+
 # --- the socket check: a dead-looking fleet must FAIL, not report -------------
 
 SOCKET_OK, SOCKET_WRONG, SOCKET_UNKNOWN = "ok", "WRONG", "unknown"
