@@ -21,6 +21,7 @@ without one the evidence is UNKNOWN and the lost review stays visible.
 """
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -35,6 +36,14 @@ RECHECK_S = 3600
 RECHECK_APPROVED_S = 24 * 3600
 
 APPROVED, UNPROVED, NONE = "approved", "unproved", "none"
+
+#: The first line of an approval comment. People write who they are behind the head, and
+#: the merge gates' own pattern, which takes the bare line only, missed every one of those.
+#: The note is never read: the head is the one in front of it, and a note proves no reviewer.
+_APPROVE = re.compile(
+    r"APPROVE at (?:head )?([0-9a-f]{40})(?: \((?:[^()]|\([^()]*\))*\))?\.?")
+#: A change request only takes an approval back, so any line that starts as one is enough.
+_CHANGES = re.compile(r"REQUEST CHANGES\b")
 
 
 def _split(pull) -> tuple[str, int] | None:
@@ -110,13 +119,14 @@ def _opinions(api, provider, path: str, issue: str) -> list[tuple]:
                           "dismissed" if dismissed else word, row["commit_id"]))
     if provider.comment_approvals:
         for row in history(api, issue + "/comments", provider.name):
-            said = eph._VERDICT_COMMENT.fullmatch((row["body"] or "").split("\n", 1)[0].rstrip())
-            if not said or not inside(row):
+            first = (row["body"] or "").split("\n", 1)[0].rstrip()
+            said = _APPROVE.fullmatch(first)
+            if not (said or _CHANGES.match(first)) or not inside(row):
                 continue
             # An edited comment does not say when it became an approval, or of what.
             edited = row["created_at"] != row["updated_at"]
             found.append((verdict_time(row["updated_at"]), _login(row), "edited" if edited else
-                          "approve" if said[1] == "APPROVE" else "changes", said[2]))
+                          "approve" if said else "changes", said and said[1]))
     return sorted(found, key=lambda row: row[0])
 
 

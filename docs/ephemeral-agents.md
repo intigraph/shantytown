@@ -2104,11 +2104,13 @@ gate reads it. An approval counts when all of this is proved:
 - The pull request belongs to that repository, by its id, and is merged. The approval is
   for exactly the head the forge names as merged, also when the dropped ticket names an
   older one.
-- It is a forge review, or on GitHub a comment whose whole first line is
-  `APPROVE at head <sha>` and that was never edited. On GitHub the reviewer is an OWNER,
-  MEMBER or COLLABORATOR.
-- It is that login's latest word. A later change request by the same login or a dismissal
-  takes it back.
+- It is a forge review, or on GitHub a comment that was never edited and whose first line
+  is `APPROVE at head <sha>` or `APPROVE at <sha>`, with the full SHA. A note in
+  parentheses may follow, as in `APPROVE at <sha> (independent review).` st does not read
+  the note: it proves no reviewer, and a SHA in it is not the approved head. On GitHub the
+  reviewer is an OWNER, MEMBER or COLLABORATOR.
+- It is that login's latest word. A dismissal takes it back, and so does a later change
+  request by the same login, also any comment that starts with `REQUEST CHANGES`.
 - The reviewer is not the author. Another login proves that. When both use one login, a
   trusted [signed verdict](#signed-verdicts-one-github-account) of another agent at that head must.
 

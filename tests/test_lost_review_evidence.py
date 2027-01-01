@@ -195,6 +195,80 @@ def test_the_signed_verdict_is_the_one_the_merge_gate_trusts(
                            signers={"s": "k"})] if graph else [])
 
 
+# --- the approvals people wrote ---------------------------------------------------------------
+
+# First lines of approvals on three merged pull requests, each at its merged head. Only the
+# names of the reviewers and of the items are replaced.
+WRITTEN = [
+    ("0044f834f55937781095683b6f32ba120488b731",
+     "APPROVE at head 0044f834f55937781095683b6f32ba120488b731 (reader, live non-author review "
+     "for item-1; native pr-risk review e9873dc5 accepted on record cfdb2d75)"),
+    ("7b03e4f05587122e277b2671efdc7c58002a9057",
+     "APPROVE at 7b03e4f05587122e277b2671efdc7c58002a9057 (independent non-author review)."),
+    ("8d3c8d1876973a7795b1a2b1baa5b4f606e1c240",
+     "APPROVE at head 8d3c8d1876973a7795b1a2b1baa5b4f606e1c240 (reader, item-1.20; carries my "
+     "APPROVE at a658af9a5092bb7ecc295e6603696c5e1d03de88).")]
+
+
+@pytest.mark.parametrize("head, first", WRITTEN)
+@pytest.mark.parametrize("login, signed, state, asked", [
+    ("reader", False, {}, 0), ("writer", True, {}, 1), ("writer", False, {"it-1": "unproved"}, 1)])
+def test_an_approval_with_a_note_behind_the_head_counts_like_a_bare_one(
+        root, forge, monkeypatch, head, first, login, signed, state, asked):
+    heads = []
+    monkeypatch.setattr(ev, "_signed_for", lambda _root: lambda *a: heads.append(a[-1]) or signed)
+    lose(root)
+    forge.pull(head=head, comments=[comment(f"{first}\r\n\r\nRead it all.", login=login)])
+    assert tend(root) == state
+    assert heads == [head] * asked
+
+
+@pytest.mark.parametrize("record", [
+    # The head that was read comes first. One quoted in the note is another, older approval.
+    {"comments": [comment(f"APPROVE at head {OTHER} (reader; carries my APPROVE at {HEAD}).")]},
+    {"comments": [comment(f"APPROVE at {OTHER} (not {HEAD})")]},
+    {"comments": [comment(f"APPROVE at head {HEAD} (reader)", edited=T2)]},
+    {"comments": [comment(f"APPROVE at head {HEAD} (reader)", inside="NONE")]},
+    {"comments": [comment(f"> APPROVE at head {HEAD} (reader)")]},
+    {"comments": [comment(f"APPROVE at head {HEAD}{HEAD} (reader)")]},
+    {"comments": [comment(f"APPROVE at head {HEAD[:12]} (reader)")]},
+    {"comments": [comment(f"APPROVE at head {HEAD} (reader) once the tests pass (all)")]},
+    {"comments": [comment(f"APPROVE at head {HEAD} (reader")]},
+    {"comments": [comment(f"APPROVE at head {HEAD}?")]},
+    {"comments": [comment(f"APPROVE at head {HEAD} is wrong")]}])
+def test_a_note_does_not_make_an_approval_of_another_text(root, forge, record):
+    lose(root)
+    forge.pull(**record)
+    assert tend(root) == {"it-1": "none"}
+
+
+@pytest.mark.parametrize("first", [
+    f"REQUEST CHANGES at head {HEAD} (reader)", f"REQUEST CHANGES at {HEAD}.",
+    f"REQUEST CHANGES at head {HEAD}: see below", f"REQUEST CHANGES at head {HEAD[:12]}",
+    "REQUEST CHANGES", "REQUEST CHANGES (reader), I missed a case"])
+def test_a_later_change_request_takes_an_approval_back_however_it_goes_on(root, forge, first):
+    """Reading too little here would hide a change that its reviewer refused in the end."""
+    lose(root)
+    forge.pull(comments=[comment(at=T1), comment(first, at=T2)])
+    assert tend(root) == {"it-1": "none"}
+    forge.pull(comments=[comment(first, at=T1), comment(at=T2)])
+    assert tend(root, NOW + ev.RECHECK_S) == {}
+
+
+def test_a_long_note_is_read_in_one_go(root, forge):
+    lose(root)
+    forge.pull(comments=[comment(f"APPROVE at head {HEAD} (" + "(a) " * 15_000)])
+    began = time.monotonic()
+    assert tend(root) == {"it-1": "none"}
+    assert time.monotonic() - began < 2
+
+
+def test_the_pattern_of_the_merge_gates_still_takes_only_the_bare_line():
+    assert eph._VERDICT_COMMENT.fullmatch(f"APPROVE at head {HEAD}")
+    for _head, first in WRITTEN:
+        assert not eph._VERDICT_COMMENT.fullmatch(first)
+
+
 # --- evidence that is not there ---------------------------------------------------------------
 
 @pytest.mark.parametrize("spoil", [
