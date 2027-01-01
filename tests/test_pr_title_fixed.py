@@ -23,9 +23,29 @@ def _script():
     "feat!: drop the old flag", "docs: one", "style: not a release type",
     "fix(census): name the reason (#1421)", "Fix the thing", "fix(ranking):no space",
     f"fix({TRACKED}): tracker id", f"fix: mentions {TRACKED}.7", "fix: two\nlines", "", None,
+    "fix: mentions task-abc123",
 ])
-def test_local_title_rule_matches_the_ci_script(title):
+@pytest.mark.parametrize("prefixes", [None, "", "task", "task,Bad!"])
+def test_local_title_rule_matches_the_ci_script(monkeypatch, title, prefixes):
+    if prefixes is not None:
+        monkeypatch.setenv(tr.TRACKER_PREFIXES_ENV, prefixes)
     assert tr.title_ok(title) == _script().valid(title)
+
+
+@pytest.mark.parametrize("prefixes,tracked_ok,notices", [
+    (None, False, 1), ("", False, 1), ("task,Bad!", False, 1), ("task", True, 0)])
+def test_the_drain_says_once_that_the_built_in_list_is_in_force(
+        monkeypatch, capsys, prefixes, tracked_ok, notices):
+    if prefixes is not None:
+        monkeypatch.setenv(tr.TRACKER_PREFIXES_ENV, prefixes)
+    assert [tr.title_ok(f"fix: mentions {TRACKED}") for _ in range(2)] == [tracked_ok] * 2
+    assert capsys.readouterr().err.count("built-in tracker prefix list is in force") == notices
+
+
+def test_the_drain_reads_the_prefixes_from_the_deployment_file(tmp_path, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text('[env]\nSHANTY_TRACKER_ID_PREFIXES = "task"\n')
+    monkeypatch.setenv("SHANTY_ROOT", str(tmp_path))
+    assert not tr.title_ok("fix: mentions task-abc123")
 
 
 def test_a_status_context_failure_is_never_title_only():

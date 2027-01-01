@@ -42,7 +42,10 @@ installed startup before the isolated upload job. It creates no tag or GitHub
 release and does not rebuild an old release from current main.
 
 Future successful normal releases publish automatically after their existing
-gates. A failed or cancelled gate cannot reach PyPI. PyPI uploads are immutable:
+gates. A failed or cancelled gate cannot reach PyPI; to continue such a release,
+see [restarting a release](releases.md#restart-a-release-that-stopped-before-publication).
+
+PyPI uploads are immutable:
 if an upload fails, inspect PyPI's project/version JSON and the action result
 before retrying. Do not enable `skip-existing` to hide a partial upload or a
 conflicting release. Source rollback prevents future publishing; it does not

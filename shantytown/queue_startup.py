@@ -72,7 +72,7 @@ def composer_refused(why):
                         r"empty composer in \S+ not confirmed; nothing added\)", why))
 
 
-def record(root, harness, *, queued, delivered, failure):
+def record(root, harness, *, queued, delivered, failure, refused=False):
     """Return true only to the launcher that opens a new hold."""
     from .ephemeral import lock
     if not queued and not delivered:
@@ -88,7 +88,7 @@ def record(root, harness, *, queued, delivered, failure):
         elif before == 2:
             return False
         else:
-            after = before + 1 if composer_refused(failure) else 0
+            after = before + 1 if refused or composer_refused(failure) else 0
         if before != after:
             if after:
                 counts[harness] = after

@@ -67,7 +67,7 @@ def test_an_ORDINARY_card_leaves_the_sandbox_exactly_as_it_was(tmp_path):
     assert "approval_policy" not in launch
     assert "--dangerously-bypass-approvals-and-sandbox" not in launch
     # and the daemon still starts, unchanged
-    assert "codex remote-control start --json" in launch
+    assert "codex remote-control start -c features.memories=false" in launch
 
 
 def test_an_attended_TASK_JOB_daemon_gets_its_narrow_profile(tmp_path, monkeypatch, request):

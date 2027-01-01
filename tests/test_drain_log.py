@@ -4,6 +4,7 @@ import io
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -71,8 +72,11 @@ def test_a_dropped_ticket_names_the_log(queued, monkeypatch):
         return real(a, **k)
     monkeypatch.setattr(cli, "_cmd_spawn", crash)
     _st(root, "--drain")
-    assert "launch crashed: RuntimeError: fixture crash" in notices[0]
-    assert f"; launcher log: {drain_log.path(root)}. Kept at " in notices[0]
+    dropped, = eph.dropped(root, time.time())
+    assert "launch crashed: RuntimeError: fixture crash" in dropped["reason"]
+    assert f"; launcher log: {drain_log.path(root)}" in dropped["reason"]
+    assert "startup failed. Kept at " in notices[0]
+    assert "fixture crash" not in notices[0] and "launcher log" not in notices[0]
     assert "fixture crash" in drain_log.path(root).read_text()
 
 

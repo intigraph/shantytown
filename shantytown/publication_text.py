@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -479,7 +480,8 @@ def inventory_digests(read, commit):
         return ()
 
 
-def commits(read, base, head, *, item_exists=None, public=True):
+def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge="github",
+            public_base=None):
     """Scan branch-authored messages and additions, excluding imported history."""
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     if not re.fullmatch(sha, base or "") or not re.fullmatch(sha, head or ""):
@@ -490,11 +492,13 @@ def commits(read, base, head, *, item_exists=None, public=True):
             raise ValueError("ambiguous or missing merge base")
         span = ancestor + ".." + head
         # Following all parents imports main's messages and additions through a
-        # merge-forward. Only the branch's non-merge commits introduce work.
+        # merge-forward. Keep merge IDs for reviewed paths without importing
+        # a first-parent patch containing the other branch's changes.
         options = ("--first-parent", "--no-merges")
         messages = read("log", *options, "--format=%B%x00", span)
         # Forcing text makes binary assets fail the caller's UTF-8 decode.
-        patch = read("log", *options, "--format=%H", "--patch", "--unified=0",
+        patch = read("log", "--first-parent", "--diff-merges=off", "--format=%H",
+                     "--patch", "--unified=0",
                      "--no-ext-diff", "--no-textconv", "--no-renames", span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
@@ -506,10 +510,11 @@ def commits(read, base, head, *, item_exists=None, public=True):
             line[1:] for line in patch.splitlines() if line.startswith("+"))])
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists, public=public)
-    _scan_patch(read, patch, head, item_exists=item_exists, public=public)
+    _scan_patch(read, patch, head, item_exists=item_exists, public=public,
+                repo=repo, forge=forge, base=base, public_base=public_base)
 
 
-def staged(read, message, *, public):
+def staged(read, message, *, public, repo=None, forge="github"):
     """Use Git's index (including an alternate index for a partial commit)."""
     item_exists = item_checker()
     scan([("commit message", message)], item_exists=item_exists, public=public)
@@ -523,7 +528,8 @@ def staged(read, message, *, public):
         patch = _common_additions([patch] + [read("diff", "--cached", *options, parent)
                                              for parent in merging])
     # The empty revision makes post-image reads use :path from the same index.
-    _scan_patch(read, patch, "", item_exists=item_exists, public=public)
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public, merging=merging,
+                repo=repo, forge=forge)
 
 
 def _merge_heads(read):
@@ -787,7 +793,66 @@ def _scan_script_lock(read, commit, path, item_exists):
     return text.splitlines()
 
 
-def _scan_patch(read, patch, head, *, item_exists, public):
+def _release_proofs(read, forge, repo):
+    # Walk-up discovery can find a policy supplied by the candidate itself.
+    root = os.environ.get("SHANTY_ROOT")
+    if not root or not Path(root).is_absolute() or not isinstance(repo, str):
+        return {}
+    proofs = {path: proof for (provider, target, path), proof
+              in getattr(policy(), "publication_release_pins", {}).items()
+              if provider == forge and target == repo}
+    if proofs:
+        from .config import config_path
+        try:
+            tree = Path(read("rev-parse", "--show-toplevel").strip()).resolve(strict=True)
+            if config_path(root).resolve().is_relative_to(tree):
+                raise ValueError
+        except Exception:
+            raise Refused("publication refused: release policy origin unproved") from None
+    return proofs
+
+
+def _release_lines(read, commit, path, proof, item_exists):
+    """Only an independently reviewed whole file can bind a checksum to its use."""
+    expected, checksums = proof
+    try:
+        # Freeze the index once so mode, size and contents describe one blob.
+        tree = commit or read("write-tree").strip()
+        entry = read("ls-tree", "-lz", tree, "--", ":(literal)" + path)
+        meta, name = entry.removesuffix("\0").split("\t")
+        mode, kind, oid, size = meta.split()
+        if name != path or mode not in {"100644", "100755"} or kind != "blob":
+            raise ValueError
+        text = read("show", oid)
+        data = text.encode("utf-8")
+        # Text-mode Git readers can normalize CRLF or strip a final newline.
+        if (len(data) != int(size)
+                or hashlib.sha256(data).hexdigest() != expected):
+            raise ValueError
+    except Exception:
+        raise Refused("public publication refused: release digest provenance unproved") from None
+    lines = {}
+    seen = set()
+    for number, line in enumerate(text.split("\n"), 1):
+        for match in _PATTERNS["digest"].finditer(line):
+            if match.group() in checksums:
+                if match.group() in seen:
+                    raise Refused("public publication refused: ambiguous release digest")
+                seen.add(match.group())
+                lines.setdefault(number, []).append((line, match.start() + 1))
+    if seen != checksums:
+        raise Refused("public publication refused: missing release digest")
+    # Attributes can suppress every hunk. The reviewed hash proves identity,
+    # but only the listed digest positions may escape the ordinary scan.
+    for _, kind, number, column in findings([("release file", text)], item_exists=item_exists):
+        if kind == "digest" and any(col == column for _, col in lines.get(number, ())):
+            continue
+        raise Refused(f"public publication refused: release file: {kind} at {number}:{column}")
+    return lines
+
+
+def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github",
+                merging=(), base=None, public_base=None):
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
@@ -799,8 +864,62 @@ def _scan_patch(read, patch, head, *, item_exists, public):
     post_images = {}
     script_lines = None
     pending_script = False
+    proofs = _release_proofs(read, forge, repo) if public else {}
+
+    def reviewed_lines(revision):
+        # Binary and mode-only changes have no +++ header. Ask Git which
+        # configured files changed even when there are no additions to scan.
+        if not proofs:
+            return {}
+        # A merge can agree with its first parent and differ from another.
+        # Use the union of parent diffs for both the index and recorded merges.
+        if revision:
+            commands = [("diff-tree", "--root", "-m", "-r", "--no-commit-id", revision)]
+        else:
+            commands = [("diff", "--cached"), *(("diff", "--cached", parent) for parent in merging)]
+        changed = set()
+        try:
+            for command in commands:
+                names = read(*command, "--name-only", "-z", "--no-renames", "--",
+                             *(":(literal)" + name for name in proofs))
+                if names and not names.endswith("\0"):
+                    raise ValueError
+                changed.update(names.split("\0"))
+        except Exception:
+            raise Refused("publication refused: release paths unreadable") from None
+        reviewed = {}
+        for name in proofs.keys() & changed:
+            reviewed[name] = _release_lines(read, revision, name, proofs[name], item_exists)
+            if revision != head:
+                _release_lines(read, head, name, proofs[name], item_exists)
+        return reviewed
+
+    # A side branch can restore a file before merging, leaving every parent
+    # diff empty. Walk the graph without path simplification for pins only.
+    # A local tracking ref cannot prove that a side commit is already public.
+    remaining = set()
+    if proofs and head:
+        try:
+            exclusions = ["^" + base]
+            published = public_base() if public_base else None
+            if published is not None and published != base:
+                if not re.fullmatch(sha, published):
+                    raise ValueError
+                exclusions.append("^" + published)
+            remaining = set(read("rev-list", head, *exclusions).splitlines())
+            if any(not re.fullmatch(sha, rev) for rev in remaining):
+                raise ValueError
+        except Exception:
+            raise Refused("publication refused: release history unreadable") from None
+
+    pin_lines = {} if head else reviewed_lines("")
 
     def prove_literal(value, number):
+        if path in proofs:
+            for line, column in pin_lines[path].get(number, ()):
+                if line == value:
+                    proven_literals.add((len(additions), column))
+            return
         literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
         if not literal:
             return
@@ -823,7 +942,8 @@ def _scan_patch(read, patch, head, *, item_exists, public):
         if pending_script:
             raise Refused("public publication refused: missing script lock post-image")
         hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
-             workflow_checksums=workflow, release_checksums=True, public=public, test_vectors=test_path(path),
+             workflow_checksums=workflow, release_checksums=path not in proofs,
+             public=public, test_vectors=test_path(path),
              lockfile_checksums=lockfile_kind(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         hits = [hit for hit in hits
@@ -838,6 +958,8 @@ def _scan_patch(read, patch, head, *, item_exists, public):
         if re.fullmatch(sha, line):
             flush()
             commit = line
+            remaining.discard(commit)
+            pin_lines = reviewed_lines(commit)
             in_hunk = False
         elif line.startswith("diff --git "):
             flush()
@@ -850,6 +972,8 @@ def _scan_patch(read, patch, head, *, item_exists, public):
             pending_script = False
         elif not in_hunk and line.startswith("+++ b/"):
             path = line[6:].removesuffix("\t")
+            if path in proofs and path not in pin_lines:
+                raise Refused("publication refused: release path mismatch")
             if public and path.endswith(".py.lock"):
                 script_lines = _scan_script_lock(read, commit, path, item_exists)
                 pending_script = False
@@ -871,6 +995,16 @@ def _scan_patch(read, patch, head, *, item_exists, public):
         elif in_hunk and line.startswith(" "):
             new_line += 1
     flush()
+    for revision in remaining:
+        reviewed_lines(revision)
+
+
+def fetch_public_base(read, remote, revision):
+    """Fetch the exact forge-observed base even if local tracking refs lag."""
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision or ""):
+        raise Refused("publication refused: public base unproved")
+    read("fetch", "--no-tags", remote, revision)
+    return revision
 
 
 def check_push(checkout, urls, src, dst, *, run):
@@ -891,7 +1025,8 @@ def check_push(checkout, urls, src, dst, *, run):
         if not parsed or not from_host(parsed[0]).cli_transport:
             continue
         repo = "/".join(parsed[1:])
-        public = public_target(github, repo, forge="github")
+        info = read_target(github, repo, forge="github")
+        public = target_visibility(info, repo, forge="github")
         head = read("rev-parse", "--verify", src + "^{commit}").strip()
         try:
             remote = github(f"repos/{repo}/commits/{quote(dst, safe='')}")
@@ -907,4 +1042,13 @@ def check_push(checkout, urls, src, dst, *, run):
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             raise Refused("publication refused: destination history unreadable")
         read("fetch", "--no-tags", url, base)
-        commits(read, base, head, item_exists=item_exists, public=public)
+
+        def public_base():
+            default = info.get("default_branch")
+            if not default or default == dst:
+                return None
+            ref = github(f"repos/{repo}/git/ref/heads/{quote(default, safe='/')}")
+            return fetch_public_base(read, url, ref["object"]["sha"])
+
+        commits(read, base, head, item_exists=item_exists, public=public, repo=repo,
+                forge=from_host(parsed[0]).name, public_base=public_base)

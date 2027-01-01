@@ -470,6 +470,7 @@ def snapshot(host, governors, agents, *, now=None, hosts=None, admission_owner=N
         value[peer_items.KEY] = peer_items.census_rows(root)
         value[peer_items.REPORTS_KEY] = peer_items.census_reports(root, now=now)
         value[peer_items.STARTS_KEY] = peer_items.start_rows(root, now=now)
+        value[peer_items.REVIEWS_KEY] = peer_items.review_rows(root)
         value['admission_lock_warning'] = admission_hold_warning(root)
     value['admission_owner'] = admission_owner or (host if not hosts or len(hosts) == 1 else None)
     return value
@@ -874,8 +875,11 @@ class FleetGovernor:
                                             unrated_why=why, stale_why=stale))
         return out
 
-    def balance(self, now=None, local_agents=None, band=None):
-        """Which lane to feed next, or why we cannot say. NEVER holds anything."""
+    def balance(self, now=None, local_agents=None, band=None, lanes=None):
+        """Which lane to feed next, or why we cannot say. NEVER holds anything.
+
+        `lanes` names the lanes the caller can choose between. A stale or unrated
+        lane among those still leaves no preference; one outside them has no say."""
         if band is None:
             band = balance_mod.DEFAULT_BAND
             for g in self.governors.values():
@@ -883,7 +887,8 @@ class FleetGovernor:
                 if configured:
                     band = configured
                     break
-        return balance_mod.balance(self.lane_paces(now, local_agents), band)
+        paces = [p for p in self.lane_paces(now, local_agents) if lanes is None or p.lane in lanes]
+        return balance_mod.balance(paces, band)
 
     def admits_launch(self, harness, local_agents=None, *, administrators=(), target=None):
         from .ephemeral import PassingText
