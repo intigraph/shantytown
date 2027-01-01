@@ -15836,6 +15836,10 @@ def _cmd_doctor(a) -> int:
             g_rows = guard_mod.survey()
             print("\n" + guard_mod.render(g_rows))
             code = _fold_generic(code, guard_mod.worst_exit(g_rows))
+            yupana_code, yupana_text = doc.yupana_hooks(a.root)
+            if yupana_text:
+                print(yupana_text)
+                code = _fold_generic(code, yupana_code)
             code = _doctor_local_checks(a.root, code)
         return code
 

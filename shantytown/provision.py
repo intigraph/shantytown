@@ -903,6 +903,7 @@ def _with_capture_hook(text: str, root) -> str:
     the reason provisioning fails: a non-JSON / non-dict template passes through
     verbatim.
     """
+    from .hook_bundles import same_command_key
     from .runtime import (  # lazy import hygiene
         _capture_cmd,
         _yupana_action_outcome_cmd,
@@ -948,11 +949,13 @@ def _with_capture_hook(text: str, root) -> str:
     # No-kit launches may start from operator-owned workspace settings. Preserve
     # unrelated commands, including those sharing a group with an old capture.
     for event in ("PostToolUse", "PostToolUseFailure", "Stop"):
-        owned = {h["command"] for g in hooks[event] for h in g["hooks"]}
+        # By key, not by text: a file st wrote before the presence guard holds the
+        # bare line, and keeping it beside the guarded one would fire it twice.
+        owned = {same_command_key(h["command"]) for g in hooks[event] for h in g["hooks"]}
         preserved = []
         for group in original.get(event, []):
             commands = [h for h in group.get("hooks", [])
-                        if h.get("command") not in owned
+                        if same_command_key(h.get("command", "")) not in owned
                         and "shantytown.stats capture" not in h.get("command", "")]
             if commands:
                 preserved.append({**group, "hooks": commands})
