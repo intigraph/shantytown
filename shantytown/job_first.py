@@ -1,0 +1,63 @@
+"""Tell standing crew to turn work into ephemeral jobs, in one voice.
+
+Every injected text used to say "execute", because it was written before a pool
+existed. A crew agent read that at each session start, after each compaction and
+at each stop, and did by hand what a job could do beside three others. The
+wording lives here so the startup, stop, haul and tend texts cannot drift apart.
+
+Two facts gate it, and both fail toward the old text. The deployment must
+declare a pool: the built-in `max_agents` is not a declaration, and advice to
+use a pool nobody set up is advice every session fails to follow. And only
+JOB_MANAGERS may spawn, so any other role is told to ask its lead rather than
+given a command that refuses it.
+"""
+from __future__ import annotations
+
+from .ephemeral import JOB_MANAGERS, is_ephemeral_name
+
+BY_HAND = "Do by hand only what improves your lane or what no job can do."
+OWN_ITEM = ("Finish your own item yourself; a job cannot start other jobs "
+            "or hand its item on.")
+
+
+def pool(root) -> bool:
+    """Did this deployment declare an ephemeral pool that may launch jobs?"""
+    if not root:
+        return False        # no deployment to have declared one
+    from . import config
+    cfg, error = config.load_or_default(root)
+    return not error and cfg.ephemeral.declared and cfg.ephemeral.max_agents > 0
+
+
+def apply_ready(root) -> bool:
+    """May this deployment start an apply job? Spawn refuses one unless unattended
+    jobs are on and their UID is declared ready. An omitted `unattended` inherits
+    the administrator card, which is not read here, so it counts as off: naming a
+    job kind that spawn refuses costs every reader a failed command."""
+    if not pool(root):
+        return False
+    from . import config
+    policy = config.load_or_default(root)[0].ephemeral
+    return policy.unattended is True and policy.unattended_uid_ready
+
+
+def command(item: str = "<item>") -> str:
+    return f"`st agent spawn --ephemeral --job task --item {item} --repo OWNER/NAME`"
+
+
+def start(role: str, item: str = "<item>", *, apply: bool = False) -> str:
+    """How this role gets a job started for `item`. `apply` is apply_ready."""
+    if role in JOB_MANAGERS:
+        text = f"{command(item)} for a build or a fix, `--job review --pr N` for a review"
+        return text + (", `--job apply --ref SHA --limit GROUP --tags TAGS` for an install"
+                       if apply else "")
+    return f"ask your lead (`st inbox -d <lead> 'start a job for {item}'`)"
+
+
+def hint(root, card, item: str) -> str:
+    """What to do with a held item instead of executing it, or "" for the old text."""
+    if card is None or is_ephemeral_name(card.name) or not pool(root):
+        return ""
+    return (f"Turn {item} into an ephemeral job: {start(card.role, item, apply=apply_ready(root))}. "
+            f"Start independent items at the same time. {BY_HAND} If a job already has "
+            "it, leave it to that job.")

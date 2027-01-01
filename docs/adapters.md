@@ -295,6 +295,27 @@ Anything more and the tracker is driving the harness. The `files` implementation
 JSON files — exists to keep that honest and must stay in CI. Five backends ship: `files`, `beads`,
 `br`, `seeds` and the self-hosted forge adapter, chosen with `--backend` or `SHANTY_BACKEND`.
 
+## Shared tool cache paths
+
+The cache pass at a job end and in the reap sweep (`[ephemeral] tool_cache_margin_gb`,
+see [ephemeral agents](ephemeral-agents.md)) knows the data paths of the tools
+shantytown itself runs: GOCACHE through `go env`, uv's cache through `uv cache dir`,
+and pytest's `pytest-of-<user>`. It does not know where any other tool keeps its
+test temp, and must not: that would tie st to a tool it does not depend on. A
+deployment that wants such folders cleared names them:
+
+```toml
+[ephemeral]
+tool_cache_temp_globs = ["mytool-integration-*"]   # relative to the user's temp root
+tool_cache_allowed_roots = ["/Users/me/workspace"] # optional bound on every step
+```
+
+Each glob names folders directly in the temp root: a glob with `/` is refused, since
+walking a folder there would follow a link anyone can plant in a shared `/tmp`. A match is
+removed under the same rules as pytest's folders: unchanged for an hour, not a
+symlink, owned by the current user, and no test run live. The default list is
+empty, so with nothing configured no other tool's folder is touched.
+
 ## What "first-class" does not license
 
 It does not license reaching around the interface. The moment dispatch imports a beads type, or
@@ -483,7 +504,7 @@ admission tier; fresh/read-consistency requirements still apply.
 ### Owner-read cache consistency
 
 Complete owner displays have a separate invalidation generation from generic
-stale reads. A successful native `sd msg send` or `sd msg read` invalidates
+stale reads. A successful native `sd msg send`, `sd msg read` or `sd msg ack` invalidates
 generic and mailbox observations while preserving the bounded board-owner
 display: message windows are outside that board. Board writes, unknown commands,
 failed commands and uncertain outcomes invalidate both generations. This does
@@ -541,7 +562,16 @@ request budget or prove the SDK's internal request count.
 Owner projections additionally certify their queried graphs from the oldest
 consumed query/cache observation to a fixed post-read watermark using the bounded
 change feed. Query misses are published into the shared cache only after this
-whole-projection proof succeeds. Default roster status admission shares its
+whole-projection proof succeeds. On older boards, an HTTP 400 naming the exact
+unknown `#seeds-ephemeral` sibling on its first change page triggers a full
+uncached read within the existing retry budget. Recovery requires a complete
+JSON body matching a single valid `Content-Length` of at most 4,096 bytes.
+Folded or malformed headers, any `Transfer-Encoding` (including valid chunked
+framing) or any `Content-Encoding` prevent recovery. Owner and deferred projections
+then require the same store and log epoch and an unchanged global watermark
+across that fresh read. The reader never creates the graph.
+
+Default roster status admission shares its
 candidate query; explicitly shared render observations retain their scope.
 Duplicate per-query watermark reads are not
 needed inside that fence. Field requests bind at most 1,000 subjects while
@@ -640,6 +670,31 @@ fixture allowlist. With neither denylist configured, CI explicitly reports the
 skip. The repository supplies the mechanism; each deployment owns its list and
 fixture exceptions. This check does not modify runtime configuration or replace
 the pre-push guard.
+
+### What a fresh install shows
+
+`python scripts/check-fresh-install-names.py` measures what a stranger gets
+rather than what the repository tracks. It creates a new virtual environment in
+an empty temporary folder, installs the checkout with pip, and then searches the
+installed package and its metadata, the console scripts, the shipped `skills/`,
+`examples/`, `queries/` and `install.sh`, the files `st fleet init -y` writes
+into an empty project, and the output of `st --help`, `st-context --help` and
+that init. Its commands get a temporary `HOME` and an environment of only
+locale, temporary-folder, certificate, proxy and pip index settings, so the
+deployment running the check cannot leak into its result. The install needs pip to reach a package index, for the build
+backend and the runtime dependencies.
+
+It reads the same denylist as the lint (`--denylist FILE`, `ST_NAME_DENYLIST_FILE`
+or `ST_NAME_DENYLIST`; an empty list prints `SKIP`). A line may start with a class,
+one of `host:`, `domain:`, `org:`, `crew:` or `item:`. Its matches are reported
+under that class, and an unclassed line reports as `name`. Comments in shipped
+source do not count for `item`, because only an item ID that a stranger sees in
+help, a message or a generated file matters. Each match prints as
+`area<TAB>path:line<TAB>class`, where line 0 means the path itself. `--summary`
+adds counts per area and class. The exit code is 1 when the count exceeds
+`--baseline` or `ST_FRESH_INSTALL_BASELINE` (default 0) and 2 for invalid
+configuration or a failed install. `--keep DIR` keeps the installed tree for
+inspection, and `--installed DIR` searches an existing tree without installing.
 
 ## Local roster events (experimental, off by default)
 

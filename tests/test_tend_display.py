@@ -7,6 +7,8 @@ import pytest
 
 from shantytown import cli, crew_display_cache as cache, tend_display as display
 
+LINUX_ONLY = pytest.mark.linux_only('/proc boot_id for the display cache')
+
 
 @pytest.fixture
 def scoped(tmp_path, monkeypatch):
@@ -22,6 +24,7 @@ def payload():
                 busy=1, total=1, coverage=dict(scope='fleet', complete=True))
 
 
+@LINUX_ONLY
 def test_one_shared_producer_across_agents_and_sessions(scoped, monkeypatch):
     calls = []
     monkeypatch.setattr(display, 'bounded_observation', lambda *args: calls.append(args) or payload())
@@ -44,6 +47,7 @@ def test_scope_isolation_and_missing_never_falls_back_live(scoped, monkeypatch, 
     assert cli._cmd_crew(scoped) == 2
 
 
+@LINUX_ONLY
 def test_failed_refresh_retains_original_age_then_unknown(scoped, monkeypatch, capsys):
     clock = [1000.0]
     monkeypatch.setattr(display.time, 'monotonic', lambda: clock[0])
@@ -65,6 +69,7 @@ def test_failed_refresh_retains_original_age_then_unknown(scoped, monkeypatch, c
     assert 'UNKNOWN' in capsys.readouterr().out
 
 
+@LINUX_ONLY
 def test_concurrent_publication_atomic_and_single_flight(scoped, monkeypatch):
     calls = []
     def build(*args):

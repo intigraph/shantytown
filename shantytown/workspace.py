@@ -36,6 +36,7 @@ concurrent operations on a shared checkout swallowed one agent's commit and
 BOTH SIDES reported success. Present means present. That is the whole check.
 """
 from __future__ import annotations
+import fcntl
 import os
 import re
 import shutil
@@ -58,6 +59,10 @@ class WorkspaceError(RuntimeError):
     looks alive in `st crew`, and it reads someone else's CLAUDE.md or none at
     all. The loud refusal IS the feature.
     """
+
+
+class WorktreeConfigBusy(WorkspaceError):
+    """Another Git writer prevented worktree setup."""
 
 
 class WorktreeDamage(WorkspaceError):
@@ -426,13 +431,37 @@ def git_worktree_add(shared: Path, dest: Path, agent: str, base: str) -> None:
         cmd = ["git", "-C", str(shared), "worktree", "add", str(dest), branch]
     else:
         start = base if _ref_exists(base) else "HEAD"
-        cmd = ["git", "-C", str(shared), "worktree", "add", "-b", branch,
+        # The base selects a commit. Tracking it would make every parallel
+        # launch contend for the same repository's config.lock.
+        cmd = ["git", "-C", str(shared), "worktree", "add", "--no-track", "-b", branch,
                str(dest), start]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # Git can scan another add's worktrees/<name>/commondir while it is
+    # still empty. Linked checkouts share that registry and must lock the
+    # same directory inode. Keep fetch outside this critical section.
+    common = subprocess.run(
+        ["git", "-C", str(shared), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True)
+    directory = common.stdout.removesuffix("\n")
+    if common.returncode or not os.path.isabs(directory):
+        raise WorkspaceError(f"cannot find Git common directory for {shared}: {common.stderr.strip()}")
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise WorkspaceError(f"git worktree add for {agent} off {shared} failed: {exc}") from exc
     if r.returncode != 0:
-        raise WorkspaceError(
+        detail = (r.stderr or r.stdout).strip()
+        error = WorktreeConfigBusy if any(
+            "could not lock config file" in line and line.endswith(": File exists")
+            for line in detail.splitlines()
+        ) else WorkspaceError
+        raise error(
             f"git worktree add for {agent} off {shared} failed "
-            f"(exit {r.returncode}): {(r.stderr or r.stdout).strip()}"
+            f"(exit {r.returncode}): {detail}"
         )
 
 
@@ -753,7 +782,9 @@ def _git(dest: Path | str, *args: str, timeout: float = 60) -> "tuple[int, str]"
     r = run_with_group_timeout(["git", "-C", str(dest), *args], timeout,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True)
-    return r.returncode, (r.stdout or "").strip()
+    # Publication compares blob sizes and hashes, including the last newline.
+    out = r.stdout or ""
+    return r.returncode, out if args[:1] == ("show",) or "-z" in args else out.strip()
 
 
 def _git_push(dest: Path | str, *args: str,
@@ -1779,6 +1810,9 @@ def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
     dest = worktree_for(repo, agent)
     if not dest.is_dir():
         return False                     # nothing to clean — idempotent
+    from . import job_caller
+    if why := job_caller.refusal(root, "remove a worktree"):
+        raise WorkspaceError(why)
     # A RELOCATED worktree (root relief moved it and left a symlink) cannot be
     # removed by `git worktree remove`: git deletes the contents THROUGH the link,
     # then fails on the link, leaving an empty target and a dangling registry
@@ -1787,7 +1821,7 @@ def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
         raise WorkspaceError(
             f"{dest} is a relocated worktree (symlink to {dest.resolve()}); "
             f"--gc refuses BEFORE removing anything, because `git worktree remove` "
-            f"would delete its contents through the link (aegis-5ox). Nothing was "
+            f"would delete its contents through the link. Nothing was "
             f"changed. Retire it deliberately: remove the target with its owner, "
             f"then `git worktree prune` and the link."
         )

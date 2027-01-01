@@ -97,6 +97,16 @@ class Unsupported(Exception):
     """
 
 
+def _bound_job(record, name, harness):
+    """Only a current ledger binding distinguishes a job from a crew launch."""
+    from . import ephemeral as eph
+    return (isinstance(record, dict)
+            and record.get("name") == name
+            and record.get("harness") == harness
+            and record.get("job") in eph.JOBS
+            and record.get("state") in (eph.LAUNCHING, eph.LIVE))
+
+
 def _crew_launch_identity(card, root):
     """Carry a selected CLI credential path, never its contents, into either process."""
     from .crew_credentials import cli_environment, cli_launch_enabled
@@ -152,6 +162,75 @@ class Usage:
 
 def _count(value: object) -> int:
     return value if isinstance(value, int) and value >= 0 else 0
+
+
+# The ledger's ``usage.counting_version``. Records without the field were
+# written by version 1, which summed the usage of every transcript line and so
+# counted one API message once per content block (about 3x on one Mac session).
+# Old records are not rewritten; a reader compares versions instead.
+USAGE_COUNTING_VERSION = 2
+
+
+def claude_message_usages(session_path: str | Path, aliases: dict | None = None) -> dict:
+    """One usage dict per API message in a Claude transcript, keyed on message id.
+
+    Claude Code writes each content block of a response (thinking, text, every
+    tool_use) as its own ``assistant`` line, and every one repeats the message's
+    full usage; streaming rewrites of one message repeat it again. Summing lines
+    counted one message once per block, so the key is the message id (else the
+    request id), and the LAST usage seen wins because a streamed message's final
+    record carries its final output count. Only ``assistant`` lines count:
+    ``api-request-blob`` lines replay earlier conversation and must add nothing.
+    A line with neither id cannot be matched, so it counts alone, as before.
+
+    One message's lines need not all carry both ids: keyed by message id on one
+    line and only by request id on another, it counted twice. A line carrying
+    both records the request id as an alias of the message id, and a request-id
+    key already stored moves to the message id. ``aliases`` (request id to
+    message id) may be shared across the files of one job; it is filled here.
+    Raises OSError for an unreadable file."""
+    found: dict = {}
+    aliases = {} if aliases is None else aliases
+    with Path(session_path).open(encoding="utf-8", errors="replace") as fh:
+        for number, line in enumerate(fh):
+            try:
+                record = json.loads(line)
+                message = record.get("message") or {}
+                usage = message.get("usage") or {}
+            except (ValueError, AttributeError):
+                continue
+            if not isinstance(usage, dict) or not usage:
+                continue
+            kind = record.get("type")
+            if kind is not None and kind != "assistant":
+                continue
+            mid, rid = message.get("id"), record.get("requestId")
+            mid = mid if isinstance(mid, str) and mid else None
+            rid = rid if isinstance(rid, str) and rid else None
+            if mid and rid:
+                aliases[rid] = mid
+                found.pop(rid, None)    # an earlier request-id-only line of it
+            key = mid or (aliases.get(rid, rid) if rid else ("line", number))
+            found.pop(key, None)        # re-insert: order follows the last record
+            found[key] = usage
+    return found
+
+
+def usage_from_messages(usages) -> "Usage | None":
+    """Totals over per-message usage dicts; None when there were none."""
+    inp = cached = written = out = reasoning = 0
+    seen = False
+    for usage in usages:
+        seen = True
+        inp += _count(usage.get("input_tokens"))
+        cached += _count(usage.get("cache_read_input_tokens"))
+        written += _count(usage.get("cache_creation_input_tokens"))
+        out += _count(usage.get("output_tokens"))
+        reasoning += _count(usage.get("reasoning_output_tokens"))
+    if not seen:
+        return None
+    return Usage(inp, cached, written, out, reasoning,
+                 inp + cached + written + out + reasoning)
 
 
 @runtime_checkable
@@ -423,7 +502,7 @@ class ClaudeHarness:
             "SHANTY_REMOTE_CONTROL must be true or false; refusing to guess "
             f"the external-relay posture from {raw!r}")
 
-    def launch(self, card: Agent, settings_path: str, root=None) -> str:
+    def launch(self, card: Agent, settings_path: str, root=None, *, prepare=True) -> str:
         # --no-chrome: crew agents do not use the Chrome integration, and WITHOUT
         # this a first-run claude stops at a "Claude in Chrome extension detected"
         # consent prompt that BLOCKS the ready UI — so st agent new's verify never sees
@@ -445,6 +524,7 @@ class ClaudeHarness:
         # one card, never a default anybody inherits.
         from . import harness_options
         harness_options.warn_unsupported(card, self.name)
+        from .memory_lifecycle import launch_settings
         chrome = "--chrome" if harness_options.chrome(card) else "--no-chrome"
         flags = chrome
         from . import ephemeral
@@ -471,13 +551,14 @@ class ClaudeHarness:
         if profile is not None:
             if not profile["skills"]:
                 flags += " --disable-slash-commands"
-        if self._remote_control(root):
+        if not _bound_job(job, card.name, self.name) and self._remote_control(root):
             flags += f" --remote-control {card.name}"
         # --dangerously-skip-permissions is OPT-IN per agent (card.dangerous), never
         # global — a crew worker that must act without prompts sets it on its own
         # card; nobody else inherits it (the pilot, aegis-qdal.5).
         if card.dangerous:
             flags += " --dangerously-skip-permissions"
+        settings_path = launch_settings(settings_path, prepare=prepare)
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17, the other half of #9).
         # The field was persisted so a restart would not silently revert to the
         # default — and then the launcher never read it, so it reverted anyway.
@@ -535,6 +616,10 @@ class ClaudeHarness:
         carried_env += "".join(f"{key}={shlex.quote(value)} "
                                for key, value in grant_environment(root, card.name).items())
         root_env = f"SHANTY_ROOT={Path(root).resolve()} " if root else ""
+        # A job's uv cache leaves with its worktree (ephemeral.job_uv_cache_env).
+        if job:
+            root_env += "".join(f"{key}={shlex.quote(value)} "
+                                for key, value in ephemeral.job_uv_cache_env(root, job).items())
         # Carry the same declared actor for Seeds and the legacy tracker.
         # This is attribution, not an authenticated signing identity.
         # BEADS_ACTOR is WHO the tracker records for a create/close/reassign
@@ -556,12 +641,13 @@ class ClaudeHarness:
         st_roles = f"ST_ROLES={','.join(card.effective_roles())} "
         st_domain = f"ST_ROLE_DOMAIN={card.domain} " if card.domain else ""
         st_reports = f"ST_REPORTS_TO={card.reports_to} " if card.reports_to else ""
+        from .job_ssh import claude_env
         # Isolation introduces a noninteractive shell: replace it after setup so
         # tmux observes the agent as the foreground process-group leader.
         launch = (
-            f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{claude_env(root, card.name)}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
-            f"claude {flags} --settings {settings_path}"
+            f"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude {flags} --settings {shlex.quote(str(settings_path))}"
         )
         if overridden:
             # A long-lived tmux server can have a different environment
@@ -652,30 +738,13 @@ class ClaudeHarness:
         return found
 
     def read_usage(self, session_path: str | Path) -> Usage | None:
-        """Claude stores a usage delta on each assistant message; sum deltas."""
-        inp = cached = written = out = reasoning = 0
-        seen = False
+        """Sum one usage per API message: see ``claude_message_usages``."""
         try:
-            with Path(session_path).open(encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    try:
-                        usage = (json.loads(line).get("message") or {}).get("usage") or {}
-                    except (ValueError, AttributeError):
-                        continue
-                    if not isinstance(usage, dict) or not usage:
-                        continue
-                    seen = True
-                    inp += _count(usage.get("input_tokens"))
-                    cached += _count(usage.get("cache_read_input_tokens"))
-                    written += _count(usage.get("cache_creation_input_tokens"))
-                    out += _count(usage.get("output_tokens"))
-                    reasoning += _count(usage.get("reasoning_output_tokens"))
+            messages = claude_message_usages(session_path)
         except OSError:
             return None
-        if not seen:
-            return None
-        return Usage(inp, cached, written, out, reasoning,
-                     inp + cached + written + out + reasoning)
+        return usage_from_messages(messages.values())
+
     def read_bash_guard(self, text: str) -> "str | None":
         from .runtime import BASH_MATCHER
         try:
@@ -875,8 +944,26 @@ def codex_standalone_binary(home: Path) -> Path:
     return managed
 
 
+def _codex_job_binary(root: Path) -> Path:
+    """Pin the worker release even if a standing launch rewrites the PATH shim."""
+    worker = Path(root).resolve() / "settings" / "codex" / "worker"
+    standalone = worker / "packages" / "standalone"
+    selected = standalone / "current" / "codex"
+    try:
+        binary = selected.resolve(strict=True)
+        if (binary.is_relative_to(standalone) and binary.is_file()
+                and os.access(binary, os.X_OK)):
+            return binary
+    except (OSError, RuntimeError):
+        pass
+    raise Unsupported(
+        f"Job requires an executable worker Codex at {selected} inside {standalone}. "
+        "Refusing to fall back to PATH."
+    )
+
+
 def require_codex_model_version(model: str | None, binary: Path | None,
-                                home: Path) -> None:
+                                home: Path, *, bound_job: bool = False) -> None:
     """Reject known incompatible model/package pairs before creating a pane.
 
     Role-local updaters can leave an infrequently used role behind the model
@@ -885,6 +972,8 @@ def require_codex_model_version(model: str | None, binary: Path | None,
     that every model is available to the authenticated account.
     """
     minimum = {"gpt-6.1-sol": (0, 160, 0)}.get(model)
+    if bound_job and model == "gpt-6.3-astra":
+        minimum = (0, 177, 3)
     if minimum is None:
         return
     floor = ".".join(map(str, minimum))
@@ -1121,9 +1210,11 @@ class CodexHarness:
         credential_target = 'jobs' if is_ephemeral_name(card.name) else 'crew'
         has_delivered_credentials = bool(root and any(
             credential_target in row['to'] for row in load_launch_config(root).credentials))
-        capture_flags = (' -c features.shell_snapshot=false -c features.shell_snapshot_v2=false'
-                         if has_delivered_credentials else '')
-        flags += capture_flags
+        shared_flags = ""
+        if has_delivered_credentials:
+            shared_flags += " -c features.shell_snapshot=false -c features.shell_snapshot_v2=false"
+        flags += shared_flags
+        client_args = []
         # A bound job has no human to answer approval (aegis-8et). Tighten
         # approval only; keep its sandbox and exact command rules unchanged.
         # Use the controller ledger, not a name prefix as job authority.
@@ -1132,12 +1223,8 @@ class CodexHarness:
             job_record = eph.read(root, card.name) if root and eph.is_ephemeral_name(card.name) else None
         except (OSError, ValueError, TypeError) as error:
             raise Unsupported("job launch identity unreadable") from error
-        no_prompt = (isinstance(job_record, dict)
-                     and job_record.get("name") == card.name
-                     and job_record.get("harness") == "codex"
-                     and job_record.get("job") in eph.JOBS
-                     and job_record.get("state") in (eph.LAUNCHING, eph.LIVE))
-        if no_prompt:
+        bound_job = _bound_job(job_record, card.name, self.name)
+        if bound_job:
             flags += ' -c approval_policy="never"'
         daemon_start = ""
         from .session_storage import configured, Storage
@@ -1145,7 +1232,9 @@ class CodexHarness:
             session_storage = configured(root)
         except ValueError as error:
             raise Unsupported(str(error)) from error
-        remote_control = self._remote_control(root)
+        # Hooks spawned by a detached app-server lose the pane ancestry
+        # that proves they belong to the recorded job session.
+        remote_control = not bound_job and self._remote_control(root)
         if session_storage is not None and not remote_control:
             raise Unsupported("mount-required session storage needs an installed managed remote-control daemon; refusing local fallback")
         if remote_control:
@@ -1167,10 +1256,16 @@ class CodexHarness:
                     '[env] in shantytown.toml.',
                     file=sys.stderr,
                 )
-        require_codex_model_version(
-            model, managed if remote_control else (
-                Path(local) if (local := shutil.which("codex")) else None), home,
-        )
+        executable = "codex"
+        if bound_job:
+            binary = _codex_job_binary(root)
+            executable = shlex.quote(str(binary))
+        elif remote_control:
+            binary = managed
+        else:
+            local = shutil.which("codex")
+            binary = Path(local) if local else None
+        require_codex_model_version(model, binary, home, bound_job=bound_job)
         if remote_control:
             current = managed.parent
             path_shim_setup = codex_path_shim_setup(managed)
@@ -1196,12 +1291,13 @@ class CodexHarness:
             daemon_home = runtime_home(card.name)
             socket = daemon_home / "app-server-control" / "app-server-control.sock"
             # Unix-domain sockets have a small platform path ceiling (108 bytes
-            # on Linux, including the terminator). Codex otherwise spawns a
-            # daemon that can never become ready and reports only SUN_LEN.
-            if len(os.fsencode(socket)) >= 108:
+            # on Linux, 104 on macOS, including the terminator). Codex otherwise
+            # spawns a daemon that can never become ready and reports only SUN_LEN.
+            ceiling = 104 if sys.platform == "darwin" else 108
+            if len(os.fsencode(socket)) >= ceiling:
                 raise Unsupported(
                     f"Codex Remote Control socket path is too long ({len(os.fsencode(socket))} "
-                    f"bytes, maximum 107): {socket}. Set XDG_RUNTIME_DIR to a "
+                    f"bytes, maximum {ceiling - 1}): {socket}. Set XDG_RUNTIME_DIR to a "
                     "short private directory."
                 )
             # DURABILITY: rollouts must not live on tmpfs (aegis-tx4fiy).
@@ -1285,7 +1381,8 @@ class CodexHarness:
             #
             # Same contract as the TUI flag: opt-in on ONE card, never a default.
             # A card without `dangerous` keeps codex's sandbox exactly as before.
-            daemon_sandbox = '-c approval_policy="never" ' if no_prompt else ""
+            daemon_sandbox = ""
+            daemon_args = []
             if card.dangerous:
                 daemon_sandbox = ("-c sandbox_mode=\"danger-full-access\" "
                                   "-c approval_policy=\"never\" ")
@@ -1295,9 +1392,7 @@ class CodexHarness:
                 # roots, written by the spawner into this card's own daemon
                 # home. Every other card reads nothing here.
                 from .ephemeral import codex_daemon_sandbox_args
-                job_args = codex_daemon_sandbox_args(card.name, daemon_home)
-                if job_args:
-                    daemon_sandbox += " ".join(shlex.quote(x) for x in job_args) + " "
+                daemon_args = codex_daemon_sandbox_args(card.name, daemon_home, job_record) or []
 
             # Start is idempotent for THIS card, then attach its TUI to its Unix
             # socket. The per-card identity prefix is load-bearing: it is the
@@ -1313,7 +1408,7 @@ class CodexHarness:
                 f"env -u TMUX_PANE -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}"
                 f"{codex_mod().HOME_VAR}={daemon_home} "
                 "codex remote-control start "
-                f"{daemon_sandbox}{capture_flags + ' ' if capture_flags else ''}"
+                f"{daemon_sandbox}{shlex.join(codex_mod().memory_args(daemon_args))}{shared_flags} "
                 "--json"
             )
             stop = (
@@ -1382,9 +1477,8 @@ class CodexHarness:
             # StoreUnproven, the same no-network failure the profile fixes.
             from .ephemeral import codex_daemon_sandbox_args
             from .codex_daemon import runtime_home
-            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name))
-            if job_args:
-                flags += " " + " ".join(shlex.quote(x) for x in job_args)
+            client_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name), job_record) or []
+        flags += " " + shlex.join(codex_mod().memory_args(client_args))
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17/#9), same as claude.
         # `--model` is codex's long form of -m (shared_options.rs). Same
         # card -> role -> fleet ladder as ClaudeHarness: resolving in ONE helper
@@ -1398,7 +1492,7 @@ class CodexHarness:
         # the role set OPAQUELY (GitHub #37). None of that is Claude Code's; it
         # is how a shantytown agent knows who it is, whatever program it runs.
         launch = (
-            f"{daemon_start}exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
+            f"{daemon_start}exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}{codex_mod().HOME_VAR}={shlex.quote(str(home))} {executable} {flags}"
         )
         # NO SECRET REACHES THE SESSION ENVIRONMENT (aegis-6qau3t). This used to
         # read `set -a; . <root>/provision/secrets.env; set +a;` so that codex

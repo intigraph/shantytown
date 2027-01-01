@@ -13,6 +13,12 @@
 # job's own home and --runner the command prefix that runs a probe as the job
 # user (default: sudo -n -u USER --). The test suite uses these to show the
 # probes turning red when the "job user" can read a controller file.
+#
+# --groups-only runs just the group-membership check and its ACL probe for
+# --user NAME with private --gid GID, against --operator-home and --target
+# paths. --tool-dir DIR puts DIR first on PATH so the tests can stand in for
+# dscl, id and ls; it is refused in any other mode, so a readiness run never
+# reads accounts through substituted tools.
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -21,6 +27,10 @@ JOBS="/Library/Application Support/Shantytown/jobs"
 HELPER=/usr/local/libexec/st-job-launcher
 PRINCIPAL=""
 ISOLATION_ONLY=0
+GROUPS_ONLY=0
+TOOL_DIR=""
+USERNAME=""
+JOB_GID=""
 RUNNER=""
 JOB_HOME=""
 OPERATOR_HOME=""
@@ -36,6 +46,10 @@ nl='
 while [ $# -gt 0 ]; do
     case $1 in
         --isolation-only) ISOLATION_ONLY=1 ;;
+        --groups-only) GROUPS_ONLY=1 ;;
+        --tool-dir) shift; TOOL_DIR=${1:?--tool-dir needs a directory} ;;
+        --user) shift; USERNAME=${1:?--user needs a name} ;;
+        --gid) shift; JOB_GID=${1:?--gid needs a number} ;;
         --runner) shift; RUNNER=${1:?--runner needs a command} ;;
         --home) shift; JOB_HOME=${1:?--home needs a path} ;;
         --operator-home) shift; OPERATOR_HOME=${1:?--operator-home needs a path} ;;
@@ -46,10 +60,81 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+if [ -n "$TOOL_DIR" ]; then
+    [ "$GROUPS_ONLY" = 1 ] || { echo "--tool-dir is only for --groups-only" >&2; exit 2; }
+    PATH=$TOOL_DIR:$PATH
+fi
+
 field() { plutil -extract "$1" raw -o - "$2" 2>/dev/null; }
 attr() { dscl . -read "/Users/$USERNAME" "$1" 2>/dev/null | sed -n "s/^[^:]*$1: *//p" | head -1; }
+# Values of one attribute in a `dscl -read` record held in $record: dscl puts
+# them after "Key:" or, when long, on indented lines that follow it.
+rec_attr() {
+    printf '%s\n' "$record" | awk -v k="$1:" '
+        $1 == k { f = 1; sub(/^[^:]*: ?/, ""); if ($0 != "") print; next }
+        f && /^ / { sub(/^ /, ""); print; next }
+        { f = 0 }'
+}
 
-if [ "$ISOLATION_ONLY" = 0 ]; then
+# Every local account is in everyone (12) and localaccounts (61), and macOS
+# nests those two into other groups: Public Folder sharing
+# (com.apple.sharepoint.group.N) and _lpoperator. A correctly isolated job
+# user was failed for being in them. A membership is accepted only when it
+# is implied by that nesting, is named here, and the ACL probe below shows
+# the group carries no entry on a protected path. A direct entry for the
+# user in any group fails, and so does a membership the script cannot
+# explain.
+IMPLIED=""
+check_groups() {
+    user_uuid=$(dscl . -read "/Users/$USERNAME" GeneratedUID 2>/dev/null | awk '$1 == "GeneratedUID:" {print $2}')
+    everyone_uuid=$(dscl . -read /Groups/everyone GeneratedUID 2>/dev/null | awk '$1 == "GeneratedUID:" {print $2}')
+    local_uuid=$(dscl . -read /Groups/localaccounts GeneratedUID 2>/dev/null | awk '$1 == "GeneratedUID:" {print $2}')
+    if ! by_name=$(dscl . -list /Groups GroupMembership 2>/dev/null) \
+        || ! by_uuid=$(dscl . -list /Groups GroupMembers 2>/dev/null) \
+        || ! by_gid=$(dscl . -list /Groups PrimaryGroupID 2>/dev/null) \
+        || ! gids=$(id -G "$USERNAME" 2>/dev/null) \
+        || [ -z "$user_uuid" ] || [ -z "$everyone_uuid" ] || [ -z "$local_uuid" ] || [ -z "$gids" ]; then
+        fail "group memberships: cannot read the groups, the user's UUID or its GIDs"
+        return
+    fi
+    direct=$( {
+        printf '%s\n' "$by_name" | awk -v u="$USERNAME" '{for (i = 2; i <= NF; i++) if ($i == u) {print $1; break}}'
+        printf '%s\n' "$by_uuid" | awk -v u="$user_uuid" '{for (i = 2; i <= NF; i++) if ($i == u) {print $1; break}}'
+    } | sort -u | tr '\n' ' ')
+    if [ -z "$direct" ]; then
+        pass "no direct group memberships"
+    else
+        fail "direct member of: $direct(any group membership is a way out of isolation)"
+    fi
+    before=$FAILS
+    for gid in $gids; do
+        case $gid in "$JOB_GID"|12|61) continue ;; esac
+        name=$(printf '%s\n' "$by_gid" | awk -v g="$gid" '$2 == g {print $1; exit}')
+        if [ -z "$name" ]; then
+            fail "group GID $gid: no group record names it"
+            continue
+        fi
+        case " $direct" in *" $name "*) continue ;; esac
+        if ! record=$(dscl . -read "/Groups/$name" 2>/dev/null); then
+            fail "group $name (GID $gid): record unreadable"
+            continue
+        fi
+        nested=" $(rec_attr NestedGroups | tr '\n' ' ') "
+        via=""
+        case $nested in *" $everyone_uuid "*) via=everyone ;; esac
+        case $nested in *" $local_uuid "*) via="${via:+$via and }localaccounts" ;; esac
+        if [ -z "$via" ]; then
+            fail "group $name (GID $gid): membership is neither direct nor implied by everyone/localaccounts"
+            continue
+        fi
+        what=$(rec_attr RealName | head -1)
+        echo "NOTE implied group $name (GID $gid, \"${what:-no RealName}\"): every local account is in it because it nests $via"
+        IMPLIED="$IMPLIED$name $(rec_attr GeneratedUID | head -1)$nl"
+    done
+    [ -n "$direct" ] || [ -n "$IMPLIED" ] || [ "$FAILS" != "$before" ] || pass "no group memberships beyond its own"
+}
+
+if [ "$ISOLATION_ONLY" = 0 ] && [ "$GROUPS_ONLY" = 0 ]; then
     [ "$(uname -s)" = Darwin ] || { fail "platform: not macOS, cannot read native accounts"; echo "CHECK FAILED $FAILS"; exit 1; }
     [ "$(id -u)" = 0 ] || { fail "privilege: run with sudo so probes can run as the job user"; echo "CHECK FAILED $FAILS"; exit 1; }
     case $PRINCIPAL in ''|*[!a-z0-9-]*) fail "usage: name the slot principal (lowercase, digits, dashes)"; echo "CHECK FAILED $FAILS"; exit 1 ;; esac
@@ -92,13 +177,7 @@ if [ "$ISOLATION_ONLY" = 0 ]; then
     else
         fail "admin membership is yes or unknown"
     fi
-    # everyone (12) and localaccounts (61) are computed for every local user.
-    extra=$(id -G "$USERNAME" 2>/dev/null | tr ' ' '\n' | grep -vx -e "$JOB_GID" -e 12 -e 61 | tr '\n' ' ')
-    if id -G "$USERNAME" >/dev/null 2>&1 && [ -z "$extra" ]; then
-        pass "no group memberships beyond its own"
-    else
-        fail "extra group memberships: ${extra:-unknown} ($(id -Gn "$USERNAME" 2>/dev/null))"
-    fi
+    check_groups
     real=$JOB_HOME
     case $real in /private/*) ;; *) real=/private$real ;; esac
     if [ -d "$real" ] && [ "$(stat -f %u "$real")" = "$JOB_UID" ] && [ "$(stat -f %Lp "$real")" = 700 ]; then
@@ -121,6 +200,10 @@ if [ "$ISOLATION_ONLY" = 0 ]; then
     CONTROLLER_HOME=""
     [ -n "$CONTROLLER" ] && CONTROLLER_HOME=$(dscl . -read "/Users/$CONTROLLER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
     [ -n "$RUNNER" ] || RUNNER="sudo -n -u $USERNAME --"
+elif [ "$GROUPS_ONLY" = 1 ]; then
+    [ -n "$USERNAME" ] && [ -n "$JOB_GID" ] || { echo "--groups-only needs --user and --gid" >&2; exit 2; }
+    CONTROLLER_HOME=""
+    check_groups
 else
     [ -n "$JOB_HOME" ] || { echo "--isolation-only needs --home" >&2; exit 2; }
     [ -n "$RUNNER" ] || { echo "--isolation-only needs --runner" >&2; exit 2; }
@@ -131,7 +214,9 @@ as_job() { $RUNNER "$@" >/dev/null 2>&1; }
 
 # Positive control: if the runner cannot even reach the job's own home, every
 # "denied" below would be the runner failing, not isolation holding.
-if as_job /bin/test -w "$JOB_HOME"; then
+if [ "$GROUPS_ONLY" = 1 ]; then
+    :
+elif as_job /bin/test -w "$JOB_HOME"; then
     pass "probe control: job user can write its own home"
 else
     fail "probe control: job user cannot write $JOB_HOME, so denials below prove nothing"
@@ -154,7 +239,41 @@ if [ -z "$targets" ]; then
 fi
 
 old_ifs=$IFS
+# An implied group passes only when no protected path carries an ACL entry
+# for it (ls -le shows the entry by name, or by UUID when it cannot resolve).
 IFS=$nl
+for group in $IMPLIED; do
+    IFS=$old_ifs
+    gname=${group%% *}
+    guuid=${group#* }
+    seen=0
+    hits=""
+    IFS=$nl
+    for target in $targets; do
+        IFS=$old_ifs
+        [ -e "$target" ] || { IFS=$nl; continue; }
+        if ! acl=$(ls -lde "$target" 2>/dev/null); then
+            hits="${hits}unreadable ACL on $target; "
+        elif printf '%s\n' "$acl" | grep -F -e "group:$gname " -e "${guuid:-group:$gname }" >/dev/null; then
+            hits="${hits}ACL entry on $target; "
+        fi
+        seen=$((seen + 1))
+        IFS=$nl
+    done
+    IFS=$old_ifs
+    if [ -n "$hits" ]; then
+        fail "implied group $gname: $hits"
+    elif [ "$seen" -eq 0 ]; then
+        fail "implied group $gname: no protected path exists to show it gives nothing"
+    else
+        pass "implied group $gname has no ACL entry on any of $seen protected paths"
+    fi
+    IFS=$nl
+done
+IFS=$old_ifs
+
+IFS=$nl
+[ "$GROUPS_ONLY" = 1 ] && targets=""
 for target in $targets; do
     IFS=$old_ifs
     if [ ! -e "$target" ]; then

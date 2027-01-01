@@ -224,7 +224,7 @@ class Refiller:
         # An existing workable queue belongs to haul, including active work.
         # A blocked plate does not monopolize the member's remaining capacity.
         queues = feed_check.hauls([row for row in ready if workable(row)],
-                                 [row for row in active if workable(row)])
+                                 [row for row in active if workable(row)], log=self.log)
         owned_idle = [name for name in free if queues.get(name) and name not in pending]
         free = [name for name in free if not queues.get(name) and name not in pending]
         after = state.get('last_worker')
@@ -294,6 +294,8 @@ class Refiller:
                 kept = {item: at for item, at in seen.items() if item in current}
                 if kept:
                     laps[worker] = kept
+        from . import dream_drain
+        snapshot = dream_drain.active(self.root)
         for worker in free:
             if time.monotonic() - started >= self.budget:
                 observations[worker] = {'at': self.clock(), 'state': 'budget-exhausted'}
@@ -301,12 +303,16 @@ class Refiller:
             # Rotate after an attempted member, including an UNKNOWN preview;
             # otherwise a slow first member starves the rest on every tick.
             state['last_worker'] = worker
+            maximum = (dream_drain.limit(self.root, self.reg.get(worker), snapshot=snapshot)
+                       if snapshot[1] else None)
             seen = laps.setdefault(worker, {})
             for served_lane, row in lane_sequence(rows, quota, occupied):
                 if time.monotonic() - started >= self.budget:
                     observations[worker] = {'at': self.clock(), 'state': 'budget-exhausted'}
                     break
                 item = row['id']
+                if maximum is not None and priority(row) > maximum:
+                    continue
                 if item in reserved or item in seen:
                     continue
                 if feed_check.haul_hold_reason(self.root, worker):

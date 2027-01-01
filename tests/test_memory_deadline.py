@@ -10,6 +10,11 @@ from shantytown import memory_cli, memory_deadline as deadline
 from shantytown.memory_remote import Unproven
 
 
+# Scheduling delays can dwarf the actual work on busy runners. Keep fixture
+# waits separate from the one- and two-second budgets under test.
+_FIXTURE_TIMEOUT = 15
+
+
 def _fixture_process_exited(pid):
     from pathlib import Path
     try:
@@ -128,12 +133,30 @@ def test_exact_worker_refuses_missing_identity_without_network(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_real_default_two_second_budget(tmp_path):
+def test_real_default_two_second_budget(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+
+    # Measure the live worker deadline separately from scheduling its reap.
+    # A delayed SIGKILL cleanup otherwise replaces the deadline exception.
+    expired = []
+
+    class Worker(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            if input is None:
+                assert self.wait(timeout=_FIXTURE_TIMEOUT) == -signal.SIGKILL
+            try:
+                return super().communicate(input, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                expired.append(time.monotonic())
+                raise
+
+    monkeypatch.setattr(deadline.subprocess, 'Popen', Worker)
     command = worker(tmp_path, 'import time; time.sleep(20)')
     before = time.monotonic()
     with pytest.raises(Unproven, match='outcome unknown'):
         deadline._supervise(command, b'{}')
-    elapsed = time.monotonic() - before
+    elapsed = expired.pop() - before
     assert 1.9 <= elapsed < 3.3, elapsed
 
 
@@ -195,7 +218,7 @@ def test_real_one_second_scan_budget_refuses_late_worker(tmp_path):
 def test_worker_without_exclusive_parent_channel_refuses_before_work(tmp_path):
     import subprocess
     result = subprocess.run([sys.executable, '-m', 'shantytown.memory_deadline'],
-                            input=b'{}', capture_output=True, timeout=2)
+                            input=b'{}', capture_output=True, timeout=_FIXTURE_TIMEOUT)
     assert result.returncode == 2
     assert result.stdout == result.stderr == b''
 
@@ -219,10 +242,19 @@ with open({str(ready)!r} + '.pending', 'x') as stream:
     stream.flush()
     os.fsync(stream.fileno())
 os.rename({str(ready)!r} + '.pending', {str(ready)!r})
-time.sleep(30)
+time.sleep({_FIXTURE_TIMEOUT * 4})
 ''')
     parent_script = tmp_path / 'parent.py'
-    parent_script.write_text(f'''from shantytown.memory_deadline import _supervise
+    parent_script.write_text(f'''import subprocess
+from shantytown.memory_deadline import _supervise
+
+# Keep the real lifeline and process group, but prevent the supervisor's
+# two-second timeout from killing the worker before the test kills its parent.
+class FixtureProcess(subprocess.Popen):
+    def communicate(self, input=None, timeout=None):
+        return super().communicate(input, timeout={_FIXTURE_TIMEOUT * 2})
+
+subprocess.Popen = FixtureProcess
 _supervise({command!r}, b'{{}}', watch_parent=True)
 ''')
     # PYTHONPATH points at this isolated source, never installed runtime code.
@@ -231,7 +263,7 @@ _supervise({command!r}, b'{{}}', watch_parent=True)
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pid = None
     try:
-        end = time.monotonic() + 1.5
+        end = time.monotonic() + _FIXTURE_TIMEOUT
         while not ready.exists() and time.monotonic() < end:
             time.sleep(0.01)
         assert ready.exists(), 'worker did not reach positive ready control'
@@ -239,8 +271,8 @@ _supervise({command!r}, b'{{}}', watch_parent=True)
         assert os.getpgid(pid) == pid
         assert parent.poll() is None
         os.kill(parent.pid, signal.SIGKILL)
-        parent.wait(timeout=1)
-        end = time.monotonic() + 1
+        parent.wait(timeout=_FIXTURE_TIMEOUT)
+        end = time.monotonic() + _FIXTURE_TIMEOUT
         while time.monotonic() < end:
             if _fixture_process_exited(pid):  # Orphan reaping belongs to PID1.
                 break
@@ -250,7 +282,7 @@ _supervise({command!r}, b'{{}}', watch_parent=True)
     finally:
         if parent.poll() is None:
             parent.kill()
-            parent.wait(timeout=1)
+            parent.wait(timeout=_FIXTURE_TIMEOUT)
         if pid is not None:
             # This is only the exact newly-created fixture group, never a
             # service/crew PID. No surviving test process is left behind.

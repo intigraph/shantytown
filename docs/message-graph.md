@@ -391,7 +391,13 @@ counted unread page of up to 100 rows. It retains the native total and
 view (the plain listing and `--read`) use only that page, so their cost does not
 grow with the unread backlog; the plain listing shows that page newest first and
 reports the native total. `--read-id` reads each named receipt exactly with
-`sd msg show` (up to three IDs; more fall back to the listing). Exhaustive
+`sd msg show` (up to three IDs; more fall back to the listing). Each native row
+names its window, so acknowledging a listed message is one
+`sd msg ack ID --to ME --window W`. When that answers `marked: false`, one exact
+`sd msg show` separates an already read message (no error) from an absent or
+foreign one (refused). A failed or lost answer is UNKNOWN: nothing wider is read
+and the rest of the batch is not attempted. IDs without a known window, and an
+`sd` without `msg ack`, use `sd msg show` and `sd msg read`. Exhaustive
 readers, such as delivery and recovery scans, still enumerate when the page is
 incomplete.
 The configured message TTL remains owned by `sd`. Legacy seed mail still joins

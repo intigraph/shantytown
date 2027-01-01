@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 from shantytown import actor_identity as identity
 
+LINUX_ONLY = pytest.mark.linux_only('setpriv UID isolation')
+
 @pytest.fixture
 def policy(tmp_path, monkeypatch):
     monkeypatch.setattr(identity, 'TRUSTED_POLICY_OWNER', os.geteuid())
@@ -262,6 +264,7 @@ def test_launch_prefixes_refuse_invalid_config(tmp_path, value):
         config.load(tmp_path)
 
 
+@LINUX_ONLY
 def test_protected_launch_reads_prefix_config(tmp_path, monkeypatch):
     import shlex
     from shantytown import isolated_launch

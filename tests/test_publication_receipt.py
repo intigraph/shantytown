@@ -266,3 +266,53 @@ def test_the_reader_alone_never_emits_a_title_outcome():
     """--publish answers with a reason string; it must not reach the receipt."""
     result = dict(repo='owner/repo', pr=7, head=HEAD, title_kept='existing PR title kept: ...')
     assert receipts.receipt_of(result) == dict(repo='owner/repo', pr=7, head=HEAD)
+
+
+def test_failed_hold_comment_receipt_only_signals_a_retry(tmp_path):
+    rec, receipt, workspace = fixture(tmp_path)
+    rec["hold"] = True
+    eph.write(tmp_path, rec)
+    payload = receipts.receipt_of({**receipt, "hold": {"pending": {"body": "untrusted"}}})
+    assert payload == {**receipt, "hold_missing": True}
+    eph.record_publication(tmp_path, rec["name"], payload, workspace)
+    retry = eph.read(tmp_path, rec["name"])["hold_retry"]
+    assert retry["pr"] == 7 and "body" not in retry
+
+
+@pytest.mark.parametrize('kept', [None, True, False])
+def test_a_missed_hold_and_a_title_outcome_share_one_receipt(tmp_path, monkeypatch, kept):
+    """Neither optional field may displace the other on the way to the record."""
+    rec, receipt, workspace = fixture(tmp_path)
+    result = {**receipt, 'hold': {'pending': {'body': 'untrusted'}}, 'title_kept': 'existing PR title kept'}
+    payload = receipts.receipt_of(result, kept)
+    outcome = {} if kept is None else {'title_kept': kept}
+    assert payload == {**receipt, 'hold_missing': True, **outcome}
+    receipts.submit(tmp_path, rec['name'], payload, workspace)
+    assert receipts.merge(tmp_path, rec['name'], api=_forge(monkeypatch, receipt)) == 'publication recorded'
+    row = eph.read(tmp_path, rec['name'])
+    assert row['publication'] == payload and row['hold_retry']['pr'] == 7
+
+
+@pytest.mark.parametrize('retained', [False, True])
+def test_finish_keeps_receipt_details_out_of_checkpoint(tmp_path, monkeypatch, retained):
+    from shantytown import task_checkpoint
+    rec, _, _ = fixture(tmp_path)
+    detail = receipts._delta_note(dict(tested_head=HEAD, published_head='b' * 40,
+                                       delta_files=['one.py', 'two files.py'],
+                                       docs_only=False, delta_commits=1))
+
+    def merge(*args):
+        if retained:
+            raise eph.Refused('Verification failed.\nAdditional details.')
+        return 'publication recorded' + detail
+
+    summaries = []
+    monkeypatch.setattr(receipts, 'merge', merge)
+    monkeypatch.setattr(task_checkpoint, 'preserve',
+                        lambda *args, **kwargs: summaries.append(kwargs['summary']))
+    monkeypatch.setattr(eph, 'run_end', lambda *args: None)
+    monkeypatch.setattr(eph, 'notify', lambda *args, **kwargs: [])
+    result, _ = eph.finish(tmp_path, rec['name'], 'done', 'Fixed recovery.', 'report',
+                           persist_event=None, comment=None, schedule_teardown=lambda name: None, now=1)
+    assert ('Additional details.' if retained else detail) in result['result']['summary']
+    assert summaries == ['Fixed recovery.']

@@ -10,6 +10,8 @@ import sys
 import time
 import uuid
 
+from . import job_names
+
 CAPTURE_BYTES = 16_384
 STAGES = ('paste-end', 'enter-sent', 'verify')
 RETRY_STAGES = ('retry-check', 'retry-enter-sent')
@@ -71,14 +73,15 @@ class Trace:
 
 def for_launch(root, pane, text):
     """Default on for ephemeral panes; no screen collection for other sends."""
-    if root and re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
+    if root and re.fullmatch('st-' + job_names.ANY, pane):
         return Trace(root, pane, text)
     return None
 
 
-def record_unverified(root, name, panes, pane, *, text=None):
-    """Retain failure evidence in the job ledger before teardown/requeue."""
-    from . import ephemeral
+def record_unverified(root, name, panes, pane, *, text=None, error=None):
+    """Retain failure evidence before teardown/requeue: the full diagnostic in the job
+    ledger, and a receipt without terminal text that outlives that ledger."""
+    from . import ephemeral, launch_failures
     from .br import redact_cause
     from .triage import codex_composer, strip_attrs
     diagnostic = {'pane_tail': None, 'ms_since_spawn': None,
@@ -102,6 +105,11 @@ def record_unverified(root, name, panes, pane, *, text=None):
             spawned = rec.get('spawned_at')
             if isinstance(spawned, (int, float)):
                 diagnostic['ms_since_spawn'] = max(0, round((time.time() - spawned) * 1000))
+            try:
+                launch_failures.record(root, rec, diagnostic, error=error, now=time.time())
+            except Exception as exc:
+                print(f'  warning: launch failure receipt not retained '
+                      f'({type(exc).__name__})', file=sys.stderr)
             rec['submission_unverified'] = diagnostic
             ephemeral.write(root, rec)
     except Exception as exc:

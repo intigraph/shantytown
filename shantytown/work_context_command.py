@@ -20,7 +20,8 @@ def main(argv=None):
         with command_environment(args.root, how):
             tracker = _raw_tracker(args)
             print(render(context(tracker, args.item,
-                                 onto=resolve_onto(root=args.root), timeout=3)))
+                                 onto=resolve_onto(root=args.root), timeout=3,
+                                 root=args.root)))
     except Exception as exc:
         print(f"exact context UNKNOWN ({type(exc).__name__}); not an empty answer")
         return 1

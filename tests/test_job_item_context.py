@@ -44,3 +44,34 @@ def test_item_context_is_bounded():
 
 def test_old_records_without_context_render_unchanged():
     assert "ITEM CONTEXT" not in eph.prompt(REC)
+
+
+def test_launch_preserves_long_requirements_after_adoption():
+    body = "x" * 1550 + " Test both the restored and missing files."
+    item = WorkItem(id="i", title="Fix", description=body)
+    short = eph.item_context(item)
+    assert "missing files" not in short
+    rendered = eph.launch_item_context(short, item)
+    assert body in rendered and "[...truncated]" not in rendered
+    assert eph.launch_item_context("", item) == ""
+    assert eph.launch_item_context("group brief", item) == "group brief"
+
+
+def test_extra_context_is_bounded_and_preserves_final_constraints():
+    body = "🦊" * 30000 + " No publication."
+    item = WorkItem(id="i", description=body)
+    short = eph.item_context(item)
+    text = eph.launch_item_context(short, item)
+    assert text.endswith("No publication.") and "omitted" in text
+    assert len(text.encode()) <= len(short.encode()) + 4600
+    assert "\ufffd" not in text
+
+
+def test_launch_shows_only_bound_mcp_names_and_tool_limits():
+    spec = dict(mcp_servers=["bobbin", "quipu-read"], skills=["quipu"],
+                mcp_tools={"quipu-read": ["quipu_ask"]},
+                server_defs={"quipu-read": {"url": "https://private.invalid"}})
+    text = eph.prompt(dict(REC, jobspec={"resolved": spec}))
+    assert "quipu-read[quipu_ask]" in text and "bobbin" in text
+    assert "private.invalid" not in text and "quipu_query" not in text
+    assert "no MCP servers" in eph.prompt(dict(REC, jobspec={"resolved": {"mcp_servers": []}}))

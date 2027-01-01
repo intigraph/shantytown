@@ -8,6 +8,13 @@ FIXTURES = Path(__file__).parent / "fixtures" / "codex_input"
 def capture(name):
     return (FIXTURES / name).read_text()
 
+def live_capture(name):
+    # The archived plain-text fixture preserves layout but lacks the live
+    # glyph attribute required to send destructive editing keys.
+    return capture(name).replace("›", "\x1b[1m›\x1b[0m", 1).replace(
+        "Ask Codex to do anything", "\x1b[2mAsk Codex to do anything\x1b[0m")
+
+
 class Panes:
     def __init__(self, frames):
         self.frames = iter(frames)
@@ -35,9 +42,9 @@ def test_dim_suggestion():
     assert input_box.show(Panes([screen]), "p").verdict == input_box.GHOST
 
 def test_multiline_clear_proves_placeholder():
-    p = Panes([capture("dearing-before-full.txt"), capture("ian-before.txt"), capture("ian-after.txt")])
+    p = Panes([live_capture("dearing-before-full.txt"), live_capture("ian-before.txt"), live_capture("ian-after.txt")])
     result = input_box.clear(p, "p")
-    assert result.verdict == input_box.EMPTY
+    assert result.verdict == input_box.GHOST
     assert p.keys == ["C-e", "C-u", "BSpace"] * 2
     assert result.changed
 
@@ -62,15 +69,15 @@ def test_busy_empty_refuses():
 
 def test_no_repaint_is_unknown_not_success(monkeypatch):
     monkeypatch.setattr(input_box, "_SETTLE_S", 0)
-    p = Panes([capture("ian-before.txt")])
+    p = Panes([live_capture("ian-before.txt")])
     result = input_box.clear(p, "p")
     assert not result.changed
     assert "UNKNOWN" in result.detail
     assert result.verdict == input_box.TYPED
 
 def test_becomes_busy_between_lines_stops():
-    busy = "• Working (1s • esc to interrupt)\n" + capture("ian-before.txt")
-    p = Panes([capture("dearing-before-full.txt"), busy])
+    busy = "• Working (1s • esc to interrupt)\n" + live_capture("ian-before.txt")
+    p = Panes([live_capture("dearing-before-full.txt"), busy])
     p.frame = p.frame.replace("Example pending message", "Different first frame")
     result = input_box.clear(p, "p")
     assert "REFUSED" in result.detail
@@ -84,8 +91,8 @@ def test_long_composer_above_old_tail():
 
 
 def test_foreign_text_stops_further_deletion():
-    foreign = capture("ian-before.txt").replace("Example pending message", "Foreign pending message")
-    p = Panes([capture("dearing-before-full.txt"), foreign])
+    foreign = live_capture("ian-before.txt").replace("Example pending message", "Foreign pending message")
+    p = Panes([live_capture("dearing-before-full.txt"), foreign])
     result = input_box.clear(p, "p")
     assert "preserving remaining text" in result.detail
     assert result.verdict == input_box.TYPED
@@ -132,3 +139,11 @@ def test_dismiss_unverified_surface_refuses_without_keys(screen):
     p = Panes([screen])
     assert "REFUSED" in input_box.dismiss(p, "p").detail
     assert p.keys == []
+
+
+@pytest.mark.parametrize("name", ["ian-before.txt", "dearing-before-full.txt"])
+def test_stripped_legacy_capture_has_no_edit_authority(name):
+    p = Panes([capture(name), capture("ian-after.txt")])
+    assert input_box.show(p, "p").verdict == input_box.TYPED
+    assert input_box.clear(p, "p").verdict == input_box.UNKNOWN
+    assert not p.keys

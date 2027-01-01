@@ -314,6 +314,16 @@ class HumanDecision(Blocked):
             "Keep the ASK owned and visible; dispatch executable work instead.")
 
 
+class OperationsRecord(Blocked):
+    """An operations record belongs to its producer, not to crew dispatch."""
+
+    def __init__(self, item_id: str, requested: str):
+        self.item_id, self.requested = item_id, requested
+        Exception.__init__(self,
+            f"{item_id} is an operations record; refusing to serve it to {requested}. "
+            "Its producer closes it; dispatch backlog work instead.")
+
+
 class Closed(Exception):
     """The item is CLOSED, and closed is terminal for the serve path (aegis-vuh33).
 
@@ -650,6 +660,11 @@ class Dispatcher:
         from .ask_visibility import is_ask
         if is_ask(item):
             raise HumanDecision(item_id, agent_name)
+        # An operations record is closed by its producer; serving it would put
+        # a machine record on a plate as if it were backlog work.
+        from .inbox import is_ops_record
+        if is_ops_record(item):
+            raise OperationsRecord(item_id, agent_name)
         # ...AND AN UNMET BLOCKER IS THE SAME REFUSAL (internal-ref). Third
         # variant of the one hole: an item whose `blocks` dependency is open
         # cannot be advanced, and the dispatch path never asked. Only a POSITIVE
@@ -720,7 +735,11 @@ class Dispatcher:
                 warning = 'cycle advice UNKNOWN (' + type(error).__name__ + ')'
         from .task_order import instruction
         text = f"Work is on your hook: {item_id} — {item.title}"
-        text += " — " + instruction(item_id)
+        # A dispatch to standing crew names the job route first; begin-task is
+        # then the by-hand case, not the order to start by hand.
+        from .job_first import hint
+        jobs = hint(self.root, agent, item_id)
+        text += " — " + (f"{jobs} If you do it by hand: " if jobs else "") + instruction(item_id)
         # Put measurement where work arrives, without reading the board again.
         text += (" — For a fix, note what is broken in one line and check it after."
                  " Skip this for new docs, features or research.")
@@ -1001,7 +1020,7 @@ class Dispatcher:
 
     def defer(self, item_id: str, kind: str, reason: str,
               dry_run: bool = False, until: str = "", dependency_reason: str = "",
-              sattler_reason: str = "", gate_authority: str = "",
+              admin_reason: str = "", gate_authority: str = "",
               window: bool = False) -> Deferred:
         """Persist and verify the resume condition before hiding an item.
 
@@ -1092,6 +1111,8 @@ class Dispatcher:
                 "Native dependency deferral requires resume_when: closed:<blocker-id>; "
                 f"a date is not a dependency. Use sd dep add {item_id} <blocker-id> "
                 "--done-when closed")
+        if native_bead and until:
+            raise DeferRefused("Native dependencies resume on blocker closure, so omit --until.")
         if active is None or not active.testable() or (
                 active.kind == "date" and parse_stamp(active.arg) is None):
             raise DeferRefused("resume_when must name a testable closed:<id>, date:<ISO date>, event:<binding>, release:<owner>/<repo>@<tag> installed:<tool><op><version> or installed:quipu@<full40hexSHA> / cold-launch:<agent>@<UTC>")
@@ -1131,18 +1152,18 @@ class Dispatcher:
             try:
                 from .tier import local_administrator
                 inherited_priority = validate_gate(
-                    item, gate_target, dependency_reason, sattler_reason, gate_authority,
+                    item, gate_target, dependency_reason, admin_reason, gate_authority,
                     administrator=lambda: local_administrator(self.registry, self.root))
             except (ValueError, LookupError) as exc:
                 raise DeferRefused(str(exc)) from exc
             reason += "\ndependency_reason: " + dependency_reason.strip()
             own_scope, target_scope = scope(item.notes or ""), scope(gate_target.notes or "")
             if any(a and b and a != b for a,b in zip(own_scope, target_scope)):
-                reason += "\ngate_scope_flag: cross-repo/epic; Sattler notification pending natural tend"
+                reason += "\ngate_scope_flag: cross-repo/epic; administrator notification pending natural tend"
             elif not any(a and b for a,b in zip(own_scope, target_scope)):
-                reason += "\ngate_scope_flag: UNKNOWN repo/epic; Sattler verification pending natural tend"
-            if sattler_reason:
-                reason += "\nsattler_gate_reason: " + sattler_reason.strip()
+                reason += "\ngate_scope_flag: UNKNOWN repo/epic; administrator verification pending natural tend"
+            if admin_reason:
+                reason += "\nadministrator_gate_reason: " + admin_reason.strip()
         if window:
             reason += "\ndefer_window: scheduled"
         reason = canonical_reason(reason, active.render())

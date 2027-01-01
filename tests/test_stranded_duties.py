@@ -852,7 +852,9 @@ def test_busy_admission_census_publishes_without_repairs(setup, monkeypatch):
             assert f"shantytown_{kind}_census_timestamp_seconds {now}" in pushes[-1]
             assert f"shantytown_{kind}_census_complete 1" in pushes[-1]
     assert 'shantytown_crew_idle_ready_timestamp_seconds 1800' in pushes[0]
-    assert 'shantytown_crew_idle_ready_' not in pushes[1]
+    assert 'shantytown_crew_idle_ready_timestamp_seconds 1800\n' in pushes[1]
+    assert 'shantytown_crew_idle_ready_over_15m 0\n' in pushes[1]
+    assert 'shantytown_crew_idle_ready_coverage_seconds_24h' not in pushes[1]
     assert len(pushes) == 2
     assert 'shantytown_orphaned_duties{kind="merge-queue"} 2' in pushes[-1]
     assert not world.attempts and not world.resolutions

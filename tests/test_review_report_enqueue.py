@@ -10,25 +10,42 @@ from test_job_review import job  # noqa: F401
 from test_review_enqueue import custody  # noqa: F401
 from shantytown import cli, config, ephemeral as eph, job_launch, review_enqueue
 
+LINUX_ONLY = pytest.mark.linux_only('enqueue custody on directory FDs')
 
-def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatch):
+
+@pytest.mark.parametrize("fault", [None, "lost", "head", "repo", "pr", "principal", "uid",
+                                   "unknown", "null", "malformed", "legacy"])
+def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatch, fault):
     root, directory, spec, q, message = custody
     spec.update(controller_root=str(root.resolve()), controller_uid=review_enqueue.os.geteuid())
     rec = dict(name=spec['principal'], job='review', state=eph.LIVE,
                repo=spec['review']['repo'], pr=spec['review']['pr'], head=spec['review']['head'],
                uid_binding={'uid': spec['uid'], 'sha256': 'a' * 64})
-    from test_pr_auto_merge import Forge, HEAD
+    if fault in ("head", "repo", "pr"):
+        rec[fault] = {"head": "b" * 40, "repo": "other/project", "pr": 99}[fault]
+    if fault != "legacy":
+        rec["forge"] = {"unknown": "unsupported", "null": None, "malformed": []}.get(fault, "github")
+    if fault == "principal":
+        rec["name"] = "eph-review-ffffff"
+    if fault == "uid":
+        rec["uid_binding"]["uid"] += 1
+    eph.write(root, rec)
+    from test_pr_auto_merge import Forge
     forge = Forge()
     forge.info["head"]["sha"] = spec["review"]["head"]
     forge.node["headRefOid"] = spec["review"]["head"]
     # Scope and signature are checked by the real job_review.confirmed above;
     # the controller path's native effect is exercised through a local forge.
-    def arm(a, repo, pr, head):
+    attempts = []
+    def arm(a, repo, pr, head, **_):
+        attempts.append((repo, pr, head))
+        if fault == "lost":
+            raise TimeoutError("lost acknowledgement")
         from shantytown import pr_auto_merge
         return pr_auto_merge.arm("o/n", 7, head, gh=forge.gh, run=forge.run,
                                  verdict={"approved": True})
     monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
-    policy = SimpleNamespace(queue_ttl_minutes=0, review_enqueue_enabled=True,
+    policy = config.Ephemeral(queue_ttl_minutes=0, review_enqueue_enabled=True,
                              review_enqueue_command=(sys.executable, "unused-adapter"))
     monkeypatch.setattr(cli.config, 'load_or_default', lambda _: (SimpleNamespace(ephemeral=policy), None))
     monkeypatch.setattr(cli, '_panes', lambda _: SimpleNamespace(exists=lambda _: True))
@@ -41,7 +58,20 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
     endings = []
     monkeypatch.setattr(cli, '_spawn_end', lambda *a, **kw: endings.append(a))
     for _ in range(2):
-        assert cli._spawn_reap(SimpleNamespace(root=root), quiet=True) == cli.OK
+        status = cli._spawn_reap(SimpleNamespace(root=root), quiet=True)
+        if fault != "lost":
+            assert status == cli.OK
+    if fault not in (None, "lost", "legacy"):
+        assert not attempts and all(end[2] == "blocked" for end in endings)
+        assert len(endings) == 2
+        return
+    assert attempts == [(rec["repo"], rec["pr"], rec["head"])]
+    landing = eph.read(root, rec["name"])["landing"]
+    assert landing["head"] == rec["head"]
+    if fault == "lost":
+        assert landing["state"] == "unproved" and "TimeoutError" in landing["error"]
+        return
+    assert landing["state"] == "auto-merge"
     assert len(forge.calls) == 1
     assert "--auto" in forge.calls[0]
     assert forge.node["autoMergeRequest"]
@@ -69,6 +99,7 @@ def test_disabled_or_unproved_report_cannot_call_action(custody, fault):
     assert not list(directory.glob('*.json'))
 
 
+@LINUX_ONLY
 def test_lost_action_reply_never_retries(custody):
     root, directory, spec, q, message = custody
     spec.update(controller_root=str(root.resolve()), controller_uid=review_enqueue.os.geteuid())

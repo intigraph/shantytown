@@ -760,15 +760,25 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         totals = Ledger(root).bump(**events)
         body = render(lanes, agents=agents, now=now, totals=totals)
         from .refill import metrics as refill_metrics
+        from . import dream_drain
+        body += dream_drain.metrics(root)
         body += refill_metrics(root, now)
         from .event_cleanup import metrics as cleanup_metrics
         body += cleanup_metrics(root)
+        from .launch_health import metrics as launch_metrics
+        body += launch_metrics(root)
         from .recruit import metrics as pool_metrics
         body += pool_metrics(root)
         from .feed_check import haul_metrics
         body += haul_metrics(root)
+        from .lost_starts import metrics as lost_metrics
+        body += lost_metrics(root, now=now)
+        from .stranded_starts import metrics as stranded_metrics
+        body += stranded_metrics(root, instance, now=now)
         from .owner_plate_metrics import metrics as owner_metrics
         body += owner_metrics(supplied_time)
+        from .vocabulary_metrics import metrics as vocabulary_metrics
+        body += vocabulary_metrics(root, now)
         if not body.strip():
             status = NOTHING_TO_SAY
     except Exception as exc:                     # noqa: BLE001 — see docstring

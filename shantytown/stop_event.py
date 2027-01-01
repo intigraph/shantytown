@@ -43,6 +43,7 @@ the safe read was to scrape every pane by hand. drain now does that scrape.
 from __future__ import annotations
 
 from .query_identity import declared_command
+import hashlib
 import json
 import os
 import subprocess
@@ -55,7 +56,7 @@ from . import triage
 from . import workflow
 from .answer import CouldNotLook, PartialAnswer
 from .deployment import deployment_default, resolve_root
-from .events import FilesEvents, StopEvent
+from .events import FilesEvents, StopEvent, warn_delivery
 from .inbox import is_deploy_operation, is_anchor, is_decision, is_board_message, is_unfeedable
 from .ask_visibility import is_ask
 from .files import FilesRegistry, FilesTracker, plate as files_plate
@@ -64,7 +65,8 @@ from .protocols import RankUnavailable
 from .runtime import ClaudeRuntime, live_wiring
 from .stopped import FilesStops
 from . import handoff_text
-from .tier import LeadStatus, deployment_catalog, is_governance, route_stop
+from . import job_first
+from .tier import STARTUP_REASONS, LeadStatus, deployment_catalog, is_governance, route_stop
 from .triage import running_shells, context_tokens_k, CYCLE_THRESHOLD_K
 from .tmux import Tmux, declared_socket
 
@@ -381,10 +383,13 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
     if is_ephemeral_name(me):
         # AN EPHEMERAL AGENT'S TURN BOUNDARY IS NOT A CREW STOP (aegis-c01c.2).
         # Its one report to the administrator is the job RESULT; a per-turn
-        # stop event rendered as "STOPPED — re-dispatch". Only its bounds run here.
+        # stop event rendered as "STOPPED — re-dispatch". Keep reminders local to the job.
         if root is not None:
-            if _ephemeral_bounds(root, me, _my_context_k(reg, panes, me)) == 'unproved':
+            status = _ephemeral_bounds(root, me, _my_context_k(reg, panes, me))
+            if status == 'unproved':
                 return 1
+            if status is None:
+                _remind_unreported(root, me, reg, panes)
         return 0
     recovered = ""
     if root is not None:
@@ -447,7 +452,12 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
     # Carry WHY the rise happened, not just that it did (aegis-jms5s8). route_stop
     # already computed it from tier.LeadStatus; dropping it here is what made five
     # rises in one evening indistinguishable from each other and from a real one.
+    bundled = False
+    if root is not None and not reason and not detail and not routing.rose:
+        from . import notice_bundle
+        bundled = notice_bundle.lead_stop(root, reg, panes, me, routing.to, item)
     ev = events.persist(to=routing.to, frm=me, reason=reason, rose=routing.rose,
+                        **({"kind": "bundled-stop"} if bundled else {}),
                         shells=shells, item=item, item_status=item_status,
                         context_k=context_k, detail=detail)
     if root is not None:
@@ -496,7 +506,8 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
             # The normal event is already durable. Evidence failure must neither
             # block delivery nor echo the pane text in an exception message.
             print(f"stop samples unavailable: {type(exc).__name__}", file=sys.stderr)
-    _offhost_durable(reg, root, routing.to, me, item, ev.id)
+    if not bundled:
+        _offhost_durable(reg, root, routing.to, me, item, ev.id)
     over = context_k is not None and context_k >= CYCLE_THRESHOLD_K
     # Silent on stdout (a non-blocking Stop hook's stdout is discarded anyway);
     # a terse stderr line is useful when a human runs it by hand.
@@ -507,6 +518,52 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
           + "".join(f" [PLATE INCOMPLETE: {n}]" for n in plate_notes),
           file=sys.stderr)
     return 0
+
+
+def _remind_unreported(root, me, reg, panes):
+    from . import claude_shells, codex_shells, ephemeral as eph, notify
+
+    def eligible(rec):
+        return (rec and rec.get("state") == eph.LIVE and not rec.get("result")
+                and not rec.get("report_reminded") and not rec.get("bound_warned")
+                and rec.get("harness") in ("claude", "codex"))
+
+    try:
+        rec = eph.read(root, me)
+        if not eligible(rec):
+            return
+        pane = reg.get(me).pane
+        if not pane:
+            raise codex_shells.InspectionError("missing pane")
+        plain = panes.capture(pane)
+        if rec["harness"] == "codex" and codex_shells.local_job(me):
+            if notify._visible_shell_block(plain):
+                return
+            if codex_shells.local_job_count(rec.get("session_process")) != 0:
+                return
+            if not codex_shells.local_job(me):
+                raise codex_shells.InspectionError("daemon appeared")
+        elif notify.unattended_shell_block(
+                plain, rec["harness"], agent=me, root=root,
+                process_shells=claude_shells.counter(panes, pane)):
+            return
+        # Pane inspection can take seconds. Recheck under the result writer's
+        # lock so concurrent stops cannot both claim the reminder.
+        with eph.lock(root):
+            current = eph.read(root, me)
+            if not eligible(current):
+                return
+            if current.get("session_process") != rec.get("session_process"):
+                raise codex_shells.InspectionError("session changed")
+            current["report_reminded"] = True
+            eph.write(root, current)
+    except Exception as error:  # An advisory prompt must never keep a job alive on error.
+        why = str(error) if isinstance(error, codex_shells.InspectionError) else type(error).__name__
+        print(f"stop_event: report reminder skipped, session inspection failed ({why})", file=sys.stderr)
+        return
+    print(json.dumps({"decision": "block", "reason":
+        "You have not reported. Run the st agent spawn --report command from your "
+        "job instructions now. If a previous submission may have been saved, do not resend it."}))
 
 
 def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
@@ -544,9 +601,10 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
         if not rec.get("bound_warned"):
             rec["bound_warned"] = cause
             eph.write(root, rec)
+            summary = eph.report_args(rec, "findings") if rec.get("harness") == "codex" else "--summary-file -"
             reason = (f"EPHEMERAL BOUND REACHED ({cause}). Stop working now and report "
-                      f"exactly once: `st agent spawn --report --verdict <blocked|done|...> "
-                      f"--summary-file -` with what you found. Your next stop ends this "
+                      f"one accepted result: `st agent spawn --report --verdict <blocked|done|...> "
+                      f"{summary}` with what you found. Your next stop ends this "
                       f"job either way.")
             print(json.dumps({"decision": "block", "reason": reason}))
             return "warned"
@@ -795,6 +853,33 @@ def _ceiling_took_the_stop(root: Path, me: str, next_bead: str | None = None):
     return True, limits, spend
 
 
+def _lost_starts_took_the_stop(root: Path, me: str, reg: FilesRegistry) -> bool:
+    """Tell a requester which of its job starts nothing replaced. True: the stop is decided.
+
+    Before the haul, whose own block would hide this for as long as there is work. After
+    the hold and the session ceiling, like the haul: both mean this agent is to take no
+    more turns, and a block would give it one. The administrator is told by stop_policy,
+    which owns that one decision."""
+    try:
+        from . import lost_starts
+        from .feed_check import haul_hold_reason
+        if reg.get(me).role == "administrator" or haul_hold_reason(root, me):
+            return False                    # _haul says why it is held
+        text, unread = lost_starts.at_stop(root, me, administrator=False)
+        if unread:
+            print(unread, file=sys.stderr)
+        if not text:
+            return False
+        if _ceiling_took_the_stop(root, me)[0]:
+            return True
+        lost_starts.told(root, me)
+        print(json.dumps({"decision": "block", "reason": text}))
+        return True
+    except Exception as error:  # noqa: BLE001 — a report must never trap a stop
+        print(f"lost starts UNKNOWN: {type(error).__name__}", file=sys.stderr)
+        return False
+
+
 def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> int:
     """The worker's own advance: anchor closed + assigned ready work -> BLOCK
     the stop with the next bead as the reason — the same model-reaching
@@ -899,7 +984,9 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
             from .tracker_examples import for_deployment
             examples = for_deployment(root, reg)
             print(json.dumps({"decision": "block",
-                              "reason": haul_resume_message(rid, title, examples=examples)}))
+                              "reason": haul_resume_message(
+                                  rid, title, examples=examples,
+                                  jobs=job_first.hint(root, card, rid))}))
             return 0
         mine = []
         if resume is None:
@@ -1017,7 +1104,8 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
                           + "anchor closed ✓ — "
                           + haul_feed_message(nid, title, rest,
                                               headroom=headroom, repeats=repeats,
-                                              advisory=advisory, examples=examples)}))
+                                              advisory=advisory, examples=examples,
+                                              jobs=job_first.hint(root, card, nid))}))
         return 0
     except Exception:
         return 0                     # fail-open: never trap a worker's stop
@@ -1137,6 +1225,11 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
     """
     if not events:
         return ""
+    starts = [e for e in events if e.reason in STARTUP_REASONS]
+    events = [e for e in events if e.reason not in STARTUP_REASONS]
+    startup_lines = ["Ephemeral startup incidents"] if starts else []
+    startup_lines += [f"  - {_age(e.ts, now)}: {e.detail}"
+                      for e in sorted(starts, key=lambda e: (e.ts, e.id))]
     stalled = [e for e in events if e.reason == 'delivery-stalled']
     events = [e for e in events if e.reason != 'delivery-stalled']
     delivery_lines = ['⚠ Unconfirmed message delivery — inspect retained inbox/input:'] if stalled else []
@@ -1154,7 +1247,7 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
                      "these are alerts, not agent stops:"] if failures else []
     failure_lines += [f"  - {e.frm} ({_age(e.ts, now)}): {e.detail}"
                       for e in sorted(failures, key=lambda e: (e.ts, e.id))]
-    failure_lines = result_lines + delivery_lines + failure_lines
+    failure_lines = startup_lines + result_lines + delivery_lines + failure_lines
     if not events:
         return "\n".join(failure_lines)
     latest: dict[str, StopEvent] = {}
@@ -1179,7 +1272,7 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
                     deferred: int = 0,
                     current_items: dict[
                         str, tuple[str | None, str | None]
-                    ] | None = None) -> str:
+                    ] | None = None, *, pool: bool = False) -> str:
     """One line per AGENT, not per event — and every line carries the three facts
     the old payload lacked: when, what it held, and whether it is free now.
 
@@ -1204,9 +1297,11 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
     for e in sorted(events, key=lambda x: (x.ts, x.id)):
         counts[e.frm] = counts.get(e.frm, 0) + 1
         latest[e.frm] = e                          # sorted -> last one wins
+    handle = (f"start an ephemeral job for eligible work, {job_first.command()} / "
+              "leave it on its lane / escalate" if pool else "absorb / delegate / escalate")
     lines = ([head, ""] if head else []) + [
-             f"{len(latest)} agent(s) stopped — handle each (absorb / delegate / "
-             f"escalate); they will NOT be redelivered. A stop is a TURN boundary, "
+             f"{len(latest)} agent(s) stopped — handle each ({handle}); "
+             f"they will NOT be redelivered. A stop is a TURN boundary, "
              f"so `now:` is the pane verdict taken just now, and it is the one to "
              f"act on:"]
     for name in sorted(latest):
@@ -1303,9 +1398,71 @@ def discard_busy(events, me: str, busy: set, candidates=None) -> list:
     return dropped
 
 
+def _stop_pool(root):
+    """Return declaration and a launchable pool snapshot, without remote probes."""
+    from . import config, ephemeral, harness, job_profiles
+    if not root:
+        return False, None
+    cfg, error = config.load_or_default(root)
+    if error or not cfg.ephemeral.declared:
+        return False, None
+    state = ephemeral.pool_state(root)
+    policy = ephemeral.pooled(cfg.ephemeral, state)
+    default = policy.harness_by_job.get("task", job_profiles.HARNESS["task"])
+    balanced = ephemeral.BALANCE_HARNESSES
+    lanes = balanced if default in balanced else (default,)
+    known = {h.name for h in harness.all_harnesses()}
+    caps = {h: ephemeral.harness_cap(policy, h) for h in lanes if h in known}
+    if (ephemeral.pool_refusal(state) or policy.max_agents <= 0
+            or ephemeral.job_cap(policy, "task") == 0 or not any(caps.values())):
+        return True, None
+    return True, (state, policy.max_agents, default, caps, policy.priority_slots)
+
+
+def _lane_decision(root, holder, item):
+    # Pool availability controls advice independently of the holder's decision.
+    snapshot = json.dumps([holder, item.id, item.status, sorted(item.labels),
+                           item.assignee, item.priority, item.blocker_kind,
+                           sorted(item.open_blockers), item.unreadable_deps])
+    key = hashlib.sha256(json.dumps([holder, item.id]).encode()).hexdigest()
+    path = root / "stop-lanes" / (key + ".json")
+    return path, hashlib.sha256(snapshot.encode()).hexdigest()
+
+
+def _lane_silenced(root, holder, item, now):
+    path, stamp = _lane_decision(root, holder, item)
+    try:
+        saved = json.loads(path.read_text())
+        if isinstance(saved, dict):
+            at = saved.get("at")
+            if (saved.get("stamp") == stamp and type(at) in (int, float)
+                    and now - 86400 < at <= now):
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _leave_on_lane(root, reg, me, holder, ident):
+    from .files import write_json_atomic
+    try:
+        if reg.get(me).role != "administrator":
+            raise ValueError("only the administrator can decide stop advice")
+        item = _plate_reader(root, require_complete=True, owners=[holder])(holder)
+        if not item or item.id != ident or not workflow.job_item(item):
+            raise ValueError("current plate does not match eligible work")
+        path, stamp = _lane_decision(root, holder, item)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(path, {"stamp": stamp, "at": time.time()})
+    except (OSError, LookupError, ValueError, RuntimeError, CouldNotLook) as exc:
+        print(f"leave-on-lane: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _drain(events: FilesEvents, me: str, reg=None, panes=None,
            shows_ready_ui=None, awaiting_answer=None, *, plate=None, rank=None,
-           stood_down: bool = False, stopped=None, event_ids=None) -> int:
+           stood_down: bool = False, stopped=None, event_ids=None, root=None) -> int:
     """Deliver MY events — minus the ones whose sender is still working. For an
     administrator, also append a prioritized workflow over fleet state.
 
@@ -1351,6 +1508,10 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     # above is read at drain time.  Re-read the tracker at that same drain seam
     # so disagreements are visible instead of rendering stale and live facts as
     # one current line (aegis-35tdl).  A failed read is explicit, never "empty".
+    declared, snapshot = _stop_pool(root)
+    leave = set()
+    suggest = set()
+    observed = {}
     current_items: dict[str, tuple[str | None, str | None]] = {}
     if plate is not None:
         for name in {e.frm for e in got if not is_governance(e.reason)}:
@@ -1358,10 +1519,26 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
                 item = plate(name)
                 current_items[name] = ((item.id, item.status)
                                        if item else (None, None))
+                observed[name] = item
             except Exception:                    # noqa: BLE001
                 current_items[name] = (None, "?")
+                continue
+            if item and root and _lane_silenced(root, name, item, now):
+                leave.add((name, item.id))
+                continue
+            if not snapshot or (item and not workflow.job_item(item)):
+                continue
+            suggest.add(name)
+
+    def header_pool(batch):
+        return bool(snapshot and (plate is None or any(e.frm in suggest for e in batch)))
+
+    def workflow_plate(name):
+        # Advice and the stop header must describe the same item revision.
+        return observed[name] if name in observed else plate(name)
+
     reason = _compose_reason(got, verdicts, now,
-                             current_items=current_items)
+                             current_items=current_items, pool=header_pool(got))
     # ADMIN ENRICHMENT: only when a stop event actually fired (rides BLOCK-ONCE),
     # so a persistently-idle fleet can never re-block the admin every stop. A bare
     # _drain(events, me) is unaffected — the gate is inside _compose_workflow.
@@ -1370,10 +1547,11 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
         # stopped" (it will even mint a STOPPED candidate for a sender with no
         # card), and an untracked-work alert means the opposite — folding one in
         # would put a working agent in the admin's free-to-dispatch column.
-        extra = _compose_workflow(reg, panes, plate, rank,
+        extra = _compose_workflow(reg, panes, workflow_plate if plate else None, rank,
                                   [e for e in got if not is_governance(e.reason)], me,
                                   stood_down=stood_down, stopped=stopped, now=now,
-                                  verdicts=verdicts)
+                                  verdicts=verdicts, pool=declared,
+                                  jobs_available=bool(snapshot), leave_on_lane=leave)
         if extra:
             reason = reason + "\n\n" + extra
     payload = json.dumps({"decision": "block", "reason": reason})
@@ -1386,8 +1564,17 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     if not claimed:
         return 0
     if {e.id for e in claimed} != prepared_ids:
-        payload = json.dumps({"decision": "block", "reason": _compose_reason(
-            claimed, verdicts, now, current_items=current_items)})
+        try:
+            reason = _compose_reason(claimed, verdicts, now,
+                                     current_items=current_items, pool=header_pool(claimed))
+        except Exception as exc:  # noqa: BLE001
+            # These receipts are already committed. Preserve the claimed
+            # results without replaying another reader's share of the batch.
+            warn_delivery(f"stop_event: partial batch render failed ({type(exc).__name__})")
+            reason = "\n".join(
+                f"{e.id} {e.frm} {e.reason or 'stop'} {e.item or '?'} {e.detail or ''}"
+                for e in claimed)
+        payload = json.dumps({"decision": "block", "reason": reason})
     # Deliver to the MODEL via the block protocol. reason, never systemMessage.
     print(payload, flush=True)
     return 0
@@ -1395,7 +1582,9 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
 
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       stood_down: bool = False, stopped=None,
-                      now: float | None = None, verdicts: dict | None = None) -> str:
+                      now: float | None = None, verdicts: dict | None = None,
+                      pool: bool = False, jobs_available=True,
+                      leave_on_lane=frozenset()) -> str:
     """Admin-only: a prioritized workflow over fleet state, appended to the drained
     stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
     raises — a down ranker degrades to the rule-based order; the hook must idle or
@@ -1438,12 +1627,15 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
             print(f"  note: {note}", file=sys.stderr)
     except RankUnavailable:
         pass                                      # degrade to the rule-based order
-    return workflow.prioritize(candidates, stood_down=stood_down).render()
+    return workflow.prioritize(candidates, stood_down=stood_down, pool=pool,
+                               jobs_available=jobs_available, leave_on_lane=leave_on_lane).render()
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     from .inbox_snapshot import observation
+    from .job_ssh import use_peer_path
+    use_peer_path()
     with observation(), declared_command("haul" if args and args[0] == "haul" else "stop_event"):
         return _main(args)
 
@@ -1451,7 +1643,10 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = argv[0] if argv else ""
-    if mode not in ("send", "drain", "haul"):
+    if mode == "leave-on-lane" and (len(argv) != 3 or "--root" in argv):
+        print("usage: python -m shantytown.stop_event leave-on-lane HOLDER ITEM", file=sys.stderr)
+        return 2
+    if mode not in ("send", "drain", "haul", "leave-on-lane"):
         print("usage: python -m shantytown.stop_event send|drain|haul [--root DIR]",
               file=sys.stderr)
         return 2
@@ -1466,6 +1661,8 @@ def _main(argv: list[str] | None = None) -> int:
             root = Path(spec['root'])
             if '--root' in argv and _root(argv).resolve() != root:
                 raise IdentityError('stop root differs from protected job binding')
+            if mode == 'leave-on-lane':
+                return 1
             if mode != 'send':
                 return 0  # jobs neither drain crew messages nor advance a haul
             return 1 if _ephemeral_bounds(root, spec['principal'], None) == 'unproved' else 0
@@ -1493,6 +1690,8 @@ def _main(argv: list[str] | None = None) -> int:
     me = _stop_identity(reg, panes, me_env)
     if me is None:
         return 1
+    if mode == "leave-on-lane":
+        return _leave_on_lane(root, reg, me, argv[1], argv[2])
     # n0wc: every Stop runs send, haul and (leads) drain as separate processes,
     # and each read the owner plate with exact projections: about 10 /query per
     # stop, about 20 s each when Quipu read dispatch is saturated. Inside the
@@ -1501,6 +1700,9 @@ def _main(argv: list[str] | None = None) -> int:
     # unreadable plate is UNKNOWN, never a retry loop. Claims stay exact.
     from .owner_display_cache import hook_reads
     with hook_reads():
+        from . import notice_bundle
+        if mode in ("drain", "haul") and notice_bundle.database(root).exists():
+            return notice_bundle.stop_turn(root, me, lambda: _dispatch(mode, reg, events, panes, me, root))
         return _dispatch(mode, reg, events, panes, me, root)
 
 
@@ -1516,6 +1718,8 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         # and wrote a NULL session identity on every such Stop (aegis-zxor).
         from .stop_policy import read_hook_payload
         payload = read_hook_payload()
+        if _lost_starts_took_the_stop(root, me, reg):
+            return 0
         try:
             from . import config
             cfg, _error = config.load_or_default(root)
@@ -1572,7 +1776,7 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
     return _drain(events, me, reg, panes, runtime.shows_ready_ui,
                   runtime.awaiting_answer, plate=plate, rank=rank,
                   stood_down=_stood_down(root),
-                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids)
+                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids, root=root)
 
 
 def _stop_identity(reg, panes, me_env: str) -> str | None:

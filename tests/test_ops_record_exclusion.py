@@ -3,7 +3,10 @@ from datetime import datetime, timezone
 
 import pytest
 
-from shantytown import seeds_plate
+from shantytown import feed_check, seeds_plate
+from shantytown.beads import plate as beads_plate
+from shantytown.dispatch import Dispatcher, OperationsRecord
+from shantytown.files import FilesRegistry, FilesTracker, plate as files_plate
 from shantytown.inbox import is_ops_record, is_unfeedable
 from shantytown.overdue import findings
 from shantytown.plate_capacity import real_work
@@ -43,6 +46,63 @@ def test_ops_records_are_excluded_everywhere(row, monkeypatch):
 def test_label_path_reaches_the_feed_predicate(monkeypatch):
     monkeypatch.delenv("ST_OPS_RECORD_EXCLUSION", raising=False)
     assert is_unfeedable("Recurring alarm: disk", ["recurring-alarm"])
+
+
+# A row typed ops with no producer label: is_unfeedable reads labels only, so
+# these paths once let it through while the label path was already excluded.
+TYPE_ONLY = dict(id="x-ops", title="anything", labels=[], issue_type="ops", status="open", priority=1)
+
+
+def test_type_only_ops_record_is_not_dispatchable(monkeypatch):
+    monkeypatch.delenv("ST_OPS_RECORD_EXCLUSION", raising=False)
+    work = dict(id="x-work", title="real", labels=[], issue_type="task", status="open")
+    assert feed_check.dispatchable(set(), [TYPE_ONLY, work]) == [("x-work", "real")]
+    monkeypatch.setenv("ST_OPS_RECORD_EXCLUSION", "0")
+    assert ("x-ops", "anything") in feed_check.dispatchable(set(), [TYPE_ONLY])
+
+
+def test_type_only_ops_record_is_not_a_haul(monkeypatch):
+    monkeypatch.delenv("ST_OPS_RECORD_EXCLUSION", raising=False)
+    assert feed_check.hauls([dict(TYPE_ONLY, assignee="w1")]) == {}
+    monkeypatch.setenv("ST_OPS_RECORD_EXCLUSION", "0")
+    assert feed_check.hauls([dict(TYPE_ONLY, assignee="w1")]) == {"w1": ["x-ops"]}
+
+
+def test_files_plate_skips_type_only_ops_record(tmp_path, monkeypatch):
+    monkeypatch.delenv("ST_OPS_RECORD_EXCLUSION", raising=False)
+    tracker = FilesTracker(tmp_path / "items")
+    tracker.create("ops record", assignee="ada", issue_type="ops")
+    assert files_plate(tracker, "ada") is None
+    work = tracker.create("real work", assignee="ada", issue_type="task")
+    assert files_plate(tracker, "ada").id == work.id
+
+
+def test_beads_plate_skips_type_only_ops_record(monkeypatch):
+    from test_plate_readiness import FakeStore, row
+    monkeypatch.delenv("ST_OPS_RECORD_EXCLUSION", raising=False)
+    rows = [dict(row("ops", priority=0), issue_type="ops"), dict(row("work", priority=3), issue_type="task")]
+    assert beads_plate(FakeStore(rows, ready_ids=["ops", "work"]), "ada").id == "work"
+    assert beads_plate(FakeStore(rows[:1], ready_ids=["ops"]), "ada") is None
+
+
+@pytest.mark.parametrize("fields", [dict(issue_type="ops"), dict(labels=["recurring-alarm"])],
+                         ids=["type-only", "label"])
+def test_go_refuses_ops_record_before_any_change(tmp_path, monkeypatch, fields):
+    import json
+    from shantytown.tmux import NullPanes
+    monkeypatch.delenv("ST_OPS_RECORD_EXCLUSION", raising=False)
+    crew = tmp_path / "crew"
+    crew.mkdir()
+    (crew / "billy.json").write_text(json.dumps({"role": "worker", "pane": "%1"}))
+    monkeypatch.setenv("SHANTY_AGENT", "billy")
+    tracker = FilesTracker(tmp_path / "items")
+    item = tracker.create("anything", assignee="billy", **fields)
+    before = tracker._path(item.id).read_bytes()
+    panes = NullPanes()
+    with pytest.raises(OperationsRecord, match="operations record"):
+        Dispatcher(FilesRegistry(crew), tracker, panes).go(item.id, "billy")
+    assert tracker._path(item.id).read_bytes() == before
+    assert panes.sent == []
 
 
 def test_a_linked_fix_stays_ordinary_work(monkeypatch):

@@ -4,18 +4,20 @@ import threading
 import time
 from urllib.error import HTTPError
 import os
+import select
 import subprocess
 import sys
 
 import pytest
 
 from shantytown import seeds_read_cache as cache
+from singleflight_cohort import join_flight
 from test_seeds_read_cache import read, service  # noqa: F401
 
 
-def test_simultaneous_stale_misses_share_one_wire_fetch(service, monkeypatch):
+@pytest.mark.parametrize('stalled', [False, True])
+def test_simultaneous_stale_misses_share_one_wire_fetch(service, monkeypatch, stalled):
     from types import SimpleNamespace
-    from shantytown import seeds_read_flight
 
     # A wall-clock step can invalidate both entries during the flight.
     # Keep cache age fixed while lock deadlines still use real elapsed time.
@@ -24,19 +26,13 @@ def test_simultaneous_stale_misses_share_one_wire_fetch(service, monkeypatch):
         time=lambda: now, monotonic=time.monotonic, sleep=time.sleep))
 
     proof, state = service
-    barrier = threading.Barrier(8)
-    coalesce = seeds_read_flight.coalesce
-
-    # A barrier before read() lets late readers hit a warm cache. Hold each
-    # caller after its initial miss, before anyone can acquire the flight.
-    def simultaneous_miss(*args, **kwargs):
-        barrier.wait(timeout=5)
-        return coalesce(*args, **kwargs)
-
-    monkeypatch.setattr(seeds_read_flight, 'coalesce', simultaneous_miss)
+    # A barrier before read() lets late readers hit a warm cache. Hold the
+    # fetch until every caller has missed and reached the flight.
+    admit = hold_request_until_joined(monkeypatch, stalled=stalled)
 
     def caller():
         with cache.stale_ok():
+            admit()
             return read(proof)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -61,14 +57,43 @@ def test_exact_and_disabled_stale_reads_do_not_enter_singleflight(service, monke
     assert state['queries'] == 2
 
 
-def test_simultaneous_failed_fetches_share_one_refusal(service):
+def hold_request_until_joined(monkeypatch, *, stalled=False):
+    from shantytown import seeds_plate
+
+    send = seeds_plate.urlopen
+    admit, joined = join_flight(monkeypatch, stalled=stalled)
+
+    def wait_for_readers(*args, **kwargs):
+        assert joined.wait(timeout=5), 'missing flight waiters'
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(seeds_plate, 'urlopen', wait_for_readers)
+    return admit
+
+
+def test_a_held_cache_lock_sends_a_reader_around_the_flight(service):
+    import hashlib
+    import json
+    parts = ['held']
+    key = hashlib.sha256(json.dumps(['stale-v1', *parts]).encode()).hexdigest()
+    lookup = lambda: cache.stale_lookup(parts, lambda value: value)
+    # This is why a cohort must not contend here: no publisher means no flight.
+    with cache.stale_ok():
+        with cache._locked(cache._directory(), key):
+            assert lookup() == (None, None)
+        hit, publish = lookup()
+    assert hit is None and publish is not None
+
+
+@pytest.mark.parametrize('stalled', [False, True])
+def test_simultaneous_failed_fetches_share_one_refusal(service, monkeypatch, stalled):
     proof, state = service
-    state.update(fail_query=True, delay=.2)
-    barrier = threading.Barrier(8)
+    state['fail_query'] = True
+    admit = hold_request_until_joined(monkeypatch, stalled=stalled)
 
     def caller():
         with cache.stale_ok():
-            barrier.wait(timeout=5)
+            admit()
             try:
                 read(proof)
             except (HTTPError, RuntimeError):
@@ -190,13 +215,20 @@ def test_failure_does_not_block_another_key_in_the_same_stripe(tmp_path):
 
 def test_failed_flight_is_shared_between_processes(service):
     proof, state = service
-    state.update(fail_query=True, delay=.3)
+    state['fail_query'] = True
     script = """
 import sys
 from types import SimpleNamespace
-from shantytown import seeds_plate, seeds_read_cache
+from shantytown import seeds_plate, seeds_read_cache, seeds_read_flight
 from urllib.error import HTTPError
-sys.stdin.readline()
+
+flight = seeds_read_flight.flight
+def register(*args, **kwargs):
+    print('joined', flush=True)
+    assert sys.stdin.readline()
+    return flight(*args, **kwargs)
+
+seeds_read_flight.flight = register
 try:
     with seeds_read_cache.stale_ok():
         seeds_plate._query(SimpleNamespace(quipu_url=sys.argv[1]), "SELECT failed-processes", 5)
@@ -209,6 +241,11 @@ sys.exit(1)
                                 stderr=subprocess.PIPE, text=True, env=dict(os.environ))
                 for _ in range(4)]
     try:
+        # Hold lock acquisition until all four processes have a flight
+        # start time. A slow import can otherwise outlast failure backoff.
+        for child in children:
+            assert select.select([child.stdout], [], [], 5)[0]
+            assert child.stdout.readline().strip() == 'joined'
         for child in children:
             child.stdin.write('\n')
             child.stdin.flush()

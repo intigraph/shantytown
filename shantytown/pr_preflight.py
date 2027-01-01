@@ -8,22 +8,29 @@ are checked as annotations, and cannot block opening a ready PR.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 from .deployment_values import forge_value
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
+import random
 from pathlib import Path
 import re
 import shlex
 import stat
 import subprocess
 import sys
+import time
 from urllib.parse import quote, urlsplit, parse_qsl, urlencode
 import urllib.request
 import urllib.error
 
 from .forgejo import parse_remote
+from .job_names import looks_like_job
 
 
 class Refused(ValueError):
@@ -39,6 +46,24 @@ class MissingBranch(Refused):
 
 class Indeterminate(Refused):
     """A create may have committed; never suggest a blind retry."""
+
+
+class CandidateChanged(Refused):
+    """The source changed between the two candidate reads. Both reads ride on
+    the refusal: an ending recorded only the message, so nobody could tell a
+    moved head from main advancing under an unchanged, pushed head."""
+
+    def __init__(self, first, final):
+        self.candidates = {"first": first, "final": final}
+        super().__init__("candidate changed; rerun preflight on the intended source")
+
+
+def base_moved_only(first, final):
+    """Only the live base SHA (and the base...head file list it yields) moved.
+    A PR landing on the base mid-preflight is not a change to the candidate."""
+    same = ("head", "head_ref", "base_ref")
+    return (first["base"] != final["base"]
+            and all(first[key] == final[key] for key in same))
 
 
 class GitHubError(Refused):
@@ -106,6 +131,56 @@ class _NoForgeRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# A rate-limiting proxy in front of the forge answers 429 when the shared
+# per-IP budget is spent; one such answer on an idempotent read used to fail a
+# whole end-of-job publication. Retry only reads, within a small fixed budget,
+# so a write is never replayed and a persistent limit still fails promptly.
+_RETRY_STATUSES = {429: "rate limited", 503: "unavailable"}
+_RETRY_METHODS = frozenset({"GET", "HEAD"})
+_RETRY_ATTEMPTS = 4
+_RETRY_AFTER_CAP = 10.0
+_RETRY_TOTAL_CAP = 30.0
+_RETRY_BASE = 0.5
+_sleep = time.sleep
+_clock = time.monotonic
+_jitter = random.random
+
+
+def _retry_after(headers, *, now=None):
+    """Seconds named by Retry-After (delta-seconds or HTTP-date), else None."""
+    value = (headers.get("Retry-After") if headers is not None else None) or ""
+    value = value.strip()
+    if re.fullmatch(r"[0-9]{1,9}", value):
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - (now or datetime.now(timezone.utc))).total_seconds())
+
+
+def _retry_wait(error, attempt):
+    named = _retry_after(getattr(error, "headers", None))
+    if named is not None:
+        return min(named, _RETRY_AFTER_CAP)
+    # Full jitter: crew jobs share one source IP, so lock-step retries would
+    # spend the proxy's budget together again.
+    return min(_RETRY_BASE * (2 ** (attempt - 1)) * (0.5 + _jitter()), _RETRY_AFTER_CAP)
+
+
+DIFF_LIMIT = 4 * 1024 * 1024
+
+
+class _UnreadableResponse(Refused):
+    def __init__(self, error):
+        self.shape = "truncated" if isinstance(error, IncompleteRead) else "invalid-json"
+        super().__init__("forge response unverified: " + type(error).__name__)
+
+
 class ForgejoAPI:
     """Bind requests to the checkout's forge, retaining exact-head create checks."""
     def __init__(self, host, *, environ=None):
@@ -144,11 +219,37 @@ class ForgejoAPI:
         request = urllib.request.Request(url, headers=headers,
                     data=json.dumps(body).encode() if body is not None else None,
                     method=method or ("POST" if body is not None else "GET"))
+        retryable = request.method in _RETRY_METHODS
+        started = _clock()
+        attempt = 1
+        while True:
+            try:
+                return self._open(request, raw=raw, timeout=timeout, counted=counted)
+            except urllib.error.HTTPError as error:
+                reason = _RETRY_STATUSES.get(error.code)
+                if reason is None or not retryable:
+                    raise ForgejoError(request.method, path, 1, error.code,
+                                       "forge request rejected") from None
+                wait = _retry_wait(error, attempt)
+                error.close()
+                if (attempt >= _RETRY_ATTEMPTS
+                        or _clock() - started + wait > _RETRY_TOTAL_CAP):
+                    raise ForgejoError(request.method, path, 1, error.code,
+                                       f"{reason} ({error.code}) after {attempt} attempts"
+                                       ) from None
+                # The path carries no credential; the token is only a header.
+                print(f"forge {request.method} {parsed.path}: HTTP {error.code}; "
+                      f"retry {attempt + 1}/{_RETRY_ATTEMPTS} in {wait:.1f}s",
+                      file=sys.stderr)
+                _sleep(wait)
+                attempt += 1
+
+    def _open(self, request, *, raw, timeout, counted):
         try:
             with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=timeout) as response:
                 if raw:
-                    data = response.read(4 * 1024 * 1024 + 1)
-                    if len(data) > 4 * 1024 * 1024:
+                    data = response.read(DIFF_LIMIT + 1)
+                    if len(data) > DIFF_LIMIT:
                         raise Refused("forge diff exceeds read bound; response UNKNOWN")
                     return data.decode('utf-8')
                 value = json.load(response)
@@ -156,13 +257,15 @@ class ForgejoAPI:
                     return value
                 total = response.headers.get("X-Total-Count") or ""
                 return value, int(total) if re.fullmatch(r"[0-9]{1,9}", total) else None
-        except urllib.error.HTTPError as error:
-            raise ForgejoError(request.method, path, 1, error.code, "forge request rejected") from None
+        except urllib.error.HTTPError:
+            raise
+        except (IncompleteRead, json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise _UnreadableResponse(error) from None
         except (ValueError, OSError) as error:
             raise Refused("forge response unverified: " + type(error).__name__) from None
 
 
-def canonical_identity(api, repo):
+def canonical_identity(api, repo, *, require_private=None):
     """Refuse aliases before POST: a redirect can create under another slug."""
     identity = api(f"repos/{repo}")
     if (not isinstance(identity, dict) or type(identity.get("id")) is not int
@@ -173,23 +276,59 @@ def canonical_identity(api, repo):
     if canonical != repo:
         raise Refused(f"repository {repo} now resolves to {canonical}; use the canonical "
                       "slug and matching origin; no PR creation attempted")
+    if require_private:
+        from . import publication_text
+        try:
+            if publication_text.target_visibility(identity, repo, forge=require_private):
+                raise Refused("publication refused: target visibility changed")
+        except publication_text.Refused as error:
+            raise Refused(str(error)) from None
     return identity["id"]
+
+
+def _page_shape(batch):
+    if batch is None:
+        return "null"
+    if isinstance(batch, list):
+        return "oversized-list"
+    if isinstance(batch, dict):
+        return "object"
+    return "scalar"
 
 
 def pages(api, path, *, maximum=3200):
     rows = []
-    forgejo = isinstance(api, ForgejoAPI)
+    short_page_terminal = providers.for_client(api).short_page_terminal
     seen = set()
-    comments = {} if forgejo and urlsplit(path).path.endswith("/comments") else None
+    comments = {} if not short_page_terminal and urlsplit(path).path.endswith("/comments") else None
+    endpoint = urlsplit(path).path.rsplit("/", 1)[-1]
+
+    def detail(page, shape):
+        # Paths, query strings and rejected payloads can contain private text.
+        if short_page_terminal or endpoint not in ("timeline", "comments"):
+            return ""
+        return f" endpoint={endpoint} page={page} shape={shape}"
+
     # Forgejo may cap limit below 100; only an empty page proves exhaustion.
     # Allow even one-row pages, but bound requests and refuse repeated pages.
-    page_bound = maximum + 1 if forgejo else maximum // 100 + 1
+    page_bound = maximum + 1 if not short_page_terminal else maximum // 100 + 1
     for page in range(1, page_bound + 1):
+        repeated = detail(page, "repeated-list")
         join = "&" if "?" in path else "?"
         for _ in range(3):
-            batch = api(f"{path}{join}per_page=100&page={page}")
+            try:
+                batch = api(f"{path}{join}per_page=100&page={page}")
+            except ForgejoError as error:
+                context = detail(page, f"http-{error.status}")
+                if not context:
+                    raise
+                raise ForgejoError("GET", context.strip(), error.returncode, error.status,
+                                   "forge request rejected") from None
+            except _UnreadableResponse as error:
+                raise Refused(str(error) + detail(page, error.shape)) from None
             if not isinstance(batch, list) or len(batch) > 100:
-                raise Refused("invalid or incomplete paginated inventory")
+                raise Refused("invalid or incomplete paginated inventory"
+                              + detail(page, _page_shape(batch)))
             if comments is None or not batch:
                 break
             # A stale page can hide a later verdict. Retry the same offset
@@ -198,10 +337,10 @@ def pages(api, path, *, maximum=3200):
             for row in batch:
                 key = row.get("id") if isinstance(row, dict) else None
                 if type(key) is not int or key <= 0:
-                    raise Refused("comment identity unproved")
+                    raise Refused("comment identity unproved" + detail(page, "list"))
                 if key in comments:
                     if comments[key].get("body") != row.get("body"):
-                        raise Refused("comment changed during pagination")
+                        raise Refused("comment changed during pagination" + detail(page, "list"))
                     continue
                 comments[key] = row
                 new.append(row)
@@ -209,16 +348,16 @@ def pages(api, path, *, maximum=3200):
                 batch = new
                 break
         else:
-            raise Refused("inventory repeated a page; cannot prove completeness")
-        if forgejo and comments is None and batch:
+            raise Refused("inventory repeated a page; cannot prove completeness" + repeated)
+        if not short_page_terminal and comments is None and batch:
             fingerprint = json.dumps(batch, sort_keys=True)
             if fingerprint in seen:
-                raise Refused("inventory repeated a page; cannot prove completeness")
+                raise Refused("inventory repeated a page; cannot prove completeness" + repeated)
             seen.add(fingerprint)
         rows.extend(batch)
         if len(rows) >= maximum:
-            raise Refused("inventory reached its coverage bound; cannot prove completeness")
-        if not batch or not forgejo and len(batch) < 100:
+            raise Refused("inventory reached its coverage bound; cannot prove completeness" + detail(page, "list"))
+        if not batch or short_page_terminal and len(batch) < 100:
             return rows
     raise Refused("inventory pagination did not terminate")
 
@@ -261,7 +400,7 @@ def automation(pull):
 def candidate_prs(api, repo, head_ref):
     """Separate duplicate-write check; no file/overlap coverage required."""
     path = f"repos/{repo}/pulls?state=open"
-    if not isinstance(api, ForgejoAPI):
+    if not providers.for_client(api).branch_refs:
         path += "&head=" + quote(repo.split("/")[0] + ":" + head_ref, safe="")
     rows = pages(api, path)
     found = []
@@ -338,7 +477,7 @@ def git(checkout, *args):
 def verify_origin(checkout, repo, api):
     """A mapped owner move still needs the forge's same-ID redirect proof."""
     parsed = parse_remote(git(checkout, "remote", "get-url", "origin"))
-    if isinstance(api, ForgejoAPI):
+    if providers.for_client(api).job_token:
         # Lifecycle clients use the canonical API host, while SSH checkouts can
         # use a declared alias. Reuse the same validated identity set here.
         if (parsed is None or parsed[0].lower() not in api.origin_hosts
@@ -358,6 +497,11 @@ def verify_origin(checkout, repo, api):
     # unknown mapping into an owner-name heuristic (aegis-udp).
     data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
     helper = data / "aegis-exec-src/scripts/lib/stack_repos.py"
+    from .deployment_values import fleet_script
+    try:
+        helper = fleet_script("scripts/lib/stack_repos.py", helper)
+    except ValueError as error:
+        raise Refused(f"{error}; {fix}") from error
     try:
         mapping = subprocess.run([sys.executable, str(helper), "canonical", origin],
                                  capture_output=True, text=True, timeout=5)
@@ -498,18 +642,18 @@ def candidate(checkout, repo, base, api):
         raise Refused("candidate cannot be the base branch")
     require_clean_source(checkout)
     head = git(checkout, "rev-parse", "HEAD")
-    forgejo = isinstance(api, ForgejoAPI)
+    branches = providers.for_client(api).branch_refs
 
     def branch_head(ref):
         # GitHub's commits endpoint can reject encoded slashes in branch names.
         # Resolve the branch itself, preserving its path below heads/.
-        endpoint = "branches" if forgejo else "git/ref/heads"
-        encoded = quote(ref, safe="" if forgejo else "/")
+        endpoint = "branches" if branches else "git/ref/heads"
+        encoded = quote(ref, safe="" if branches else "/")
         try:
             row = api(f"repos/{repo}/{endpoint}/{encoded}")
         except GitHubError as error:
-            if error.status == 404 or (not forgejo and error.status == 422):
-                if not forgejo:
+            if error.status == 404 or (not branches and error.status == 422):
+                if not branches:
                     # A just-pushed ref can reach Git before the API. Exact Git
                     # read-back proves publication without retrying a write.
                     expected = f"refs/heads/{ref}"
@@ -521,7 +665,7 @@ def candidate(checkout, repo, base, api):
                         raise Refused("publication remote SHA unverified") from error
                 raise MissingBranch(ref) from error
             raise
-        return ((row.get("commit") or {}).get("id") if forgejo
+        return ((row.get("commit") or {}).get("id") if branches
                 else (row.get("object") or {}).get("sha"))
 
     remote_head = branch_head(head_ref)
@@ -621,7 +765,7 @@ def _created_matches(result, repo, candidate, api=None):
             and result["head"].get("sha") == candidate["head"]
             and result["base"].get("sha") == candidate["base"]
             and type(result.get("number")) is int and result["number"] > 0
-            and result.get("html_url") == (f"{api.base}/{repo}/pulls/{result['number']}" if isinstance(api, ForgejoAPI)
+            and result.get("html_url") == (f"{api.base}/{repo}/pulls/{result['number']}" if providers.for_client(api).bound_links
                                                else f"https://github.com/{repo}/pull/{result['number']}"))
 
 
@@ -630,7 +774,7 @@ def _read_back_created(api, repo, candidate, checkout=None):
     None. Any read-back failure or ambiguity is None: the caller stays UNKNOWN."""
     try:
         numbers = candidate_prs(api, repo, candidate["head_ref"])
-        if isinstance(api, ForgejoAPI):
+        if providers.for_client(api).bound_links:
             matches = []
             for number in numbers:
                 detail = api(f"repos/{repo}/pulls/{number}")
@@ -653,7 +797,7 @@ def _read_back_created(api, repo, candidate, checkout=None):
             return None
         detail = api(f"repos/{repo}/pulls/{numbers[0]}")
     except (Refused, OSError, subprocess.SubprocessError):
-        if isinstance(api, ForgejoAPI) and checkout is not None:
+        if providers.for_client(api).bound_links and checkout is not None:
             # A gateway can lose both the POST reply and API reads while git
             # still serves the committed pull ref. Never replay that create.
             try:
@@ -677,24 +821,9 @@ def _read_back_created(api, repo, candidate, checkout=None):
     return detail if _created_matches(detail, repo, candidate, api) else None
 
 
-def record_overlap(api, repo, number, review, *, item_exists):
-    """Keep advisory failures separate from the already verified PR creation."""
-    if not review["overlaps"] and not review["warnings"]:
-        return []
-    from . import publication_text
+def record_overlap(api, repo, number, review):
+    """Label verified overlaps. The creation body already carries the advice."""
     warnings = []
-    text = "Overlap preflight (advisory):"
-    for overlap in review["overlaps"]:
-        text += (f"\n- PR #{overlap['number']} @ {overlap['head']}; files: "
-                 + (", ".join(overlap["files"]) or "(none)"))
-    for warning in review["warnings"]:
-        text += "\n- " + warning
-    try:
-        # Comments are a separate publication surface, including file names.
-        publication_text.scan([("PR overlap comment", text)], item_exists=item_exists)
-        api(f"repos/{repo}/issues/{number}/comments", {"body": text})
-    except Exception as error:
-        warnings.append("Overlap comment not recorded: " + str(error))
     if review["overlaps"]:
         try:
             labels = pages(api, f"repos/{repo}/labels")
@@ -702,11 +831,26 @@ def record_overlap(api, repo, number, review, *, item_exists):
             if label is None:
                 warnings.append("Overlap label absent; skipped (no label created).")
             else:
-                value = label["id"] if isinstance(api, ForgejoAPI) else "overlap"
+                value = label["id"] if providers.for_client(api).numeric_labels else "overlap"
                 api(f"repos/{repo}/issues/{number}/labels", {"labels": [value]})
         except Exception as error:
             warnings.append("Overlap label not applied: " + str(error))
     return warnings
+
+
+def _advice_has_issue_reference(review, public):
+    # A filename or decision can close an issue from a PR description. Check
+    # the inputs before formatting adds our own PR numbers or escapes newlines.
+    def references_issue(text):
+        return re.search(r"#\d|/issues/\d|GH-\d", text, re.I)
+
+    for overlap in review["overlaps"]:
+        if any(map(references_issue, overlap["files"])):
+            return True
+        if not public and any(map(references_issue, overlap["families"])):
+            return True
+    return (any(map(references_issue, review["warnings"]))
+            or (not public and any(references_issue(d["reason"]) for d in review["dispositions"])))
 
 
 def item_trailer(body, bead, public):
@@ -717,16 +861,32 @@ def item_trailer(body, bead, public):
     return "" if public or primary else "\n\nBead: " + bead
 
 
-def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
-        create=False, draft=False, dry_run=False, api=None, patch_api=None):
+def run(*args, **kwargs):
+    """`_run`, with every exception raised before the create request marked
+    `create_sent = False`. A refusal there sent nothing, yet the ending recorded
+    the PR as UNKNOWN, so the next job had to reconcile a PR that never existed."""
+    progress = {"sent": False}
+    try:
+        return _run(*args, progress=progress, **kwargs)
+    except Exception as error:
+        if not progress["sent"]:
+            error.create_sent = False
+        elif progress.get("hold"):
+            error.needs_hold = True      # the PR may exist, and its label is not proven
+        raise
+
+
+def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
+         create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False, hold_details=None,
+         hold_paths=False, queue_hold=False, progress, ending_public=None):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
         if origin is None:
             raise Refused("candidate origin forge is unverified")
-        api = github if origin[0] in ("github.com", "www.github.com") else ForgejoAPI(origin[0])
+        api = providers.origin_client(origin[0])
     patch_api = patch_api or (lambda path, value: api(path, value, method="PATCH"))
-    if isinstance(api, ForgejoAPI):
+    if providers.for_client(api).bound_links:
         try:
             if pr_lineage.declarations(body):
                 raise Refused("predecessor retirement is not supported by this forge adapter")
@@ -736,9 +896,11 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         raise Refused("repository must be owner/name")
     repository_id = canonical_identity(api, repo)
     from . import publication_text
-    forge = "forgejo" if isinstance(api, ForgejoAPI) else "github"
+    forge = providers.for_client(api).name
     try:
-        public = publication_text.public_target(api, repo, forge=forge)
+        public = ending_public
+        if public is None:
+            public = publication_text.public_target(api, repo, forge=forge)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
     try:
@@ -765,7 +927,8 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
             git(checkout, "fetch", "--no-tags", "origin", "refs/heads/" + base)
             fresh_base = git(checkout, "rev-parse", "FETCH_HEAD^{commit}")
             publication_text.commits(lambda *args: git(checkout, *args),
-                                     fresh_base, head, public=public)
+                                     fresh_base, head, public=public,
+                                     repo=repo, forge=forge)
         except publication_text.Refused as error:
             raise Refused(str(error)) from None
         publication_text.check_push(checkout, urls, head, head_ref, run=push_read)
@@ -791,13 +954,19 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                 "excluded_candidate_prs": existing, "warnings": warnings}
     if not title.strip() or not body.strip():
         raise Refused("creation needs title and body")
-    try:
-        lineage = pr_lineage.prepare(api, repo, body, bead, first_candidate)
-    except pr_lineage.LineageError as error:
-        raise Refused(str(error)) from error
-    final_candidate = candidate(checkout, repo, base, api)
-    if first_candidate != final_candidate:
-        raise Refused("candidate changed; rerun preflight on the intended source")
+    for rerun in (False, True):
+        try:
+            lineage = pr_lineage.prepare(api, repo, body, bead, first_candidate)
+        except pr_lineage.LineageError as error:
+            raise Refused(str(error)) from error
+        final_candidate = candidate(checkout, repo, base, api)
+        if first_candidate == final_candidate:
+            break
+        if rerun or not base_moved_only(first_candidate, final_candidate):
+            raise CandidateChanged(first_candidate, final_candidate)
+        # The base advanced under an unchanged head (a merge landed): run the
+        # checks once more against the new base, and refuse if it moves again.
+        first_candidate = final_candidate
     if candidate_prs(api, repo, final_candidate["head_ref"]):
         raise Refused("candidate branch already has an open PR; update it rather than create another")
     review = overlap_review(final_candidate)
@@ -811,49 +980,104 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     try:
         publication_text.scan([("PR title", title), ("PR body", body)], item_exists=item_exists, public=public)
         publication_text.commits(lambda *args: git(checkout, *args),
-                                     final_candidate["base"], final_candidate["head"], item_exists=item_exists, public=public)
+                                 final_candidate["base"], final_candidate["head"],
+                                 item_exists=item_exists, public=public,
+                                 repo=repo, forge=forge)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
-    appendix = item_trailer(body, bead, public)
-    appendix += "\n\nOverlap preflight: " + review["inventory_digest"]
+    review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft,
+              "dispositions": chosen}
+    trailer = item_trailer(body, bead, public)
+    required = trailer
+    if not public:
+        required += "\n\nOverlap preflight: " + review["inventory_digest"]
+    budget = 65_536 - len(body)
+    if len(required) > budget:
+        raise Refused("Description and required trailers exceed the PR body limit.")
+    appendix = required
+    if public and (review["overlaps"] or review["warnings"]):
+        appendix += "\n\nOverlap preflight (advisory):"
+    headings = []
     for overlap in review["overlaps"]:
-        appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
-                     f"; files: {', '.join(overlap['files']) or '(none)'}"
-                     f"; item families: {', '.join(overlap['families']) or '(none)'}")
-    for warning in dict.fromkeys(warnings):
+        # A path with a newline must not introduce a PR body trailer.
+        files = ", ".join(name if name.splitlines() == [name]
+                          else json.dumps(name) for name in overlap["files"])
+        heading = f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
+        headings.append(heading)
+        appendix += heading + f"; files: {files or '(none)'}"
+        if not public:
+            appendix += f"; item families: {', '.join(overlap['families']) or '(none)'}"
+    for warning in review["warnings"]:
         appendix += "\n- Advisory: " + warning
-    review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft}
-    for d in chosen:
-        appendix += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
-    if public:
-        # Generated inventory evidence belongs in the private result, not the PR.
-        appendix = ""
+    dispositions_text = ""
+    if not public:
+        for d in chosen:
+            dispositions_text += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
+    appendix += dispositions_text
+    # Prefer decisions over paths, but neither may prevent a valid create.
+    if _advice_has_issue_reference(review, public):
+        review["warnings"].append("Overlap details withheld to avoid unintended issue links.")
+        # Only inventory identities survive. Even a head can match a privacy rule.
+        compact = "".join(headings)
+        appendix = required
+        if len(required) + len(compact) <= budget and not publication_text.findings(
+                [("PR body", body + trailer + compact)],
+                item_exists=item_exists, public=public):
+            appendix += compact
+    elif len(appendix) > budget:
+        review["warnings"].append("Overlap details withheld to fit the PR body limit.")
+        appendix = required
+        if len(required) + len(dispositions_text) <= budget:
+            appendix += dispositions_text
+    elif public and appendix:
+        # An unsafe filename used to suppress the separate advisory comment.
+        # Keep that failure advisory without exempting the final body from scanning.
+        try:
+            publication_text.scan([("PR body", body + appendix)], item_exists=item_exists, public=True)
+        except publication_text.Refused as error:
+            review["warnings"].append("Overlap details withheld: " + str(error))
+            appendix = ""
+    because = ""
+    if hold_paths:
+        from . import pr_hold
+        because = pr_hold.path_reason(lambda *args: git(checkout, *args),
+                                      final_candidate["base"], final_candidate["files"])
+        review["hold_policy"] = pr_hold.policy(hold, hold_details, because, draft=draft)
+        hold = hold or bool(because)
     # GitHub lacks an atomic expected-head create API. Reconcile the result; do
     # not turn a lost response or raced head into a blind retry/new duplicate.
     if dry_run:
-        return {**review, "would_create": True, "body": body + appendix,
+        return {**review, "would_create": True, "would_hold": hold, "body": body + appendix,
                 "lineage": [{k: v for k, v in old.items() if k != "body"}
                             for old in lineage]}
-    if canonical_identity(api, repo) != repository_id:
+    # Recheck private exemptions on the mandatory identity read before POST.
+    private_forge = forge if ending_public is False else None
+    if canonical_identity(api, repo, require_private=private_forge) != repository_id:
         raise Refused("repository identity changed; no PR creation attempted")
     try:
-        if publication_text.public_target(api, repo, forge=forge) != public:
+        if ending_public is None and publication_text.public_target(api, repo, forge=forge) != public:
             raise publication_text.Refused("publication refused: target visibility changed")
-        publication_text.scan([("PR title", title), ("PR body", body + appendix.replace(review["inventory_digest"], ""))],
+        scanned = appendix if public else appendix.replace(review["inventory_digest"], "")
+        publication_text.scan([("PR title", title), ("PR body", body + scanned)],
                               item_exists=item_exists, public=public)
         publication_text.commits(lambda *args: git(checkout, *args),
                                  final_candidate["base"], final_candidate["head"],
-                                 item_exists=item_exists, public=public)
+                                 item_exists=item_exists, public=public,
+                                 repo=repo, forge=forge)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
-    if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
+    # No forge opens a pull request with a label in one call. A held one opens as
+    # a draft, which nothing can merge, and stays one.
+    opens_draft = draft or hold
+    if providers.for_client(api).title_drafts and opens_draft and not title.startswith("WIP:"):
         title = "WIP: " + title
+    progress.update(sent=True, hold=hold)
     try:
         result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
                                             "head": first_candidate["head_ref"],
-                                            "base": base, "draft": draft})
+                                            "base": base, "draft": opens_draft})
     except (Refused, OSError, subprocess.SubprocessError) as error:
-        if not isinstance(api, ForgejoAPI) and isinstance(error, GitHubError) and error.status is not None \
+        if not providers.for_client(api).bound_links and isinstance(error, GitHubError) and error.status is not None \
                 and 400 <= error.status < 500 and error.status not in (408, 429):
             # GitHub rejected the request itself (validation, permission): nothing
             # was created, and the call/status/stderr say why.
@@ -867,7 +1091,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                                 "verified PR for this head; inspect remote PR before "
                                 "retrying") from error
     else:
-        if isinstance(api, ForgejoAPI) or not _created_matches(result, repo, first_candidate, api):
+        if providers.for_client(api).bound_links or not _created_matches(result, repo, first_candidate, api):
             # A committed create can have an unusable response. Bind success
             # and its publication receipt to remote evidence even after a 201.
             result = _read_back_created(api, repo, first_candidate, checkout)
@@ -875,15 +1099,35 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).
     if not _created_matches(result, repo, first_candidate, api):
-        raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying")
+        raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying"
+                            + ("; the hold label is not set" if hold else ""))
+    if hold_paths:
+        review["hold_policy"].update(
+            forge=forge, repo=repo, repository_id=repository_id, pr=result["number"],
+            node_id=result.get("node_id") or result.get("id"),
+            head=final_candidate["head"], base=final_candidate["base"], base_ref=base)
+    held_note = ""
+    if hold:
+        from . import pr_hold
+        if queue_hold and providers.for_client(api).controller_hold:
+            # A direct report runs in the job. Only reap may resolve the controller token.
+            review["hold"] = {"set": False, "draft": pr_hold.forgejo_draft(result), "controller": "queued",
+                              **({"because": because} if because else {})}
+        else:
+            release = (review.get("hold_policy") or {}).get("release", "")
+            review["hold"] = pr_hold.settle_new(
+                api, repo, result["number"], forge=forge, because=because, release=release,
+                details=pr_hold.explanation(hold_details, because, release))
+        held_note = "; " + pr_hold.line(review["hold"])
+        if review["hold"]["draft"] is not None:
+            review["draft"] = review["hold"]["draft"]
     try:
         lineage_receipts = pr_lineage.retire(api, patch_api, repo, lineage, result,
                                             bead, first_candidate)
     except (pr_lineage.LineageError, Refused, OSError, subprocess.SubprocessError) as error:
         raise Indeterminate(f"successor #{result['number']} exists; predecessor retirement "
-                            "unverified; inspect lineage before retrying") from error
-    review["warnings"].extend(record_overlap(api, repo, result["number"], review,
-                                             item_exists=item_exists))
+                            "unverified; inspect lineage before retrying" + held_note) from error
+    review["warnings"].extend(record_overlap(api, repo, result["number"], review))
     return {**review, "created": result["html_url"], "number": result["number"],
             "lineage": lineage_receipts,
             "node_id": created_node(api, repo, result)}
@@ -896,7 +1140,7 @@ def created_node(api, repo, result):
     node = result.get("node_id")
     if isinstance(node, str) and node:
         return node
-    if isinstance(api, ForgejoAPI):
+    if providers.for_client(api).synthetic_node:
         from .gate_verdict import forgejo_pr_node
         return forgejo_pr_node(repo, result["number"])
     return None
@@ -931,7 +1175,7 @@ def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None,
 
     def failure(why):
         return authorship_failure(repo or result.get("repo", "?"), result.get("number", "?"),
-                                  why, loud=loud or os.environ.get("SHANTY_AGENT", "").startswith("eph-"))
+                                  why, loud=loud or looks_like_job(os.environ.get("SHANTY_AGENT")))
 
     stage = "config load"
     try:
@@ -980,18 +1224,62 @@ def read_dispositions(path):
         return None  # dispositions() reports an advisory without leaking content.
 
 
+def _job_hold(args):
+    """Whether the calling job was to open its PR with hold, from its own record."""
+    from . import ephemeral as eph, pr_hold
+    name = os.environ.get("SHANTY_AGENT", "")
+    # The ledger's own name rule, not the "eph-" prefix: the ledger refuses a name
+    # no job can have, and that refusal once read as an unreadable job record.
+    if not args.create or not eph.is_ephemeral_name(name) or getattr(args, "root", None) is None:
+        return False
+    try:
+        rec = eph.read(args.root, name)
+        if rec is None:
+            print(f"no ledger record for job {name}: cannot tell whether it was launched with "
+                  "--hold, so st does not set the hold label on this pull request",
+                  file=sys.stderr)
+        return rec if pr_hold.wanted(rec) else None
+    except (eph.Refused, OSError, ValueError) as error:
+        # A PR opened without its hold is what this option prevents.
+        raise Refused(f"job record unreadable ({type(error).__name__}); cannot tell whether "
+                      "this pull request must be held") from error
+
+
 def command(args):
     try:
+        from .ephemeral import is_ephemeral_name
+        from . import hold_comment, ephemeral as eph
+        if getattr(args, "renew_hold", None) is not None:
+            from .forge_lifecycle import api
+            if args.create or args.draft or is_ephemeral_name(os.environ.get("SHANTY_AGENT", "")):
+                raise Refused("renewal is an operator action on an existing held PR")
+            try:
+                print(hold_comment.renew(api({"forge": args.forge}, github), args.repository,
+                                         args.renew_hold, hold_comment.details(args), forge=args.forge, dry_run=args.dry_run))
+            except eph.Refused as error:
+                raise Refused(str(error)) from error
+            return 0
+        if any(getattr(args, "hold_" + key, None) is not None for key in hold_comment.DEFAULT):
+            raise Refused("hold details require --renew-hold")
+        job = _job_hold(args)
+        options = {"hold": True} if job else {}
+        if job and job.get("hold_details"):
+            options["hold_details"] = job["hold_details"]
+        if is_ephemeral_name(os.environ.get("SHANTY_AGENT", "")):
+            options["hold_paths"] = True      # anybody else can label their own PR
         body = args.body_file.read_text() if args.body_file else ""
         decisions = read_dispositions(args.dispositions_file)
         result = run(args.checkout, args.repository, args.base, args.bead, body,
                      args.title or "", decisions, bead_families=args.bead_family,
-                     create=args.create, draft=args.draft, dry_run=args.dry_run)
+                     create=args.create, draft=args.draft, dry_run=args.dry_run, **options)
+        if (result.get("hold") or {}).get("set") is False:
+            from . import pr_hold
+            print("BLOCKED: " + pr_hold.line(result["hold"]), file=sys.stderr)
         if result.get("created"):
             note = record_authorship(result, root=getattr(args, "root", None), repo=args.repository)
             result["authorship"] = note
             name = os.environ.get("SHANTY_AGENT", "")
-            if name.startswith("eph-"):
+            if looks_like_job(name):
                 from . import ephemeral as eph
                 try:
                     from .publication_receipt import submit
@@ -999,7 +1287,8 @@ def command(args):
                         {"repo": args.repository, "head": result["candidate"]["head"],
                          "branch": result["candidate"]["head_ref"],
                          "pr": result["number"], "url": result["created"], "verified": True,
-                         "authorship": note},
+                         "authorship": note,
+                         **({"hold_missing": True} if (result.get("hold") or {}).get("pending") else {})},
                         args.checkout)
                 except (eph.Refused, OSError, AttributeError) as error:
                     result["publication_record"] = "UNKNOWN: " + str(error)

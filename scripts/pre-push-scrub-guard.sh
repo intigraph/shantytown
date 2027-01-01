@@ -30,7 +30,8 @@ set -uo pipefail
 # So: this file holds the MECHANISM, the config holds the NAMES, and the config
 # lives outside the public repo.
 #
-#   $SCRUB_PATTERNS_FILE, else ~/.config/aegis/scrub-patterns.conf
+#   $SCRUB_PATTERNS_FILE, else ~/.config/shantytown/scrub-patterns.conf,
+#   else the former default ~/.config/aegis/scrub-patterns.conf (with a notice)
 #   two lines:  internal_host_re=...      the forge that may receive them
 #               patterns=...              ERE alternation of forbidden names
 #
@@ -43,7 +44,31 @@ set -uo pipefail
 # removed the same day. Loud on stderr, exit 0, so "the guard did not run" is at
 # least visible rather than silent.
 
-CONF="${SCRUB_PATTERNS_FILE:-$HOME/.config/aegis/scrub-patterns.conf}"
+# WHICH FILE. The first one that EXISTS is the answer, usable or not. Going on to
+# the former path because the new file cannot be read would scan with an old list
+# while the operator believes the new one is in force, so CONF_BROKEN refuses.
+# The other two sources keep their earlier behaviour: this only covers a file
+# somebody placed at the new path.
+CONF_BROKEN=""
+CONF_NOTICE=""
+conf_new=""
+if [ -n "${SCRUB_PATTERNS_FILE:-}" ]; then
+  CONF="$SCRUB_PATTERNS_FILE"
+else
+  CONF="$HOME/.config/shantytown/scrub-patterns.conf"
+  conf_dir="${CONF%/*}"
+  if [ -d "$conf_dir" ] && [ ! -x "$conf_dir" ]; then
+    CONF_BROKEN="its folder cannot be searched"   # so "absent" is not proved
+  elif [ -e "$CONF" ] || [ -L "$CONF" ]; then     # -L: a link to nowhere is there
+    if [ ! -f "$CONF" ]; then CONF_BROKEN="it is not a regular file, or a link to nowhere"
+    elif [ ! -r "$CONF" ]; then CONF_BROKEN="it cannot be read"
+    else conf_new=1
+    fi
+  elif [ -e "$HOME/.config/aegis/scrub-patterns.conf" ]; then
+    CONF_NOTICE="reading the former default $HOME/.config/aegis/scrub-patterns.conf; move it to $CONF or set SCRUB_PATTERNS_FILE"
+    CONF="$HOME/.config/aegis/scrub-patterns.conf"
+  fi
+fi
 INTERNAL_HOST_RE=""
 PATTERNS=""
 # Ticket IDs (aegis-9cr1). Projected SEPARATELY from block-tier names because they
@@ -75,7 +100,7 @@ TICKET_PATTERNS=""
 # that commit. Not hypothetical: the stale emitter in aegis-akh22 emitted no
 # ticket_exempt_path_re at all, which is exactly this config.)
 TICKET_EXEMPT_RE=""
-if [ -r "$CONF" ]; then
+if [ -z "$CONF_BROKEN" ] && [ -r "$CONF" ]; then
   # shellcheck disable=SC1090
   internal_host_re=""; patterns=""
   while IFS='=' read -r k v; do
@@ -87,6 +112,9 @@ if [ -r "$CONF" ]; then
     esac
   done < "$CONF"
 fi
+# Judged by what the loop above LOADED, not by a second look at the text: a last
+# line cut off before its newline reads as absent there and present to grep.
+[ -n "$conf_new" ] && [ -z "$PATTERNS" ] && CONF_BROKEN="no complete patterns= line was read from it"
 
 # ── A PRESENT-BUT-BROKEN CONFIG DISARMS THIS GUARD, AND ONLY --selftest LOOKED ──
 # The no-config case above fails open LOUDLY, on purpose. The broken-config case
@@ -380,7 +408,9 @@ if [ "${1:-}" = "--selftest" ]; then
   # is universal and discloses nothing about any estate — because the failure
   # being caught is a DIALECT failure, not a content one. The estate's own names
   # are never needed and never appear.
-  if [ -r "$CONF" ]; then
+  if [ -n "$CONF_BROKEN" ]; then
+    echo "FAIL live config $CONF is unusable: $CONF_BROKEN"; fail=1
+  elif [ -r "$CONF" ]; then
     LIVE=$(sed -n 's/^patterns=//p' "$CONF")
     if [ -z "$LIVE" ]; then
       echo "FAIL live config has no patterns= line"; fail=1
@@ -874,6 +904,15 @@ chain_exit() {
   exit "$rc"
 }
 
+[ -n "$CONF_NOTICE" ] && echo "pre-push-scrub-guard: $CONF_NOTICE" >&2
+if [ -n "$CONF_BROKEN" ]; then
+  echo "✗ pre-push-scrub-guard: REFUSED — $CONF is unusable: $CONF_BROKEN." >&2
+  echo "  Fix or remove that file, or set SCRUB_PATTERNS_FILE. No older file was used instead." >&2
+  case "${1:-}" in --check-unconfigured|--config-path) exit 1 ;; esac
+  chain_exit 1
+fi
+# The installer asks here, so that it and the guard cannot pick different files.
+[ "${1:-}" = "--config-path" ] && { printf '%s\n' "$CONF"; exit 0; }
 if [ -z "$PATTERNS" ]; then
   echo "⚠ pre-push-scrub-guard: NOT CONFIGURED ($CONF missing) — this push was" >&2
   echo "  NOT checked for internal names. Failing open on purpose; see aegis-mqnl." >&2

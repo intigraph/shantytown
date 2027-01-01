@@ -11,6 +11,8 @@ import pytest
 
 from shantytown import ephemeral as eph
 
+LINUX_ONLY = pytest.mark.linux_only('the bubblewrap Codex sandbox')
+
 REC = dict(job="review", repo="intigraph/example", pr=75, harness="codex", name="eph-review-x")
 APPROVAL = ("• Working\n\n  Would you like to run the following command?\n\n"
             "  $ gh pr view 76 --repo intigraph/example\n\n"
@@ -41,12 +43,19 @@ def test_merge_rules_allow_the_guarded_merge_and_no_diff():
     (dict(REC, harness="claude"), False),
     (REC, True),
     (dict(REC, uid_binding={"uid": 10001}), False),
-    (dict(REC, job="unknown"), False),
-    (dict(REC, repo="bad repo"), False),
-    (dict(REC, pr="75; rm"), False),
 ])
 def test_no_rules_outside_the_attended_codex_lane(rec, unattended):
     assert eph.codex_job_rules(rec, unattended=unattended) is None
+
+
+@pytest.mark.parametrize("rec", [dict(REC, job="unknown"), dict(REC, repo="bad repo"),
+                                 dict(REC, pr="75; rm")])
+def test_an_attended_codex_job_without_an_allowlist_gets_only_the_root_forbids(rec):
+    # It is still a job on this host: root is forbidden, nothing is allowed.
+    body = eph.codex_job_rules(rec, unattended=False)
+    assert '["sudo"], decision="forbidden"' in body and 'decision="allow"' not in body
+    assert eph.codex_job_rules(dict(rec, allow_root={"reason": "r", "by": "boss"}),
+                               unattended=False) is None
 
 
 def test_codex_review_is_attended_so_st_posts_the_comment():
@@ -412,6 +421,7 @@ def _bwrap_ok():
         return False
 
 
+@LINUX_ONLY
 @pytest.mark.skipif(not Path("/etc/ssh/ssh_config").is_file() or os.geteuid() == 0,
                     reason="needs a root-owned system ssh config and a non-root runner")
 def test_real_sandbox_ssh_reads_config_only_with_the_override(tmp_path, monkeypatch):

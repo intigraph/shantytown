@@ -282,21 +282,32 @@ becomes UNKNOWN. With no active hold, a healthy clear detector keeps the aggrega
 clear even if a peer is UNKNOWN (including before its first probe). That peer
 remains UNKNOWN in diagnostics and per-reason metrics. The aggregate is UNKNOWN
 only when no detector supplies a healthy observation and at least one is unknown.
-`aegis_quiet_time_detector_active{reason="media"}` identifies
-the cause; `aegis_quiet_time_hold_active` is the combined launch-hold decision
+Every series starts with the deployment's `SHANTY_METRICS_PREFIX` (default
+`shantytown`, shown below), so existing alert rules keep their names when a
+deployment declares the prefix they already use.
+`shantytown_quiet_time_detector_active{reason="media"}` identifies
+the cause; `shantytown_quiet_time_hold_active` is the combined launch-hold decision
 (full-effect detectors only). Per-reason
-`aegis_quiet_time_probe_enabled{reason}` shows whether each automatic detector is
+`shantytown_quiet_time_probe_enabled{reason}` shows whether each automatic detector is
 enabled. Disabled detectors remain visible as zero and omit their probe-health
 and timestamp series; OFF is not a failed observation. For enabled detectors,
-`aegis_quiet_time_probe_ok` and `aegis_quiet_time_probe_timestamp_seconds` expose
+`shantytown_quiet_time_probe_ok` and `shantytown_quiet_time_probe_timestamp_seconds` expose
 unavailable or stale evidence, including UNKNOWN before the first read. Alert on
 failed, stale or missing observations only for enabled reasons. A manual hold
 remains visible independently of automatic enablement. Existing gaming metrics
 still describe gaming only.
 
 Scheduled probes deliver operational hold/lift transitions to live crew panes,
-separately from routine budget advice. Failed pane deliveries to crew remain
-pending. An ephemeral job's notice settles instead, with a receipt in the
+separately from routine budget advice. Crew receive an aggregate UNKNOWN notice
+on the third consecutive UNKNOWN probe. A shorter outage and its recovery
+send no crew notices. Status, metrics, administrator warnings and admission
+checks still reflect the first sample. Each sweep stops starting deliveries
+after 30 seconds. The current push finishes and remaining recipients stay
+pending for the next probe. Definite refusals move behind other recipients
+for retry. If a send may have typed the notice, later probes check for proof
+of that exact submission in the original session without typing it again.
+Unproven sends remain visible as `submission-unverified` until settled or
+superseded by a new transition. An ephemeral job's notice can also settle with a receipt in the
 delivery ledger. If the job has ended, the notice is dropped (`recipient-ended`).
 If the job is live but has no card, it gets one try at its `st-<name>` pane
 (`delivered-pane`); when that fails, the notice is skipped (`skipped-no-card`).
@@ -314,9 +325,9 @@ heavy work) while any hold, throttle or builds-only hold is active. An unreadabl
 builds-only detector degrades to not watching. If its last good observation was
 active or ending, builds remain held until `lift_delay` has elapsed since that
 observation. UNKNOWN alone does not hold builds; full-effect gaming is unchanged. The separate
-gauge `aegis_quiet_time_build_hold_active` carries that same decision for an external
+gauge `shantytown_quiet_time_build_hold_active` carries that same decision for an external
 build policy (Yupana). It is its own metric, not an `effect` label on
-`aegis_quiet_time_hold_active`, so existing rules on the launch-hold series do not
+`shantytown_quiet_time_hold_active`, so existing rules on the launch-hold series do not
 start matching film playback. A builds-only hold leaves crew CPU limits unchanged.
 Steam shader compilation without a game still throttles crew CPU and defers
 heavy builds under either effect. A builds-only hold
@@ -485,8 +496,14 @@ membership reported by a reachable peer holds admission. `[host] admission_owner
 is optional. When it names a reachable host, launch admission is serialized on
 that host using an SSH-held file lock under its governor state directory, the
 census is read after acquiring the lock, and the lock remains held through
-launch. `tend` recounts local agents between respawns, so one pass cannot reuse
-a slot. A BUSY owner (another launch holds its lock) still refuses; retry.
+launch. For an ephemeral job it is released once the job's pane runs, because
+every census counts the pane from then on. `tend` recounts local agents between
+respawns, so one pass cannot reuse a slot. A BUSY owner (another launch holds its
+lock) still refuses a crew launch; retry. A job launch waits for it, in
+[queue order](ephemeral-agents.md#the-spawn-queue). A busy refusal names the
+holder its lock file records, for example `account admission authority rig-a busy
+(held by rig-b launch eph-review-1a2b3c (pid 4242) for 12s)`; a holder from an
+older binary reads `holder UNKNOWN`.
 The owner's helper may print login noise before its ready line, and a helper
 still waiting on the owner's lock gets up to 12 more seconds to report BUSY, so
 a slow SSH connection to a busy owner is never mistaken for an unreachable one.
@@ -558,13 +575,32 @@ no in-flight mutation is interrupted to enforce a wall-clock deadline.
 An operator-stop notice whose delivery is uncertain (send raised, or a pass
 died mid-send) is first read back from the keyed inbox. If that does not prove
 delivery, the notice is resent once per pass, after the pass's first-time
-notices have used the budget. Each stop generation gets at most three resends,
-and the least recently attempted notice goes first. The attempts persist in
-`stranded-work/notice-intents.json`. Once the bound is reached, the notice is
-only read back. Work is never released while its notice is UNKNOWN. After each
-pass the sweep logs `stranded-owner delivery_s=… release_s=… sends=…`, so
-delivery and release latency can be told apart from census cost in the
-sweep's `wall_s`.
+notices have used the budget. Each stop generation gets at most three sends in
+total, the first one included, and the least recently attempted notice goes
+first. The attempts persist in `stranded-work/notice-intents.json` across
+restarts. Once the bound is reached, the notice is only read back. Work is
+never released while its notice is UNKNOWN.
+
+Read-backs do not use the time for sends and releases. Each kind of work stops
+starting new calls at its own limit, and a call in flight may finish:
+
+| Work in one pass | Starts no new call after | Count limit |
+|---|---|---|
+| Read-backs of earlier releases with an unknown outcome | 30 s | 20 |
+| Read-backs of uncertain notices | 60 s | 20 |
+| Operator-stop notices (first sends and resends) and releases | 60 s | 10 notices, 40 releases |
+
+The last remote call of these three kinds therefore starts within 150 seconds
+of the start of this step, plus the overrun of one read of each kind. The board
+census before this step is not part of that time. The least recently read entry
+goes first, so calls that keep failing cannot hide the others. A notice that got
+no read-back in a pass is not resent in that pass.
+
+After each pass the sweep logs `stranded-owner delivery_s=… readback_s=…
+reconcile_s=… release_s=… sends=… readbacks=… readbacks_deferred=…
+retries_deferred=…`. `delivery_s` covers sends only; notice read-backs are in
+`readback_s` and release read-backs in `reconcile_s`. These figures separate
+delivery and release latency from census cost in the sweep's `wall_s`.
 
 Idle crew wakes run on every fleet-owner tend pass, even when optional sweeps
 rotate. A claimed wake item remains the retry target while the pane stays idle,
@@ -620,6 +656,22 @@ item, requester and target, so a repeated request retains its original age.
 A target's comment or applied/merged/reviewed/built announcement resolves the
 request; closing the item resolves it too. Observation failures are reported as
 UNKNOWN without changing the outcome of an already successful send or comment.
+
+Either participant can withdraw a request by sending the other participant
+`st inbox -d OTHER "withdrawn ITEM"`. Use that exact message with the item ID.
+The send clears only that pair's handoff on the host observing the send.
+
+A new handoff has a 15-minute grace period even if its requester was already
+idle. When a stall notice is due and the recipient can receive it, tend batches
+the item status checks and reads each distinct pull request once. Closed
+items and merged or closed pulls silently clear their handoffs, including
+older saved requests. A request missing from the active list gets the same
+checks after the idle threshold, without generating a notice from absence.
+For a bare pull number, supply `--repo OWNER/REPO` or a unique `repo:OWNER/REPO`
+item label. An ambiguous or unavailable status keeps the request and marks
+its notice UNKNOWN. Tend checks again before each eligible digest, including
+escalation to administrators within an hour of the lead's notice. If the
+oldest request clears, the next request keeps its own 15-minute grace period.
 
 The normal tend pass separately observes prompt-idle pane state. After 15
 minutes of observed idle time, a holder of in-progress work is reported in a

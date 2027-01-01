@@ -290,31 +290,33 @@ def probe(root: Path, *, proc: Path = Path("/proc"), now: float | None = None, s
         return read(root, now=now, spec=spec)
 
 
-def metrics(status: Status) -> str:
+def metrics(status: Status, prefix=None) -> str:
+    from .deployment_values import metrics_prefix
+    p = prefix or metrics_prefix()
     # Bounded labels: app IDs are reported separately, never retained as inactive
     # per-game series. The alert consumes the single unlabeled hold gauge.
-    base = ("# HELP aegis_gaming_session_active Local gaming hold including manual override.\n"
-            "# TYPE aegis_gaming_session_active gauge\n"
-            f"aegis_gaming_session_active {int(status.held)}\n"
-            "# HELP aegis_gaming_probe_ok Whether current automatic evidence is readable.\n"
-            "# TYPE aegis_gaming_probe_ok gauge\n"
-            f"aegis_gaming_probe_ok {int(status.state not in {'unknown', 'off'})}\n"
-            "# HELP aegis_gaming_probe_timestamp_seconds Last scheduled observation.\n"
-            "# TYPE aegis_gaming_probe_timestamp_seconds gauge\n"
-            f"aegis_gaming_probe_timestamp_seconds {status.observed}\n"
-            "# HELP aegis_gaming_session_start_timestamp_seconds Current hold start.\n"
-            "# TYPE aegis_gaming_session_start_timestamp_seconds gauge\n"
-            f"aegis_gaming_session_start_timestamp_seconds {status.since}\n")
+    base = (f"# HELP {p}_gaming_session_active Local gaming hold including manual override.\n"
+            f"# TYPE {p}_gaming_session_active gauge\n"
+            f"{p}_gaming_session_active {int(status.held)}\n"
+            f"# HELP {p}_gaming_probe_ok Whether current automatic evidence is readable.\n"
+            f"# TYPE {p}_gaming_probe_ok gauge\n"
+            f"{p}_gaming_probe_ok {int(status.state not in {'unknown', 'off'})}\n"
+            f"# HELP {p}_gaming_probe_timestamp_seconds Last scheduled observation.\n"
+            f"# TYPE {p}_gaming_probe_timestamp_seconds gauge\n"
+            f"{p}_gaming_probe_timestamp_seconds {status.observed}\n"
+            f"# HELP {p}_gaming_session_start_timestamp_seconds Current hold start.\n"
+            f"# TYPE {p}_gaming_session_start_timestamp_seconds gauge\n"
+            f"{p}_gaming_session_start_timestamp_seconds {status.since}\n")
 
-    extra = ("# HELP aegis_gaming_present_idle Weak idle advisory; never lifts the hold.\n"
-             "# TYPE aegis_gaming_present_idle gauge\n"
-             f"aegis_gaming_present_idle {int(status.game_present_idle)}\n")
+    extra = (f"# HELP {p}_gaming_present_idle Weak idle advisory; never lifts the hold.\n"
+             f"# TYPE {p}_gaming_present_idle gauge\n"
+             f"{p}_gaming_present_idle {int(status.game_present_idle)}\n")
     for name, value in [('gpu_busy_percent', status.gpu_busy), ('tree_cpu_percent', status.game_cpu)]:
         if value is not None:
-            extra += f"# TYPE aegis_gaming_{name} gauge\naegis_gaming_{name} {value}\n"
+            extra += f"# TYPE {p}_gaming_{name} gauge\n{p}_gaming_{name} {value}\n"
     for appid in status.appids:
         if re.fullmatch(r'[0-9]+', appid):
-            extra += f'aegis_gaming_app_present{{appid="{appid}"}} 1\n'
+            extra += f'{p}_gaming_app_present{{appid="{appid}"}} 1\n'
     return base + extra
 
 

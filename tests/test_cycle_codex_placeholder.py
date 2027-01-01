@@ -18,6 +18,9 @@ class Panes:
     def __init__(self, painted):
         self.painted = painted
 
+    def cmdline(self, pane):
+        return "CODEX_HOME=/s/codex codex exec --full-auto"
+
     def exists(self, pane):
         return True
 
@@ -70,6 +73,7 @@ def test_placeholder_does_not_hide_background_work():
 def test_placeholder_is_harness_specific():
     claude = Agent(name='worker', role='worker', pane='p-worker', harness='claude')
     panes = Panes(screen())
+    panes.cmdline = lambda session: "claude --settings /s/worker.settings.json"
     assert cli._automatic_cycle_refusal(
         claude, 'p-worker', panes, ClaudeRuntime(panes, lambda *a: None))
 

@@ -12,7 +12,7 @@ from . import ephemeral as eph
 
 FILE = '.work/publication-receipt.json'
 KEYS = frozenset({'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only',
-                  'authorship', 'title_kept'})
+                  'authorship', 'hold_missing', 'title_kept'})
 
 
 def _title_outcome_valid(receipt):
@@ -36,6 +36,8 @@ def receipt_of(result, title_kept=None):
     # receipt field of the same name is a boolean, so the note is never copied.
     # The caller passes the boolean, and None (unknown) writes no field at all.
     receipt = {key: value for key, value in result.items() if key in KEYS and key != 'title_kept'}
+    if (result.get("hold") or {}).get("pending"):
+        receipt["hold_missing"] = True
     return receipt if title_kept is None else {**receipt, 'title_kept': title_kept}
 
 

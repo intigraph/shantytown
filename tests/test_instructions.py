@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -169,14 +170,20 @@ def test_actual_instruction_apply_fault_preserves_old_body(tmp_path, monkeypatch
         if not isinstance(path, (str, os.PathLike)):
             return False
         path = Path(path)
-        return path.parent == ws and path.name.startswith("CLAUDE.md")
+        # Resolved: macOS names an open file by its physical /private/var path.
+        return path.parent.resolve() == ws.resolve() and path.name.startswith("CLAUDE.md")
 
     def fault_open(path, mode="r", *args, **kwargs):
         stream = original_open(path, mode, *args, **kwargs)
         return Fault(stream) if "w" in mode and owned(path) else stream
 
     def fault_fdopen(fd, mode="r", *args, **kwargs):
-        path = os.readlink(f"/proc/self/fd/{fd}")
+        if sys.platform == "darwin":
+            # No /proc on macOS; F_GETPATH names the descriptor's file.
+            import fcntl
+            path = os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+        else:
+            path = os.readlink(f"/proc/self/fd/{fd}")
         stream = original_fdopen(fd, mode, *args, **kwargs)
         return Fault(stream) if "w" in mode and owned(path) else stream
 

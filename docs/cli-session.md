@@ -69,6 +69,17 @@ write path. This reminder appears in both anchor startup and the packaged stack
 orientation, including when the plate read is unavailable. It does not perform a
 graph write or grant permission to one.
 
+The first startup line depends on the deployment. When `shantytown.toml` declares an
+`[ephemeral]` table with `max_agents` above 0, standing crew are told to turn the
+plate into [ephemeral jobs](ephemeral-agents.md), independent ones at the same time,
+and to do by hand only what improves their lane or what no job can do. Leads and the
+administrator get the spawn command, and the apply form only when `unattended` and
+`unattended_uid_ready` are both true in that table; other roles, which may not spawn, are told to
+ask their lead. The stop, haul, Rule Zero, `st go` and idle texts change the same way
+(`shantytown/job_first.py`). Without that table, or when the file cannot be read, the
+old text stays: execute the plate item now. A session that is itself an ephemeral job
+is told to finish its own item.
+
 A plate read refused with HTTP 429, or otherwise incomplete, returns exit 2
 and an `UNKNOWN` diagnostic. `--json` also sets `availability: "unknown"` and
 `error`; its `item: null` must not be treated as a known empty plate. `--short`

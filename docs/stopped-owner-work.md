@@ -5,9 +5,10 @@ fleet-tend owner's bounded stopped-work sweep; `release` separately admits its
 revision-fenced releases. There is no new timer. Enabling either mode is an
 operator rollout decision, not an effect of installing this source change.
 Dry-run tend does not run these sweeps.
-Each pass starts at most four remote intents and starts no further remote intent
-after five seconds. It does not interrupt an in-flight write. Oldest observations
-are served first. Complete local coverage accounting continues after the intent
+For owners inferred to be down, each pass starts at most four remote intents and
+starts no further remote intent after five seconds, not counting read-backs.
+Operator-stopped owners have the separate bounds given below. A pass does not
+interrupt an in-flight write. Oldest observations are served first. Complete local coverage accounting continues after the intent
 budget ends, so a capped mutation pass cannot masquerade as an empty census.
 
 The sweep requires a complete crew census and the selected tracker's complete
@@ -63,7 +64,9 @@ returns to open in the same revision-fenced write, because unassigned
 in-progress work is on no plate and outside ready work. Open, blocked and
 deferred work keep their status (aegis-byt). This class has its own pass bounds:
 one keyed notice per stopped owner and stop generation (at most 10 per pass),
-and up to 40 releases within 60 seconds. A whole stopped harness therefore
+and up to 40 releases, with 60 seconds for notices and releases together.
+Read-backs have separate time, so slow ones cannot use up those 60 seconds; see
+[supervision](cli-supervision.md) for every limit. A whole stopped harness therefore
 drains in one pass, not one item per two intents. Within this class work is served in
 priority order (P0 first), so the cap never leaves ready P0/P1 work behind
 parked lower-priority work. Notice bodies start with
@@ -78,8 +81,11 @@ is parked, reassigned, closed or its owner is observed live. An acknowledged
 error message does not clear attention. Each episode has one keyed durable
 ERROR to the host's live administrator, even if the owner's lead is stopped.
 Missing/ambiguous lead routing refuses and leaves attention retained. Previous
-episodes are archived before replacement. Unknown delivery is never resent
-automatically and prevents release pending operator reconciliation.
+episodes are archived before replacement. Unknown delivery always prevents
+release. For an inferred-down owner it is only read back, never resent. For an
+operator-stopped owner it is read back first and then resent, at most three
+sends in total for each stop generation. A later read-back that proves delivery
+allows release without another send.
 
 Confirmed down observations also use the existing opt-in owned-work graph
 publisher and its held-work brief reader. The existing reader joins lifecycle

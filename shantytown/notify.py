@@ -45,6 +45,7 @@ from typing import NamedTuple
 
 from . import governor_balance as balance_mod
 from . import harness as harness_mod
+from . import job_first
 from . import triage as triage_mod
 from .ask_visibility import is_ask
 from .attribution import ST_TEND, attribute
@@ -270,7 +271,11 @@ def deferral_reason(exc: PaneNotAgent) -> str:
     if isinstance(exc, PaneSubmissionUnverified):
         # A busy Codex pane retains the body for idle recovery; every other
         # unverified submission may have typed keys. Operators act differently.
-        return 'busy-codex' if 'busy Codex' in str(exc) else 'submission-unverified'
+        if 'busy Codex' in str(exc):
+            return 'busy-codex'
+        if str(exc).endswith(('nothing typed', 'nothing added')):
+            return 'not-typed'
+        return 'submission-unverified'
     if isinstance(exc, PaneInMode):
         return 'pane-in-mode'
     if isinstance(exc, PaneTaskList):
@@ -833,7 +838,8 @@ def push_to_admin(reg, panes, message: str) -> str | None:
     return push_to_role(reg, panes, message, role="administrator")
 
 
-def push_to_role(reg, panes, message: str, *, role: str, log=None) -> str | None:
+def push_to_role(reg, panes, message: str, *, role: str, log=None,
+                 pending: list[str] | None = None) -> str | None:
     """A failed delivery stays pending for the selected role alone."""
     from .tier import find_role_recipient
     def failed(reason):
@@ -852,6 +858,8 @@ def push_to_role(reg, panes, message: str, *, role: str, log=None) -> str | None
     try:
         panes.send(card.pane, attribute(message, ST_TEND))   # aegis-5vxmz
     except PaneNotAgent as exc:
+        if pending is not None and exc.pending_custody:
+            pending.append(exc.pending_custody)
         return failed(type(exc).__name__)
     return recipient
 
@@ -1063,9 +1071,25 @@ class IdleFleetAlerter:
         """Wake idle owners and alert the coordinator about unassigned work.
 
         A census-only pass records eligible heads without delivery or audit
-        changes. Propagate failed reads so the publisher retains the last sample.
+        changes. A failed read raises CensusIncomplete with a bounded stage and
+        reason, so the publisher retains the last sample and can say why.
         """
         from . import feed_check
+        from .idle_work import CensusIncomplete, PaneLooks, incomplete, record_failure
+        looks = PaneLooks(self._root)
+
+        def unknown(stage, exc):
+            # Normal delivery continues on partial inputs; only the census is
+            # UNKNOWN, and it must say where it stopped without raw text.
+            failure = incomplete(stage, exc)
+            # One note per run: a later failure must not drop the names.
+            failure = CensusIncomplete(failure.stage, failure.reason, looks.unknown)
+            self._log(f"idle census UNKNOWN ({failure})")
+            try:
+                record_failure(self._root, failure.stage, failure.reason,
+                               workers=failure.workers)
+            except OSError:
+                self._log("idle census failure note UNKNOWN (unwritable)")
         if census_only:
             from .stop_event import _stood_down
             if _stood_down(self._shanty_root):
@@ -1080,11 +1104,30 @@ class IdleFleetAlerter:
             strict = {}
         try:
             free = feed_check.free_feedable_workers(self._reg, self._panes, self._runtime,
-                                                    root=self._shanty_root, **strict)
-        except Exception:
+                                                    root=self._shanty_root, looks=looks,
+                                                    **strict)
+        except Exception as exc:
             if census_only:
-                raise
+                raise incomplete('workers', exc) from exc
+            unknown('workers', exc)
             return []                              # detector broke -> stay quiet
+        # Delivery can continue on partial inputs, but replacing the census
+        # with a smaller observed subset would manufacture an idle count.
+        census_complete = True
+        pane_stage, named = None, 0
+
+        def check_panes(stage):
+            """The normal pass once published a count that silently left out a
+            worker it could not read, while the held pass refused the same
+            fleet. Delivery to the others continues; the count does not."""
+            nonlocal census_complete, pane_stage, named
+            if len(looks.unknown) == named:
+                return
+            pane_stage, named = pane_stage or stage, len(looks.unknown)
+            census_complete = False
+            unknown(pane_stage, feed_check.PaneUnknown("pane UNKNOWN", looks.unknown))
+
+        check_panes('workers')
         # Read anchors before the idle ledger: an idle Codex continuation is
         # deliberately absent from free_feedable_workers (it already owns
         # work), but is exactly the state this fallback must recover.
@@ -1098,16 +1141,28 @@ class IdleFleetAlerter:
             from .frozen import eligible
             active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
+            # Before the resumable read and the head choice below: both take a
+            # started item from this list without asking hauls().
+            from .plate_capacity import drop_gated
+            active = drop_gated(active, self._log)
         except Exception as exc:      # noqa: BLE001
             if census_only:
-                raise
+                raise incomplete('anchors', exc) from exc
             self._audit.record(window_id, leg="anchor", backend=backend,
                                attempted=True, refused=True,
                                reason=f"{type(exc).__name__}: {exc}")
+            unknown('anchors', exc)
+            census_complete = False
             active = []
-        resumable = feed_check.idle_resumable_codex(
-            self._reg, self._panes, self._runtime, active,
-            root=self._shanty_root, **strict)
+        try:
+            resumable = feed_check.idle_resumable_codex(
+                self._reg, self._panes, self._runtime, active,
+                root=self._shanty_root, looks=looks, **strict)
+        except Exception as exc:
+            if census_only:
+                raise incomplete('continuations', exc) from exc
+            raise
+        check_panes('continuations')
         # IDLE LEADS ARE HAUL-FEEDABLE, ON EVERY HARNESS (aegis-n9f2pc).
         #
         # A THIRD input, not a widening of `free`, and the distinction is the
@@ -1124,11 +1179,15 @@ class IdleFleetAlerter:
         # and assigned, tend "acted on 0", bead OPEN until a hand-typed `st go`.
         try:
             lead_haulers = feed_check.idle_haulable_leads(
-                self._reg, self._panes, self._runtime, root=self._shanty_root, **strict)
-        except Exception:                 # noqa: BLE001 — fail-open like `free`
+                self._reg, self._panes, self._runtime, root=self._shanty_root, looks=looks,
+                **strict)
+        except Exception as exc:          # noqa: BLE001 — fail-open like `free`
             if census_only:
-                raise
+                raise incomplete('leads', exc) from exc
+            unknown('leads', exc)
+            census_complete = False
             lead_haulers = []
+        check_panes('leads')
         from .ephemeral import is_ephemeral_name
         observed_idle = sorted(w for w in set(free) | set(resumable) | set(lead_haulers)
                                if not is_ephemeral_name(w))
@@ -1147,8 +1206,12 @@ class IdleFleetAlerter:
 
         if not observed_idle:
             from .idle_work import observe
-            observe(self._root, {}, self._reg, self._panes, push=None if census_only else self._push,
-                    log=self._log)
+            if census_complete:
+                try:
+                    observe(self._root, {}, self._reg, self._panes,
+                            push=None if census_only else self._push, log=self._log)
+                except Exception as exc:
+                    raise incomplete('publish', exc) from exc
             if not census_only:
                 self._save([], heads={})
             return []
@@ -1165,10 +1228,11 @@ class IdleFleetAlerter:
                                    reason=f"read {len(ready_beads)} ready item(s)")
         except Exception as exc:
             if census_only:
-                raise
+                raise incomplete('ready', exc) from exc
             self._audit.record(window_id, leg="feed", backend=backend,
                                attempted=True, refused=True,
                                reason=f"{type(exc).__name__}: {exc}")
+            unknown('ready', exc)
             self._log(f"haul: feed backend read FAILED ({exc!r}) — fail-open; "
                       "no worker fed this pass")
             return []
@@ -1192,11 +1256,16 @@ class IdleFleetAlerter:
                           if b.get("id") in queue and b.get("id") not in active_ids]
             if not candidates:
                 continue
-            card = self._reg.get(worker)
-            verdict = (self._verdict_for(card) if self._verdict_for else
-                       feed_check.haul_governor_verdict(self._shanty_root, card))
-            admitted = feed_check.admitted_haul(
-                candidates, card, verdict, self._log, root=self._shanty_root)
+            try:
+                card = self._reg.get(worker)
+                verdict = (self._verdict_for(card) if self._verdict_for else
+                           feed_check.haul_governor_verdict(self._shanty_root, card))
+                admitted = feed_check.admitted_haul(
+                    candidates, card, verdict, self._log, root=self._shanty_root)
+            except Exception as exc:
+                if census_only:
+                    raise incomplete('admission', exc) from exc
+                raise
             allowed_ids = active_ids | {b.get("id") for b in admitted}
             queues[worker] = [bid for bid in queue if bid in allowed_ids]
         # A whole turn can fit between idle scrapes, and assignments can arrive
@@ -1227,7 +1296,10 @@ class IdleFleetAlerter:
                 heads[worker] = candidates[0]
         if census_only:
             from .idle_work import observe
-            observe(self._root, heads, self._reg, self._panes, push=None, log=self._log)
+            try:
+                observe(self._root, heads, self._reg, self._panes, push=None, log=self._log)
+            except Exception as exc:
+                raise incomplete('publish', exc) from exc
             return []
         already -= {w for w, item in heads.items() if previous.get(w) != item}
         # Delivery is not proof a turn started. Retry owned work on every
@@ -1237,8 +1309,9 @@ class IdleFleetAlerter:
         # delivery fails or the process stops before recording the send.
         self._save(sorted(already), heads=heads)
         from .idle_work import observe
-        observe(self._root, heads, self._reg, self._panes, push=self._push,
-                log=self._log)
+        if census_complete:
+            observe(self._root, heads, self._reg, self._panes, push=self._push,
+                    log=self._log)
         newly = [w for w in observed_idle if w not in already]
         if not newly:
             self._save(already, heads=heads)
@@ -1321,7 +1394,8 @@ class IdleFleetAlerter:
                 target = push_to_own_pane(
                     self._reg, self._panes, worker,
                     feed_check.haul_resume_message(
-                        bead.get("id", "?"), bead.get("title") or "", examples=examples))
+                        bead.get("id", "?"), bead.get("title") or "", examples=examples,
+                        jobs=self._jobs(worker, bead.get("id", "?"))))
                 if target is not None:
                     nudged.append(worker)
                     self._log(f"haul: resumed idle Codex {worker} on active "
@@ -1445,7 +1519,8 @@ class IdleFleetAlerter:
                 message = feed_check.haul_feed_message(
                     nid, "", len(feedable) - 1,
                     headroom=sb.headroom(limits, spend), repeats=repeats,
-                    advisory=advisory, examples=examples)
+                    advisory=advisory, examples=examples,
+                    jobs=self._jobs(worker, nid))
                 message += f" — [st serve:{serve_id} worker:{worker}]"
             target = push_to_own_pane(self._reg, self._panes, worker, message)
             if target is None:
@@ -1507,7 +1582,8 @@ class IdleFleetAlerter:
 
         admin = self._push(self._reg, self._panes,
                            _idle_fleet_message(unhauled_free, newly, ready,
-                                               self._balance_line()))
+                                               self._balance_line(),
+                                               pool=job_first.pool(self._shanty_root)))
         if admin is None:
             self._log("idle-fleet: free workers + ready work, but no reachable "
                       "coordinator pane — NOT alerted, will retry")
@@ -1518,12 +1594,17 @@ class IdleFleetAlerter:
                   f"{len(ready)} ready")
         return newly + nudged
 
-
-
+    def _jobs(self, worker, item) -> str:
+        """The job advice for a fed worker; an unreadable card keeps the old text."""
+        try:
+            card = self._reg.get(worker)
+        except Exception:             # noqa: BLE001 — wording may not cost the feed
+            return ""
+        return job_first.hint(self._shanty_root, card, item)
 
 
 def _idle_fleet_message(free: list[str], newly: list[str], ready,
-                        balance_line: str = "") -> str:
+                        balance_line: str = "", *, pool: bool = False) -> str:
     top = "; ".join(f"{bid} {title}"[:60] for bid, title in ready[:3])
     fresh = f" (newly idle: {', '.join(newly)})" if newly != free else ""
     # The lane hint rides the alert that already interrupts the coordinator
@@ -1532,12 +1613,69 @@ def _idle_fleet_message(free: list[str], newly: list[str], ready,
     # being prompted -- so "we cannot tell you which lane" is information the
     # coordinator needs at that moment, not noise to suppress.
     lane = f" {balance_line}." if balance_line else ""
+    do = (f"START EPHEMERAL JOBS, independent items at the same time "
+          f"({job_first.command()}); give a worker (`st go <item> <worker>`) only lane "
+          f"work or what no job can do." if pool else
+          "DISPATCH — a free worker while work is ready is the coordinator's stall. "
+          "`st go <item> <worker>`.")
     return (
         f"⚠ st fleet tend — RULE ZERO: {len(free)} feedable worker(s) IDLE "
         f"({', '.join(free)}){fresh} with {len(ready)} dispatchable item(s) ready. "
-        f"DISPATCH — a free worker while work is ready is the coordinator's stall. "
-        f"`st go <item> <worker>`. Top ready: {top}.{lane} "
+        f"{do} Top ready: {top}.{lane} "
         f"(auto-alert from st fleet tend; you were not asked to sweep.)")
+
+
+def _stall_blocked(row: dict) -> bool | None:
+    """True for a proven blocker, False for clear, None for unreadable."""
+    from .beads import _is_placeholder_dep, is_open_blocker
+    from .item_status import KNOWN_STATUSES
+
+    blockers = row.get("open_blockers", ())
+    unknown = bool(row.get("unreadable_deps"))
+    if isinstance(blockers, (tuple, list)):
+        if any(isinstance(item, str) and item.strip() for item in blockers):
+            return True
+        unknown |= bool(blockers)
+    else:
+        unknown = True
+    edges = row.get("dependencies", ())
+    if not isinstance(edges, (list, tuple)):
+        return None
+    for dep in edges:
+        if not isinstance(dep, dict):
+            unknown = True
+        elif dep.get("dependency_type") == "blocks":
+            if (not dep.get("id") or dep.get("status") not in KNOWN_STATUSES
+                    or _is_placeholder_dep(dep)):
+                unknown = True
+            elif is_open_blocker(dep):
+                return True
+    return None if unknown else False
+
+
+def _stall_due(ids, rows, root, reg, log):
+    """Only hydrate thin list rows when a notice would actually go out."""
+    from .feed_check import bd_show
+    from .work_item import opaque_id
+
+    by_id = {row.get("id"): row for row in rows}
+    result = []
+    for item in ids:
+        row = by_id.get(item, {})
+        try:
+            if ("open_blockers" not in row and "dependencies" not in row
+                    and not row.get("unreadable_deps") and row.get("dependency_count") != 0):
+                row = bd_show(None, opaque_id(item), root=root, reg=reg)
+                if row.get("id") != item:
+                    raise ValueError("wrong item")
+            blocked = _stall_blocked(row)
+        except Exception:
+            blocked = None
+        if blocked is None:
+            log(f"stalled: {item} dependencies unreadable, keeping item in notice")
+        if not blocked:
+            result.append(item)
+    return result
 
 
 class StalledAlerter:
@@ -1663,7 +1801,7 @@ class StalledAlerter:
             held: dict[str, list[dict]] = {}
             for b in self._bd_in_progress():
                 w = (b.get("assignee") or "").split("/")[-1]
-                if w and not self._blocked_on_decision(b):
+                if w and not self._blocked_on_decision(b) and not _stall_blocked(b):
                     held.setdefault(w, []).append(b)
         except Exception:
             return {"nudged": [], "escalated": []}   # bd hiccup -> fail open
@@ -1711,18 +1849,35 @@ class StalledAlerter:
                     continue
                 stage = ep.get("stage")
                 mins = (now - ep["since"]) / 60
-                if stage is None and now - ep["since"] >= self._threshold_s:
+                nudge = stage is None and now - ep["since"] >= self._threshold_s
+                escalate = (stage == "nudged" and now - ep.get("nudged_at", ep["since"])
+                            >= self._escalate_after_s)
+                if not (nudge or escalate):
+                    continue
+                items = _stall_due(items, beads, self._root, self._reg, self._log)
+                if not items:
+                    store.pop(ag.name, None)
+                    continue
+                if escalate:
+                    # A thin row may have been blocked at nudge time and since
+                    # cleared. Never reclaim work the worker wasn't asked about.
+                    warned = ep.get("warned", items)
+                    items = [item for item in items if item in warned]
+                    if not items:
+                        store.pop(ag.name, None)
+                        continue
+                if nudge:
                     # STAGE 1: self-heal nudge to the agent's OWN pane.
-                    if self._deliver_agent(ag, self._nudge_message(items, mins)):
+                    if self._deliver_agent(ag, self._nudge_message(
+                            items, mins, job_first.hint(self._root, ag, items[0]))):
                         ep["stage"] = "nudged"
                         ep["nudged_at"] = now
+                        ep["warned"] = items
                         nudged.append(ag.name)
                     else:
                         self._log(f"stalled: {ag.name} pane unreachable for the "
                                   f"self-heal nudge — not advanced, will retry")
-                elif stage == "nudged" and (
-                        now - ep.get("nudged_at", ep["since"])
-                        >= self._escalate_after_s):
+                else:
                     # STAGE 2: the nudge did not land -> escalate to coordinator.
                     admin = self._push(
                         self._reg, self._panes,
@@ -1751,12 +1906,14 @@ class StalledAlerter:
             return False
 
     @staticmethod
-    def _nudge_message(items, mins) -> str:
+    def _nudge_message(items, mins, jobs="") -> str:
         one = items[0]
         return (f"⚠ st fleet tend (self-heal) — you are idle holding {', '.join(items)} "
                 f"with no progress for {mins:.0f}m. An in_progress item DAMS your "
-                f"haul until you resolve it. If it is DONE: `st work item close {one} --reason-file <reason>`. If "
-                f"it is blocked or gated (nobody should work it yet): put why on "
+                f"haul until you resolve it. {jobs + ' ' if jobs else ''}If it is DONE: "
+                f"`st work item close {one} --reason-file <reason>`. For a CI, review or merge "
+                f"wait, stay in_progress, record the exact wake on the item and add a "
+                f"dependency edge for any prerequisite. For other deferrable blockers, put why on "
                 f"the item, then `st work defer {one} "
                 f"<kind> --reason-file <file>` — "
                 f"that records the blocker kind and takes it OUT of the ready "
@@ -1910,9 +2067,9 @@ class LeadStallAlerter:
         import hashlib
         from .runtime import asks_a_question, auth_expired
         from .stop_event import _assigned_to
-        anchors = sorted(
-            b.get("id", "?") for b in _assigned_to(ag.name, active)
-            if not StalledAlerter._blocked_on_decision(b))
+        current = [b for b in _assigned_to(ag.name, active)
+                   if not StalledAlerter._blocked_on_decision(b) and not _stall_blocked(b)]
+        anchors = sorted(b.get("id", "?") for b in current)
         verdict = self._verdict_for(ag) if self._verdict_for is not None else None
         # A tier that excludes this lead by role (not only per item) means it
         # may not run at all; "Wake <lead>" would contradict the tier.
@@ -1926,7 +2083,7 @@ class LeadStallAlerter:
                 mine, ag, verdict,
                 lambda msg: self._log(f"lead-stalled: {msg}"),
                 root=self._root)
-        held = sorted(b.get("id", "?") for b in mine)
+        held = sorted(b.get("id", "?") for b in mine if not _stall_blocked(b))
         if (not anchors or not held or ag.name in waiting_on_job
                 or not self._panes.exists(ag.pane)):
             store.pop(ag.name, None)
@@ -1948,9 +2105,16 @@ class LeadStallAlerter:
             return False
         if ep.get("noticed") or now - ep["since"] < self._threshold_s:
             return False
+        anchors = _stall_due(anchors, current, self._root, self._reg, self._log)
+        if anchors:
+            held = _stall_due(held, mine, self._root, self._reg, self._log)
+        if not anchors or not held:
+            store.pop(ag.name, None)
+            return False
         mins = (now - ep["since"]) / 60
         if self._push(self._reg, self._panes,
-                      self._message(ag.name, anchors, held, mins)) is None:
+                      self._message(ag.name, anchors, held, mins,
+                                    pool=job_first.pool(self._root))) is None:
             self._log(f"lead-stalled: administrator unreachable for "
                       f"{ag.name}; will retry")
             return False
@@ -1958,11 +2122,14 @@ class LeadStallAlerter:
         return True
 
     @staticmethod
-    def _message(name, anchors, held, mins) -> str:
+    def _message(name, anchors, held, mins, *, pool=False) -> str:
+        do = (f"Start ephemeral jobs for them, independent items at the same time "
+              f"({job_first.command()}), or wake {name} to do so." if pool else
+              f"Wake {name} with its next item, or take the work back.")
         return (f"⚠ st fleet tend: lead {name} has been stalled for {mins:.0f}m, "
                 f"idle on {', '.join(anchors)} while holding {len(held)} ready "
-                f"item(s): {', '.join(held)}. Wake {name} with its next item, or "
-                f"take the work back. This is the one notice for this stall.")
+                f"item(s): {', '.join(held)}. {do} "
+                f"This is the one notice for this stall.")
 
 
 # --- BLOCKED beads go silent forever (internal-ref) --------------------------
@@ -2815,7 +2982,7 @@ class BlockedMisstatusAlerter:
     treating absence as all-closed is the false-clear direction.
     """
 
-    def __init__(self, root, reg, panes, *, push=push_to_admin,
+    def __init__(self, root, reg, panes, *, push=None,
                  bd_blocked=None, bd_show=None, now=None, log=None, seen=None):
         self._root = root          # aegis-mxgzh: the sweeps need it to resolve the br backend
         self.path = Path(root) / "notify" / "blocked_misstatus.json"
@@ -2829,6 +2996,23 @@ class BlockedMisstatusAlerter:
         self._bd_show = bd_show
         self._now = now
         self._log = log or (lambda msg: None)
+
+    def _receipt_state(self, receipt):
+        # Custody updates this one file atomically, including when idle
+        # recovery finishes between sweeps. Never match by queue preview.
+        if not isinstance(receipt, str) or not re.fullmatch(r"send-[0-9a-f]{32}", receipt):
+            return "unknown"
+        path = Path(self._root) / "delivery" / f"{receipt}.json"
+        try:
+            if (path.parent.is_symlink() or path.is_symlink()
+                    or path.stat().st_uid != os.getuid()):
+                return "unknown"
+            row = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return "unknown"
+        if isinstance(row, dict) and row.get("id") == receipt:
+            return row.get("state")
+        return "unknown"
 
     def sweep(self) -> list[str]:
         from .feed_check import bd_cwd
@@ -2883,14 +3067,55 @@ class BlockedMisstatusAlerter:
                 continue
             if gate_kind == "gate":
                 continue    # an active gate holds it; the status is correct
-            last = ledger.get(bid)
-            if not isinstance(last, (int, float)) or now - last >= 86400:
-                due.append((bid, row, [d.get("id", "?") for d in deps]))
+            ids = sorted(d.get("id", "?") for d in deps)
+            due.append((bid, row, ids))
 
-        for bid in [b for b in ledger if b not in live]:
-            del ledger[bid]
+        # Eligibility controls the daily reminder, but a send can outlive
+        # eligibility. Keep independent receipts even if the blockers change
+        # and then change back before either send finishes.
+        current = {bid: json.dumps(ids) for bid, _, ids in due}
+        for bid, entries in list(ledger.items()):
+            if isinstance(entries, (int, float)):
+                # Honor existing daily timestamps through their first expiry.
+                if bid not in live or now - entries >= 86400:
+                    del ledger[bid]
+                continue
+            for key, value in list(entries.items()):
+                if isinstance(value, (int, float)):
+                    if bid not in live or now - value >= 86400:
+                        del entries[key]
+                elif key != current.get(bid):
+                    state = self._receipt_state(value)
+                    if state == "delivered" and bid in live:
+                        # An unreadable inspection cannot verify a current alert,
+                        # but delivery still starts the original facts' cooldown.
+                        entries[key] = now
+                    elif state not in ("queued", "deferred"):
+                        del entries[key]
+            if not entries:
+                del ledger[bid]
+
         surfaced = []
         for bid, row, deps in due:
+            entries = ledger.setdefault(bid, {})
+            if isinstance(entries, (int, float)):
+                continue
+            key = current[bid]
+            last = entries.get(key)
+            if isinstance(last, (int, float)):
+                continue
+            if last is not None:
+                state = self._receipt_state(last)
+                if state in ("queued", "deferred"):
+                    continue
+                if state == "delivered":
+                    entries[key] = now
+                    surfaced.append(bid)
+                    continue
+                from .delivery import TERMINAL
+                if state not in TERMINAL and state != "cleared":
+                    self._log(f"blocked-misstatus: {bid} delivery UNKNOWN")
+                del entries[key]
             msg = (f"⚠ MIS-STATUSED BLOCKED item: {bid} has dependencies and "
                    f"EVERY one is closed ({', '.join(deps)}). It is unblocked "
                    f"in fact but blocked on paper, so br ready and every feed "
@@ -2904,10 +3129,19 @@ class BlockedMisstatusAlerter:
                 if missed:
                     msg += (" EVENT MISSED: chaski emitted no workitem-unblocked for "
                             "it, so the event path did not correct it. Check the emitter.")
-            if self._push(self._reg, self._panes, msg):
-                ledger[bid] = now
+            pending = []
+            sent = (push_to_role(self._reg, self._panes, msg, role="administrator",
+                                 pending=pending) if self._push is None
+                    else self._push(self._reg, self._panes, msg))
+            if sent:
+                entries[key] = now
                 surfaced.append(bid)
+            elif pending:
+                entries[key] = pending[0]
+                self._log(f"blocked-misstatus: {bid} delivery pending")
             else:
+                if not entries:
+                    del ledger[bid]
                 self._log(f"blocked-misstatus: {bid} push did not land — not ledgered")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(self.path, ledger)

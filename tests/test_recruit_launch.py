@@ -16,6 +16,8 @@ from shantytown.tmux import NullPanes
 from test_recruit_store import private_store  # noqa: F401
 from test_recruit_handoff import ctx  # noqa: F401
 
+LINUX_ONLY = pytest.mark.linux_only('the recruit controller state store (directory FDs) and SO_PEERCRED')
+
 
 @pytest.fixture
 def native(ctx, monkeypatch):
@@ -77,6 +79,7 @@ def states(native):
         return store.db.execute('SELECT state FROM operations').fetchall()
 
 
+@LINUX_ONLY
 def test_existing_spawn_writes_ledger_and_card_before_one_launch(native):
     receipt = call(native)
     assert receipt['live'] and receipt['state'] == 'launched'
@@ -103,6 +106,7 @@ def test_default_activation_gate_refuses_before_nonce_store(native):
     assert not (native.directory / rs.NAME).exists() and not native.launched
 
 
+@LINUX_ONLY
 def test_actual_spawn_config_must_also_admit_activation(native, monkeypatch):
     cfg = replace(native.cfg, ephemeral=replace(native.cfg.ephemeral, recruitment_launch_ready=False))
     monkeypatch.setattr(config, 'load_or_default', lambda _: (cfg, None))
@@ -110,6 +114,7 @@ def test_actual_spawn_config_must_also_admit_activation(native, monkeypatch):
     assert states(native) == [('refused',)] and not native.launched
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('gate', ['unattended', 'unattended_uid_ready', 'require_verified_identity'])
 def test_actual_spawn_identity_gates_remain_required(native, monkeypatch, gate):
     cfg = replace(native.cfg, ephemeral=replace(native.cfg.ephemeral, **{gate: False}))
@@ -118,6 +123,7 @@ def test_actual_spawn_identity_gates_remain_required(native, monkeypatch, gate):
     assert not native.launched
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('gate', ['quiet', 'quiet-unknown', 'maintenance', 'governor'])
 def test_existing_window_and_governor_can_refuse_before_launch(native, monkeypatch, gate):
     from types import SimpleNamespace
@@ -132,6 +138,7 @@ def test_existing_window_and_governor_can_refuse_before_launch(native, monkeypat
     assert not native.launched
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('selector', ['report', 'merge', 'reap', 'stop', 'retry',
     'recruiter', 'recruitment_prepare', 'recruitment_request', 'dry_run', 'harness', 'checkout'])
 def test_second_operation_and_sender_launcher_options_are_refused(native, selector):
@@ -141,6 +148,7 @@ def test_second_operation_and_sender_launcher_options_are_refused(native, select
     assert states(native) == [('unknown',)] and not native.launched
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('boundary', [2, 3])
 @pytest.mark.parametrize('change', ['expiry', 'custody', 'key', 'forge', 'quiet'])
 def test_rechecks_before_ledger_and_before_launch_refuse_changes(native, monkeypatch, boundary, change):
@@ -166,6 +174,7 @@ def test_rechecks_before_ledger_and_before_launch_refuse_changes(native, monkeyp
     assert native.ended == (['eph-review-abcdef'] if boundary == 3 else [])
 
 
+@LINUX_ONLY
 def test_selected_capability_change_refuses_before_ledger(native, monkeypatch):
     calls = [0]
     def select(req, **kw):
@@ -179,6 +188,7 @@ def test_selected_capability_change_refuses_before_ledger(native, monkeypatch):
     assert not list(Path(native.pin.root).glob('ephemeral/eph-*.json'))
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('identity', ['recruiter', 'controller'])
 def test_job_uid_must_differ_from_both_processes(native, identity):
     import os
@@ -186,6 +196,7 @@ def test_job_uid_must_differ_from_both_processes(native, identity):
     assert call(native)['state'] == 'refused' and not native.launched
 
 
+@LINUX_ONLY
 def test_launch_exception_retains_unknown_and_never_rearms(native, monkeypatch):
     def lost(*a, **kw):
         raise RuntimeError('fixture launch response lost')
@@ -198,6 +209,7 @@ def test_launch_exception_retains_unknown_and_never_rearms(native, monkeypatch):
         call(native)
 
 
+@LINUX_ONLY
 def test_success_code_without_real_live_ledger_is_not_a_receipt(native, monkeypatch):
     monkeypatch.setattr(cli, '_cmd_spawn', lambda *a, **kw: cli.OK)
     with pytest.raises((IdentityError, TypeError)):

@@ -13,6 +13,8 @@ from test_review_enqueue import custody, retain  # noqa: F401
 from shantytown import config, review_enqueue, review_enqueue_native as adapter
 from shantytown.actor_identity import IdentityError
 
+LINUX_ONLY = pytest.mark.linux_only('enqueue custody on directory FDs')
+
 REAL_APPROVAL = adapter.gate_verdict.approval
 
 
@@ -35,7 +37,7 @@ def case(custody, monkeypatch):
     write(binding, '.binding.json'); write(record, '.record.json')
     monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (
         SimpleNamespace(ephemeral=config.Ephemeral(review_enqueue_enabled=True)), None))
-    monkeypatch.setattr(adapter, 'controller_ready', lambda: None)
+    monkeypatch.setattr(adapter, 'controller_ready', lambda root=None: None)
     monkeypatch.setattr(adapter, '_operator_file', lambda _: os.open('/dev/null', os.O_RDONLY))
     monkeypatch.setattr(adapter.native_source_pin, 'policy', lambda *a: {})
     @contextmanager
@@ -62,6 +64,7 @@ def case(custody, monkeypatch):
         verdict=verdict, pr=pr, calls=calls, write=write, execute=execute, candidate=candidate, spec=spec, q=q)
 
 
+@LINUX_ONLY
 def test_exact_current_signed_review_reaches_only_native_enqueue(case):
     result = case.execute()
     assert result == dict(schema='review-enqueue-action/v1', intent=case.request['intent'],
@@ -74,6 +77,7 @@ def test_exact_current_signed_review_reaches_only_native_enqueue(case):
     assert 'merge' not in argv  # Never mint a native content review or use a merge verb.
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('fault', ['request-attempt', 'record-head', 'record-repo', 'one-way',
     'missing-author', 'self-author', 'boolean-version', 'binding-record', 'binding-mode', 'binding-symlink', 'off', 'controller', 'revoked',
     'changes', 'author', 'review-record', 'reviewer', 'pr-node', 'pr-head', 'pr-closed'])
@@ -101,7 +105,7 @@ def test_unproved_identity_or_approval_never_reaches_native_queue(case, monkeypa
         monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (SimpleNamespace(
             ephemeral=config.Ephemeral()), None))
     elif fault == 'controller':
-        monkeypatch.setattr(adapter, 'controller_ready', lambda: (_ for _ in ()).throw(IdentityError('absent')))
+        monkeypatch.setattr(adapter, 'controller_ready', lambda root=None: (_ for _ in ()).throw(IdentityError('absent')))
     elif fault == 'revoked': monkeypatch.setattr(adapter.gate_verdict, 'trusted_signers', lambda: {})
     elif fault == 'changes': case.verdict['approved'] = False
     elif fault == 'author': case.verdict['author_agent'] = 'other'
@@ -114,6 +118,7 @@ def test_unproved_identity_or_approval_never_reaches_native_queue(case, monkeypa
     assert all(argv[:2] == ['gh','api'] for argv in case.calls)
 
 
+@LINUX_ONLY
 def test_helper_failure_is_unknown_not_a_retryable_refusal(case, monkeypatch):
     calls=[]
     def failed(argv, **kw):
@@ -126,6 +131,7 @@ def test_helper_failure_is_unknown_not_a_retryable_refusal(case, monkeypatch):
     assert len(calls)==2
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('fault', ['record', 'head', 'entry', 'lost-reply'])
 def test_post_mutation_reply_is_never_inferred_success(case, fault):
     calls=[]
@@ -166,6 +172,7 @@ def test_actual_operator_path_reader_accepts_root_binary_and_refuses_writable_an
     with pytest.raises(IdentityError):adapter._operator_file(path)
 
 
+@LINUX_ONLY
 def test_adapter_rechecks_real_scoped_signature_and_quipu_revocation(case, monkeypatch):
     from shantytown import job_review
     _, pin = job_review.policy(case.spec)
@@ -196,3 +203,18 @@ def test_process_entrypoint_refuses_bad_input_without_binding_or_native_effect(t
     assert result.stderr.startswith('native Action unproved: ')
     assert str(tmp_path) not in result.stderr
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('source', ['file', 'environment'])
+def test_no_configuration_can_redirect_the_controller_policy(tmp_path, monkeypatch, source):
+    elsewhere = '/etc/example/service-admission-controller.json'
+    if source == 'file':
+        tmp_path.joinpath('shantytown.toml').write_text(
+            f'[env]\nSHANTY_CONTROLLER_POLICY = "{elsewhere}"\n')
+    else:
+        monkeypatch.setenv('SHANTY_CONTROLLER_POLICY', elsewhere)
+    opened = []
+    monkeypatch.setattr(adapter, '_operator_file', lambda path: opened.append(path) or (_ for _ in ()).throw(IdentityError('absent')))
+    with pytest.raises(IdentityError):
+        adapter.controller_ready(tmp_path)
+    assert opened == [adapter.CONTROLLER_POLICY] and adapter.CONTROLLER_POLICY != Path(elsewhere)

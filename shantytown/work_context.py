@@ -14,9 +14,10 @@ comes second, for related history.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
-from . import operator_policy, query_terms
+from . import ask_answer, operator_policy, query_terms
+from .ask_visibility import is_ask
 from .seeds_plate import (SCHEMA, SEEDS, _iri, typed_cells_query as _query,
                           root_context_query as _root_query)
 
@@ -43,6 +44,7 @@ class Context:
     item_id: str
     item: object = None
     sections: list = field(default_factory=list)
+    answer: object = None        # ask_answer.Answer, for an Ask where configured
 
 
 def _value(cell):
@@ -120,7 +122,7 @@ def _section(name, checked, read):
         return Section(name, unknown=f"{type(exc).__name__}: {exc}"[:200], checked=checked)
 
 
-def context(tracker, item_id: str, *, onto: str, timeout: int = 5) -> Context:
+def context(tracker, item_id: str, *, onto: str, timeout: int = 5, root=None) -> Context:
     """Read one item's exact context. Raises only for a malformed ID."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item_id):
         raise ValueError("item ID must be an opaque identifier, not a path")
@@ -132,6 +134,8 @@ def context(tracker, item_id: str, *, onto: str, timeout: int = 5) -> Context:
         result.sections.append(Section("item", unknown=f"item absent: {exc}"))
     except Exception as exc:
         result.sections.append(Section("item", unknown=f"{type(exc).__name__}: {exc}"[:200]))
+    if result.item is not None and is_ask(asdict(result.item)):
+        result.answer = ask_answer.for_item(result.item, root)
     try:
         proof = tracker.prove_store()
     except Exception as exc:
@@ -166,6 +170,8 @@ def render(ctx: Context) -> str:
         out.append(f"  item: [{item.status}] P{item.priority} {item.title} "
                    f"@{item.assignee or 'unassigned'}"
                    + (f" due {item.due_at}" if item.due_at else ""))
+        if ctx.answer is not None:
+            out.extend("  " + line for line in ask_answer.lines(ctx.answer))
         if item.open_blockers:
             out.append("  blocked on: " + ", ".join(item.open_blockers))
         if item.defer_until:

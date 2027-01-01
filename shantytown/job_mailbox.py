@@ -24,12 +24,23 @@ def payload(value):
     if not isinstance(value, dict) or value.get('kind') not in ('report', 'turn'):
         raise IdentityError('invalid job message')
     if value['kind'] == 'report':
-        if (set(value) not in ({'kind', 'verdict', 'summary'}, {'kind', 'verdict', 'summary', 'review'})
+        if (set(value) - {'review', 'item'} != {'kind', 'verdict', 'summary'}
                 or not isinstance(value['verdict'], str)
                 or not re.fullmatch(r'[a-z][a-z-]{0,63}', value['verdict'])
                 or not isinstance(value['summary'], str) or len(value['summary']) > 1500
                 or '\0' in value['summary']):
             raise IdentityError('invalid job result')
+        if 'item' in value:
+            from .ephemeral import Refused
+            from .job_item_status import statement
+            said = value['item']
+            try:
+                if (not isinstance(said, dict) or not set(said) <= {'outcome', 'missing'}
+                        or any(not isinstance(v, str) for v in said.values())
+                        or statement(said.get('outcome'), said.get('missing')) != said):
+                    raise IdentityError('invalid job item statement')
+            except Refused:
+                raise IdentityError('invalid job item statement') from None
         if 'review' in value:
             proof = value['review']
             if (not isinstance(proof, dict) or set(proof) != {'record', 'head', 'signer'}

@@ -68,7 +68,7 @@ def server():
     http.server_close()
 
 
-def invoke(tmp_path, url, prompt='certificate expired', session='one', codex=False):
+def invoke(tmp_path, url, prompt='certificate expired', session='one', codex=False, protocol=False):
     env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path / 'cache'))
     env.pop('CODEX_HOME', None)
     if codex:
@@ -78,7 +78,13 @@ def invoke(tmp_path, url, prompt='certificate expired', session='one', codex=Fal
         env['CODEX_HOME'] = str(home)
     else:
         (tmp_path / '.mcp.json').write_text(json.dumps({'mcpServers': {'bobbin': {'url': url}}}))
-    return subprocess.run([sys.executable, '-m', 'shantytown.incident_recall'],
+    command = [sys.executable, '-m', 'shantytown.incident_recall']
+    if protocol:
+        # Wait for the actual fetch result under the outer hang guard.
+        # The trickle-body test exercises the shipping subprocess deadline.
+        command = [sys.executable, '-c', 'from shantytown import incident_recall as r; '
+                   'r.BUDGET_SECONDS = None; raise SystemExit(r.main())']
+    return subprocess.run(command,
                           input=json.dumps({'cwd': str(tmp_path), 'session_id': session, 'prompt': prompt}),
                           capture_output=True, text=True, env=env, timeout=4)
 
@@ -88,7 +94,7 @@ def invoke(tmp_path, url, prompt='certificate expired', session='one', codex=Fal
 def test_protocol_and_both_sources(tmp_path, server, codex, sse):
     url, calls, behavior = server
     behavior['sse'] = sse
-    r = invoke(tmp_path, url, codex=codex)
+    r = invoke(tmp_path, url, codex=codex, protocol=True)
     assert r.returncode == 0
     ctx = json.loads(r.stdout)['hookSpecificOutput']
     assert ctx['hookEventName'] == 'UserPromptSubmit'

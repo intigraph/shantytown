@@ -9,10 +9,20 @@ import shlex
 import shutil
 import stat
 
-from .ephemeral import Refused
+from .ephemeral import PassingText, Refused
 
 class GovernorExclusion(str):
     """A measured optional-work exclusion, never an account/capacity refusal."""
+
+
+class GovernorHold(GovernorExclusion, PassingText):
+    """An exclusion by the usage tier: it ends when usage falls."""
+
+
+class FloorHold(GovernorHold):
+    """A priority floor's answer. It judges one item, so it says nothing about
+    the next ticket of the harness: a floor-held task used to close the lane for
+    a review that the governor admits."""
 
 
 GATES = ('credential', 'publication', 'governor')
@@ -26,6 +36,13 @@ def overrides(args, inherited=None):
             if not value.strip():
                 raise Refused(f'--despite-{gate} needs a nonempty REASON')
             result[gate] = value.strip()
+    # Not a --despite-* gate: it marks the job as the one sent to free disk,
+    # which alone may launch below the disk floor (ephemeral.reclaims).
+    value = getattr(args, 'reclaim', None)
+    if value is not None:
+        if not value.strip():
+            raise Refused('--reclaim needs a nonempty REASON')
+        result['reclaim'] = value.strip()
     return result
 
 

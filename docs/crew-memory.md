@@ -4,39 +4,22 @@ The shared `CLAUDE.md` / `AGENTS.md` rulebook is separate from an agent's privat
 workspace memory. Codex does not discover Claude's project `memory/MEMORY.md`
 through that rulebook link.
 
-The existing SessionStart anchor bridges that memory into Codex context. It
-resolves the runtime card's absolute workspace and effective harness, then reads
-only the corresponding project index. For the legacy unnamed lane the source is
-`~/.claude/projects/<encoded-workspace>/memory/MEMORY.md`. The workspace key uses
-Claude's non-alphanumeric-to-hyphen spelling. A selected named account uses only
-its existing account profile's `projects` directory; it never falls back to the
-legacy profile or searches sibling accounts. Credential files are not read or
-copied. Claude's own loading is unchanged.
+The SessionStart hook and the anchor delivered at launch never read or append
+Claude’s private project index. This applies to fresh jobs and resumed sessions
+regardless of native harness memory settings. If the tracker fails, the anchor
+still reports the failure and how to recover the plate. The stack primer and
+governed Quipu context remain available through their usual paths.
 
-This is a read-only bridge to the original file, not a second memory store or a
-copy in `AGENTS.md`. It does not import sessions, enumerate unrelated projects,
-or change the runtime card. The source path and loaded-text hash accompany the
-notes. Historical notes require current verification and confer no new authority.
-
-Startup output is bounded to 200 lines and 32 KiB of source text. A truncated
-index explicitly warns that later directives may be omitted and points to the
-original full index, which must be read before relying on the partial notes.
-Unsafe, changing, invalid or unreadable memory reports UNKNOWN. A missing index
-does not select another project's memory. The anchor still includes memory if a
-tracker read fails; unknown tracker state remains unknown.
-
-The existing emitted Codex SessionStart command exercises this path. Tests run
-that command against isolated cards, memory and a file-backed fixture tracker;
-they do not start or cycle a pane. A source test is not proof that an already
-running session has loaded the change. Normal source review, CI and managed
-arrival remain required before claiming installation.
+This change leaves existing files, session transcripts, history and recovery
+intact. A resumed transcript can still contain text delivered in an earlier
+session. Native memory controls and explicit synchronization are separate from
+the anchor. Disabling a native memory feature does not disable session recovery.
 
 ## File transport for synchronization
 
 The `shantytown.memory_files` library can snapshot a bounded, explicitly selected
 memory directory and stage its exact UTF-8 bytes into a fresh generation. It
-preserves the complete index and topic files; startup display limits do not
-truncate stored source. It rejects links, non-regular entries, traversal, invalid
+preserves the complete index and topic files. It rejects links, non-regular entries, traversal, invalid
 UTF-8 and exceeded limits. Secure descriptor operations are required; unsupported
 filesystems refuse rather than use a weaker path-based fallback.
 
@@ -78,7 +61,7 @@ and receipt readback. Timeout or partial coverage preserves the outbox for later
 readback and does not claim rollback. Export reads only the explicit owner graph
 and the current manifest's bounded revision links, not an unbounded history scan.
 Hashes, lengths, owner, paths, exact canonical request and revision IDs are
-validated before staging. Startup display limits never truncate stored bytes.
+validated before staging.
 
 `selected_owner` in the internal projection envelope records **local configured
 routing**, not a server-authenticated memory identity or a per-owner server ACL.
@@ -100,8 +83,8 @@ before attempting at most one commit. Unknown outcomes preserve the intent;
 there is no retry loop. A lost response can be reconciled on a later ordinary
 trigger without another commit. A locally accepted delivery makes no network
 request and does not rewrite the receipt or advance source-change freshness.
-Corrupt, partial, linked or mismatched records refuse. The configured lifecycle and native adapter below use these libraries;
-source support does not replace the installed startup bridge.
+Corrupt, partial, linked or mismatched records refuse. The configured lifecycle and native
+adapter below use these libraries independently of the startup anchor.
 
 The explicit memory CLI can inspect source metadata, read manifests, query
 attributed historical text or export a selected owner's bounded records.
@@ -155,77 +138,45 @@ outcomes on a later invocation. Direct worker invocation without this channel
 refuses before doing work.
 
 These budgets do not guarantee scheduling latency, termination of an
-uninterruptible OS operation, or a fixed orphan-reaping latency. The explicit commands do not install a startup/stop hook or select a native
-directory. The opt-in source wiring below still requires normal reviewed
-installation and native acceptance before activation.
+uninterruptible OS operation, or a fixed orphan-reaping latency.
+The explicit commands do not install a startup/stop hook or select a native
+directory. Managed launches no longer select native memory generations.
 
-## Opt-in Claude lifecycle and native generations
+## Provider auto-memory
 
-Shantytown's source now supports a **disabled-by-default** per-crew plan in its
-existing `shantytown.toml`. This example is synthetic configuration, not a
-command to enable a running deployment:
+Claude settings set `autoMemoryEnabled` to false and
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the settings environment. The launch
+environment also sets the switch for existing settings and isolated jobs.
+When a Claude settings file lacks either safeguard, launch uses a private
+copy with both values pinned. Dry runs and restart previews leave
+capture settings and their marker untouched. Provisioning repairs the
+StopFailure hook on the launch copy. Claude uses that copy with the MCP
+configuration selected after workspace refresh. Native isolated jobs use
+their own settings and discard stale duplicate settings flags before the
+prompt delimiter. If the controller cannot read the effective settings when
+it records the launch, the settings verdict is unknown.
 
-```toml
-[memory.alpha]
-enabled = false
-server = "https://knowledge.example.test"
-deployment = "urn:example:deployment"
-project = "urn:example:project"
-account = "" # use the selected account; optionally pin its exact name/legacy
-source = "/private/alpha/original-memory"
-outbox = "/private/alpha/outbox"
-staging = "/private/alpha/generations"
-```
+Legacy `[memory.<agent>]` plans do not install lifecycle hooks or select a
+different settings file during launch. Existing generations, source files
+and journals remain available for recovery. Regenerate old role settings
+to replace previously installed hooks.
 
-The administrator must select the crew member's actual existing native memory
-root, not a directory inferred from a similarly named account. The source,
-outbox and staging directories must already exist, be distinct and nonoverlapping;
-outbox and staging must be private and user-owned. A named crew CLI credential
-selection is mandatory. Its normal selected token is resolved through the existing
-credential provider independently of the administrator's ambient token. The
-server applies its normal writer authorization; own projection uses the local
-configured owner and a validated ordinary graph manifest. An existing
-credential refusal latch is never refreshed or bypassed by this path.
+Codex settings set `features.memories`, `memories.generate_memories` and
+`memories.use_memories` to false. Managed client and Remote Control start
+commands repeat these settings with `-c` so a stale config cannot supply
+the only value. Isolated jobs using the native Codex executable receive
+the same overrides before any `--` prompt delimiter. Custom wrappers require
+separate verification.
 
-For an enabled Claude plan, normal managed launch preparation reconciles at
-most one pending intent under the two-second worker budget. A partial batch keeps the current native root usable and reports pending;
-ordinary bounded hooks resume its frozen intents before recapture. It does not
-export a partial remote snapshot or claim native projection. Conflicts, unknown
-identity, unavailable transport or unsafe settings refuse that launch promptly;
-they do not silently select an older remote head. A
-bounded refusal is not permission to retry, cycle a crew member or enable a
-canary. The input settings must be regular, single-link, user-owned and not
-group/world writable. Explicitly disabled auto memory, a different declared
-native directory, or `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` refuses before ingest;
-the plan does not override those native holds. Private outbox and staging
-directories cannot be inside a Git checkout. Existing settings, hooks, permissions and environment are
-copied into a new private artifact; the role's original artifact is untouched.
+These controls leave session persistence, resume briefs, tracing and Quipu
+hooks in place. They apply on a new launch, including one that resumes a
+session. They do not change a running process or erase prior context.
+AGY has no verified CLI memory control here. Its native settings remain
+unchanged. Generated configuration tests do not establish provider behavior.
 
-Only after selected-own projection agrees with the accepted head **and**
-the current native source bytes does preparation create an exclusive generation.
-It preserves complete UTF-8 index/topic bytes and relative links. It emits
-Claude's documented `autoMemoryDirectory` and `autoMemoryEnabled` settings for
-that future launch. The launch stamp records this exact prepared artifact.
-Claude documents this memory-directory setting in its [memory reference](https://code.claude.com/docs/en/memory).
-A synthetic settings consumer test is not an installed Claude acceptance receipt.
-
-Preparation records a *pending* generation; it does not change the active source.
-The actual SessionStart carrying that generation acknowledges it. An interrupted
-preparation or failed launch therefore leaves the previous source authoritative
-for the next synchronization. Stale starts and mismatched Stop sources refuse.
-The same configured source and selected owner must match the journal.
-Subscription account names are provenance, not another crew identity; an
-optional account pin is enforced, and otherwise the actual selected account
-is recorded. A verified same-crew account switch retains its accepted head
-and generations without borrowing a sibling account profile. An
-unchanged cycle reuses the generation and does not create another remote revision.
-
-Claude SessionStart and Stop carry a bounded hook for configured crew only.
-Other crew plans stay disabled, and a hook failure reports UNKNOWN while returning
-success to the harness's own Stop decision. No daemon, timer or parallel hook
+The controls use the existing launch paths. No daemon, timer or parallel hook
 registry is created. Existing capture/stop hooks remain present. Codex's generated
-memory writeback remains unsupported, so its existing read-only bridge and
-ordinary launch are retained; OpenCode native writable memory remains unproven.
+memory writeback remains unsupported. OpenCode native writable memory remains unproven.
 No alternate native path is fabricated for either harness.
 
 The private liveness journal separates the last trigger/status, complete source
