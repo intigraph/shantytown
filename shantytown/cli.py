@@ -6019,7 +6019,7 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
     from . import ephemeral as eph
-    from .task_publication import linked_pr, pr_exclusion, pr_links, pr_owned
+    from .task_publication import linked_pr, merged_link_context, pr_exclusion, pr_links, pr_owned
     from .work_item import _comments, _comment_body
     snapshot = getattr(a, "_spawn_item_snapshot", None)
     if req.job != "task" or not req.repo or req.pr is not None or snapshot is None:
@@ -6060,12 +6060,18 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
                                   where=lambda row: row.get("item") == req.item)
            if r.get("item") == req.item and r.get("repo") == req.repo]
     job_prs = {r.get("pr") for r in own} | {(r.get("publication") or {}).get("pr") for r in own}
+
+    def merged_context(info):
+        comments = (dict(rows[i - 1], text=body) for i, body in bound
+                    if info["number"] in pr_links(req.repo, body, host))
+        return merged_link_context(a.root, req.repo, req.item, info, comments, host)
+
     unowned = []
     number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host,
                        despite_landed=a._read_only or bool(a._spawn_preflight_overrides.get("landed")),
                        owned=lambda info: pr_owned(info, req.item, job_prs=job_prs - {None},
                                                    job_names={r.get("name") for r in own}),
-                       on_unowned=unowned.append)
+                       on_unowned=unowned.append, merged_context=merged_context)
     for skipped in unowned:
         print(f"  note: {req.repo}#{skipped} is linked from {req.item} but does not name it and no "
               f"job for {req.item} recorded it; not bound (pass --pr {skipped} to bind it deliberately)",
