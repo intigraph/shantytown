@@ -1084,6 +1084,24 @@ do not prove a deployed event-to-review launch.
 
 ## Spawn attribution
 
+Each launch or retry gets a fresh opaque attempt ID before admission.
+The controller appends start and end records to the owner-only
+`<root>/ephemeral/spawn-attempts.jsonl` (two 1 MiB segments including
+the rotated `.1`). Records are best effort. A busy log or interrupted launch
+can leave a gap, so a missing end means the disposition is unknown.
+Dry runs use a temporary ID and write no attempt records.
+
+The end distinguishes launched, queued, requeued, yielded, refused, unknown
+and error. A drain records a returned claim as requeued only when the queue
+confirms the return, including a name collision or transient hold. A removed
+or replaced claim yields refused or unknown according to the launch result.
+
+`item_reads` counts attempted exact item lookups, combined item
+and comment reads, and separate grant detail reads. Reusing a snapshot adds
+nothing. `sd_shows` counts SDK show calls separately. Neither count measures
+HTTP requests, which remain `null`. Only the sd child environment receives
+`SEEDS_SPAWN_ATTEMPT_ID` for correlation. The ID is never a metric label.
+
 Every job prompt begins with a standalone `st agent stats --begin-task <item>`
 before work tools, including item/PR reads. This also applies to the slim task
 prompt. Attended allowlists admit that local declaration for the exact job item;

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import ephemeral as eph
 from .sd import HaulRefused
-from .work_item import opaque_id
+from .work_item import opaque_id, show_with_comments
 
 
 def command(tracker, verb, item, *args):
@@ -49,7 +49,7 @@ def resolve(tracker, request, policy, *, expected=None, manual_snapshot=None):
         rows, shown = [], {}
         revisions = [manual_snapshot.revision] if manual_snapshot is not None else []
         for index, key in enumerate(ids):
-            item, raw = tracker.show_with_comments(key)
+            item, raw = show_with_comments(tracker, key)
             if item.id != key or raw["id"] != key or item.issue_type == "haul":
                 raise eph.Refused(f"unproved bound haul member {key}")
             if manual_snapshot is not None:
@@ -412,7 +412,7 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
         try:
             if begin:
                 base = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
-                item, _ = tracker.show_with_comments(key)
+                item, _ = show_with_comments(tracker, key)
                 if item.id != key or item.status in eph.CLOSED_STATUSES:
                     raise eph.MemberNotSaved(f"member {key} is closed or changed")
                 fields = {"if_revision": item.revision} if item.revision else {}
