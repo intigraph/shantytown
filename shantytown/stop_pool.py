@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from enum import IntEnum
 
 from . import ephemeral as eph
 
@@ -90,12 +91,15 @@ class Pool:
         return f"Job pool has {self.free} free slot(s); {self.stuck()}." if self.waiting else ""
 
 
-def launch_gate(root, cfg) -> str:
+def launch_gate(root, cfg, *, owner=None) -> str:
     """Why spawn would refuse every job on this host, or ''. Spawn's own two
     gates: a slot that no job may launch into must not block a stop."""
     from .cli import _spawn_administrator
     from .files import FilesRegistry
-    administrator, dangerous = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
+    if owner is None:
+        administrator, dangerous = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
+    else:
+        administrator, dangerous = owner.name, owner.dangerous
     if not administrator:
         return "this host has no administrator card"
     policy = cfg.ephemeral
@@ -199,7 +203,7 @@ def _task_room(policy, running, priority, no_account):
     return max(0, room)
 
 
-def read(root, cfg, error, *, now=None) -> Pool | None:
+def read(root, cfg, error, *, now=None, owner=None) -> Pool | None:
     """The pool of this deployment, or None where it declares none."""
     from . import disk, host_admission, job_first
     if error:
@@ -228,7 +232,7 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
             waiting[reason] += len(ready) - len(plan)
         ordinary = _task_room(policy, running, 2, no_account)
         p0 = _task_room(policy, running, 0, no_account)
-        hold = launch_gate(root, cfg) or eph.pool_refusal(state)
+        hold = launch_gate(root, cfg, owner=owner) or eph.pool_refusal(state)
         if not hold and used < policy.max_agents:
             hold = disk.read(policy, root).refusal() or host_admission.read(cfg).refusal
     except Exception as exc:  # noqa: BLE001 - UNKNOWN is the answer, and it is said
@@ -238,14 +242,22 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
                 recruits=bool(policy.recruit))
 
 
+class RefillLevel(IntEnum):
+    HEALTHY = 0
+    LOW_BUFFER = 1
+    OPEN = 2
+    IDLE = 3
+
+
 @dataclass(frozen=True)
 class Refill:
+    level: RefillLevel
     line: str = ""
     short: int = 0
 
 
 def refill_line(root, cfg, now) -> Refill | None:
-    """None for a held pool. Reserved openings can outlast a buffer shortage."""
+    """None for a held pool, otherwise the level and its local advisory."""
     state = eph.pool_state(root, strict=True)
     policy = eph.pooled(cfg.ephemeral, state)
     if policy.max_agents <= 0 or eph.pool_refusal(state) or launch_gate(root, cfg):
@@ -266,8 +278,12 @@ def refill_line(root, cfg, now) -> Refill | None:
     remaining = len(eligible) - len(plan)
     short = max(0, 3 - remaining)
     if not (general or reserve or short):
-        return Refill()
+        return Refill(RefillLevel.HEALTHY)
+    level = RefillLevel.LOW_BUFFER
+    if general or reserve:
+        level = RefillLevel.OPEN if running else RefillLevel.IDLE
     return Refill(
+        level,
         f"Refill job pool: {len(running)}/{policy.max_agents} slots used or planned, "
         f"open after harness and task limits: {general} general, {reserve} P0-only. "
         f"{remaining} locally eligible successors, short by {short} for a buffer of 3.",

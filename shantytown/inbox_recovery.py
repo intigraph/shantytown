@@ -50,12 +50,14 @@ def sweep(agents, panes, box, *, root=None, reg=None, log=lambda message: None):
             next_card = agents[(agents.index(card) + 1) % len(agents)]
             cursor.parent.mkdir(parents=True, exist_ok=True)
             write_json_atomic(cursor, {'next': next_card.name})
-        if getattr(card, 'retired', False) or not card.pane:
+        if getattr(card, 'retired', False):
             continue
         try:
-            if not panes.exists(card.pane):
-                continue
-            if not panes._confirmed_codex(card.pane, panes.foreground(card.pane)):
+            down = not card.pane or not panes.exists(card.pane)
+            if down or not panes._confirmed_codex(card.pane, panes.foreground(card.pane)):
+                if root is not None:
+                    from .delivery import observe_administrator
+                    observe_administrator(root, reg, card, panes, box, down=down)
                 continue
             screen = panes.capture(card.pane, attrs=True, timeout=2)
             if root is not None:

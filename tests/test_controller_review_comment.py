@@ -270,7 +270,7 @@ class Reap:
             monkeypatch.setattr(cli, name, run)
         step("_spawn_clear_own_changes", ([], ""))
         step("_spawn_release_own_hold", ([], ""))
-        step("_spawn_auto_merge", ("armed", "auto-merge armed (read back)"))
+        step("_spawn_land_approval", ("armed", "auto-merge armed (read back)"))
         step("_spawn_request_changes", ([], ""))
 
     def run(self):
@@ -296,7 +296,7 @@ def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt
     ending = reap.run()
     # The comment exists before any landing step reads the PR.
     assert reap.order == ["comment", "comment", "_spawn_clear_own_changes",
-                          "_spawn_release_own_hold", "_spawn_auto_merge"]
+                          "_spawn_release_own_hold", "_spawn_land_approval"]
     # The public body is the report as the job gave it, never the landing notes.
     assert reap.forge.body == cli._public_review_body(reap.rec, "approve", HEAD, "1. as found")
     assert "auto-merge" not in reap.forge.body
@@ -311,9 +311,9 @@ def test_unconfirmed_comment_replay_preserves_landing(tmp_path, monkeypatch, qui
     reap = Reap(tmp_path, monkeypatch, "approve")
     if lost:
         def timeout(*args):
-            reap.order.append("_spawn_auto_merge")
+            reap.order.append("_spawn_land_approval")
             raise TimeoutError("lost acknowledgement")
-        monkeypatch.setattr(cli, "_spawn_auto_merge", timeout)
+        monkeypatch.setattr(cli, "_spawn_land_approval", timeout)
 
     first = reap.run()
     landing = eph.read(tmp_path, reap.rec["name"])["landing"]
@@ -323,7 +323,7 @@ def test_unconfirmed_comment_replay_preserves_landing(tmp_path, monkeypatch, qui
     reap.endings.clear()
     monkeypatch.setattr(cli, "_spawn_controller_review_comment", lambda *a: ("unknown", "unconfirmed"))
     replay = reap.run()
-    assert reap.order.count("_spawn_auto_merge") == 1
+    assert reap.order.count("_spawn_land_approval") == 1
     assert eph.read(tmp_path, reap.rec["name"])["landing"] == landing
     assert replay[3] == first[3]
 
@@ -335,7 +335,7 @@ def test_an_approve_whose_comment_is_not_posted_runs_no_landing_step(
                 forge=Forge(fail=OSError("timed out")) if failure == "unacknowledged" else None)
     ending = reap.run()
     assert not {"_spawn_clear_own_changes", "_spawn_release_own_hold",
-                "_spawn_auto_merge"} & set(reap.order)
+                "_spawn_land_approval"} & set(reap.order)
     assert cli.REVIEW_COMMENT_LANDING_HELD in ending[3]
     stored = eph.read(tmp_path, reap.rec["name"])
     assert stored["landing"]["state"] == "unproved"
@@ -821,7 +821,7 @@ def test_optional_filing_after_landing_is_private(tmp_path, monkeypatch, quiet_i
     monkeypatch.setattr(cli, "_tracker", unavailable)
     ending = reap.run()
     if verified:
-        assert reap.order[-2:] == ["_spawn_auto_merge", "filing"]
+        assert reap.order[-2:] == ["_spawn_land_approval", "filing"]
         assert "Private finding" not in reap.forge.body
         assert ending[2] == "approve" and "Private finding" in ending[3]
         assert "auto-merge armed" in ending[3]

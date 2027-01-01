@@ -50,6 +50,10 @@ def capture_execution():
         _execution.reset(token)
 
 
+class Vetoed(eph.Refused):
+    """The veto read immediately before the mutation stands or is UNKNOWN."""
+
+
 class ReviewRequired(eph.Refused):
     """Admission needs a review job for the pinned head."""
 
@@ -386,11 +390,17 @@ def disarm(repo, pr, head, *, gh, reason, run=subprocess.run, dry_run=False):
 
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None,
-        queue_policy=None, priority=lambda: None, veto=None, serial_selected=None):
+        queue_policy=None, priority=lambda: None, veto=None, serial_selected=None,
+        review_release=None):
     """`veto`, when given, is re-read immediately before the forge mutation and
     returns why arming must not happen ("" when nothing stands). The gate below
     reads verdicts before the file, release and policy reads; a REQUEST CHANGES
-    signed in that window was otherwise armed over."""
+    signed in that window was otherwise armed over.
+
+    `review_release` (review_hold.ReviewRelease) comes only with an approve
+    report. When the draft and its hold wait for that review alone, every gate
+    below judges the PR as it will read once released, and the release itself
+    runs after the last of them: a PR that another gate refuses keeps both."""
     info = gh(f"repos/{repo}/pulls/{pr}")
     node_id = info.get("node_id")
     branch = (info.get("base") or {}).get("ref")
@@ -406,11 +416,19 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         and label["name"].casefold() in {"hold", "do-not-merge"} for label in labels)
     if held and serial_selected is not None:
         return "approved-waiting", "operator hold"
+    opened, kept = None, ""
+    if review_release is not None and not dry_run and (held or info.get("draft") is not False):
+        opened, kept = review_release.plan(info)
+    if opened is not None:
+        info, held = opened, False
+    elif kept and not held:
+        raise eph.Refused("the PR is a draft; " + kept)
     if held:
         state, _ = disarm(repo, pr, head, gh=gh, run=run, dry_run=dry_run,
                           reason="merge hold")
-        raise eph.Refused("the PR has a merge hold; auto-merge is unarmed" if state == "unarmed"
-                          else "the PR has a merge hold; already merged")
+        raise eph.Refused(("the PR has a merge hold; auto-merge is unarmed" if state == "unarmed"
+                           else "the PR has a merge hold; already merged")
+                          + ("; " + kept if kept else ""))
     from .release_author import release_branch
     if release_branch(info):
         raise eph.Refused("release-automerge owns generated release branches; cx2 will not arm publication")
@@ -442,6 +460,9 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     except eph.Refused as error:
         raise eph.Refused('workflow-definition guard: ' + str(error)) from error
     if workflow_change:
+        if opened is not None:
+            raise eph.Refused("hold and draft kept: a change under .github/ also needs a lead's "
+                              "workflow approval; a person marks it ready and lifts the hold")
         if root is None:
             workflow_definition_guard(repo, pr, head, info, gh)
         return workflow_approval.awaiting(
@@ -496,16 +517,31 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False)
             return state, line + ("; " + note if note else "")
 
-    from . import serial_landing
-    if repo.casefold() == serial_landing.REPO:
-        if not dry_run:
-            state, line = read_back()
-            if state != "unarmed":
-                return state, line  # reconcile only; no new arm is requested
-        return serial_landing.admit(
-            root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
-            perform=enable, dry_run=dry_run, selected=serial_selected)
-    return enable()
+    def admit():
+        from . import serial_landing
+        if repo.casefold() == serial_landing.REPO:
+            if not dry_run:
+                state, line = read_back()
+                if state != "unarmed":
+                    return state, line  # reconcile only; no new arm is requested
+            return serial_landing.admit(
+                root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
+                perform=enable, dry_run=dry_run, selected=serial_selected)
+        return enable()
+
+    if opened is None:
+        return admit()
+    _vetoed(veto)
+    note = review_release.perform()
+    try:
+        state, line = admit()
+    except Vetoed as error:
+        # Other passes arm a ready PR without a hold, so a veto needs its label back.
+        raise eph.Refused(f"{error}; {review_release.rehold()}") from error
+    except Exception as error:
+        raise eph.Refused(f"{type(error).__name__}: {error}; the PR is ready and its review hold is "
+                          "removed, so the next ordinary pass or a lead arms this head") from error
+    return state, line + "; " + note
 
 
 def _vetoed(veto):
@@ -513,13 +549,15 @@ def _vetoed(veto):
         return
     try:
         why = veto()
-    except (eph.Refused, Exhausted):
+    except Exhausted:
         raise
+    except eph.Refused as exc:
+        raise Vetoed(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - an unread veto may be the standing one
-        raise eph.Refused("UNKNOWN veto state immediately before arming ("
-                          + type(exc).__name__ + "); auto-merge not armed") from exc
+        raise Vetoed("UNKNOWN veto state immediately before arming ("
+                     + type(exc).__name__ + "); auto-merge not armed") from exc
     if why:
-        raise eph.Refused(why + "; auto-merge not armed")
+        raise Vetoed(why + "; auto-merge not armed")
 
 
 def _enable(repo, pr, head, *, read_back, run, dry_run, veto=None):

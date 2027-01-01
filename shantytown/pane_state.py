@@ -49,8 +49,14 @@ class JevUnavailable(RuntimeError):
 
 def _credential_masker():
     """The fleet's tested masker; missing protection refuses external inference."""
+    from .deployment_values import fleet_script
     base = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share')))
     path = Path(os.environ.get('SHANTY_PANE_MASKER', str(base / 'aegis-exec-src/scripts/mask-secrets.py')))
+    try:
+        if 'SHANTY_PANE_MASKER' not in os.environ:
+            path = fleet_script('scripts/mask-secrets.py', path)
+    except ValueError as exc:
+        raise JevUnavailable(f'credential masker unavailable: {exc}') from exc
     try:
         spec = importlib.util.spec_from_file_location('_st_pane_masker', path)
         if spec is None or spec.loader is None:
@@ -77,6 +83,8 @@ def tail(text):
         clean = _credential_masker()(clean)
         if not isinstance(clean, str):
             raise ValueError('invalid masker result')
+    except JevUnavailable:
+        raise  # it names the setting to fix
     except Exception as exc:
         raise JevUnavailable('credential masking failed') from exc
     # Opaque values cover truncated/wrapped key material whose identifying
@@ -184,8 +192,8 @@ def local_snapshot(a, agents, panes, runtime, host):
             continue
         try:
             text = tail(panes.capture(ag.pane, history=MAX_LINES))
-        except JevUnavailable:
-            row['pane_state'] = _advice('unavailable', reason='JevUnavailable: credential masker failed')
+        except JevUnavailable as exc:
+            row['pane_state'] = _advice('unavailable', reason=f'JevUnavailable: {exc}')
             continue
         except Exception:
             row['pane_state'] = _advice('unavailable', reason='capture failed')

@@ -3,6 +3,7 @@ concurrency and the queue TTL. Each check here is also shown saying no."""
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -162,7 +163,10 @@ def test_the_drain_applies_the_configured_age_limit(store, monkeypatch):
     assert _st(root, "--drain") == cli.OK
     assert eph.tickets(root) == [] and not launched
     # Lost work is told on the item, like a launch whose claimer died.
-    assert comments[0][0] == "it-1" and "waited 48h" in comments[0][1]
+    dropped, = eph.dropped(root, time.time())
+    assert "waited 48h" in dropped["reason"]
+    assert comments[0][0] == "it-1" and "startup failed" in comments[0][1]
+    assert "waited 48h" not in comments[0][1]
 
 
 # --- per-job concurrency -------------------------------------------------------------

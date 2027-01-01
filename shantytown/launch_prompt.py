@@ -25,7 +25,7 @@ def _literals(code):
 # prompt builder and fails when a text it uses is missing from these two lists.
 CONSTANTS = (
     "ephemeral._REPORT_RULE", "ephemeral._COMMON", "ephemeral._BOUND_COMMON", "ephemeral._STACK_BOUNDARY_REVIEW",
-    "ephemeral._BUILD_HOLD", "ephemeral._TASK_VALIDATION", "ephemeral._JOBS", "ephemeral._PR_TRIAGE",
+    "ephemeral._BUILD_HOLD", "ephemeral.REGRESSION_PASS", "ephemeral._TASK_VALIDATION", "ephemeral._JOBS", "ephemeral._PR_TRIAGE",
     "ephemeral._PROTECTED_TRIAGE", "ephemeral._SLIM_TASK", "ephemeral._SLIM_REPORT",
     "ephemeral.TEST_DEPS_LINE", "ephemeral.WORKER_READ_GUIDANCE", "ephemeral.VERDICTS",
     "read_only_job._JOB", "read_only_job._BRIEF_OPEN", "read_only_job._BRIEF_CLOSE",
@@ -87,16 +87,33 @@ def record(root, name: str, text: str) -> None:
         pass
 
 
-def record_composer_refusal(root, job: dict, screen: str, state: str) -> None:
-    """Keep only the veto category, separate from the counted failure text."""
-    from . import ephemeral as eph
-    from .triage import composer_refusal
+def record_composer(root, job: dict, screen: str, state: str, look: int, gate: str) -> None:
+    """Retain just the final pre-send observation, including on timeout."""
+    from . import ephemeral as eph, triage
+    from .tmux import _codex_submission_busy
     try:
-        reason = composer_refusal(screen, state)
+        lines = screen.splitlines()
+        trimmed = len(triage._trimmed_input_lines(screen))
+        limit = triage.CODEX_CONFLICT_ROWS
+        # A capture includes history and can omit trailing spaces. Its longest
+        # row measures observed characters, never the allocated pane width.
+        width = max((len(triage.strip_attrs(row)) for row in lines), default=0)
+        observation = {
+            "gate": gate, "look": look,
+            "rows": min(len(lines), 65535), "max_row_chars": min(width, 65535),
+            "trimmed_rows": min(trimmed, 65535),
+            "window_start": min(max(0, trimmed - limit), 65535),
+            "clipped": trimmed > limit,
+            "styled": bool(triage._SGR.search(screen)),
+            "busy": _codex_submission_busy(screen), "absent": state == triage.INPUT_ABSENT,
+        }
+        reason = triage.composer_refusal(screen, state) if gate == "refused" else None
         with eph.lock(root):
             rec = eph.read(root, job["name"])
             if rec is not None and rec["spawned_at"] == job["spawned_at"]:
-                rec["startup_composer_refusal"] = reason.value
+                rec["startup_composer"] = observation
+                if reason is not None:
+                    rec["startup_composer_refusal"] = reason.value
                 eph.write(root, rec)
-    except Exception:  # noqa: BLE001 -- diagnostics must never replace the refusal
+    except Exception:  # noqa: BLE001 -- diagnostics must never change delivery
         pass
