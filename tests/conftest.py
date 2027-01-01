@@ -328,6 +328,18 @@ def _no_merge_queue_failures(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_review_evidence(monkeypatch):
+    """A reap pass reads the pull request of a lost review. A test that leaves one in its
+    ledger must not ask the real forge or verdict store about it; tests of the evidence
+    install a recorded forge of their own."""
+    from shantytown import lost_review_evidence
+    def refuse(*_args):
+        raise RuntimeError("no forge in the test suite")
+    monkeypatch.setattr(lost_review_evidence, "_api_for", refuse)
+    monkeypatch.setattr(lost_review_evidence, "_signed_for", lambda _root: refuse)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_metrics_prefix_notice(monkeypatch):
     """The prefix fallback is said once per process. Without a reset, whether a
     test's stderr carries the line would depend on which test ran first."""

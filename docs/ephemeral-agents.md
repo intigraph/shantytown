@@ -2040,11 +2040,15 @@ nothing has replaced. It is shown until it is solved.
 - **Merged without review.** Merging a pull request closes its item, and a review still
   in the queue is then dropped. So a closed item never solves a lost **review**: it is
   shown as `merged without review`, with the item and the pull request. A review verdict
-  at the merged head solves it, or a settling line (below). A verdict counts at the head
+  at the merged head solves it, an independent approval on the pull request itself (see
+  [Approvals on the pull request](#approvals-on-the-pull-request)), or a settling line
+  (below). A verdict counts at the head
   the reviewer reported (`--report --head`, kept as `reviewed_head` in the job record),
   not at the head the review was launched on. st takes the head that the dropped ticket
   names as the merged one; when it names none, a review that started after the drop
-  counts. A review done on another host is not seen here.
+  counts. A review job on another host is not seen here, only what it left on the pull
+  request. A waiting review or a verdict under another name of the repository counts when
+  the forge gave the same repository id for both names, never for the number alone.
 - **Settled without a job.** Write a comment with
   `st work item comment ITEM --file FILE` that has a line starting `PARKED: why` or
   `DONE BY HAND: why`. A crew signature such as `boss 2026-01-31 14:05Z. ` may stand
@@ -2080,8 +2084,10 @@ configured tracker:
   `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
 - Open answers last an hour. A closure saves reads for at most six hours.
   A newer failed start or a listing showing the item open ends that wait early.
-  Once the closure expires, the item is UNKNOWN until checked again within
-  the same oldest-first read budget.
+- A closure is read again in its last 15 minutes, within the same limits and turns,
+  so that it does not expire between the reap and the metrics of one tend pass. If that
+  read fails, the closure still ends at six hours and is tried again on the next pass.
+  Once it expires, the item is UNKNOWN until a read succeeds.
 - An item that was not reached is UNKNOWN and is counted on its own line.
 
 Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
@@ -2089,6 +2095,40 @@ Nothing else reads the tracker for this. The Stop hooks, the metrics and the pla
 are. A closed item clears a lost task. A missing or failed exact read leaves the task
 visible as `[item state UNKNOWN]`, which does not block a stop. Unreadable records are
 counted separately and never block a stop.
+
+### Approvals on the pull request
+
+The same runs that read items also ask the forge about each pull request shown as merged
+without review (`shantytown/lost_review_evidence.py`). This only decides whether st still
+says that a review is missing. It changes no review requirement and no merge gate, and no
+gate reads it. An approval counts when all of this is proved:
+
+- The pull request belongs to that repository, by its id, and is merged. The approval is
+  for exactly the head the forge names as merged, also when the dropped ticket names an
+  older one.
+- It is a forge review, or on GitHub a comment that was never edited and whose first line
+  is `APPROVE at head <sha>` or `APPROVE at <sha>`, with the full SHA. A note in
+  parentheses may follow, as in `APPROVE at <sha> (independent review).` st does not read
+  the note: it proves no reviewer, and a SHA in it is not the approved head. On GitHub the
+  reviewer is an OWNER, MEMBER or COLLABORATOR.
+- It is that login's latest word. A dismissal takes it back, and so does a later change
+  request by the same login, also any comment that starts with `REQUEST CHANGES`.
+- The reviewer is not the author. Another login proves that. When both use one login, a
+  trusted [signed verdict](#signed-verdicts-one-github-account) of another agent at that head must.
+
+What is not proved stays on the list, and the line says what is missing:
+
+| Line ends the reason with | Meaning |
+|---|---|
+| nothing | the pull request was read, and no approval of the merged head counts |
+| `[approved at the merged head by its author's own login, reviewer UNKNOWN]` | read it, then settle the item by hand if another agent wrote it |
+| `[approvals on the pull request UNKNOWN]` | not read yet, or the read failed or was incomplete |
+
+One run reads at most 10 pull requests or renamed repositories and takes at most 20
+seconds, those read longest ago first. An answer is used for an hour, an approval for a
+day. A failed read keeps the last answer and is never one itself. The answers are in
+`ephemeral/lost-starts/review-reads.json`; the Stop hooks, the metrics and the plain
+`--list` use only those.
 
 Each tend pass publishes, with no item text in any label:
 
@@ -3164,6 +3204,14 @@ and read the lines in the tend output. To roll back, set `"off"`.
 the clone and its build output there. The job-end cleanup and the later reap passes
 remove it, also when the worktree itself is kept for diagnosis or for unpushed work.
 A copy in use, or a folder with any other content, stays.
+
+**Codex runtime storage.** On each reap pass, including quiet `st fleet tend`,
+st warns on stderr when the runtime filesystem reaches
+`[ephemeral] runtime_warn_percent` (default 80, range 1–100). This measures
+the whole filesystem that holds the control sockets. If usage cannot be measured, st reports
+`usage UNKNOWN`. The reaper leaves all runtime homes and linked sessions in
+place. It accepts `runtime_grace_minutes` for compatibility, but no value
+enables automatic cleanup.
 
 **Disk floor** (aegis-xa6w). `[ephemeral] disk_floor_gb` (default `0` = off) is
 the free space, in GB, the filesystem worktrees land on must keep. That path is
@@ -5976,6 +6024,14 @@ An ordinary task also refuses a merged PR found through item links or a resumed
 publication. A `--read-only` task can check the item after a merge without an
 override. The queue preserves this flag. A brief alone cannot grant the
 exception, and an unreadable linked PR still refuses launch.
+
+A merged link can point to earlier members of a yielded Haul. The refusal
+identifies an unstarted member at yield only when its checkpoint matches the
+job ledger and the merged head matches the verified publication. Check the
+member report and compare the remaining acceptance criteria with current main.
+If ownership is unconfirmed, reconcile the PR and job records first. For verified
+remaining work, submit a fresh task with `--despite-landed REASON` explaining
+the outstanding scope. The queue never supplies that reason automatically.
 
 Both modes refuse an open PR with approval on its current head. This
 check covers explicit, adopted and resumed PRs. It recognizes trusted verdict

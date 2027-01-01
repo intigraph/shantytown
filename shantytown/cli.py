@@ -6019,7 +6019,7 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
     from . import ephemeral as eph
-    from .task_publication import linked_pr, pr_exclusion, pr_links, pr_owned
+    from .task_publication import linked_pr, merged_link_context, pr_exclusion, pr_links, pr_owned
     from .work_item import _comments, _comment_body
     snapshot = getattr(a, "_spawn_item_snapshot", None)
     if req.job != "task" or not req.repo or req.pr is not None or snapshot is None:
@@ -6060,12 +6060,18 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
                                   where=lambda row: row.get("item") == req.item)
            if r.get("item") == req.item and r.get("repo") == req.repo]
     job_prs = {r.get("pr") for r in own} | {(r.get("publication") or {}).get("pr") for r in own}
+
+    def merged_context(info):
+        comments = (dict(rows[i - 1], text=body) for i, body in bound
+                    if info["number"] in pr_links(req.repo, body, host))
+        return merged_link_context(a.root, req.repo, req.item, info, comments, host)
+
     unowned = []
     number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host,
                        despite_landed=a._read_only or bool(a._spawn_preflight_overrides.get("landed")),
                        owned=lambda info: pr_owned(info, req.item, job_prs=job_prs - {None},
                                                    job_names={r.get("name") for r in own}),
-                       on_unowned=unowned.append)
+                       on_unowned=unowned.append, merged_context=merged_context)
     for skipped in unowned:
         print(f"  note: {req.repo}#{skipped} is linked from {req.item} but does not name it and no "
               f"job for {req.item} recorded it; not bound (pass --pr {skipped} to bind it deliberately)",
@@ -12830,7 +12836,12 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     if not dry_run:     # before the mailbox and the merges, which come first in a pass
         job_caller.require(a.root, "clean up jobs")
     with one_fetch_per_repository():
-        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
+        result = _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
+    from . import codex_retirement
+    cfg, _ = config.load_or_default(Path(a.root))
+    if line := codex_retirement.warning(cfg.ephemeral.runtime_warn_percent):
+        print(f"  {line}", file=sys.stderr)
+    return result
 
 
 def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
@@ -18132,6 +18143,25 @@ def _priority_snapshot(a, *, tracker=None):
         return ready_rows, [r for r in rows if r.get("status") == "in_progress"]
     from . import feed_check
     return feed_check.queue_state(a.root, _registry(a), trk)
+
+
+def _ready_snapshot(a, tracker) -> list:
+    """The ready half of `_priority_snapshot`, without reading the active half.
+
+    The velocity census kept only the ready rows, yet on br and Seeds it also
+    paid for the in_progress listing, and a refusal of that unused listing
+    ended the census or had a good ready answer read again. Other backends
+    derive both halves from one reader, so they keep it.
+
+    `SdTracker.priority_rows` asks for fewer fields, but nothing proves it
+    returns the same set: it judges blockers in this package rather than in
+    Seeds, and may accept a readiness answer that is moments old. This census
+    can close items, so it keeps the tracker's own ready answer.
+    """
+    from .br import BrTracker, ready
+    if isinstance(tracker, BrTracker):
+        return ready(tracker)
+    return _priority_snapshot(a, tracker=tracker)[0]
 
 
 def _priority_go_note(a):
@@ -25433,24 +25463,42 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
     live = eph.live(root)
 
     def lanes():
-        policy = eph.pooled(cfg.ephemeral, eph.pool_state(root))
         pool = eph.pool_state(root)
+        policy = eph.pooled(cfg.ephemeral, pool)
         persistent = [c for c in agents if not eph.is_ephemeral_name(c.name)]
         charged = _live_by_governor(persistent, panes, cfg, governors, root)
+        defaults = {a.harness: a.name for a in cfg.accounts.values() if a.default}
+        holders = eph.slot_holders(live)
+        occupied = {r.get("harness") for r in holders}
+        caps = {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES}
         room = {}
-        for lane in eph.BALANCE_HARNESSES:
-            gov = lane if lane in governors else "base"
+        owners = set()
+        for lane, slots in caps.items():
+            gov = defaults.get(lane, lane if lane in governors or lane in cfg.governor.by_harness else "base")
+            # A job that outlives its lane's cap still spends its governor's room.
+            if slots > 0 or lane in occupied:
+                owners.add(gov)
+            if slots <= 0:
+                # No reading can open a lane switched off by its cap. Asking
+                # for one made every census partial on a host with one provider.
+                room[lane] = None
+                continue
             verdict = verdicts.get(gov)
             if verdict is None:
-                room[lane] = None if not governors else 0
+                if governors or cfg.governor.active or cfg.accounts:
+                    raise cv.Unknown(f"no governor reading for {gov}")
+                room[lane] = None
             elif verdict.signal_lost:
                 raise cv.Unknown(f"governor {gov} cannot read usage")
             else:
                 cap = verdict.max_agents
                 room[lane] = None if cap is None else cap - charged.get(gov, 0)
-        return cv.lane_rows(eph.slot_holders(live), {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES},
-                            host_cap=policy.max_agents - eph.reserved_slots(
-                                policy.max_agents, policy.priority_slots), governor_room=room,
+        # Equal readings from independent governors are separate budgets.
+        shared = (next((room[h] for h in caps if caps[h] > 0), None)
+                  if len(owners) == 1 else None)
+        return cv.lane_rows(holders, caps,
+                            host_cap=policy.max_agents, priority_slots=policy.priority_slots,
+                            governor_room=room, shared_governor_room=shared,
                             paused=bool(pool["paused"] or pool["draining"]))
 
     snapshot = {}
@@ -25470,7 +25518,7 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
 
     def ready_rows():
         snapshot["rows"] = list(cv.read_past_refusal(
-            lambda: tracker_call(_priority_snapshot, a, tracker=tracker), budget.timeout)[0])
+            lambda: tracker_call(_ready_snapshot, a, tracker), budget.timeout))
         return snapshot["rows"]
 
     def leads():

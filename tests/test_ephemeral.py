@@ -7948,7 +7948,7 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
 
 
-def _haul_forge(monkeypatch, name, fails=False):
+def _haul_forge(monkeypatch, name, fails=False, host="example.org"):
     """A forge that opens pull request 7 from the job branch and reads it back."""
     from shantytown import forge_lifecycle, pr_preflight
     created = []
@@ -7958,7 +7958,7 @@ def _haul_forge(monkeypatch, name, fails=False):
                                              head=pr_preflight.git(ws, "rev-parse", "HEAD")))
         if fails:
             raise RuntimeError("forge down")
-        return dict(number=7, created="https://example.org/o/n/pull/7")
+        return dict(number=7, created=f"https://{host}/o/n/pull/7")
 
     def request(path, *args, **kwargs):
         if path != "repos/o/n/pulls/7":
@@ -8038,7 +8038,7 @@ def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject
         assert any(head in body for key, body in comments if key == "it-b")
 
 
-def _yielded_haul(bound_store, monkeypatch, *, subject=None, create_fails=False, comment_fails=()):
+def _yielded_haul(bound_store, monkeypatch, *, subject=None, create_fails=False, comment_fails=(), host="example.org"):
     """Finish it-a of three members and yield, with a forge that can open a PR."""
     from dataclasses import replace
     from shantytown import pr_preflight
@@ -8051,7 +8051,7 @@ def _yielded_haul(bound_store, monkeypatch, *, subject=None, create_fails=False,
         _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--amend", "--allow-empty",
              "-m", subject, cwd=ws)
         head = pr_preflight.git(ws, "rev-parse", "HEAD")
-    created = _haul_forge(monkeypatch, name, create_fails)
+    created = _haul_forge(monkeypatch, name, create_fails, host)
 
     def comment(key, body):
         if key in comment_fails:
@@ -8134,6 +8134,48 @@ def test_bound_haul_yield_is_not_a_failure(bound_store, monkeypatch):
     assert eph.recent_blocked_end(root, "it-h", now) is None
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-b") == cli.OK
     assert [r["item"] for r in eph.live(root)] == ["it-b"]
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("prior", "current member unstarted at yield"),
+    ("finished", "current Haul member's publication"),
+    ("edited", "ownership unconfirmed"),
+    ("other-head", "ownership unconfirmed"),
+    ("other-author", "ownership unconfirmed"),
+    ("started", "ownership unconfirmed"),
+])
+def test_queue_refuses_merged_haul_link(bound_store, monkeypatch, capsys, case, expected):
+    run = _yielded_haul(bound_store, monkeypatch, host="github.com")
+    root, panes, launched, tracker = bound_store
+    panes.verified_actor = "boss"
+    eph.teardown(root, run.name, kill_session=lambda _: None)
+    launched.clear()
+    item = "it-a" if case == "finished" else "it-b"
+    body = "Bound haul pull request: https://github.com/o/n/pull/7" if case == "finished" else _posted(run)
+    if case == "edited":
+        body += " private-note"
+    if case == "started":
+        rec = eph.read(root, run.name)
+        rec["bound_haul"]["members"][1]["base"] = run.head
+        eph.write(root, rec)
+    author = "stranger" if case == "other-author" else run.name
+    _member_comments(tracker, monkeypatch, {item: [(author, body)]})
+    _git("remote", "set-url", "origin", "https://github.com/o/n.git", cwd=root.parent / "fixture-src")
+    repo = dict(full_name="o/n")
+    info = dict(number=7, state="closed", merged=True, base=dict(repo=repo),
+                body=run.created[0].body, head=dict(repo=repo, ref="wt/" + run.name,
+                                                   sha="a" * 40 if case == "other-head" else run.head))
+    monkeypatch.setattr(cli, "_spawn_api", lambda *args: lambda path: info)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda *args: "open")
+    req = eph.Request("task", item, repo="o/n", harness="codex")
+    eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=1, requester="boss", now=time.time()))
+    capsys.readouterr()
+    _st(root, "--drain")
+    err = capsys.readouterr().err
+    assert expected in err and "already merged" in err and "--despite-landed REASON" in err
+    assert "Verify remaining work on main" in err
+    assert "private-note" not in err and run.head not in err and body not in err
+    assert not launched and not eph.tickets(root) and not eph.live(root)
 
 
 def test_bound_haul_yield_without_finished_work_opens_nothing(running_haul, monkeypatch):

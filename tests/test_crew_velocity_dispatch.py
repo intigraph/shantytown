@@ -388,9 +388,12 @@ def test_empty_ready_live_job_and_spawn_still_reset(world):
     world.jobs, world.live = [job], [job]
     census = world.at(22).tend()
     assert census["idle_with_ready_seconds"]["lead-a"] == 0
-    assert census["lanes"]["claude"]["live_eph"] == 1
+    # Two host slots bind before either harness does, so they are one budget.
+    assert census["lanes"] == {"shared": {"live_eph": 1, "allowed": 2}}
     world.live = []
-    assert world.at(23).idle() == 0
+    after = world.at(23).tend()
+    assert after["complete"] is True and after["idle_with_ready_seconds"]["lead-a"] == 0
+    assert after["lanes"] == {"shared": {"live_eph": 0, "allowed": 2}}
 
 
 def test_the_newest_of_spawn_and_crew_dispatch_wins(world):
