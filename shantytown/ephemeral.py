@@ -7076,9 +7076,13 @@ def delivered_with_residuals(rec: dict | None, verdict: str, cause: str) -> bool
 
 
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
-                  now: float, *, residuals: bool = False, duplicate: bool = False) -> dict:
+                  now: float, *, residuals: bool = False, duplicate: bool = False,
+                  own: str | None = None) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
-    the first result, so the administrator never hears two different stories."""
+    the first result, so the administrator never hears two different stories.
+    `own` is the job's text where st has added lines of its own to the summary."""
+    from . import refused_steps
+    refused = refused_steps.parse(summary if own is None else own) if cause == "report" else None
     # Read transcripts OUTSIDE the ledger lock; stored only with the first result.
     usage = None
     prior = read(root, name)
@@ -7135,6 +7139,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 # timeout or teardown ending has no such words to parse.
                 from .entities_used import parse
                 rec["result"]["entities_used"] = parse(summary)
+                # Stored when it is None too: a missing value reads as unreadable.
+                rec["result"]["refused_steps"] = refused
                 if (rec.get("job") == "review" and rec.get("tagged_followups")
                         and verdict in ("approve", "request-changes")):
                     from . import review_scope
@@ -8333,16 +8339,13 @@ def launch_requeued(result: dict) -> bool:
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
-           assignee_of=None, create_evidence=None, finish_group=None, duplicate=False) -> tuple[dict, list[str]]:
-    from . import refused_steps
+           assignee_of=None, create_evidence=None, finish_group=None, duplicate=False,
+           own=None) -> tuple[dict, list[str]]:
     from .mini_dispatch import settle
     group_problems = []
-    if cause == "report" and (refused := refused_steps.parse(summary)):
-        # Before the lines st adds below, which could be read as refused steps.
-        with lock(root):
-            if (current := read(root, name)) and current.get("result") is None:
-                current["refused_steps"] = refused
-                write(root, current)
+    # Before the lines st adds below, which could be read as refused steps. A caller
+    # that has already added some passes the job's text as `own`.
+    own = summary if own is None else own
     with run_lock(root, name):
         current = read(root, name)
         if current and current.get('mini') and current.get('result') is None:
@@ -8430,7 +8433,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             summary += f'\nauthorship {failure}; auto-merge will refuse'
     if residuals and not group_problems:
         verdict = "done"
-    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals, duplicate=duplicate)
+    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals, duplicate=duplicate,
+                        own=own)
     if rec.get("startup_incident"):
         from . import startup_alert
         startup_alert.flush(root, wake)

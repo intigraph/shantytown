@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from .entities_used import markdown_fence_after
+from .entities_used import FENCE as ENTITIES, markdown_fence_after
 
 REFUSED_STEP = (
     "REFUSED STEPS: when a permission check, a hook or a gate refuses a step, do not do that step "
@@ -40,115 +40,232 @@ def start_text(rec: dict) -> str:
 # The notice is cut at 600 characters, and with an evidence item it holds only a
 # pointer. So a lead was told DONE and had to open the report to learn that a step
 # was left for them to decide.
+#
+# Jobs write this section in many ways, and both wrong answers cost: "none" counted
+# as a step sends a lead looking for nothing, and a step read as none is never
+# decided. So there are three answers, and what is no clear list is the third.
 
 ENTRY_CHARS = 100
 LISTED, UNREADABLE = "listed", "unreadable"
+_BROKEN = {"state": UNREADABLE}
 
-_BULLET = re.compile(r"(?:[-*+•]|\(?\d{1,2}[.)])(?:\s+|$)")
+_BULLET = re.compile(r"(?:[-*+•◦▪–—]|\(?\d{1,2}[.)])(?:\s+(?:\[[ xX]?\](?:\s+|$))?|$)")
+_QUOTE = re.compile(r"\s{0,3}>[>\s]*")
+_RULE = re.compile(r"([-=_*])(?:\s*\1){2,}$")
 #: The heading as jobs write it: `## REFUSED`, `**REFUSED**`, `REFUSED (2):`,
 #: `REFUSED, not bypassed: ...`. REFUSED=1 and REFUSED_X are names, not headings.
 _HEADING = re.compile(r"(?P<mark>(?:[#*_>+•\s-]|\(?\d{1,2}[.)])*)(?P<word>refused(?: steps?)?)"
                       r"(?![A-Za-z0-9=/-]|_+[A-Za-z0-9])(?P<rest>.*)", re.IGNORECASE)
-_AFTER = re.compile(r"[*_#\s]*(?:\([^)\n]{0,60}\)|,[^:\n]{0,60}(?=:))?[*_\s]*(?:(?::|—|–|-\s)[*_\s]*|$)")
+_AFTER = re.compile(r"[*_#\s]*(?:\((?P<note>[^)\n]{0,60})\)|,[^:\n]{0,60}(?=:))?[*_\s]*"
+                    r"(?:(?::|—|–|-\s)[*_\s]*|$)")
 #: A report written as one paragraph: "Tests pass. REFUSED: git push".
 _IN_TEXT = re.compile(r"[.;!?|][)`\"'*]?\s+[#*_]*REFUSED(?: STEPS?)?[*_]*\s*:[*_]*\s*(?P<rest>.*)")
-_NEXT = re.compile(r"#|[*_]{2}[^*_]+[*_]{2}:?$|[A-Z][A-Z -]{2,}(?:\([^)]*\))?\s*(?::|$)")
-_LABEL = re.compile(r"[*_]{2}|[A-Z][\w ]{0,30}:|.*:$")
-_NONE = re.compile(r"[*_`]*(?:none|nothing|n/?a|no(?: refused)? steps?)(?: (?:was|were))?(?: refused)?[*_`]*"
-                   r"\s*(?:$|[.!|](?:\s|$))", re.IGNORECASE)
+
+#: A line that opens something else. With words behind it, `Reason: by a hook` may
+#: as well belong to the entry above it.
+_TITLE = re.compile(r"([*_]{2})[^*_]+\1:?$|[A-Z][A-Z -]{2,}(?:\([^)]*\))?\s*(?::|$)|.*:[*_]*$")
+_LABEL = re.compile(r"[*_]{2}|[A-Z][\w ]{0,30}:")
+_MORE = re.compile(r"refus|denied|blocked", re.IGNORECASE)
+_NOT = re.compile(r"\b(?:no|not|none|nothing|never|without)\b", re.IGNORECASE)
+
+#: "none" and what may follow it. Other words behind it ("none of the pushes ran",
+#: "none except git push") can name a step, so they are neither none nor an entry.
+_NONE = re.compile(
+    r"[\W_]*(?:none|nothing|n/a|na|zero|0|no)(?:[ ](?:other|others|further|more|else))?"
+    r"(?:[ ](?:refused|refusals?|steps?|commands?|calls?))*(?:[ ](?:was|were|is|are))?(?:[ ]refused)?"
+    r"(?:[ ](?:at all|so far|to report|needed|observed|encountered|occurred|today|this time|here"
+    r"|(?:in|during|for) this (?:job|run|session|task)))?[*_`\"')\]]*\s*(?P<tail>$|[.,;:!|(\[—–].*|-\s.*)", re.IGNORECASE)
+_NONE_WORD = re.compile(r"[^\w\"'`]*(?:(?:none|nothing|n/a|zero)(?!\w)|(?:no|0)(?![\w./-]))", re.IGNORECASE)
+_EXCEPT = re.compile(r"(?:^|[(\[,;:—–]|\s-)\s*(?:but|except|apart from|besides|other than|only|however)\b",
+                     re.IGNORECASE)
+_COUNT = re.compile(r"(?:\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)"
+                    r"(?: refused)?(?: steps?| entries| commands?| calls?)?(?: (?:was|were))?(?: refused)?[.:]?$",
+                    re.IGNORECASE)
+
+
+class _Unclear(Exception):
+    """The section holds something, and it is no clear list."""
+
+
+def _is_none(text: str) -> bool:
+    """Whether the text says "none"; raises where it only begins that way."""
+    if (match := _NONE.match(text)) is None:
+        if _NONE_WORD.match(text):
+            raise _Unclear
+        return False
+    # What a later sentence says is about something else, unless it starts with "But".
+    clause, *after = re.split(r"[.!|](?:\s+|$)", match["tail"], maxsplit=1)
+    if _EXCEPT.search(clause) or after and _EXCEPT.match(after[0]) or _MORE.search(clause) and not _NOT.search(clause):
+        raise _Unclear
+    return True
 
 
 def _heading(line: str):
-    """None, or (text behind the heading, is the heading itself a list entry).
+    """None, or (text behind the heading, its indent if it is a list entry, its level).
     The text is None where a line begins with REFUSED and may or may not be one."""
     if match := _HEADING.match(line):
-        rest, marked = match["rest"], "#" in match["mark"] or "**" in match["mark"] or "__" in match["mark"]
-        listed = bool(_BULLET.match(line.strip())) and not marked
-        sure = marked or match["word"].startswith("REFUSED")
-        if (after := _AFTER.match(rest)) and (sure or rest.startswith(":")):
-            return rest[after.end():].strip(), listed
-        if match["word"].startswith("REFUSED"):
-            return ("none" if _NONE.match(rest.strip()) else None), listed
+        mark, word, rest = match["mark"], match["word"], match["rest"]
+        level = mark.count("#")
+        marked = level or "**" in mark or "__" in mark
+        item = len(line) - len(line.lstrip()) if not level and _BULLET.match(line.strip()) else None
+        if after := _AFTER.match(rest):
+            text = rest[after.end():].strip()
+            if (marked or word.startswith("REFUSED") or ":" in after[0] or word[0] == "R" and not rest.strip()):
+                return text or (after["note"] if _NONE.match(after["note"] or "") else "") or "", item, level
+        if level or word.startswith("REFUSED"):
+            return "none" if _NONE.match(rest) and _is_none(rest) else None, item, level
     if match := _IN_TEXT.search(line):
-        return match["rest"].strip(), True
+        text = match["rest"].strip()
+        bullet = _BULLET.match(line.strip())
+        if text and not _opens_list(text):
+            return text, len(line), 0       # the lines below belong to the paragraph
+        return text, len(line) - len(line.lstrip()) if bullet else None, 0
     return None
 
 
-def _entries(inline: str, listed: bool, indent: int, lines: list[str]) -> list[str]:
-    """What stands under one heading, one text for each step."""
-    if _NONE.match(inline):
-        return []
-    found = [inline] if inline and not inline.endswith(":") else []
-    bullets, gap = None, False
-    for line in lines:
+def _opens_list(text: str) -> bool:
+    return text.endswith(":") or bool(_COUNT.match(text))
+
+
+def _section(inline: str, item: int | None, level: int, lines: list[str], at: int) -> tuple[list[str], int]:
+    """The steps under one heading, and the line where the section ends."""
+    steps, base, fence = [], None, None
+    gap = labelled = False
+
+    def kind(text):
+        return "none" if _is_none(text) else "intro" if _opens_list(text) else "text"
+
+    holds = kind(inline) if inline else ""      # "", none, intro, text or list
+    if holds == "text":
+        steps.append(inline)
+    while at < len(lines):
+        line = _QUOTE.sub("", lines[at], count=1)
         text, depth = line.strip(), len(line) - len(line.lstrip())
-        if not text:
-            gap = True
+        if fence or not text:
+            fence, gap = markdown_fence_after(text, fence), gap or not text and not fence
+            at += 1
+            continue
+        if fence := markdown_fence_after(text, None):
+            if text[len(fence):].strip() == ENTITIES:
+                fence = None
+                break           # the block that ends every report
+            if holds in ("", "intro"):
+                raise _Unclear  # its lines may be one command or several
+            at += 1
             continue
         bullet = _BULLET.match(text)
-        if listed and depth <= indent or _NEXT.match(text) or _heading(line) or gap and found and not bullet:
+        if text.startswith("#"):
+            deeper = level and len(text) - len(text.lstrip("#")) > level
+            if holds != "none" and (deeper or not level and not steps):
+                raise _Unclear
             break
-        if text.startswith(("```", "~~~")):
-            # Its lines may be one command or several.
-            return found or [""]
-        if bullet:
-            if gap and found and bullets is None:
-                break       # the list of something else
-            bullets = depth if bullets is None else bullets
-            if depth <= bullets:
-                found.append(text[bullet.end():])
-        elif bullets is not None:
-            if depth <= bullets and _LABEL.match(text):
-                break       # "Tests:" with a list of its own; else a wrapped entry
-        else:
-            if inline or _NONE.match(text) or found and text.startswith(("**", "__")):
+        if item is not None and depth <= item:
+            if not holds:
+                raise _Unclear  # the steps, or the next entry of the report
+            break
+        if _RULE.match(text):
+            if holds:
                 break
-            found.append(text)
-    return [text for text in found if not _NONE.match(text)]
+        elif bullet:
+            if holds == "text" and inline and gap or holds == "none" and gap:
+                break           # the list of something else
+            if holds in ("text", "none"):
+                raise _Unclear
+            base, holds = depth if base is None else base, "list"
+            entry = text[bullet.end():]
+            if depth > base:
+                if steps and steps[-1].endswith(":"):
+                    raise _Unclear      # "By the hook:" and the steps below it
+            elif labelled or _COUNT.match(entry):
+                raise _Unclear
+            else:
+                own = _heading(entry)
+                entry = own[0] if own and own[0] else entry
+                if not _is_none(entry):
+                    steps.append(entry)
+        elif _heading(line):
+            break
+        elif holds == "list":
+            if depth <= base:
+                if _TITLE.match(text):
+                    if _MORE.search(text) and not _NOT.search(text):
+                        raise _Unclear      # "Also refused:"
+                    break
+                if gap:
+                    break
+                labelled = labelled or bool(_LABEL.match(text))
+        elif holds == "none" or holds == "text" and inline:
+            break
+        elif holds == "text":
+            if _TITLE.match(text) or _LABEL.match(text) or gap and not level:
+                break
+            raise _Unclear      # one step on two lines, or two steps
+        elif holds == "intro":
+            raise _Unclear
+        else:
+            holds = kind(text)
+            if holds == "text":
+                if _TITLE.match(text) or _LABEL.match(text) and not text.startswith(("**", "__")):
+                    raise _Unclear      # "STEP: git push", or the next section
+                steps.append(text)
+        gap = False
+        at += 1
+    if fence or holds == "intro":
+        raise _Unclear
+    return steps, at
 
 
 def _parse(summary: str) -> dict | None:
-    lines, entries, certain, unsure = summary.splitlines(), [], False, False
-    fence, quoted = None, False
-    for index, line in enumerate(lines):
-        before, fence = fence, markdown_fence_after(line, fence)
+    lines, steps, certain, vague = summary.splitlines(), [], False, False
+    fence, quoted, at = None, False, 0
+    while at < len(lines):
+        line, before = lines[at], fence
+        fence = markdown_fence_after(line, fence)
+        at += 1
         if before or fence:         # quoted output, not the job's own heading
             quoted = bool(fence) and (quoted or _heading(line) is not None)
             continue
         if (heading := _heading(line)) is None:
             continue
-        if heading[0] is None:
-            unsure = True
+        inline, item, level = heading
+        if inline is None:
+            if level:
+                raise _Unclear
+            vague = True
             continue
         certain = True
-        entries += _entries(*heading, len(line) - len(line.lstrip()), lines[index + 1:])
-    clean = [" ".join("".join(c if c.isprintable() else " " for c in text).split()) for text in entries]
-    named = [text for text in clean if any(c.isalnum() for c in text)]
+        found, at = _section(inline, item, level, lines, at)
+        steps += found
     # Next to a clear heading, "REFUSED with 400 by the proxy" is only a sentence.
-    if (unsure or quoted) and not certain or len(named) < len(clean):
-        return {"state": UNREADABLE}
-    if not named:
+    if (vague or quoted) and not certain:
+        raise _Unclear
+    clean = [" ".join("".join(c if c.isprintable() else " " for c in text).split()) for text in steps]
+    if not all(any(c.isalnum() for c in text) for text in clean):
+        raise _Unclear
+    if not clean:
         return None
-    first = named[0]
-    return {"state": LISTED, "count": len(named),
+    first = clean[0]
+    return {"state": LISTED, "count": len(clean),
             "first": first if len(first) <= ENTRY_CHARS else first[:ENTRY_CHARS - 3] + "..."}
 
 
-def parse(summary) -> dict | None:
+def parse(report) -> dict | None:
     """The REFUSED section of a report: None when it is missing, empty or "none"."""
     try:
-        return _parse(summary)
+        return _parse(report)
     except Exception:  # noqa: BLE001 - a notice must go out, and must not say "none"
-        return {"state": UNREADABLE}
+        return dict(_BROKEN)
 
 
 def of(rec: dict) -> dict | None:
-    """The section of this job's own report; no other ending has the job's words."""
+    """The section of this job's own report; no other ending has the job's words.
+
+    Read from the record only. st adds lines to the stored summary, and a reader that
+    parsed it again counted "end publication: none (read-only job)" as a step."""
     result = rec["result"]
     if result.get("cause") != "report":
         return None
-    # st adds its own lines to the stored summary, and they would count as steps.
-    return rec.get("refused_steps") or parse(result.get("summary"))
+    return result.get("refused_steps", _BROKEN)
 
 
 def notice(rec: dict, *, words: bool = True) -> str:

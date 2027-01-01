@@ -1306,7 +1306,9 @@ another way, go on with other work, name it in the result under the heading
 line such as `REFUSED: 2 entries, first: git push origin main`, also when the notice is
 cut or only points to an evidence item. Messages that st signs (the line typed into a
 pane and the notice bundle) give the number only, because the entry is the job's own
-text. `REFUSED: none` adds nothing, and a section st cannot read is named as such. Jobs that
+text. `REFUSED: none` adds nothing, also with words behind it such as `none (all steps
+ran)`. A section that holds something but is no clear list gives `REFUSED: section cannot
+be read, see the result`. Only the job's own text is read, not the lines st adds to it. Jobs that
 change source are also told to write files with their file tool from the start, not with
 a shell here-document.
 

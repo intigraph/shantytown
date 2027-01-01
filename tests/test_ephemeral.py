@@ -2005,8 +2005,10 @@ def test_controller_reaper_drains_only_bound_mailbox_and_never_signs_for_job(tmp
     assert len(ended) == 1
     args, kwargs = ended[0]
     assert args[1] == rec['name'] and kwargs == {
-        'detached': False, **({} if mode == 'budget' else {'statement': None})}
-    assert args[2] == {'report': 'done', 'budget': 'failed', 'unsigned-review': 'blocked'}[mode]
+        'detached': False, **({} if mode == 'budget' else {'statement': None, 'own': 'job declaration'})}
+    # The unsigned review gets a line of st in front; `own` must stay without it.
+    assert args[3].endswith('job declaration') or mode == 'budget'
+    assert args[2] =={'report': 'done', 'budget': 'failed', 'unsigned-review': 'blocked'}[mode]
     assert args[-1] == ('turn budget' if mode == 'budget' else 'report')
 
 

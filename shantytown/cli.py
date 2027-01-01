@@ -7048,10 +7048,11 @@ def _spawn_kill_session(panes, session, *, root=None):
     panes.kill_session(session)
 
 
-def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statement=None):
+def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statement=None, own=None):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
-    a detached one kicks it from the teardown process once the pane is gone."""
+    a detached one kicks it from the teardown process once the pane is gone.
+    `own` is the job's text, for a caller that has added lines to the summary."""
     from . import drain_log, ephemeral as eph
     from .events import FilesEvents
     from .job_evidence import NEVER_RAN
@@ -7114,7 +7115,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
 
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
                                finish_group=finish_group,
-                               duplicate=getattr(a, "_duplicate_refusal", False),
+                               duplicate=getattr(a, "_duplicate_refusal", False), own=own,
                                persist_event=events.persist,
                                comment=_spawn_item_comment(a, actor=name),
                                create_evidence=_spawn_result_evidence(a),
@@ -7223,7 +7224,7 @@ def _spawn_settings_changed(a, name, changed):
             rec["harness_settings_changed"] = list(changed)
             eph.write(a.root, rec)
     _rec, problems = _spawn_end(a, name, "failed", summary, "report", detached=True,
-                                statement=None)
+                                statement=None, own=own)
     for p in problems:
         print(f"  ⚠ {p}", file=sys.stderr)
     return REFUSED
@@ -7323,8 +7324,8 @@ def _report_ledger_read_only(root, name, *, report=None):
         return True
 
 
-def _end_haul(a, me, summary, verdict="blocked"):
-    _, problems = _spawn_report_end(a, me, verdict, summary)
+def _end_haul(a, me, summary, own, verdict="blocked"):
+    _, problems = _spawn_report_end(a, me, verdict, summary, own=own)
     for problem in problems:
         print(problem, file=sys.stderr)
     return CANNOT_TELL if problems else OK
@@ -7344,7 +7345,7 @@ def _cmd_haul(a):
             return REFUSED
         summary = bound_haul.handoff(a.root, me, _tracker(a), a.reason, a.note)
         print("stop — haul handoff requested", flush=True)
-        return _end_haul(a, me, summary)
+        return _end_haul(a, me, summary, "\n".join(text for note in a.note for text in note[1:]))
     except eph.Refused as error:
         print(f"handoff refused: {error}", file=sys.stderr)
         return REFUSED
@@ -7818,7 +7819,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if reason:
                     # record() ends the job only for a yield. Nothing is blocked,
                     # and calling it that sent leads to look for a blocker.
-                    return _end_haul(a, me, message, "yielded")
+                    return _end_haul(a, me, message, member_summary, "yielded")
                 return OK
             if not a.verdict:
                 raise eph.Refused("--report needs --verdict")
@@ -7963,7 +7964,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # and a verdict settles a lost review only at the head that was read.
                 _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
             rec, problems = _spawn_report_end(
-                a, me, a.verdict, summary, statement=said,
+                a, me, a.verdict, summary, statement=said, own=findings,
                 retry_safe=job.get("harness") == "codex" and (not recover_work or job.get("read_only"))
                 and job.get("job") != "review")
             if problem:
@@ -12957,7 +12958,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         elif verdict == "request-changes" and comment is not None:
                             summary = summary.rstrip() + "\n\n" + comment_note
                     _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False,
-                               statement=result.get('item'))
+                               statement=result.get('item'), own=result['summary'])
                 elif cause:
                     _spawn_end(a, rec['name'], 'failed', 'job budget reached: ' + cause,
                                cause, detached=False)
