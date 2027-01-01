@@ -21,7 +21,8 @@ def fleet(tmp_path, monkeypatch):
     runtime = tmp_path / "run"
     for directory in (runtime, runtime / "shantytown", runtime / "shantytown/codex"):
         directory.mkdir(mode=0o700)
-    monkeypatch.setattr(cli, "_spawn_reap_pass", lambda *a, **kw: 0)
+    monkeypatch.setattr(cli, "_spawn_reap_pass", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(cli, "_spawn_reclaim", lambda *a, **kw: ([], []))
     monkeypatch.setattr(cli, "_panes", lambda a: None)
     monkeypatch.setattr(traces, "pane_snapshot", lambda _: lambda name: False)
     monkeypatch.setattr(retention, "readers", retention.Readers)
@@ -89,10 +90,11 @@ def test_reap_never_mutates_runtime_homes(fleet, minutes, monkeypatch, capsys):
     assert all((fleet.root / "state" / p.name / "rollout").read_text() == "saved" for p in ended)
 
 
-def test_warning_even_when_quiet(fleet, monkeypatch, capsys):
+@pytest.mark.parametrize("reclaim", [True, False])          # False: a tend pass
+def test_warning_even_when_quiet(fleet, monkeypatch, capsys, reclaim):
     def run(used):
         monkeypatch.setattr(retirement.shutil, "disk_usage", lambda _: SimpleNamespace(used=used, total=100))
-        cli._spawn_reap(fleet, quiet=True)
+        cli._spawn_reap(fleet, quiet=True, reclaim=reclaim)
         return capsys.readouterr().err
 
     (fleet.root / "shantytown.toml").write_text("[ephemeral]\nruntime_warn_percent=65")

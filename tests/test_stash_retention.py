@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from shantytown import ephemeral as eph, ephemeral_worktrees as ew, event_cleanup
+from shantytown import discard, ephemeral as eph, ephemeral_worktrees as ew, event_cleanup
 from shantytown import stash_retention as sr
 from shantytown.tooling import BEGIN, END
 
@@ -399,20 +399,19 @@ def test_a_spawn_admits_within_2s_while_a_reap_is_mid_tree(recordless, monkeypat
     else:
         eph.write(root, {'name': tree.name, 'state': eph.DONE})
     probes = []
-    real_inspect, real_git = ew.inspect_tree, event_cleanup.git
+    real_inspect, real_aside = ew.inspect_tree, discard.aside
 
     def inspect(*args, **kwargs):
         probes.append(('inspect', _admits_within(root)))
         return real_inspect(*args, **kwargs)
 
-    def git(*args):
-        if 'remove' in args:
-            mark = (eph.read(root, tree.name) or {}).get('worktree_reaping')
-            probes.append(('remove', _admits_within(root)))
-            probes.append(('marked', orphan or (mark or {}).get('pid') == os.getpid()))
-        return real_git(*args)
+    def aside(*args, **kwargs):
+        mark = (eph.read(root, tree.name) or {}).get('worktree_reaping')
+        probes.append(('remove', _admits_within(root)))
+        probes.append(('marked', orphan or (mark or {}).get('pid') == os.getpid()))
+        return real_aside(*args, **kwargs)
     monkeypatch.setattr(ew, 'inspect_tree', inspect)
-    monkeypatch.setattr(event_cleanup, 'git', git)
+    monkeypatch.setattr(discard, 'aside', aside)
     result = ew.reap_worktrees(root, pane_alive=lambda _: False)
     assert result[0].endswith(': removed') and not tree.exists()
     assert {name for name, _ in probes} == {'inspect', 'remove', 'marked'}
@@ -746,6 +745,8 @@ def settings_only(root, primary, tree):
     ('last-edit', 'settings changed'),
     ('duplicate', 'settings changed'),
     ('active', 'worktree in use'),
+    ('submodule', 'submodules present'),
+    ('submodule-store', 'submodules present'),
 ])
 def test_recordless_sweep(recordless, monkeypatch, case, reason):
     root, primary, tree = recordless
@@ -769,6 +770,14 @@ def test_recordless_sweep(recordless, monkeypatch, case, reason):
             folder.symlink_to(primary)
     if case == 'active':
         monkeypatch.setattr(event_cleanup, 'in_use', lambda _: True)
+    if case == 'submodule':
+        (tree / 'sub').mkdir()
+        git(tree, 'update-index', '--add', '--cacheinfo', '160000,' + 'a' * 40 + ',sub')
+        git(tree, 'commit', '-qm', 'add a submodule')
+        git(tree, 'push', '-q', 'origin', 'HEAD:main')
+        os.utime(tree, (1, 1))
+    if case == 'submodule-store':
+        (Path(git(tree, 'rev-parse', '--absolute-git-dir')) / 'modules').mkdir()
     if case == 'duplicate':
         settings.write_text('{"permissions": "notes", "permissions":{"allow": [], "deny": []}}')
     if case == 'late-edit':
