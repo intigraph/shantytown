@@ -52,6 +52,19 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.75.0](https://github.com/intigraph/shantytown/compare/v0.74.0...v0.75.0) (2027-01-01)
+
+
+### Features
+
+* **publication:** record whether a requested PR title was kept or applied ([#1632](https://github.com/intigraph/shantytown/issues/1632)) ([d4fd671](https://github.com/intigraph/shantytown/commit/d4fd67137b7009eee7e29a1697d101f27b2e4799))
+* **spawn:** correlate launch outcomes and logical item reads ([#1850](https://github.com/intigraph/shantytown/issues/1850)) ([10930b7](https://github.com/intigraph/shantytown/commit/10930b77e02bf25ac88404baea979dbaaa5c4d7a))
+
+
+### Bug Fixes
+
+* **input:** distinguish ambiguous Codex prompts from missing styling ([#1827](https://github.com/intigraph/shantytown/issues/1827)) ([a3e6b88](https://github.com/intigraph/shantytown/commit/a3e6b88bfbea554b2c7f491e041648543016c2d5))
+
 ## [0.74.0](https://github.com/intigraph/shantytown/compare/v0.73.3...v0.74.0) (2027-01-01)
 
 
