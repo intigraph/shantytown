@@ -1317,15 +1317,21 @@ runs and the doctor and the anchor print exactly what they printed before.
 ## Velocity census (`[velocity]`)
 
 Off unless `census` is set. On the fleet owner host, every tend pass reads one
-cutoff: live ephemeral jobs against each lane's allowance (the harness cap, the
-host cap and the governor ceiling less the persistent agents already charged to
-it), ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
+cutoff covering ordinary ephemeral slot holders and capacity, ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
 PRs over 169 hours and PR comments and reviews over six hours for every listed
 repository, and the stale-ready counts. It writes them as one JSON file and
 hands that file to `writer`. A blind governor, a truncated forge page or any
 failed read writes `complete: false` instead, so the consumer drops the sample
-rather than alerting on a number nobody could read. The idle clock only
+rather than alerting on a number nobody could read. A harness whose cap is 0
+has no capacity to govern, so it needs no governor reading. The idle clock only
 advances on complete passes.
+
+Sum `live_eph` and `allowed` across `lanes` for utilization. When the host
+or a shared governor limits the total below the sum of the harness allowances,
+one `shared` row replaces the harness rows. P0 jobs take reserved slots first
+at both host and harness level. They consume governor room alongside persistent
+agents and reduce ordinary capacity when they exceed a reservation. A pause or
+drain sets capacity to zero without hiding live ordinary jobs.
 
 The optional `repos[repo].work` and `lead_work[lead]` records share the census
 timestamp. A missing record leaves the original rate or idle signal in force.
