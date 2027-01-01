@@ -213,6 +213,28 @@ def reminders(db, recipient, now, *, turn):
     return summaries, panes
 
 
+def _settle(db, recipient, batch, sent):
+    """Record a known pane outcome inside the caller's transaction."""
+    for attempt in db.execute("""SELECT * FROM refill_inflight WHERE notice IN
+                                 (SELECT id FROM notices WHERE batch=?)""", (batch,)).fetchall():
+        if not sent:
+            # A second escalation may itself still be awaiting a receipt.
+            args = (attempt["prior"], recipient, attempt["level"])
+            db.execute("UPDATE refill_inflight SET prior=? WHERE recipient=? AND prior=?", args)
+            db.execute("UPDATE refill SET prior=? WHERE recipient=? AND prior=?", args)
+            db.execute("""UPDATE refill SET level=? WHERE recipient=? AND level=?
+                          AND notice IS NULL""", args)
+        db.execute("DELETE FROM refill_inflight WHERE notice=?", (attempt["notice"],))
+    if not sent:
+        db.execute("DELETE FROM pane_receipts WHERE batch=? AND session IS NULL", (batch,))
+        # Recovery cannot withdraw an in-flight UNKNOWN. On definite
+        # failure discard it if another low period now owns the latch.
+        db.execute("""DELETE FROM notices WHERE batch=? AND kind IN ('refill','planner_refill')
+                      AND NOT EXISTS (SELECT 1 FROM refill
+                          WHERE recipient=notices.recipient AND notice=notices.id)""", (batch,))
+    db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if sent else "pending", batch))
+
+
 def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None, startup=False, root=None):
     # Commit the ambiguous state BEFORE crossing the pane boundary. A kill
     # after typing and before receipt must never turn into an automatic replay.
@@ -294,24 +316,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent
         if result and rows:
             db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
                            [(previous, batch) for previous in summaries])
-        for attempt in db.execute("""SELECT * FROM refill_inflight WHERE notice IN
-                                     (SELECT id FROM notices WHERE batch=?)""", (batch,)).fetchall():
-            if not result:
-                # A second escalation may itself still be awaiting a receipt.
-                args = (attempt["prior"], recipient, attempt["level"])
-                db.execute("UPDATE refill_inflight SET prior=? WHERE recipient=? AND prior=?", args)
-                db.execute("UPDATE refill SET prior=? WHERE recipient=? AND prior=?", args)
-                db.execute("""UPDATE refill SET level=? WHERE recipient=? AND level=?
-                              AND notice IS NULL""", args)
-            db.execute("DELETE FROM refill_inflight WHERE notice=?", (attempt["notice"],))
-        if not result:
-            db.execute("DELETE FROM pane_receipts WHERE batch=? AND session IS NULL", (batch,))
-            # Recovery cannot withdraw an in-flight UNKNOWN. On definite
-            # failure discard it if another low period now owns the latch.
-            db.execute("""DELETE FROM notices WHERE batch=? AND kind IN ('refill','planner_refill')
-                          AND NOT EXISTS (SELECT 1 FROM refill
-                              WHERE recipient=notices.recipient AND notice=notices.id)""", (batch,))
-        db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
+        _settle(db, recipient, batch, result)
     return result
 
 
@@ -427,7 +432,7 @@ def pool_refill(root, cfg):
         print(f"notice_bundle: pool refill UNKNOWN ({type(exc).__name__})", file=sys.stderr)
 
 
-def _refill_transition(db, requests, admin_level, now):
+def _refill_transition(db, requests, admin_level, now, *, withdraw=True):
     from .stop_pool import RefillLevel
 
     # One snapshot governs both recipients. Withdraw obsolete pending work
@@ -435,7 +440,7 @@ def _refill_transition(db, requests, admin_level, now):
     with db:
         db.execute("BEGIN IMMEDIATE")
         for recipient, notice in db.execute("SELECT recipient, notice FROM refill").fetchall():
-            if recipient not in requests:
+            if withdraw and recipient not in requests:
                 db.execute("DELETE FROM notices WHERE state='pending' AND id=?", (notice,))
                 db.execute("DELETE FROM refill_inflight WHERE recipient=?", (recipient,))
                 db.execute("DELETE FROM refill WHERE recipient=?", (recipient,))
@@ -480,6 +485,48 @@ def _refill_transition(db, requests, admin_level, now):
             db.execute("""INSERT INTO notices (id,recipient,kind,heading,line,created,urgent)
                           VALUES(?,?,?,'Needs a decision',?,?,0)""",
                        (key, recipient, kind, line, now))
+
+
+def wake_idle(root, cfg, recipient, body, send):
+    """Compete with sweep and turn for just this recipient's idle escalation.
+
+    The last job exit and the next drain describe the same empty pool. Without
+    one shared claim the administrator is woken once by each of them.
+    """
+    from .attribution import ST_JOB_RESULT, attribute
+    from .stop_pool import RefillLevel, refill_line
+
+    now = time.time()
+    reading = refill_line(root, cfg, now)
+    if not reading or reading.level != RefillLevel.IDLE:
+        return
+    batch = uuid.uuid4().hex
+    # Successive requests can read the same. The batch keeps each receipt apart.
+    text = f"{body} [notice {batch}]"
+    fingerprint = hashlib.sha256(attribute(text, ST_JOB_RESULT).encode()).hexdigest()
+    with closing(connect(root)) as db:
+        # Only the drain knows whether the planner still needs its own request.
+        _refill_transition(db, {recipient: ("refill", reading.line)}, reading.level, now,
+                           withdraw=False)
+        with db:
+            # A pending warning can recede, be replaced, or reach a pane
+            # between observation and claim. Never take a lesser warning.
+            if not db.execute("""UPDATE notices SET state='UNKNOWN', destination=?,
+                                 batch=?, channel='pane', attempted=?, line=?
+                                 WHERE state='pending' AND kind='refill' AND id=
+                                     (SELECT notice FROM refill WHERE recipient=? AND level=?)""",
+                              (recipient, batch, now, body, recipient, RefillLevel.IDLE)).rowcount:
+                return
+            db.execute("INSERT INTO pane_receipts (batch,destination,fingerprint) VALUES (?,?,?)",
+                       (batch, recipient, fingerprint))
+        sent = send(text)
+        if sent is None:
+            return
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not sent:
+                db.execute("UPDATE notices SET line=? WHERE batch=?", (reading.line, batch))
+            _settle(db, recipient, batch, sent)
 
 
 def needs_decision(rec, recorded):
