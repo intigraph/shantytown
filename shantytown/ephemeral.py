@@ -712,8 +712,22 @@ def abandoned_ticket(root, rec: dict) -> dict | None:
                 last_reason=rec.get("launch_crash") or "launcher died before the job started")
 
 
+def _named(rec, name: str) -> bool:
+    return isinstance(rec, dict) and rec.get("name") == name
+
+
 def read(root, name: str, *, trusted: bool = False) -> dict | None:
-    """The record by name: hot first, then the archive (aegis-wye3.2)."""
+    """The record by name: hot first, then the archive.
+
+    `trusted` also refuses a record that names another job: an ending acts on
+    the name and the folders in it, and those would be the other job's."""
+    rec = _read_by_name(root, name, trusted=trusted)
+    if trusted and rec is not None and not _named(rec, name):
+        raise Refused("ledger record names another job")
+    return rec
+
+
+def _read_by_name(root, name: str, *, trusted: bool) -> dict | None:
     try:
         return _read_record(root, _path(root, name), trusted=trusted)
     except FileNotFoundError:
@@ -738,9 +752,9 @@ def read_for_ending(root, name: str) -> dict | None:
     path = record_path(root, name)
     try:
         return read(root, name, trusted=True)
-    except (Refused, OSError):
+    except _RECORD_ERRORS:
         raise UntrustedRecord(
-            f"ledger record of {name} is not trusted (owner, mode, link count or file type); "
+            f"ledger record of {name} is not trusted (owner, mode, link count, file type or job name); "
             "nothing was stopped or removed. Recovery: an administrator compares the content of "
             f"{path} with the job's item, pane and worktree, makes it a regular file with one "
             "link, owned by the controller, mode 0600, and repeats the command. Correcting the "
@@ -8197,7 +8211,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # provisioner can add a destination after this snapshot (it refuses
         # outside those states). ENDING still counts toward the cap in live().
         with lock(root):
-            snapshot = read(root, name)
+            # The folders that go are the ones in this reading, so check it again.
+            snapshot = read(root, name, trusted=True)
             if snapshot is None:
                 return rec      # another teardown finished it and queued its ticket
             if "terminal_release" in snapshot:
@@ -8788,8 +8803,15 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     except OSError as error:
         out.append(f'launch failure receipts: retention UNKNOWN ({type(error).__name__}); retained')
     from .terminal_verification import finalized
-    for rec in records(root):
-        name = rec["name"]
+    for path, rec, error in list(_hot_records(root, False)):
+        if error is not None or not isinstance(rec, dict):
+            continue
+        name = path.stem
+        # Jobs are ended by name here. A file with another job's name and a
+        # passed deadline ended that job, whose own record was in order.
+        if not _named(rec, name):
+            out.append(f"{name}: job record names another job; nothing was stopped or removed")
+            continue
         if rec.get("state") == DONE and not finalized(rec):
             out.append(f"{name}: final terminal verification pending")
             if not dry_run:
