@@ -47,8 +47,22 @@ def _hook_commands(hooks: dict) -> list[str]:
     return [h["command"] for groups in hooks.values() for g in groups for h in g["hooks"]]
 
 
-def _rendered(tmp_path) -> list[str]:
-    """Every hook command st renders, from every builder a launch goes through."""
+_RENDERED: list[str] = []
+
+
+def _rendered(tmp_path) -> tuple[str, ...]:
+    """Every hook command st renders, from every builder a launch goes through.
+
+    Rendered once for the module: doing it again in each of about 110 tests added
+    minutes to the suite. Filled by the first test that asks and not by a module
+    fixture, which would run before conftest clears the operator's environment.
+    """
+    if not _RENDERED:
+        _RENDERED.extend(_render(tmp_path))
+    return tuple(_RENDERED)
+
+
+def _render(tmp_path) -> list[str]:
     found = []
     for role in ROLES:
         found += _hook_commands(runtime.claude_settings_for_role(role, root=tmp_path)["hooks"])
