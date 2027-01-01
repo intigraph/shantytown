@@ -1347,6 +1347,24 @@ def test_a_redacted_title_is_not_reported_as_the_requested_one(title_cli):
                         body='Fixed example-ticket.')[1]['title_kept'] is False
 
 
+@pytest.mark.parametrize('body', [None, 'new body'])
+def test_a_redacted_title_that_was_not_applied_is_reported_as_kept(title_cli, body):
+    """The PR kept its title, whatever redaction did to the one it turned down."""
+    title_cli.repo.update(visibility='public', private=False)
+    printed, receipt = title_cli.go('--pr-title', 'fix(module): finish example-ticket', body=body)
+    assert title_cli.info['title'] == REAL
+    assert receipt['title_kept'] is True
+    assert printed['title_kept'].startswith('existing PR title kept: ')
+
+
+def test_a_redacted_title_the_pr_already_has_is_unknown(title_cli):
+    title_cli.info['title'] = 'fix(module): finish [redacted]'
+    title_cli.repo.update(visibility='public', private=False)
+    printed, receipt = title_cli.go('--pr-title', 'fix(module): finish example-ticket')
+    assert printed['metadata'] == [] and 'metadata_refused' not in printed
+    assert 'title_kept' not in receipt and 'title_kept' not in printed
+
+
 @pytest.mark.parametrize('kept', [True, False])
 @pytest.mark.parametrize('later', ['no-metadata', 'body-only'])
 def test_a_later_publish_without_a_title_keeps_the_outcome(title_cli, kept, later):
@@ -1356,6 +1374,29 @@ def test_a_later_publish_without_a_title_keeps_the_outcome(title_cli, kept, late
     body = 'new body' if later == 'body-only' else None
     printed, receipt = title_cli.go(body=body)
     assert receipt['title_kept'] is kept and 'title_kept' not in printed
+
+
+@pytest.mark.parametrize('kept', [True, False])
+@pytest.mark.parametrize('args', [(), ('--pr-title', WANT)], ids=['body-only', 'title-and-body'])
+@pytest.mark.parametrize('cause', ['empty', 'oversized', 'not-read-back'])
+def test_a_refused_body_drops_the_earlier_outcome_for_good(title_cli, monkeypatch, cause, args, kept):
+    """A refused update proves nothing about the PR, so no older answer stands in for it."""
+    from shantytown import cli
+    title_cli.info['title'] = REAL if kept else 'wip(task): x'
+    assert title_cli.go('--pr-title', WANT)[1]['title_kept'] is kept
+
+    def forgets_the_body(path, body=None, *, method=None):
+        if body is not None:
+            body = {key: value for key, value in body.items() if key != 'body'}
+        return title_cli.api(path, body, method=method)
+    if cause == 'not-read-back':
+        monkeypatch.setattr(cli, '_publication_api', lambda _: forgets_the_body)
+    body = {'empty': ' \n', 'oversized': 'x' * 60001, 'not-read-back': 'new body'}[cause]
+    printed, receipt = title_cli.go(*args, body=body)
+    assert ('read-back UNKNOWN' if cause == 'not-read-back' else 'PR body must be') in printed['metadata_refused']
+    assert receipt['verified'] is True and 'title_kept' not in receipt
+    # A later publish without a title has nothing left to carry.
+    assert 'title_kept' not in title_cli.go()[1]
 
 
 def test_a_refused_title_clears_the_earlier_outcome_for_good(title_cli):

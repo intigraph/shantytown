@@ -523,8 +523,9 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False, outco
 
     `outcome`, when given, receives title_kept: True when the PR kept its title,
     False when it carries the requested one. It stays empty when no title was
-    asked for, when the update is refused, and when redaction changed the title,
-    because the PR then carries a title nobody asked for."""
+    asked for and when the update is refused. A title that redaction changed can
+    still be kept out (True), but it never gives False: the PR would then carry
+    a title nobody asked for."""
     from . import read_only_job, task_publication
     read_only_job.refuse_publication(rec)
     if title is None and body is None:

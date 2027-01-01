@@ -5408,11 +5408,17 @@ the supervisor records a later head than the tested one, it drops the field.
 
 A job's `--publish` writes the field only when `[ephemeral] receipt_title_kept` is
 `true`; see [configuration](configuration.md) for the rollout order. It writes no
-value when a title was refused or changed by redaction. A `--publish` that asks for
-no title keeps the previous value for the same PR and head, and so does a `done`
-ending that leaves the title alone. A different PR or head drops it. The command's
-own output is unchanged: there, `title_kept` is the sentence that says why the
-title was kept.
+value when the metadata update was refused, whether the title or the body caused
+the refusal. When redaction changed the requested title, it writes `true` if the PR
+kept its existing title, and no value otherwise, because the PR then does not carry
+the title as requested.
+
+A `--publish` that asks for no title keeps the previous value for the same PR and
+head, with or without a new body. If that new body is refused, the previous value is
+dropped, and a later `--publish` without a title does not bring it back. A `done`
+ending that leaves the title alone keeps the value. A different PR or head drops it.
+The command's own output is unchanged: there, `title_kept` is the sentence that says
+why the title was kept.
 
 The supervisor clears any earlier publication refusal only when it records the
 verified receipt; the publishing job does not mutate the controller ledger after
