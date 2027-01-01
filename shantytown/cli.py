@@ -207,6 +207,7 @@ from . import bootstrap as boot_mod
 from . import creel_advisory as creel_advisory_mod
 from . import config
 from . import harness as harness_mod
+from . import spawn_attempt
 from . import launchable
 from . import plate_publish
 from . import roles as roles_mod
@@ -5983,12 +5984,12 @@ def _spawn_item_context(a, item) -> str:
     raw row, whose complete comment list serves PR adoption, the current and
     lead comments and the grant. Those used to be four more reads."""
     from . import ephemeral as eph
-    from .work_item import exact, opaque_id
+    from .work_item import exact, show_with_comments
     a._spawn_item_snapshot = a._spawn_item_shown = None
     try:
         tracker = _spawn_reader(a)
         if callable(getattr(tracker, "show_with_comments", None)):
-            found, raw = tracker.show_with_comments(opaque_id(item))
+            found, raw = show_with_comments(tracker, item)
             if found.id != item or raw.get("id") != item:
                 raise ValueError("tracker answered a different work item ID")
             a._spawn_item_shown = (found, raw)
@@ -7038,10 +7039,12 @@ def _spawn_clear_assignee(a, rec):
         return None
     try:
         tracker = _tracker(a)
+        spawn_attempt.item_read()
         current = tracker.get(item)
         if current is None or (getattr(current, "assignee", None) or "").strip() != name:
             return None
         tracker.update(item, assignee="", if_revision=current.revision)
+        spawn_attempt.item_read()
         if (getattr(tracker.get(item), "assignee", None) or "").strip() == name:
             return f"{item}: assignee {name} release unproven"
     except Exception as error:  # noqa: BLE001 - reported, never fatal to the ending
@@ -7501,13 +7504,28 @@ def _spawn_run_apply(a) -> int | None:
     return REFUSED
 
 
+def _spawn_give_back(root, ticket, **kwargs) -> bool:
+    from . import ephemeral as eph
+
+    # Drain flags steer the next claim even if this one was removed or replaced.
+    kept = eph.give_back(root, ticket, **kwargs)
+    spawn_attempt.disposition("requeued" if kept else "unknown")
+    return kept
+
+
 def _with_launcher_lock(spawn):
     """Let go of the launcher lock when the launch is over, however it ended."""
     @functools.wraps(spawn)
     def run(a, **kwargs):
         with contextlib.ExitStack() as stack:
             a._launcher_lock = stack
-            return spawn(a, **kwargs)
+            if not (getattr(a, "ephemeral", False) or getattr(a, "retry", None)):
+                return spawn(a, **kwargs)
+            attempt = stack.enter_context(spawn_attempt.observe(a.root, dry_run=a.dry_run))
+            rc = spawn(a, **kwargs)
+            if rc != OK and attempt.disposition != "requeued":
+                attempt.disposition = "refused" if rc == REFUSED else "unknown"
+            return rc
     return run
 
 
@@ -8065,6 +8083,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 result["publication_record"] = submit(a.root, me, receipt_of(result), rec["workspace"])
                 print(json.dumps(result))
                 return OK
+            outcome = {}
             if title is not None or body_file is not None:
                 from .task_checkpoint import update_metadata
                 body = None
@@ -8073,14 +8092,20 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     body = raw
                 try:
                     result = update_metadata(rec, result, title, body, api=_publication_api(rec),
-                                             scope_change=getattr(a, "pr_scope_change", False))
+                                             scope_change=getattr(a, "pr_scope_change", False),
+                                             outcome=outcome)
                 except eph.Refused as error:
                     # The push itself is published and verified; only metadata failed.
                     result = {**result, "metadata_refused": str(error)[:300]}
             # The controller ledger is read-only inside source-job sandboxes.
             # Leave acknowledgement and refusal cleanup to the supervisor.
-            from .publication_receipt import receipt_of, submit
-            result["publication_record"] = submit(a.root, me, receipt_of(result), rec["workspace"])
+            from .publication_receipt import carried_title, receipt_of, submit
+            kept = None
+            if policy.receipt_title_kept:
+                kept = outcome.get("title_kept")
+                if title is None and "metadata_refused" not in result:
+                    kept = carried_title(rec, result)
+            result["publication_record"] = submit(a.root, me, receipt_of(result, kept), rec["workspace"])
             print(json.dumps(result))
             return OK
         if a.merge:
@@ -8823,6 +8848,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                             a.root, ticket, policy, a._drain_skip, time.time(),
                             host_hold=a._drain_host_hold, disk_hold=a._drain_disk_hold):
                         eph.release(a.root, ticket["id"])
+                        spawn_attempt.disposition("yielded")
                         a._ticket_yielded = "item priority changed"
                         return OK
             if workflow is not None:
@@ -8924,13 +8950,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
                     # next ticket. The drain skips this claim for this pass.
-                    eph.give_back(a.root, ticket, not_before=getattr(over, "not_before", None))
+                    _spawn_give_back(a.root, ticket, not_before=getattr(over, "not_before", None))
                     a._ticket_lane_wait = True
                     a._ticket_lane_wait_reason = str(over)
                     raise
                 if ticket is not None:
                     # Raced for the slot and lost: the same ticket, same age.
-                    eph.give_back(a.root, ticket)
+                    _spawn_give_back(a.root, ticket)
                     a._ticket_requeued = True
                     a._ticket_wait_harness = eph.harness_for(req, policy)
                     raise
@@ -9103,7 +9129,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     check_launch()
                     eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
-                        eph.give_back(a.root, ticket, account_wait=(rec["harness"], str(refusal)))
+                        _spawn_give_back(a.root, ticket, account_wait=(rec["harness"], str(refusal)))
                         a._ticket_requeued = True
                         a._ticket_wait_harness = rec["harness"]
                         return OK
@@ -9504,6 +9530,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # would require signing a failed run for every busy lock.
         eph.run_begin(a.root, rec["name"])
         eph.mark_live(a.root, rec["name"])
+        spawn_attempt.disposition("launched")
         if problem := _spawn_item_status(a, rec["name"],
                                          snapshot=getattr(a, "_spawn_item_snapshot", None)):
             print(f"  ⚠ {problem}", file=sys.stderr)
@@ -9567,13 +9594,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # task with only a FAILED event. Keep it queued at its age; the
             # next launch skips the taken name.
             with eph.lock(a.root):
-                eph.give_back(a.root, ticket)
+                _spawn_give_back(a.root, ticket)
             a._ticket_kept = str(e)
         elif (isinstance(e, eph.Passing) and ticket is not None and not end_launch
               and _spawn_keeps(ticket)):
             due = time.time() + eph.HOLD_RETRY_S
             with eph.lock(a.root):
-                kept = eph.give_back(a.root, ticket, not_before=due, held=e.reason)
+                kept = _spawn_give_back(a.root, ticket, not_before=due, held=e.reason)
                 same = eph.hold_red_base(a.root, ticket, e.reason, due) if e.red_base else []
             if kept:
                 a._ticket_held = e.reason + (f"; {len(same)} more ticket(s) wait for the same base"
@@ -9814,6 +9841,7 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session, root=a.root),
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
+    spawn_attempt.disposition("queued" if ticket is None else "requeued")
     if admission_busy and ticket is None:
         # The one outcome of this spawn: queued, not refused. Its "retry"
         # advice belongs to the queue now, not to the caller.
@@ -10038,6 +10066,7 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
               f"requested by {ticket['requester']}) at position {ahead + 1}: {over}")
         return OK
     eph.enqueue(a.root, ticket)
+    spawn_attempt.disposition("queued")
     from . import queue_wake
     queue_wake.start_if_held(a.root)
     print(f"  QUEUED {ticket['id']}: {req.job} on {req.item} (P{p}, {ticket['harness']}, "

@@ -32,7 +32,7 @@ import re
 import time
 from dataclasses import dataclass
 
-from . import triage
+from . import input_observation, triage
 
 # The coordinator-facing vocabulary. triage's constants are the internal ones and
 # stay as they are (work_state and a corpus of tests speak them); these are what a
@@ -162,9 +162,13 @@ def show(panes, pane: str, awaiting: bool = False) -> Report:
             "a BLOCKING option-picker is up — this pane needs an ANSWER, not a "
             "clear. The ❯ here marks the selected OPTION, not an input box."))
     if verdict == UNKNOWN:
-        detail = ("the capture carries no escape sequences at all, so the dim "
-                  "attribute was stripped before it got here — this is a refusal, "
-                  "not a guess. Capture with attrs=True (tmux -e).")
+        if input_observation.unknown_reason(screen) == "ambiguous-codex-prompts":
+            detail = "Ambiguous Codex prompts — cannot identify the active input safely."
+        else:
+            detail = ("Prompt styling is missing — cannot distinguish typed text "
+                      "from a dim suggestion. Capture with attrs=True (tmux -e).")
+    elif verdict == ABSENT:
+        detail = "No composer frame detected."
     return Report(verdict, raw, text, detail=detail)
 
 

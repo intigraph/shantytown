@@ -1084,6 +1084,24 @@ do not prove a deployed event-to-review launch.
 
 ## Spawn attribution
 
+Each launch or retry gets a fresh opaque attempt ID before admission.
+The controller appends start and end records to the owner-only
+`<root>/ephemeral/spawn-attempts.jsonl` (two 1 MiB segments including
+the rotated `.1`). Records are best effort. A busy log or interrupted launch
+can leave a gap, so a missing end means the disposition is unknown.
+Dry runs use a temporary ID and write no attempt records.
+
+The end distinguishes launched, queued, requeued, yielded, refused, unknown
+and error. A drain records a returned claim as requeued only when the queue
+confirms the return, including a name collision or transient hold. A removed
+or replaced claim yields refused or unknown according to the launch result.
+
+`item_reads` counts attempted exact item lookups, combined item
+and comment reads, and separate grant detail reads. Reusing a snapshot adds
+nothing. `sd_shows` counts SDK show calls separately. Neither count measures
+HTTP requests, which remain `null`. Only the sd child environment receives
+`SEEDS_SPAWN_ATTEMPT_ID` for correlation. The ID is never a metric label.
+
 Every job prompt begins with a standalone `st agent stats --begin-task <item>`
 before work tools, including item/PR reads. This also applies to the slim task
 prompt. Attended allowlists admit that local declaration for the exact job item;
@@ -5436,6 +5454,28 @@ in the job's checkout, the supervisor records the remote head. It also records
 change is docs-only. The note names both heads and says `docs-only delta` or
 `UNTESTED code delta`. Any other remote head is refused, and the refusal names
 both SHAs.
+
+A receipt for a PR may carry `title_kept`, the outcome of the job's last title
+request at that PR and head. `true` means that the PR kept its existing title.
+`false` means that the PR carries the requested title. An absent field means that
+the outcome is unknown. The reader accepts only a JSON boolean and refuses
+null, numbers and strings, and it refuses the field on a branch-only receipt. When
+the supervisor records a later head than the tested one, it drops the field.
+
+A job's `--publish` writes the field only when `[ephemeral] receipt_title_kept` is
+`true`; see [configuration](configuration.md) for the rollout order. It writes no
+value when the metadata update was refused, whether the title or the body caused
+the refusal. When redaction changed the requested title, it writes `true` if the PR
+kept its existing title, and no value otherwise, because the PR then does not carry
+the title as requested.
+
+A `--publish` that asks for no title keeps the previous value for the same PR and
+head, with or without a new body. If that new body is refused, the previous value is
+dropped, and a later `--publish` without a title does not bring it back. A `done`
+ending that leaves the title alone keeps the value. A different PR or head drops it.
+The command's own output is unchanged: there, `title_kept` is the sentence that says
+why the title was kept.
+
 The supervisor clears any earlier publication refusal only when it records the
 verified receipt; the publishing job does not mutate the controller ledger after
 a successful push. Pending receipt delivery alone does not make a verified
