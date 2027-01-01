@@ -1,4 +1,4 @@
-"""Durable per-host count of plate-capacity admission outcomes (aegis-jve).
+"""Durable per-host count of plate-capacity admission outcomes.
 
 Every admission read records ONE outcome line:
 

@@ -16,6 +16,7 @@ on this host.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import fcntl
 import hashlib
 import json
@@ -24,6 +25,8 @@ from urllib.parse import urlsplit
 from datetime import datetime
 from contextlib import contextmanager
 from pathlib import Path
+
+from . import job_names
 
 JOBS = ("review", "task", "triage", "auto-merge", "merge")
 REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-green", "ci-red", "review-satisfied", "pr-old", "pr-dirty", "pr-blocked")
@@ -98,9 +101,10 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
-# Without a source, automated triage looks like a manual launch in the ledger.
+# Without a source, automated work looks like a manual launch in the ledger.
 RECRUIT_SOURCES = {
     ("task", "ci-red"): "chaski:pr-ci-red",
+    ("task", "changes-requested"): "chaski:pr-changes-requested",
     # The source also selects the fixed finisher instruction at prompt time.
     ("task", "stale-draft"): "chaski:pr-stale-draft",
     **{
@@ -110,6 +114,24 @@ RECRUIT_SOURCES = {
 }
 MAIN_RED_SOURCE = "chaski:main-red"
 RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
+
+
+def peer_recruit_pick(record: dict) -> bool:
+    """A changes-requested event names an explicit PR, even on retry.
+
+    Only its verified task attribution was added to formerly explicit jobs.
+    Keep the existing admission rule for every other source or incomplete row.
+    """
+    recruit = record.get("recruit")
+    if not recruit:
+        return False
+    if (record.get("job") != "task" or not record.get("pr") or not record.get("repo")
+            or not record.get("head") or recruit != {
+                "requester": "chaski", "source": RECRUIT_SOURCES["task", "changes-requested"]}):
+        return True
+    provider = providers.lookup(record.get("forge", "github"))
+    return provider is None or record.get("request_id") != event_id(
+        provider.event_repo(record["repo"]), record["pr"], record["head"], "task")
 
 
 def recruit_source(ev: dict) -> str | None:
@@ -148,7 +170,7 @@ def ledger_item(ev: dict, records: list[dict]) -> str | None:
                     and rec.get("pr") not in (None, "None") and int(rec["pr"]) == int(ev["pr"]))
         except (TypeError, ValueError):
             same = False
-        if not same and forge == "github":
+        if not same and providers.provider_for(forge).result_urls:
             result = rec.get("result")
             same = bool(result) and bool(url.search(json.dumps(result)))
         if not same:
@@ -160,6 +182,63 @@ def ledger_item(ev: dict, records: list[dict]) -> str | None:
         if best is None or at >= best[0]:
             best = (at, item)
     return best[1] if best else None
+
+
+# Why the records every host shares gave no item. Both leave the event pending,
+# and the daily count includes them: a person has to know which of the two it was.
+ITEM_UNKNOWN = "work item UNKNOWN: "
+SHARED_CONFLICT = ITEM_UNKNOWN + "the shared records name different items for this pull request"
+SHARED_UNREAD = ITEM_UNKNOWN + "the shared records of this pull request could not be read"
+
+_WAITING = re.compile(r"Waiting for merge: (\S+)\n(?:Evidence: \S+\n)?"
+                      r"Written by st when task job (\S+) ended \([a-z-]+\)\.")
+
+
+def pr_address(ev: dict) -> str:
+    return f"https://github.com/{ev['repo']}/pull/{int(ev['pr'])}"
+
+
+def job_of_branch(branch) -> str | None:
+    """The job whose own branch this is (`wt/<job>`), else None."""
+    name = branch[3:] if isinstance(branch, str) and branch.startswith("wt/") else ""
+    return name if re.fullmatch(job_names.ANY, name) else None
+
+
+def _binds(ev: dict, branch, row: dict) -> bool:
+    """Whether st itself wrote this shared record, for exactly this pull request.
+
+    A person can type the same words, but only under their own name: the record
+    must be written by the very job that it names."""
+    author, text = row["author"], row["text"]
+    if not re.fullmatch(job_names.ANY, author):
+        return False
+    if row["kind"] == "waiting":
+        match = _WAITING.fullmatch(text)
+        return bool(match) and match.groups() == (pr_address(ev), author)
+    if author != job_of_branch(branch):
+        return False
+    # st appends this line after the job's own words, so the last one is st's.
+    _, found, tail = text.rpartition("\n\nPublication: ")
+    try:
+        published = json.loads(tail.split("\n", 1)[0]) if found else None
+    except ValueError:
+        return False
+    # Two hosts can have used one job name, so the name alone proves nothing. No
+    # number is a branch that somebody else opened the pull request from.
+    return (isinstance(published, dict) and published.get("repo") == ev["repo"]
+            and published.get("branch") == branch and published.get("pr") in (None, int(ev["pr"])))
+
+
+def shared_item(ev: dict, branch, rows: list[dict]) -> tuple[str | None, str]:
+    """(item, "") when the records that every host can read name one item for
+    this pull request, else (None, why). `branch` is its head branch, or None
+    when that branch is in another repository."""
+    items = sorted({row["item"] for row in rows if _binds(ev, branch, row)})
+    if any(not _ITEM.fullmatch(item) for item in items):
+        return None, f"{SHARED_UNREAD} (invalid item ID)"
+    if len(items) > 1:
+        return None, f"{SHARED_CONFLICT} ({', '.join(items)})"
+    return (items[0], "") if items else (None, ITEMLESS)
 
 
 def event_id(repo: str, pr: int, head: str, job: str) -> str:
@@ -235,7 +314,10 @@ def is_main_red(ev: dict) -> bool:
 
 
 def scope(ev: dict) -> tuple:
-    return (ev["repo"], "branch", ev["branch"]) if is_main_red(ev) else (("forgejo", ev["repo"], ev["pr"]) if ev.get("forge") == "forgejo" else (ev["repo"], ev["pr"]))
+    if is_main_red(ev):
+        return ev["repo"], "branch", ev["branch"]
+    provider = providers.for_record(ev)
+    return (provider.name, ev["repo"], ev["pr"]) if provider.namespaced_events else (ev["repo"], ev["pr"])
 
 
 def main_red_wire(ev: dict) -> dict:
@@ -436,6 +518,7 @@ def _parse_thread(ev: dict) -> dict:
 
 
 def thread_prompt(rec: dict) -> str:
+    from .ephemeral import report_args, report_instruction, _REPORT_RULE
     ev = rec["external_thread"]
     return (f"FIRST TOOL CALL: run this standalone command before any other work:\n"
             f"st agent stats --begin-task {rec['item']}\nRequire exit 0 before continuing.\n\n"
@@ -450,7 +533,8 @@ def thread_prompt(rec: dict) -> str:
             "Put the draft and evidence in the summary of ONE normal report; the report "
             "path posts the internal item comment. Do not post a second comment yourself. "
             "Missing access or UNKNOWN evidence means blocked; do not expand permissions.\n"
-            "st agent spawn --report --verdict <done|blocked> --summary '<draft and evidence>'")
+            + _REPORT_RULE + "\n" + report_instruction(rec) + "\n"
+            + "st agent spawn --report --verdict <done|blocked> " + report_args(rec, "<draft and evidence>"))
 
 
 def is_stale_draft(ev: dict) -> bool:
@@ -491,12 +575,12 @@ def parse(line: str) -> dict:
     if is_thread(ev):
         return _parse_thread(ev)
     if is_ready_work(ev):
-        return _parse_ready_work(ev)
+        return _parse_ready_work(json.loads(line, object_pairs_hook=_unique_haul_fields))
     if is_stale_draft(ev):
         from . import stale_draft
         return stale_draft.parse(ev)
     forge = ev.get("forge", "github")
-    if forge not in ("github", "forgejo"):
+    if forge not in providers.SUPPORTED:
         raise ValueError("unknown forge")
     repo, pr, head, job = ev.get("repo"), ev.get("pr"), ev.get("head"), ev.get("job")
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
@@ -512,7 +596,7 @@ def parse(line: str) -> dict:
         raise ValueError(f"reason {reason!r} is not one of {'|'.join(REASONS)}")
     if reason not in JOB_REASONS[job]:
         raise ValueError(f"reason {reason} never recruits a {job} job")
-    if reason == "ci-green" and forge != "forgejo":
+    if reason == "ci-green" and not providers.provider_for(forge).green_landing:
         # GitHub merges still need an approval: green alone is not admission there.
         raise ValueError("reason ci-green merges only a Forgejo PR")
     item = ev.get("item")
@@ -529,19 +613,20 @@ def parse(line: str) -> dict:
             or any(not isinstance(x, str) or not x or len(x) > 512
                    or any(ord(c) < 32 for c in x) for x in failing)):
         raise ValueError(f"{job} failing checks are invalid")
+    provider = providers.provider_for(forge)
     queue = is_queue_failure(ev)
     if queue:
-        if forge != "github" or (job, reason) != ("task", "ci-red"):
+        if not provider.queue or (job, reason) != ("task", "ci-red"):
             raise ValueError("queue_run belongs only to a GitHub ci-red task")
         queue_failure_check({"head": head, "queue_run": ev[QUEUE_RUN], "failing": failing or []},
                             repo, head)
     by_checks = failing is not None and job == "triage"
     base_id = (triage_id(repo, pr, head, failing) if by_checks
                else event_id(repo, pr, head, job))
-    prefixed = forge == "forgejo" and not by_checks
+    prefixed = provider.namespaced_events and not by_checks
     want = base_id
     if prefixed:
-        want = event_id(f"forgejo:{repo}", pr, head, job)
+        want = event_id(provider.event_repo(repo), pr, head, job)
     if eid != want:
         # A mismatched id would let one line defeat idempotency for another.
         if prefixed:
@@ -549,10 +634,10 @@ def parse(line: str) -> dict:
         raise ValueError("event_id is not sha256(repo|pr|head|job)")
     out = {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
            "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
-    if forge == "forgejo":
+    if provider.namespaced_events:
         out["forge"] = forge
         # Keep the pre-prefix ledger key so upgrades cannot repeat a settled landing.
-        out["event_id"] = hashlib.sha256(("forgejo\n" + base_id).encode()).hexdigest()
+        out["event_id"] = hashlib.sha256((provider.name + "\n" + base_id).encode()).hexdigest()
     if failing is not None:
         out["failing"] = sorted(set(failing))
     if queue:
@@ -1111,10 +1196,11 @@ def landing_repairs(settled, heads):
     """Replay confirmed merge refusals through the normal per-head triage ledger."""
     repairs = {}
     for rec in settled.values():
-        if (rec.get("forge") != "forgejo" or rec.get("outcome") != LANDING_REFUSED
+        provider = providers.lookup(rec.get("forge"))
+        if (not provider or not provider.native_landing or rec.get("outcome") != LANDING_REFUSED
                 or not rec.get("triage") or heads.get(scope(rec)) != rec["head"]):
             continue
-        eid = event_id("forgejo:" + rec["repo"], rec["pr"], rec["head"], "triage")
+        eid = event_id(provider.event_repo(rec["repo"]), rec["pr"], rec["head"], "triage")
         repairs[scope(rec), rec["head"]] = parse(json.dumps(dict(
             rec, job="triage", reason="pr-blocked", event_id=eid)))
     return repairs
@@ -1138,6 +1224,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage
         rec["branch"] = ev["branch"]
     if is_ready_work(ev):
         rec["revision"] = ev["revision"]
+        if outcome == "refused" and ev["reason"] == READY_WORK:
+            rec["observed_at"] = ev["observed_at"]
         if ev["reason"] == "stale-blocker":
             rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):

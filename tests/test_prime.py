@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
+import queue
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -17,7 +18,10 @@ import pytest
 from shantytown import cli, prime
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY = "from shantytown.cli import main; raise SystemExit(main())"
+# Allow interpreter startup in CLI contract tests. Probe tests below check
+# the shipping deadline and the deduction for time already spent launching.
+ENTRY = ("from shantytown import prime; prime.DEADLINE = 20; "
+         "from shantytown.cli import main; raise SystemExit(main())")
 
 
 def snapshot(root):
@@ -33,7 +37,7 @@ def run(root, args):
            "PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(ROOT),
            "PYTHONDONTWRITEBYTECODE": "1", "SHANTY_AGENT": "worker"}
     return subprocess.run([sys.executable, "-B", "-c", ENTRY, *args],
-                          cwd=root, env=env, capture_output=True, text=True, timeout=5)
+                          cwd=root, env=env, capture_output=True, text=True, timeout=30)
 
 
 def value(result):
@@ -77,7 +81,6 @@ def test_actual_cli_is_read_only_and_caps_roster(tmp_path):
                              "prime", "--json"]))
     live = v["live"]
     assert live["status"] == "ok", v
-    assert live["elapsed_ms"] < 1000
     summary = live["summary"]
     assert summary["crew"]["total"] == 24 and summary["crew"]["truncated"]
     assert len(summary["crew"]["members"]) == prime.MEMBER_CAP
@@ -118,7 +121,6 @@ def test_section_is_static_prefix_matched_and_usage_errors_are_two(tmp_path):
 
 def worker_response(monkeypatch, store, registry=None, backend=None):
     import io
-    from types import SimpleNamespace
 
     # Process startup can exhaust the probe deadline before the worker
     # classifies the error. The slow-child test covers that deadline.
@@ -236,10 +238,21 @@ def test_slow_child_is_cut_short_and_reaped(monkeypatch, tmp_path):
 
     monkeypatch.setattr(prime.subprocess, "Popen", slow)
     args = argparse.Namespace(root=tmp_path, registry="files", backend="files", repo=None, me="worker")
-    started = time.monotonic()
+    clock = Mock(monotonic=Mock(side_effect=[0, .25, .65]))
+    monkeypatch.setattr(prime, "time", clock)
+    waits = []
+
+    class Responses(queue.Queue):
+        def get(self, *, timeout):
+            waits.append(timeout)
+            return super().get(timeout=timeout)
+
+    monkeypatch.setattr(prime, "queue", SimpleNamespace(Queue=Responses, Empty=queue.Empty))
     result = prime.probe(args)
     assert result["status"] == "partial" and result["summary"]["anchor"] is None
-    assert result["elapsed_ms"] < 1000 and time.monotonic() - started < 1
+    assert result["reason"] == "live deadline"
+    assert waits == [pytest.approx(.4)]
+    assert result["elapsed_ms"] == 650
     assert children[0].poll() is not None
 
 
@@ -253,6 +266,7 @@ def test_oversize_protocol_response_is_not_an_empty_success(monkeypatch, tmp_pat
         return child
 
     monkeypatch.setattr(prime.subprocess, "Popen", noisy)
+    monkeypatch.setattr(prime, "DEADLINE", 20)
     result = prime.probe(argparse.Namespace(root=tmp_path, registry=None, backend=None, repo=None, me=None))
     assert result["status"] == "unreadable" and result["summary"]["crew"] is None
     assert children[0].poll() is not None
@@ -275,65 +289,42 @@ def test_generated_skill_docs_and_packaged_primer_match():
 
 
 
-def test_actual_cli_times_out_a_slow_registry(tmp_path):
+def test_actual_cli_times_out_a_slow_registry(tmp_path, monkeypatch, capsys):
     import socket
-    import threading
     store = world(tmp_path)
-    stop = threading.Event()
-    requested = threading.Event()
-    held = []
+    monkeypatch.setenv("SHANTY_AGENT", "worker")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        listener.settimeout(0.2)
+        listener.settimeout(20)
         port = listener.getsockname()[1]
         (store / "shantytown.toml").write_text(
             f'[env]\nQUIPU_SERVER = "http://127.0.0.1:{port}"\n'
             'SHANTY_ONTO_NS = "https://example.test/crew/"\n')
 
-        def slow():
-            # Hold every request open without answering, so each CLI attempt
-            # meets a registry that never replies.
-            while not stop.is_set():
-                try:
-                    conn, _ = listener.accept()
-                except TimeoutError:
-                    continue
-                except OSError:
-                    return
-                held.append(conn)
-                try:
-                    conn.settimeout(2)
-                    conn.recv(8192)
-                except OSError:
-                    pass
-                requested.set()
+        # Expire the wait only once the real worker reaches the blocked
+        # registry. Keep the socket open until probe has reaped the worker.
+        held = []
 
-        thread = threading.Thread(target=slow, daemon=True)
-        thread.start()
+        class Responses(queue.Queue):
+            def get(self, *, timeout):
+                conn, _ = listener.accept()
+                held.append(conn)
+                conn.settimeout(20)
+                assert conn.recv(8192)
+                return super().get(timeout=0)
+
+        monkeypatch.setattr(prime, "queue", SimpleNamespace(Queue=Responses, Empty=queue.Empty))
         try:
-            # The probe deadline includes worker interpreter startup. On a loaded
-            # runner one attempt can spend that whole deadline before connecting,
-            # which still times out but proves nothing about the registry, so
-            # retry a bounded number of times and require that one attempt
-            # reached the blocked registry.
-            for _ in range(3):
-                # run() bounds the complete CLI to five seconds, including startup;
-                # elapsed_ms checks the probe's own tighter deadline separately.
-                result = value(run(tmp_path, ["--root", str(store), "--registry", "quipu",
-                                               "prime", "--json"]))
-                assert result["live"]["status"] == "partial", result
-                assert result["live"]["elapsed_ms"] < 1000
-                assert result["live"]["summary"]["crew"] is None
-                if requested.is_set():
-                    break
-            assert requested.is_set(), "control must reach the blocked registry"
+            assert cli.main(["--root", str(store), "--registry", "quipu",
+                             "prime", "--json"]) == 0
+            live = json.loads(capsys.readouterr().out)["live"]
+            assert held and live["status"] == "partial", live
+            assert live["reason"] == "live deadline"
+            assert live["summary"]["crew"] is None
         finally:
-            stop.set()
-            thread.join(timeout=2)
             for conn in held:
                 conn.close()
-
 
 
 def test_prime_disables_seeds_read_cache_writes(tmp_path, monkeypatch):

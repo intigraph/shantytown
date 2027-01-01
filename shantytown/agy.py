@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import time
 
 from .opencode import private_write
 
@@ -217,7 +218,66 @@ def is_agy_command(cmdline):
     return i < len(tokens) and Path(tokens[i]).name == 'agy'
 
 
+def workspace_prompt(screen):
+    """Even a partial dialog must not count as ready."""
+    return ("Accessing workspace:" in screen or "Yes, I trust this folder" in screen
+            or "Do you trust the contents of this project?" in screen)
+
+
+def _trust_selection(screen, workspace):
+    """Match the whole 1.6.4 pane. Extra consent rows change the question."""
+    if not workspace or not Path(workspace).is_absolute():
+        return None
+    lines = screen.split("\n")
+    occupied = [i for i, line in enumerate(lines) if line.strip(" ")]
+    rows = [lines[i].strip(" ") for i in occupied]
+    if (len(rows) < 8 or rows[0] != "Accessing workspace:"
+            or rows[-6:-4] != [
+                "Do you trust the contents of this project?",
+                "Antigravity CLI requires permission to read, edit, and execute files here.",
+            ] or rows[-2:] != ["↑/↓ Navigate · enter Confirm", "Gemini Neon · high"]):
+        return None
+    # Only one column is UI padding. A gap or extra space at a wrap
+    # could belong to a different filename, even with a valid job guard.
+    parts = []
+    for line in lines[occupied[1]:occupied[-7] + 1]:
+        part = line[1:]
+        if not line.startswith(" ") or not part or part != part.strip():
+            return None
+        parts.append(part)
+    if "".join(parts) != str(workspace):
+        return None
+    if rows[-4:-2] == ["Yes, I trust this folder", "> No, exit"]:
+        return "no"
+    if rows[-4:-2] == ["> Yes, I trust this folder", "No, exit"]:
+        return "yes"
+    return None
+
+
+def accept_workspace(screen, panes, session, workspace, guard, delay):
+    """Return a refusal or confirm once. Navigation alone proves nothing."""
+    selected = _trust_selection(screen, workspace)
+    if not selected or guard is None:
+        return "unrecognized dialog or unverified workspace"
+    for expected in (("no", "yes") if selected == "no" else ("yes",)):
+        refusal = guard()
+        if refusal != "":
+            return refusal or "workspace verification unavailable"
+        # The guard can take long enough for the pane to change underneath it.
+        if _trust_selection(panes.capture(session), workspace) != expected:
+            return "workspace or selection changed, or Yes was never selected"
+        if expected == "no":
+            panes.select_next(session)
+            if delay:
+                time.sleep(delay)
+        else:
+            panes.submit(session)
+    return ""
+
+
 def make_harness(base):
+    flags_only = object()
+
     class AgyHarness(base):
         name = 'agy'
         settings_env_var = 'SHANTY_AGY_RECEIPT'
@@ -234,47 +294,68 @@ def make_harness(base):
             return f'agy/agent-{agent}/settings.json'
 
         def settings(self, role, root=None):
-            from .runtime import claude_settings_for_role, _capture_cmd
+            from .runtime import claude_settings_for_role
             from .hook_bundles import apply
             data = apply(claude_settings_for_role(role, root), role, 'agy', root)
+            # Reuse the hook groups without forwarding Claude-only options.
+            data.pop('autoMemoryEnabled')
+            data['env'].pop('CLAUDE_CODE_DISABLE_AUTO_MEMORY')
             # Never allow the operator's credit preference to create paid fallback.
             data['useG1Credits'] = False
-            data['hooks'].setdefault('PostToolUse', []).append(
-                {'matcher': '.*', 'hooks': [_capture_cmd(root)]})
-            data['hooks'].setdefault('Stop', []).append({'hooks': [_capture_cmd(root)]})
             return data
 
+        def remote_launch_flag(self, root):
+            # Render only switches for a standing session. A fixed card keeps
+            # model values and user options from masquerading as switches.
+            from .protocols import Agent
+            card = Agent('local', harness='agy', workspace='.', model='local')
+            line = self.launch(card, flags_only, root)
+            return True if '--remote-control' in shlex.split(line) else None
+
         def launch(self, card, settings_path, root=None):
-            from .harness import resolve_model, _crew_launch_identity, Unsupported
+            from . import ephemeral
+            from .harness import (CodexHarness, Unsupported, _bound_job,
+                                  _crew_launch_identity, resolve_model)
             from .runtime import _settings_env
             from .harness_options import warn_unsupported
             warn_unsupported(card, self.name)
             if not card.workspace:
                 raise Unsupported('agy requires an isolated workspace for hooks')
+            # Only the interactive session opts in. A bound job must stay local
+            # even when the deployment's crew setting is malformed.
+            job = None
+            if root and ephemeral.is_ephemeral_name(card.name):
+                try:
+                    job = ephemeral.read(root, card.name)
+                except (OSError, ValueError, TypeError) as error:
+                    raise Unsupported('job launch identity unreadable') from error
             model = resolve_model(card, root)
-            env = dict(_settings_env(card.role, root))
-            options, credentials = _crew_launch_identity(card, root)
-            if credentials:
-                env.pop('QUIPU_AUTH_TOKEN', None)
-            env.update(SHANTY_AGENT=card.name, BOBBIN_ROLE=card.role,
-                       BEADS_ACTOR=card.name, SEEDS_ACTOR=card.name,
-                       ST_ROLES=','.join(card.effective_roles()))
-            from .task_attribution import environment as attribution_environment
-            env.update(attribution_environment(card, root))
-            if root:
-                env['SHANTY_AGY_RECEIPT'] = str(receipt_path(root, card.name).resolve())
-                env['SHANTY_ROOT'] = str(Path(root).resolve())
-            if model:
-                env['SHANTY_MODEL'] = model
-            if card.reports_to:
-                env['ST_REPORTS_TO'] = card.reports_to
-            if card.domain:
-                env['ST_ROLE_DOMAIN'] = card.domain
-            line = ('env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS -u QUIPU_SESSION -u QUIPU_MODEL -u QUIPU_HARNESS '
-                    '-u CODEX_HOME -u CODEX_THREAD_ID -u CODEX_SESSION_ID '
-                    '-u CLAUDECODE -u CLAUDE_CODE_SESSION_ID ') + options + credentials + ' '.join(
-                f'{k}={shlex.quote(v)}' for k, v in env.items())
-            line += ' agy --sandbox --settings ' + shlex.quote(str(native_settings_path(settings_path).resolve()))
+            if settings_path is flags_only:
+                line = 'agy'
+            else:
+                env = dict(_settings_env(card.role, root))
+                options, credentials = _crew_launch_identity(card, root)
+                if credentials:
+                    env.pop('QUIPU_AUTH_TOKEN', None)
+                env.update(SHANTY_AGENT=card.name, BOBBIN_ROLE=card.role,
+                           BEADS_ACTOR=card.name, SEEDS_ACTOR=card.name,
+                           ST_ROLES=','.join(card.effective_roles()))
+                from .task_attribution import environment as attribution_environment
+                env.update(attribution_environment(card, root))
+                if root:
+                    env['SHANTY_AGY_RECEIPT'] = str(receipt_path(root, card.name).resolve())
+                    env['SHANTY_ROOT'] = str(Path(root).resolve())
+                if model:
+                    env['SHANTY_MODEL'] = model
+                if card.reports_to:
+                    env['ST_REPORTS_TO'] = card.reports_to
+                if card.domain:
+                    env['ST_ROLE_DOMAIN'] = card.domain
+                line = ('env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS -u QUIPU_SESSION -u QUIPU_MODEL -u QUIPU_HARNESS '
+                        '-u CODEX_HOME -u CODEX_THREAD_ID -u CODEX_SESSION_ID '
+                        '-u CLAUDECODE -u CLAUDE_CODE_SESSION_ID ') + options + credentials + ' '.join(
+                    f'{k}={shlex.quote(v)}' for k, v in env.items())
+                line += ' agy --sandbox --settings ' + shlex.quote(str(native_settings_path(settings_path).resolve()))
             if model:
                 line += ' --model ' + shlex.quote(model)
             effort = (getattr(card, 'harness_options', None) or {}).get('agy', {}).get('effort')
@@ -284,6 +365,8 @@ def make_harness(base):
                 line += ' --effort ' + effort
             if card.dangerous:
                 line += ' --dangerously-skip-permissions'
+            if not _bound_job(job, card.name, self.name) and CodexHarness._remote_control(root):
+                line += ' --remote-control'
             return 'cd ' + shlex.quote(card.workspace) + ' && ' + line
 
         def settings_in_cmdline(self, cmdline):

@@ -19,6 +19,58 @@ import uuid
 
 from . import gaming_scopes, panemem
 
+DROP_IN = '50-st-mcp.conf'
+
+#: How long a new pane may wait for its own scope before the launch gives up on
+#: it. Measured over 322 panes in 34 hours: 320 had theirs before their shell was
+#: up, and one got it after 6.1 s while the user manager was busy. The old 5 s
+#: limit replaced such a pane, and systemd then found its PID gone. A healthy
+#: launch never waits, so only a late manager pays for this.
+LAUNCH_SCOPE_WAIT_S = 15.0
+
+
+def prune_dead_drop_ins(group, *, run=subprocess.run):
+    """Remove this module's drop-ins of pane scopes that no longer exist.
+
+    systemd keeps a runtime drop-in after its transient scope ends. 4,667 dead
+    ones had collected in 12 days, and the user manager reads that directory
+    again for every unit file it lists: one `list-unit-files` held it for 3 s,
+    and new panes waited behind that for their scope.
+
+    A live scope keeps its drop-in: without it the next reload takes the
+    delegation back. So the names are read BEFORE the live list (a scope always
+    exists before its drop-in), the list must contain the caller's own scope,
+    and a scope whose cgroup still exists is kept whatever the list says.
+    """
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    units = Path(runtime)/'systemd/user' if runtime else None
+    if units is None or not units.is_dir():
+        return 0
+    found = [d for d in units.iterdir()
+             if d.name.startswith('tmux-spawn-') and d.name.endswith('.scope.d')]
+    if not found:
+        return 0
+    own = Path(group).name
+    listed = run(['systemctl', '--user', 'list-units', '--all', '--type=scope', '--plain',
+                  '--no-legend', '--no-pager', 'tmux-spawn-*'],
+                 check=True, capture_output=True, text=True, timeout=10).stdout
+    live = {line.split()[0] for line in listed.splitlines() if line.strip()}
+    if own not in live:
+        raise RuntimeError('live scope list does not name this pane; no drop-in removed')
+    slice_dir = Path('/sys/fs/cgroup' + group).parent
+    removed = 0
+    for directory in found:
+        scope = directory.name.removesuffix('.d')
+        if scope in live or (slice_dir/scope).exists():
+            continue
+        try:
+            (directory/DROP_IN).unlink(missing_ok=True)
+            directory.rmdir()       # refuses when it holds somebody else's file
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
 
 def prepare(root, agent, pane_pid, *, run=subprocess.run):
     scope = panemem.scope_of_pid(pane_pid)
@@ -32,11 +84,17 @@ def prepare(root, agent, pane_pid, *, run=subprocess.run):
     # changing properties or migrating any process. Parent limits are untouched.
     # Delegate is not a mutable D-Bus property on an existing scope. A
     # scope-specific runtime drop-in plus reload is supported; never edit a
-    # slice-wide default. The file disappears on reboot with the transient pane.
+    # slice-wide default. The file outlives the pane until reboot, so each new
+    # delegation first removes the files of panes that are gone.
     result = run(['systemctl', '--user', 'show', scope, '-p', 'DelegateControllers', '--value'],
                  check=True, capture_output=True, text=True, timeout=10)
     if not {'cpu', 'memory', 'pids'} <= set(result.stdout.split()):
-        run(['systemctl', '--user', 'edit', '--runtime', '--drop-in=50-st-mcp.conf',
+        try:
+            prune_dead_drop_ins(group, run=run)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            # Housekeeping: a late cleanup must not refuse a contained launch.
+            print(f'  dead scope drop-ins not removed ({type(exc).__name__})', file=sys.stderr)
+        run(['systemctl', '--user', 'edit', '--runtime', '--drop-in=' + DROP_IN,
              '--stdin', scope], input='[Scope]\nDelegate=cpu memory pids\n',
             check=True, capture_output=True, text=True, timeout=10)
         result = run(['systemctl', '--user', 'show', scope, '-p', 'DelegateControllers', '--value'],
@@ -195,7 +253,10 @@ def prepare_launch(root, agent, panes, session):
     pid = panes.pane_pid(session)
     if not pid:
         raise ValueError('new pane PID is unavailable')
-    scope, why = panemem.resolve_pane_scope(pid)
+    from . import launch_health
+    asked = time.monotonic()
+    scope, why = panemem.resolve_pane_scope(pid, timeout_s=LAUNCH_SCOPE_WAIT_S)
+    launch_health.scope_wait(root, time.monotonic() - asked, bool(scope))
     if not scope:
         raise PaneScopeUnsettled('new pane scope is not exclusive: ' + why)
     prepare(root, agent, int(pid))

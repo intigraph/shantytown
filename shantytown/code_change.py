@@ -25,6 +25,7 @@ and which job signed it; a lagging ledger adopts shuttle's folded state.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import fcntl
 import json
 import os
@@ -51,7 +52,7 @@ def run_id(repo: str, pr: int, forge: str = 'github') -> str:
     if (not _SEGMENT.fullmatch(owner) or not _SEGMENT.fullmatch(name) or '--' in owner
             or type(pr) is not int or pr < 1):
         raise job_runs.RunRefused(f'no code-change run name for {repo!r}#{pr!r}')
-    prefix = 'code-change' if forge in (None, 'github') else f'code-change-{forge}'
+    prefix = 'code-change' if forge in (None, providers.DEFAULT) else f'code-change-{forge}'
     return f'{prefix}-{owner}--{name}-pr{pr}'
 
 

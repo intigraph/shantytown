@@ -1,4 +1,5 @@
 """Forge-aware lifecycle reads and one-shot native landing."""
+from . import publication_providers as providers
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+from . import classifier_currency
 from . import ephemeral as eph
 from .pr_preflight import ForgejoAPI
 from .pr_events import LANDING_REFUSED, LANDING_UNKNOWN
@@ -14,10 +16,11 @@ from .deployment_values import forge_value
 
 
 def api(rec, github, *, environ=None):
-    if rec.get('forge', 'github') == 'github':
-        return github
-    if rec.get('forge') != 'forgejo':
+    provider = providers.lookup(rec.get('forge', 'github'))
+    if not provider:
         raise eph.Refused('unknown job forge')
+    if provider.cli_transport:
+        return github
     env = os.environ if environ is None else environ
     host = urlsplit(forge_value('URL', env)).hostname
     if not host:
@@ -104,8 +107,9 @@ def outstanding_change_request(repo, pr, head, request):
 
 
 class MergeHeld(eph.Refused):
-    """An operator hold stops this landing for now. It is never a settled
-    outcome: the caller offers the same landing again once the hold is lifted."""
+    """An operator hold, or a classifier not proved current, stops this landing
+    for now. It is never a settled outcome: the caller offers the same landing
+    again once the hold is lifted."""
 
     def __init__(self, reason, *, unreadable=False):
         super().__init__(reason)
@@ -139,11 +143,15 @@ def _preflight(repo, pr, head, request):
     refuse_held(repo)
     info = request(f'repos/{repo}/pulls/{pr}')
     if (info.get('number') != pr or info.get('state') != 'open' or info.get('merged')
-            or info.get('draft') or (info.get('head') or {}).get('sha') != head
+            or (info.get('head') or {}).get('sha') != head
             or any((info.get(side, {}).get('repo') or {}).get('full_name') != repo
-                   for side in ('head', 'base'))
-            or {x.get('name') for x in info.get('labels', [])} & {'hold', 'do-not-merge'}):
+                   for side in ('head', 'base'))):
         raise eph.Refused('forge landing PR/head/hold binding unproved')
+    if info.get('draft') or {x.get('name') for x in info.get('labels', [])} & {'hold', 'do-not-merge'}:
+        # This forge has no head-pinned queue to hand the PR to, so an approve
+        # never releases a review hold here as it does on GitHub.
+        raise eph.Refused('forge landing refused: the PR is a draft or carries a hold; '
+                          'a person marks it ready and lifts the hold')
     status = commit_status(repo, head, request)
     if status.get('sha') != head or status.get('state') != 'success' or not status.get('statuses'):
         raise eph.Refused('forge combined status is not complete green')
@@ -153,9 +161,24 @@ def _preflight(repo, pr, head, request):
     return info
 
 
+def refuse_rejected(repo, pr, head, reviews):
+    """Raise MergeHeld while a recorded or running review stops this head.
+
+    Held, never settled: the later APPROVE that lifts a rejection, or the
+    result that a hold waits for, must find this landing still on offer.
+    """
+    why, unknown = reviews(repo, pr, head)
+    if why:
+        raise MergeHeld(why, unreadable=unknown)
+
+
 def _helper():
     helper = Path.home() / '.local/share/aegis-exec-src/scripts/pr-risk.py'
-    return helper
+    from .deployment_values import fleet_script
+    try:
+        return fleet_script('scripts/pr-risk.py', helper)
+    except ValueError as error:
+        raise eph.Refused(f'forge landing helper unusable: {error}') from error
 
 
 def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
@@ -267,7 +290,7 @@ def _read_back(repo, pr, head, request, why, *, refused=False):
     raise LandingSettled(LANDING_UNKNOWN, detail)
 
 
-def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=None,
+def land_ci_green(repo, pr, head, *, checkout, records, reviews, dry_run=False, request=None,
                   run=subprocess.run, environ=None):
     """The deterministic ci-green lane: classify, dry merge, execute; no agent.
 
@@ -275,16 +298,25 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
     never retried; an execute without a verified merge is read back and
     recorded, never retried. Infrastructure faults (no checkout, a failed
     fetch or classify) raise plain Refused and stay pending. An operator hold
-    raises MergeHeld at any step before the execute, and settles nothing.
+    raises MergeHeld at any step before the execute, and settles nothing. So
+    does a classifier that is not proved current, before it is asked.
+    `reviews(repo, pr, head)` is review_gate.objection with its readers bound. It
+    is asked first and again after the dry run, since classify can take minutes.
     """
     author = landing_author(environ)
     request = request or api({'forge': 'forgejo'}, None)
     info = _preflight(repo, pr, head, request)
+    refuse_rejected(repo, pr, head, reviews)
     if dry_run:
         return 'dry-run', f'would classify and land forge {repo}#{pr}@{head} through pr-risk'
     checkout = _checkout(repo, checkout, request, info, run)
     record = Path(records) / f'{repo.replace("/", "__")}-{pr}-{head}.json'
     record.parent.mkdir(parents=True, exist_ok=True)
+    # A tier from an old classifier is no tier. Not a refusal either: that would
+    # expire the landing while the host waits for its refresh.
+    revision, currency = classifier_currency.read(_helper())
+    if revision is None:
+        raise MergeHeld(currency, unreadable=True)
     helper = [sys.executable, str(_helper())]
     classified = run([*helper, 'classify', '--forge', 'forgejo', '--repo', repo, '--pr', str(pr),
                       '--checkout', str(checkout), '--output', str(record), '--author', author],
@@ -300,6 +332,7 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
              '--author', author, '--expected-head', head]
     refuse_held(repo)
     dry = run(merge, capture_output=True, text=True, timeout=300)
+    refuse_rejected(repo, pr, head, reviews)
     # Before the dry run is judged: a refusal made under a hold must not settle
     # the event, and this is also the last check before the execute.
     refuse_held(repo)

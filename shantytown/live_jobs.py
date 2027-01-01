@@ -16,7 +16,7 @@ import re
 import time
 from pathlib import Path
 
-from . import ephemeral as eph
+from . import ephemeral as eph, job_names
 from .publication_providers import provider_for
 from .stale_draft import FORGES, stamp, write_atomic
 
@@ -96,12 +96,12 @@ def _held(root, aliases) -> list[dict]:
     A retained job whose slot was released is still ENDING, and still holds its
     item and PR, so capacity is never the question here."""
     out = []
-    sources = ((eph.ledger_dir(root), f"{eph.PREFIX}*.json", "name", "live",
+    sources = ((eph.ledger_dir(root), job_names.is_record_file, "name", "live",
                 (eph.LAUNCHING, eph.LIVE, eph.ENDING), (eph.DONE,)),
-               (eph.queue_dir(root), f"{eph.TICKET_PREFIX}*.json", "id", "queued",
+               (eph.queue_dir(root), eph.is_ticket_file, "id", "queued",
                 (eph.QUEUED, eph.CLAIMED), ()))
-    for directory, pattern, identity, state, holding, idle in sources:
-        for path in eph._listed(directory, pattern):
+    for directory, wanted, identity, state, holding, idle in sources:
+        for path in eph._listed(directory, wanted):
             if path.name.endswith(eph.BINDING_SUFFIX):
                 continue
             try:

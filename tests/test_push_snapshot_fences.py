@@ -15,7 +15,7 @@ from shantytown import haul_snapshot, inbox_snapshot, seeds_push_read, seeds_rea
 SERVER, GRAPH = "https://graph.example", "urn:test:board"
 PROOF = SimpleNamespace(quipu_url=SERVER, graph=GRAPH)
 INBOX = {"legacy": [], "window": [
-    {"id": "msg-1", "to": "worker", "body": "hi", "frm": None, "read": False}]}
+    {"id": "msg-1", "to": "worker", "body": "hi", "frm": None, "read": False, "window": None}]}
 HAUL = [{"id": "held", "status": "in_progress"}]
 
 

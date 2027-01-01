@@ -35,6 +35,8 @@ NOT_THE_LEDGER = {
 # is not a ledger record: fleet_storage.inventory names ephemeral WORKTREES
 # (eph-<job> checkouts) on the fleet mount.
 PREFIX_NOT_THE_LEDGER = {("shantytown/fleet_storage.py", "inventory")}
+# A test of a file name against the shapes of job names.
+JOB_FILE_TESTS = {"PREFIX", "is_record_file", "looks_like_job"}
 LISTERS = {"scandir", "listdir", "walk", "iterdir", "glob", "rglob"}
 MONTH_PATTERN = re.compile(r"\[0-9\]\{4\}-\[0-9\]\{2\}|\\d\{4\}-\\d\{2\}")
 # Functions that walk some other "archive" directory, not the job ledger's.
@@ -89,7 +91,8 @@ def _hits(source: str, path: str) -> list[str]:
     prefix_scopes = {scope(n) for n in ast.walk(tree)
                      if (isinstance(n, ast.Constant) and n.value == "eph-")
                      or (isinstance(n, ast.Attribute) and n.attr == "PREFIX")
-                     or (isinstance(n, ast.Name) and n.id == "PREFIX")}
+                     or (isinstance(n, ast.Name) and n.id in JOB_FILE_TESTS)
+                     or (isinstance(n, ast.Attribute) and n.attr in JOB_FILE_TESTS)}
     layout_scopes = {scope(n) for n in ast.walk(tree)
                      if isinstance(n, ast.Constant) and isinstance(n.value, str)
                      and (n.value == "archive" or MONTH_PATTERN.search(n.value))}
@@ -151,6 +154,8 @@ def test_the_guard_catches_every_listing_shape():
         # job_economics before the fix: a ledger path from its caller.
         ("def f(directory):\n    with os.scandir(directory) as entries:\n"
          "        return [e for e in entries if e.name.startswith('eph-')]\n"),
+        ("def f(directory):\n    with os.scandir(directory) as entries:\n"
+         "        return [e for e in entries if job_names.is_record_file(e.name)]\n"),
         # A second archive walker (job_economics' first archive fix).
         ("def f(fd):\n    with os.scandir(fd) as entries:\n"
          "        return [e for e in entries if e.name == 'archive' or"

@@ -18,6 +18,10 @@ import time
 TIMEOUT = 20.0
 INTERVAL = 0.5
 ATTEMPT_TIMEOUT = 5.0
+# A SIGKILLed child is normally reaped at once, but a loaded host has stalled
+# that reap for seconds. An unbounded wait there would hold the TUI start past
+# the readiness deadline, so the reap gets a small grace and then gives up.
+REAP_TIMEOUT = 1.0
 
 
 def _attempt(command: list[str], timeout: float) -> str:
@@ -35,9 +39,14 @@ def _attempt(command: list[str], timeout: float) -> str:
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
+                # macOS answers EPERM, not ESRCH, when the child exited at the
+                # timeout boundary and is still unreaped; the wait below reaps it.
                 pass
-            proc.wait()
+            try:
+                proc.wait(timeout=REAP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return "command timed out (not reaped)"
             return "command timed out"
         output.seek(0)
         try:
@@ -81,7 +90,12 @@ def wait_ready(command: list[str], *, timeout: float = TIMEOUT,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        last = _attempt(command, min(ATTEMPT_TIMEOUT, remaining))
+        try:
+            last = _attempt(command, min(ATTEMPT_TIMEOUT, remaining))
+        except subprocess.TimeoutExpired:
+            # A probe timeout is a not-ready answer, never a launcher crash: an
+            # escaped TimeoutExpired strands the pane without the refusal text.
+            last = "command timed out"
         if last == "connected":
             print("  Codex Remote Control connected; attaching TUI",
                   file=sys.stderr, flush=True)

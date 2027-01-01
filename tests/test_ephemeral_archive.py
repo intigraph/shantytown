@@ -31,7 +31,8 @@ def _job(root, name, *, ended=NOW - 2 * DAY, delivered=True, state=eph.DONE, **e
     rec = dict(name=name, state=state, job="review", repo="o/r", pr=7, head="h1",
                forge="github", item="it-1", spawned_at=ended - 60, ended_at=ended,
                torn_down_at=ended, result={"verdict": "done", "cause": "report",
-                                           "summary": "ok", "at": ended})
+                                           "summary": "ok", "at": ended},
+               report_evidence={"state": "posted", "item": "it-1.1"})
     rec.update(extra)
     eph.write(root, rec)
     key = hashlib.sha256(f"ephemeral:{name}:result".encode()).hexdigest()
@@ -62,6 +63,8 @@ def test_a_delivered_day_old_finished_record_moves_and_stays_readable(root):
     ("result not delivered", dict(delivered=False)),
     ("result not delivered", dict(delivered=None)),
     ("not done", dict(state=eph.LIVE)),
+    ("controller hold pending", dict(end_publication={"hold": {"notice_pending": True}})),
+    ("hold comment pending", dict(end_publication={"hold": {"pending": {"body": "unverified"}}})),
     ("mini not retired", dict(mini="m1", mini_outcome={"phase": "held-unbound"})),
 ])
 def test_records_that_readers_may_still_need_stay_hot(root, why, extra):
@@ -351,6 +354,34 @@ def test_archived_change_requests_count_towards_automatic_limit(root):
     assert pr_events.change_rounds(history, "other", ("forgejo", "o/r", 7)) == 0
 
 
+def test_legacy_archive_index_null_keeps_real_review_scope(root):
+    for i in range(3):
+        row = _job(root, f"eph-review-legacy{i}", head=str(i) * 40,
+                   result={"verdict": "request-changes", "summary": "repair"})
+        del row["forge"]
+        eph.write(root, row)
+    arc.archive_pass(root, NOW)
+    assert len(arc.index_rows(root)) == 3
+    assert all(row["forge"] is None for row in arc.index_rows(root).values())
+    assert eph.review_history(root, {"other"}, {None}) == {}
+    assert eph.review_records(root, set(), {("forgejo", "o/r", 7)}) == []
+    target = ("o/r", 7)
+    history = eph.review_history(root, {"other"}, {target})
+    assert pr_events.change_rounds(history, "other", target) == 3
+    assert pr_events.change_rounds(eph.review_history(root, {"it-1"}, set()), "it-1") == 3
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_explicit_null_forge_is_not_a_legacy_review(root, archived):
+    _job(root, "eph-review-invalid", forge=None,
+         result={"verdict": "request-changes", "summary": "repair"})
+    if archived:
+        arc.archive_pass(root, NOW)
+    assert eph.review_records(root, set(), {("o/r", 8)}) == []
+    with pytest.raises(ValueError, match="unsupported forge"):
+        eph.review_records(root, set(), {("o/r", 7)})
+
+
 def test_archive_skips_unsafe_before_batch_and_repairs_only_on_move(root, capsys):
     _job(root, "eph-review-bad")
     _job(root, "eph-review-old")
@@ -364,3 +395,21 @@ def test_archive_skips_unsafe_before_batch_and_repairs_only_on_move(root, capsys
     assert bad.exists() and not old.exists()
     assert eph.record_path(root, "eph-review-old").stat().st_mode & 0o777 == 0o644
     assert bad.name in capsys.readouterr().err
+
+
+def test_disabled_backlog_preserves_recent_listing_and_five_job_histories(root):
+    for i in range(5):
+        _job(root, f"eph-review-old{i}", ticket=f"ticket-{i}",
+             terminal_reconciliation={"state": "pending"})
+        _job(root, f"eph-review-new{i}", ended=NOW - i)
+
+    def listing():
+        return eph.render(eph.listing(root, eph.records(root)), NOW)
+
+    def history():
+        return {r["name"]: r for r in eph.records(root, include_archive=True)}
+
+    before, shown = history(), listing()
+    assert arc.archive_pass(root, NOW) == ["ledger archive: moved 5 finished records"]
+    assert listing() == shown
+    assert history() == before

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import stores
 from .ask_visibility import is_ask
-from .inbox import is_board_message, is_unworkable
+from .inbox import is_board_message, is_ops_record, is_unworkable
 from .protocols import (BLOCKER_KIND_LABELS, WorkItem, blocker_kind,
                         _PLATE_RANK, is_blocked, plate_key)
 
@@ -122,6 +122,14 @@ def _bd_failure(what: str, r, tool: str = "bd") -> RuntimeError:
     if "validation failed" in detail.lower():
         return BeadsValidationError(f"{what} refused by {tool}: {detail}")
     return RuntimeError(f"{what} failed: {detail}")
+
+
+def is_open_blocker(dep: dict) -> bool:
+    """Share the spawn gate's edge direction and placeholder exclusions."""
+    return (dep.get("dependency_type") == "blocks"
+            and dep.get("status") != "closed"
+            and bool(dep.get("id"))
+            and not _is_placeholder_dep(dep))
 
 
 def _is_placeholder_dep(dep: dict) -> bool:
@@ -333,12 +341,8 @@ class BeadsTracker:
             # target is unfinished or merely elsewhere; so we WARN via
             # unreadable_deps below and do not gate (aegis-kt7jr).
             open_blockers=tuple(
-                dep.get("id")
-                for dep in (d.get("dependencies") or [])
-                if dep.get("dependency_type") == "blocks"
-                and (dep.get("status") or "") != "closed"
-                and dep.get("id")
-                and not _is_placeholder_dep(dep)
+                dep["id"] for dep in (d.get("dependencies") or [])
+                if is_open_blocker(dep)
             ),
             # HOW MANY DEPENDENCY ROWS ARE STAND-INS RATHER THAN READABLE BEADS.
             #
@@ -520,6 +524,17 @@ def rows(tracker: "BeadsTracker") -> list[dict]:
     return out
 
 
+def plate_signals(row):
+    """Keep stop advice on the same snapshot as plate selection."""
+    labels = tuple(v.get("name") if isinstance(v, dict) else v
+                   for v in row.get("labels") or ())
+    return dict(labels=tuple(v for v in labels if isinstance(v, str)),
+                issue_type=row.get("issue_type") or row.get("type"),
+                defer_until=row.get("defer_until"), blocker_kind=row.get("blocker_kind"),
+                open_blockers=tuple(row.get("open_blockers") or row.get("blocked_by") or ()),
+                unreadable_deps=row.get("unreadable_deps", 0))
+
+
 def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
     """The ONE thing on an agent's plate, or None. A module function, not a method.
 
@@ -555,6 +570,8 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
         # assigned on the live aegis store today, i.e. sitting on real plates.
         and not is_board_message(x.get("title", ""))
         and not is_ask(x)
+        # Same exclusion as files.plate: an operations record is not work.
+        and not is_ops_record(x)
         # BLOCKED and DEFERRED are not workable, so serving either cycles the
         # agent: it burns a turn discovering that, stops, and the next stop hands
         # it back. Measured 2026-08-02: 16 blocked beads, all 16 assigned, all
@@ -586,6 +603,7 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
         priority=_priority(top),
         rank=top.get("rank"), due_at=top.get("due_at"), created_at=top.get("created_at"),
         updated_at=top.get("updated_at"),
+        **plate_signals(top),
     )
     # Only when the served item is BLOCKED: name what is blocking it, so the
     # plate is an instruction the agent can act on rather than one they discover

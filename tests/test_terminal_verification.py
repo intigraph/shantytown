@@ -65,7 +65,7 @@ def test_verification_precedes_cleanup_and_survives_crash(root, monkeypatch, cau
     def invoke(root, snapshot):
         assert not eph.lock_held(root)
         assert snapshot["result"]["cause"] == cause
-        assert snapshot["terminal_reconciliation"]["state"] == "pending"
+        assert set(snapshot["terminal_reconciliation"]) == {"key", "result"}
         calls.append("verify")
         return "verified"
 

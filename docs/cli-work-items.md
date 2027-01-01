@@ -150,9 +150,9 @@ a traffic census; sending the headers alone does not establish attribution.
 
 ## Technical gates and operator asks
 
-`st work defer ITEM bead --reason 'resume_when: closed:TARGET' --dependency-reason 'Required API/schema/artifact from TARGET'` requires a one-line technical dependency. Queue order belongs on the plate. The target inherits the waiting item's priority before the item is deferred; an unconfirmed priority write stops without replaying it. An operator ask behind a lower-priority target requires Sattler's `--sattler-reason`, recorded with the deferral. Dry runs write nothing.
+`st work defer ITEM bead --reason 'resume_when: closed:TARGET' --dependency-reason 'Required API/schema/artifact from TARGET'` requires a one-line technical dependency. Queue order belongs on the plate. The target inherits the waiting item's priority before the item is deferred; an unconfirmed priority write stops without replaying it. An operator ask behind a lower-priority target requires the administrator's `--admin-reason`, recorded with the deferral. Dry runs write nothing.
 
-Declare `repo: NAME` and/or `epic: ID` on separate notes lines. Different or unknown scopes flag Sattler through the existing natural tend pass. The pass follows at most eight gate links and performs at most 25 additional exact metadata reads; unreadable/truncated/cyclic chains retain UNKNOWN or a cycle finding and never release work based on those findings. Stall events are delivered once per chain until resolution, with a persistent delivery ledger. No additional timer is installed.
+Declare `repo: NAME` and/or `epic: ID` on separate notes lines. Different or unknown scopes flag the administrator through the existing natural tend pass. The pass follows at most eight gate links and performs at most 25 additional exact metadata reads; unreadable/truncated/cyclic chains retain UNKNOWN or a cycle finding and never release work based on those findings. Stall events are delivered once per chain until resolution, with a persistent delivery ledger. No additional timer is installed.
 
 For an original operator ask, retain these notes using the normal exact item notes update:
 
@@ -167,13 +167,13 @@ defaults to the configured operator `name` (`operator`). A deployment whose item
 already carry another prefix sets `notes_prefix` to it; notes under any other
 prefix are not read as asks.
 
-Use the original full UTC timestamp, never the item's creation/modification date. Optional `work_started_at: ...Z` records actual work start; an `in_progress` item also counts as started. After 72 hours without work the existing tend pass delivers one event to Sattler, then Hammond on the next still-unstarted pass. Failed deliveries stay pending. A quote without complete time/source gets one provenance-UNKNOWN notice to Sattler, without an age claim. Historical unannotated prose is not a registered ask; preserve and annotate its original provenance to track it.
+Use the original full UTC timestamp, never the item's creation/modification date. Optional `work_started_at: ...Z` records actual work start; an `in_progress` item also counts as started. After 72 hours without work the existing tend pass delivers one event to the administrator, then the human proxy on the next still-unstarted pass. Failed deliveries stay pending. A quote without complete time/source gets one provenance-UNKNOWN notice to the administrator, without an age claim. Historical unannotated prose is not a registered ask; preserve and annotate its original provenance to track it.
 
 ## Gate backstop digests and verdict cooldown
 
 The existing natural `st fleet tend` pass sends at most one gate-backstop digest
-per recipient per pass. Sattler receives the selected stalled chains and pending
-operator asks together; a verified ask escalation to Hammond remains a later pass.
+per recipient per pass. The administrator receives the selected stalled chains and pending
+operator asks together; a verified ask escalation to the human proxy remains a later pass.
 The 12-event and metadata-read budgets remain in force. Pending events and ask
 stages advance only after confirmed digest delivery; failed or indeterminate
 sends retain pending state without retrying within that pass.
@@ -182,12 +182,12 @@ To record a verdict on the waiting item, retain its existing notes and add:
 
 ```text
 gate_verdict: Keep this gate: required API is still pending
-gate_verdict_by: sattler
+gate_verdict_by: admin
 gate_verdict_at: 2026-10-13T22:00:00Z
 ```
 
 These are declared item metadata, not authenticated actor identity. A nonempty
-verdict attributed to Sattler with a valid timestamp suppresses new gate-backstop
+verdict attributed to the administrator (by card name) with a valid timestamp suppresses new gate-backstop
 notifications for that item for 24 hours. Future, absent, invalid, or differently
 attributed timestamps do not arm the cooldown. Pending delivery and prior ask
 stages remain recorded; normal eligibility resumes when the cooldown expires.
@@ -222,6 +222,16 @@ shape applies without guessing milestone labels or changing parent membership.
 Ordinary `st work defer` still requires its existing event and backstop checks.
 Open technical `blocks` edges also suppress native haul continuation; the next
 fresh blocker observation restores eligibility after closure.
+
+A started item also stays out of the haul while its Seeds gate waits for a
+recheck time that has not come. The stop hook, `st fleet tend`, automatic refill
+and the free list all apply this rule, the same one a context cycle uses, and
+each writes one log line with the gate's holder, reason and recheck time. The
+item returns to the haul when the recheck time passes. A gate that cannot be
+read leaves its item out as well, logged as `gate state UNKNOWN`, like an
+unreadable job record that names the item. A worker whose only started items are
+gated counts as free. The gates come from the board read each caller already
+makes; a transport whose rows carry no gate ledger is not judged here.
 
 Overseer decisions use Seeds' `ask` item type. They carry `unblocks` (the linked
 item or epic id), `default` (the fallback text), and `expires_at` (the decision

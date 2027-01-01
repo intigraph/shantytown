@@ -252,6 +252,31 @@ def test_stop_sums_transcript_tokens_idempotently(tmp_path, monkeypatch):
     assert rows == [(17, 8)]
 
 
+def test_tokens_rows_name_their_counting_and_legacy_rows_stay_null(tmp_path, monkeypatch):
+    """A row from before the column is a line-sum row (NULL); a recounted
+    session takes the current version, so a reader can tell them apart."""
+    from shantytown.harness import USAGE_COUNTING_VERSION
+    monkeypatch.setenv("SHANTY_AGENT", "kelly")
+    monkeypatch.delenv("ST_STATS_PUSHGATEWAY", raising=False)
+    legacy = sqlite3.connect(tmp_path / "stats.sqlite")
+    legacy.executescript(
+        "CREATE TABLE tokens (session TEXT PRIMARY KEY, agent TEXT NOT NULL,"
+        " input_toks INTEGER NOT NULL DEFAULT 0, output_toks INTEGER NOT NULL DEFAULT 0,"
+        " updated REAL NOT NULL);"
+        "INSERT INTO tokens VALUES ('old', 'kelly', 30, 9, 1.0), ('live', 'kelly', 30, 9, 1.0);")
+    legacy.commit()
+    legacy.close()
+    tr = tmp_path / "t.jsonl"
+    tr.write_text(json.dumps({"type": "assistant", "message": {
+        "id": "msg_a", "usage": {"input_tokens": 10, "output_tokens": 3}}}) + "\n")
+    stop = {"session_id": "live", "hook_event_name": "Stop", "transcript_path": str(tr)}
+    assert _run_capture(tmp_path, stop, monkeypatch) == 0
+    rows = sqlite3.connect(tmp_path / "stats.sqlite").execute(
+        "SELECT session, input_toks, output_toks, counting_version FROM tokens"
+        " ORDER BY session").fetchall()
+    assert rows == [("live", 10, 3, USAGE_COUNTING_VERSION), ("old", 30, 9, None)]
+
+
 def test_stop_scrubs_full_transcript_before_counting(tmp_path, monkeypatch):
     token = "synthetic_quipu_bearer_0123456789abcdef"
     token_file = tmp_path / "quipu-token"

@@ -206,7 +206,7 @@ def test_a_launch_carries_criteria_and_comments(store, monkeypatch, folded, quer
     rec, = eph.live(root)
     found = rec["item_context"]
     assert "criterion in the field" in found and "criterion in the text" in found
-    assert len(tracker.calls) == 1 and len(seen) == queries
+    assert [call[0] for call in tracker.calls] == ["show", "update"] and len(seen) == queries
     if folded:
         assert "comments could not be read, ask the launcher" in found
     else:

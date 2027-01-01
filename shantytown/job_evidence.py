@@ -58,7 +58,15 @@ def summary(rec, evidence):
     repo = publication.get('repo') or rec.get('repo')
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
+    if rec['job'] == 'review':
+        # The PR can move after the launch. A receipt that named the launch head
+        # would leave the head that was really rejected without a record.
+        head = ephemeral.reported_review_head(rec) or head
     parts = [f"Ephemeral {rec['job']}: {result['verdict'].upper()}."]
+    held = ending.get("hold") or {}
+    if (result.get("verdict") == "done" and held.get("set") is False
+            and held.get("draft") is True and held.get("controller") != "queued"):
+        parts.append("hold missing, still a draft.")
     if result.get('cause') in NEVER_RAN:
         parts.append(NEVER_RAN_NOTE.format(cause=result['cause'].capitalize()))
     kept = ephemeral.work_kept(rec)
@@ -70,7 +78,9 @@ def summary(rec, evidence):
         parts.append(f'PR: {repo}#{pr}.')
     elif checkpoint.get('branch') and checkpoint.get('head'):
         # A failed final push can leave only the earlier verified head recoverable.
-        parts.append(f"Checkpoint: {checkpoint['branch']}.")
+        # A --no-pr job's branch is its whole publication, not a checkpoint.
+        label = 'Branch only' if checkpoint.get('branch_only') else 'Checkpoint'
+        parts.append(f"{label}: {checkpoint['branch']}.")
         head = checkpoint['head']
     if head:
         parts.append(f'SHA: {head}.')

@@ -48,10 +48,10 @@ class Workflow:
 # once at import (quipu.resolve_onto).
 def _workflows_sparql(onto: str) -> str:
     return (
-        f"PREFIX aegis: <{onto}> "
+        f"PREFIX st: <{onto}> "
         "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> "
         "SELECT ?wf ?label ?target WHERE { "
-        "?policy a aegis:Policy ; aegis:assignsWorkflow ?wf ; aegis:targets ?target . "
+        "?policy a st:Policy ; st:assignsWorkflow ?wf ; st:targets ?target . "
         "OPTIONAL { ?wf rdfs:label ?label } }"
     )
 

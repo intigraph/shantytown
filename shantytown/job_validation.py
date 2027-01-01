@@ -1,14 +1,17 @@
 """Run repository checks against committed source, without the projected job kit."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -75,10 +78,27 @@ def _end_group(process):
     process.wait()
 
 
-def _run_bounded(command, *, timeout, stage, **kwargs):
+def _tee(stream, sink):
+    for line in iter(stream.readline, b""):
+        text = line.decode("utf-8", "replace")
+        sink.append(text)
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    stream.close()
+
+
+def _run_bounded(command, *, timeout, stage, transcript=None, **kwargs):
     # A new session makes the command lead its own process group, so the group
     # can be ended as a whole on Linux and macOS alike.
+    reader = None
+    if transcript is not None:
+        # A focused run is judged on what it printed as well as its exit
+        # status: a Godot script that failed to parse exited 0 and published.
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     process = subprocess.Popen(command, start_new_session=True, **kwargs)
+    if transcript is not None:
+        reader = threading.Thread(target=_tee, args=(process.stdout, transcript), daemon=True)
+        reader.start()
     try:
         return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -87,6 +107,49 @@ def _run_bounded(command, *, timeout, stage, **kwargs):
         # On every exit path (the limit, an interrupt, a normal exit that left
         # workers behind) nothing of the check may outlive the clone it runs in.
         _end_group(process)
+        if reader is not None:
+            # A process that left the group can still hold the pipe open.
+            reader.join(timeout=_GRACE)
+
+
+# Output that shows a focused command proved nothing: the code under test did
+# not load, or no test ran. Each entry is (signature named in the refusal,
+# pattern, pattern whose presence shows tests did run elsewhere in the output).
+_NO_TEST_SIGNATURES = (
+    ("Godot 'Parse Error'", re.compile(r"\bParse Error\b"), None),
+    ("Godot 'Failed to load script'", re.compile(r"Failed to load script"), None),
+    ("Python compile error", re.compile(r"^\s*(?:SyntaxError|IndentationError|TabError): ", re.M), None),
+    ("pytest 'no tests ran'", re.compile(r"^=* ?no tests ran\b", re.M), None),
+    ("unittest 'Ran 0 tests'", re.compile(r"^Ran 0 tests\b", re.M), None),
+    # `go test ./...` prints [no test files] for every package without tests,
+    # so it refuses only when no package reported a result.
+    ("go 'no test files'", re.compile(r"\[no test files\]"), re.compile(r"^(?:ok|FAIL)\s", re.M)),
+    ("go 'no tests to run'", re.compile(r"\bno tests to run\b"), None),
+    # `cargo test <filter>` that matches nothing prints "running 0 tests" and
+    # "test result: ok. 0 passed" and exits 0; doc-test and empty targets print
+    # it beside targets that ran, so only a run where no target ran refuses.
+    ("cargo 'running 0 tests'", re.compile(r"^running 0 tests?$", re.M),
+     re.compile(r"^running [1-9]\d* tests?$", re.M)),
+)
+
+
+def _no_test_signature(output, records):
+    """Name what shows that a focused run executed no test, or return None."""
+    for record in records:
+        if record["status"] == 5:
+            return "pytest exit 5 (no tests collected)"
+    if records and not any(r["when"] == "call" for record in records for r in record["reports"]):
+        return "pytest ran zero tests"
+    if records:
+        # pytest ran a test, so its output is its own: a -v run prints test ids,
+        # and this module's own ids name "Parse Error", which refused a pass.
+        return None
+    for name, pattern, ran in _NO_TEST_SIGNATURES:
+        match = pattern.search(output)
+        if match and not (ran and ran.search(output)):
+            line = output[output.rfind("\n", 0, match.start()) + 1:].split("\n", 1)[0].strip()
+            return f"{name}: {line[:200]}"
+    return None
 
 
 def _declared_limit(checkout):
@@ -110,11 +173,31 @@ def _declared_limit(checkout):
 _PYTEST_PLUGIN = r'''
 import json
 import os
+import sys
 from pathlib import Path
 import uuid
 
 _reports = []
 _selected = []
+
+try:
+    import pytest
+except ImportError:  # the plugin is only ever loaded by pytest itself
+    pytest = None
+
+if pytest is not None:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_cmdline_main(config):
+        # Before xdist sizes the run: an explicit -n above the job's share is cut to it.
+        cap = int(os.environ.get("ST_VALIDATION_MAX_WORKERS") or 0)
+        if cap > 0 and hasattr(config.option, "maxprocesses"):
+            current = config.option.maxprocesses
+            config.option.maxprocesses = min(current, cap) if current else cap
+            asked = getattr(config.option, "numprocesses", None)
+            if isinstance(asked, int) and asked > cap:
+                sys.stderr.write(f"st validation: -n {asked} capped to {cap} workers, "
+                                 "the job's share of the host\n")
+        yield
 
 def pytest_collection_modifyitems(session, config, items):
     wanted = json.loads(os.environ.get("ST_VALIDATION_IDS", "null"))
@@ -135,7 +218,50 @@ def pytest_sessionfinish(session, exitstatus):
 '''
 
 
-def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT, prepare=None):
+def _test_share_env(temp, env):
+    """Workers and pytest temp for one validation run, set after any preparation.
+
+    `temp` is this run's own folder, removed when validate() ends. Inside a job
+    the worker cap is the job's share (test_share.validation_workers) and also
+    caps an explicit -n.
+    """
+    from . import test_share
+    values = {test_share.TEMPROOT_ENV: str(temp)}
+    workers = test_share.validation_workers(env)
+    if workers:
+        values[test_share.WORKERS_ENV] = str(workers)
+        values["ST_VALIDATION_MAX_WORKERS"] = str(workers)
+    return values
+
+
+def _added_line(command, added):
+    """The job's command as it was given, and each setting st added to its run."""
+    shown = " ".join(command) if isinstance(command, (list, tuple)) else str(command)
+    parts = [f"{key}={value}" for key, value in sorted(added.items())]
+    if "ST_VALIDATION_MAX_WORKERS" in added:
+        parts.append(f"an explicit pytest -n above {added['ST_VALIDATION_MAX_WORKERS']} "
+                     "is cut to it (the job's share of the host)")
+    return f"Check command as given: {shown}\nst added: " + "; ".join(parts)
+
+
+@contextmanager
+def _pytest_temp():
+    """A temp folder for this validation's pytest runs, removed when it ends.
+
+    Inside the job's pytest temp root when the job has one, so a run killed before
+    its cleanup still goes with the job's teardown; never under the worktree,
+    whose .git and pyproject.toml would sit above every test's tmp_path.
+    """
+    from . import test_share
+    parent = os.environ.get(test_share.TEMPROOT_ENV)
+    if not parent or not Path(parent).is_dir() or Path(parent).is_symlink():
+        parent = None
+    with tempfile.TemporaryDirectory(prefix="st-validation-", dir=parent) as directory:
+        yield Path(directory)
+
+
+def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT, prepare=None,
+                transcript=None, temp=None):
     env = dict(os.environ)
     if prepare is None:
         manifest = checkout / "pyproject.toml"
@@ -168,8 +294,23 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT
     env["PYTEST_PLUGINS"] = ",".join(filter(None, [env.get("PYTEST_PLUGINS"), "st_validation_receipt"]))
     env["ST_VALIDATION_RECEIPTS"] = str(receipts)
     env["ST_VALIDATION_IDS"] = json.dumps(ids)
-    returncode = _run_bounded(command, cwd=checkout, env=env, timeout=timeout, stage="the check command")
+    if temp is not None:
+        added = _test_share_env(temp, env)
+        env.update(added)
+        # An `-n 8` that quietly ran 2 workers read as a slow suite, not as st's cap.
+        print(_added_line(command, added), flush=True)
+    returncode = _run_bounded(command, cwd=checkout, env=env, timeout=timeout,
+                              stage="the check command", transcript=transcript)
     records = [json.loads(path.read_text()) for path in receipts.glob("*.json")]
+    signature = _no_test_signature("".join(transcript), records) if transcript is not None else None
+    if signature and returncode:
+        # The run failed by its own status, and that status is what it returns;
+        # the signature only says why.
+        print(f"focused validation: {signature}", file=sys.stderr)
+    elif signature:
+        raise Refused(f"focused validation refused: {signature}; the focused command ran no "
+                      "test, so it proves nothing about the change. Make the test load and run, "
+                      "then re-test")
     failures = {r["id"] for record in records for r in record["reports"] if r["outcome"] == "failed"}
     # A filtered base session may select nothing; coverage is proved across all
     # sessions below. Collection/internal errors never establish a test outcome.
@@ -181,7 +322,7 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT
     return returncode, failures, calls, proved
 
 
-def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None):
+def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None, focused=False):
     """Validate the exact candidate in a disposable local clone, preserving failures.
 
     Provisioned hooks may be read-only and instruction blocks need not satisfy
@@ -191,6 +332,9 @@ def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None):
 
     The limit per run is `timeout` when given, else the candidate's declared
     [tool.shantytown.validation] timeout, else DEFAULT_TIMEOUT.
+
+    A `focused` run is also refused when its output shows that no test ran:
+    zero pytest tests, or a parse, compile or load error (_NO_TEST_SIGNATURES).
     """
     workspace = Path(workspace).resolve()
     if not command:
@@ -205,7 +349,8 @@ def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None):
     head = git("rev-parse", "HEAD")
     scratch = workspace / ".work"
     scratch.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="validation-", dir=scratch) as directory:
+    with tempfile.TemporaryDirectory(prefix="validation-", dir=scratch) as directory, \
+            _pytest_temp() as temp:
         checkout = Path(directory) / "source"
         subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout",
                         str(workspace), str(checkout)], check=True)
@@ -218,7 +363,9 @@ def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None):
         candidate_scratch = Path(directory) / "candidate-receipts"
         candidate_scratch.mkdir()
         options = {"prepare": prepare} if prepare is not None else {}
-        code, failures, _, proved = _run_checks(command, checkout, candidate_scratch, timeout=timeout, **options)
+        options["temp"] = temp
+        code, failures, _, proved = _run_checks(command, checkout, candidate_scratch, timeout=timeout,
+                                                transcript=[] if focused else None, **options)
         if code:
             return code
         if not proved:
@@ -277,7 +424,7 @@ def main(argv=None):
         command.pop(0)
     try:
         status = validate(Path.cwd(), command, base_ref=args.base_ref,
-                          timeout=args.timeout, prepare=args.prepare)
+                          timeout=args.timeout, prepare=args.prepare, focused=args.focused)
         if status == 0 and args.focused:
             head = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True,
                                   text=True, check=True).stdout.strip()

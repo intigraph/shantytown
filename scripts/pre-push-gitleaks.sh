@@ -24,8 +24,15 @@
 # gitleaks ABSENT => FAIL OPEN, LOUDLY, the same policy as the scrub guard: a push
 # guard that hard-fails on an unprovisioned machine gets removed the same day.
 #
+# THE REPORT GOES TO A PRIVATE TEMP FILE, never --report-path /dev/stdout. gitleaks
+# 8.30.1 opens the report path itself; inside $(...) it got "permission denied" on
+# /dev/stdout and exited 1, and reading rc=1 as "credential found" refused EVERY clean
+# push as soon as gitleaks was installed. So rc=1 counts as a credential only when the
+# report holds at least one finding; rc=1 with an empty, missing or unreadable report
+# is a scan that did not run, and is refused as one.
+#
 #   exit 0  no credential in the pushed range (or gitleaks absent: loud warning)
-#   exit 1  a credential was found: push refused
+#   exit 1  a credential was found, or the scan could not run: push refused
 set -uo pipefail
 
 ZERO=0000000000000000000000000000000000000000
@@ -50,8 +57,12 @@ selftest() {
   printf 'ghp_%s\n' "Zx9Qw3Er5Ty7Ui9Op1As3Df5Gh7Jk9Lz1Xc3" >> leak.txt
   git add leak.txt; git commit -qm leak
   out=$(run "$base"); rc=$?
-  if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'REFUSED'; then echo "ok   planted token refused"
-  else echo "FAIL planted token NOT refused (rc=$rc): $out"; fail=1; fi
+  # Refused AS A CREDENTIAL with the finding listed: a scan error also exits 1, so
+  # "REFUSED" alone would pass even when gitleaks never read the commits.
+  if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'a credential in the commits' \
+     && printf '%s' "$out" | grep -qE '^    [^ ].*leak\.txt:[0-9]+  commit ' \
+     && ! printf '%s' "$out" | grep -q 'could not scan'; then echo "ok   planted token refused, finding listed"
+  else echo "FAIL planted token NOT refused as a listed finding (rc=$rc): $out"; fail=1; fi
   printf '%s' "$out" | grep -q 'Zx9Qw3Er5Ty7' && { echo "FAIL the refusal re-printed the secret"; fail=1; } || echo "ok   refusal output is redacted"
   # 3. only the pushed range: the old leak is not re-scanned by a later clean push
   base=$(git rev-parse HEAD)
@@ -67,6 +78,14 @@ selftest() {
   # 5. deletion push scans nothing
   out=$(printf 'refs/heads/x %s refs/heads/x %s\n' "$ZERO" "$base" | bash "$SELF" origin url 2>&1); rc=$?
   [ "$rc" -eq 0 ] && echo "ok   ref deletion allowed" || { echo "FAIL deletion refused: $out"; fail=1; }
+  # 6. a scanner that exits 1 without writing a finding is an ERROR, not a credential
+  #    (the /dev/stdout defect: rc=1 and an empty report refused every clean push).
+  printf '#!/bin/sh\necho "open report: permission denied" >&2\nexit 1\n' > "$t/broken-gitleaks"
+  chmod +x "$t/broken-gitleaks"
+  out=$(GITLEAKS_BIN="$t/broken-gitleaks" run "$base"); rc=$?
+  if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'could not scan' \
+     && ! printf '%s' "$out" | grep -q 'a credential in the commits'; then echo "ok   scanner error refused as could-not-scan"
+  else echo "FAIL scanner error not refused as could-not-scan (rc=$rc): $out"; fail=1; fi
   [ "$fail" -eq 0 ] && echo "PASS" || echo "FAIL"
   return "$fail"
 }
@@ -80,7 +99,35 @@ if [ -z "$GITLEAKS" ]; then
   exit 0
 fi
 
+# Prints the redacted findings of a report; succeeds only when it holds at least one.
+# A report that is missing, unreadable, not a list or empty is NOT a finding.
+list_findings() {
+  python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        found = json.load(fh)
+except Exception:
+    sys.exit(1)
+if not isinstance(found, list) or not found:
+    sys.exit(1)
+for x in found:
+    x = x if isinstance(x, dict) else {}
+    print("    %s  %s:%s  commit %s  (%s)" % (x.get("RuleID", "?"), x.get("File", "?"),
+          x.get("StartLine", "?"), str(x.get("Commit", ""))[:10], str(x.get("Match", ""))[:40]))
+' "$1"
+}
+
+could_not_scan() {
+  echo "✗ REFUSED by pre-push-gitleaks: gitleaks could not scan $1 ($2)." >&2
+  echo "  A scan that cannot run must not report clean." >&2
+}
+
 refused=0
+work=$(mktemp -d "${TMPDIR:-/tmp}/pre-push-gitleaks.XXXXXX") || {
+  could_not_scan "this push" "no private temp directory for the report"; exit 1; }
+trap 'rm -rf "$work"' EXIT
+report="$work/report.json"
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -n "${local_sha:-}" ] || continue
   [ "$local_sha" = "$ZERO" ] && continue                       # deleting a ref
@@ -89,24 +136,23 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   else
     range="$remote_sha..$local_sha"
   fi
-  out=$("$GITLEAKS" git . --log-opts="$range" --redact --no-banner --exit-code 1 \
-        --log-level error --report-format json --report-path /dev/stdout 2>/dev/null)
+  rm -f "$report"   # a previous ref's report must never be read as this one's
+  # stdin is the ref list this loop reads; gitleaks must not consume it.
+  "$GITLEAKS" git . --log-opts="$range" --redact --no-banner --exit-code 1 \
+        --log-level error --report-format json --report-path "$report" \
+        </dev/null >/dev/null 2>&1
   rc=$?
-  if [ "$rc" -eq 1 ]; then
+  if [ "$rc" -eq 0 ]; then
+    continue
+  elif [ "$rc" -eq 1 ] && listing=$(list_findings "$report"); then
     refused=1
     echo "✗ REFUSED by pre-push-gitleaks: a credential in the commits being pushed ($local_ref):" >&2
-    printf '%s' "$out" | python3 -c '
-import json,sys
-try: f=json.load(sys.stdin)
-except Exception: f=[]
-for x in f: print("    %s  %s:%s  commit %s  (%s)" % (x["RuleID"], x["File"], x["StartLine"], x["Commit"][:10], x.get("Match","")[:40]))
-' >&2
+    printf '%s\n' "$listing" >&2
     echo "  Remove the secret (rewrite the commits; rotate it if it was ever real)." >&2
     echo "  A deliberate test fixture: add  gitleaks:allow  on that line." >&2
-  elif [ "$rc" -ne 0 ]; then
+  else
     refused=1
-    echo "✗ REFUSED by pre-push-gitleaks: gitleaks could not scan $local_ref (rc=$rc)." >&2
-    echo "  A scan that cannot run must not report clean." >&2
+    could_not_scan "$local_ref" "rc=$rc, and its report holds no finding"
   fi
 done
 exit "$refused"

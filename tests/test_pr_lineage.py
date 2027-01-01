@@ -37,12 +37,11 @@ def test_publish_then_pointer_then_close(candidate):
     result = publish(forge)
     assert result["lineage"] == [{"number": 1, "head": OTHER, "action": "closed"}]
     assert [path for path, _ in forge.events] == [f"repos/{REPO}/pulls",
-        f"repos/{REPO}/issues/1/comments", f"repos/{REPO}/pulls/1",
-        f"repos/{REPO}/issues/99/comments"]
+        f"repos/{REPO}/issues/1/comments", f"repos/{REPO}/pulls/1"]
     assert "/pull/99" in forge.events[1][1]["body"]
-    overlap_comment = forge.events[3][1]["body"]
-    assert f"PR #1 @ {OTHER}" in overlap_comment
-    assert "src/shared.py" in overlap_comment
+    successor_body = forge.events[0][1]["body"]
+    assert f"PR #1 @ {OTHER}" in successor_body
+    assert "src/shared.py" in successor_body
     assert result["draft"] is False
 
 

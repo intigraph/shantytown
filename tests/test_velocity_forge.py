@@ -666,3 +666,43 @@ def test_late_success_cannot_prove_merge(world):
 
     with pytest.raises(cv.BudgetSpent):
         vf.github(budget, get=late).merged_commit("o/r", 5)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_timeout_retries_only_one_listing_in_pass(tmp_path, monkeypatch, world, persistent):
+    world.gh.add("o/r")
+    world.fj.add("o/r").add("o/quiet")
+
+    def timeout(path):
+        if not persistent:
+            world.gh.override.clear()
+        raise subprocess.TimeoutExpired("gh", 30)
+
+    world.gh.override = {r"/issues\?": timeout}
+    data, _ = _pass(tmp_path, monkeypatch, world)
+    assert world.gh.calls.count("repos/o/r") == 1
+    assert world.gh.calls[1] == world.gh.calls[2]
+    assert data["complete"] is not persistent
+    if persistent:
+        assert len(world.gh.calls) == 3 and "repos" not in data
+    else:
+        assert data["repos"]["github.com/o.r"]["merges"] == []
+
+
+def test_timeout_retry_shares_deadline_and_single_allowance():
+    now, calls = [0], []
+
+    def timeout(path, *, timeout):
+        calls.append(timeout)
+        now[0] += 30
+        raise subprocess.TimeoutExpired("gh", timeout)
+
+    provider = vf.github(vf.Budget(80, clock=lambda: now[0]), get=timeout)
+    with pytest.raises(cv.Unknown, match="TimeoutExpired"):
+        provider.read("o/r")
+    with pytest.raises(cv.BudgetSpent):
+        provider.read("o/s")
+    assert calls == [30, 30, 20]
+    with pytest.raises(cv.BudgetSpent):
+        vf.github(vf.Budget(10, clock=lambda: now[0]), get=timeout).read("o/r")
+    assert calls == [30, 30, 20, 10]

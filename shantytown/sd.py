@@ -20,7 +20,7 @@ Selected by SHANTY_BACKEND=seeds (opt-in). Configuration, from the deployment
 env like the other SHANTY_* keys:
   SHANTY_SD_STORE  path to a local seeds store, or
   SHANTY_SD_QUIPU  base URL of the quipu server holding the board
-  SHANTY_SD_PREFIX the board's id prefix (e.g. aegis). REQUIRED: a fresh or
+  SHANTY_SD_PREFIX the board's id prefix (e.g. proj). REQUIRED: a fresh or
                    wrong store reports sd's default prefix, so this is what
                    catches a mistyped store in quipu mode
   SHANTY_SD_BIN    the sd binary (default: sd)
@@ -34,10 +34,11 @@ import subprocess
 from dataclasses import dataclass
 
 from .item_status import PLATE_STATUSES
-from .br import BrTracker, _failure_reason
+from .br import BrTracker, _failure_reason, _unknown_msg_ack
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
+from .job_names import looks_like_job
 from .protocols import ExternalGateConflict, WorkItem
 from .inbox import MESSAGE_PREFIXES, NATIVE_INBOX_LIMIT, is_message, is_board_message, is_unworkable
 
@@ -58,6 +59,12 @@ class HaulRefused(RuntimeError):
 
 class CreateRefused(RuntimeError):
     """Seeds refused create with exit 5; no new item was written."""
+
+
+class BlockerCommandError(RuntimeError):
+    def __init__(self, returncode):
+        self.returncode = returncode
+        super().__init__(f"selected Seeds blocker operation UNKNOWN (exit {returncode})")
 
 
 class StoreUnproven(RuntimeError):
@@ -127,7 +134,7 @@ class SdTracker(BrTracker):
     def terminal_restore(self, prepared):
         row = prepared['before']
         if (not isinstance(row.get('assignee'), str)
-                or not row['assignee'].startswith('eph-')
+                or not looks_like_job(row['assignee'])
                 or type(row.get('revision')) is not int):
             raise ValueError('terminal ownership CAS precondition unknown')
         self.update(row['id'], assignee=prepared['owner'],
@@ -241,24 +248,28 @@ class SdTracker(BrTracker):
             args.append(f"--recheck-at={deadline}")
         return change("gate", *args)
 
-    def defer_dependency(self, item_id, blocker, reason):
-        """Verify the native edge before releasing the active item to its gate."""
-        result = self._bd_for(item_id, "dep", "add", item_id, blocker,
-                              "--done-when", "closed", "--json")
-        # Even an error may follow commit. Observe the exact edge, never retry.
+    def _has_dependency(self, item_id, blocker):
         observed = self._bd_for(item_id, "dep", "list", item_id, "--json")
         if observed.returncode != 0:
             raise RuntimeError("dependency readback failed; edge outcome UNKNOWN")
         rows = json.loads(observed.stdout)
-        if not isinstance(rows, list) or not any(
-                isinstance(row, dict) and row.get("issue_id") == item_id
-                and row.get("depends_on_id") == blocker and row.get("type") == "blocks"
-                for row in rows):
-            raise RuntimeError("dependency edge not verified")
-        if result.returncode != 0:
-            from .br import redact_cause
-            cause = redact_cause(result.stderr.strip() or result.stdout.strip())
-            raise RuntimeError(f"sd dep add failed (exit {result.returncode}); edge observed: {cause}")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError("dependency list unreadable")
+        return any(row.get("issue_id") == item_id and row.get("depends_on_id") == blocker
+                   and row.get("type") == "blocks" for row in rows)
+
+    def defer_dependency(self, item_id, blocker, reason):
+        """Verify the native edge before releasing the active item to its gate."""
+        if not self._has_dependency(item_id, blocker):
+            result = self._bd_for(item_id, "dep", "add", item_id, blocker,
+                                  "--done-when", "closed", "--json")
+            # Even an error may follow commit. Observe the exact edge, never retry.
+            if not self._has_dependency(item_id, blocker):
+                raise RuntimeError("dependency edge not verified")
+            if result.returncode != 0:
+                from .br import redact_cause
+                cause = redact_cause(result.stderr.strip() or result.stdout.strip())
+                raise RuntimeError(f"sd dep add failed (exit {result.returncode}); edge observed: {cause}")
         current = self.defer_read(item_id)
         from .protocols import BLOCKER_KIND_LABELS
         notes, force = self._merged_notes(item_id, reason)
@@ -270,7 +281,7 @@ class SdTracker(BrTracker):
         updated = self._bd_for(item_id, *args)
         current = self.defer_read(item_id)
         if (updated.returncode != 0 or current.status != "open" or current.defer_until
-                or reason not in (current.notes or "")
+                or current.notes != notes
                 or set(current.labels) & set(BLOCKER_KIND_LABELS.values())):
             raise RuntimeError("dependency release update readback unproven")
 
@@ -360,6 +371,37 @@ class SdTracker(BrTracker):
             raise CloseConflict(item_id)
         if result.returncode != 0:
             raise RuntimeError('fenced close outcome UNKNOWN; read back before retry')
+
+    def job_status(self, item_id, *, revision, comment=None, closed_children=None, **fields):
+        """One guarded write of a job's own item: claim it, release it or close it.
+
+        `sd close` has no revision guard and would leave the claim to a second
+        write. Not update(): its capacity notice reads the owner's whole plate,
+        and giving an item back to its owner assigns no new work.
+        """
+        if type(revision) is not int or revision < 1 or set(fields) - {
+                'status', 'assignee', 'external_ref', 'add_labels', 'remove_labels'}:
+            raise ValueError('job status write requires an exact revision and known fields')
+        guard = []
+        labels = [f'--{verb}-label={label}' for verb in ('add', 'remove')
+                  for label in fields.pop(verb + '_labels', ())]
+        if fields.get('status') == 'closed':
+            from .crew_velocity import valid_children
+            if not comment or not valid_children(item_id, closed_children):
+                raise ValueError('closing requires a comment and the exact closed children')
+            if self.close_fence_covers_children:
+                # A local store refuses this flag; only this host writes there.
+                guard = ['--if-closed-children=' + json.dumps(closed_children)]
+        result = self._bd_for(
+            item_id, 'update', item_id,
+            *(f"--{key.replace('_', '-')}={value}" for key, value in fields.items()),
+            *labels, f'--if-revision={revision}', *guard,
+            *(['--transition-comment=' + comment] if comment else []), '--json')
+        if result.returncode == 4:
+            from .br import UpdateConflict
+            raise UpdateConflict(dict(code='CONFLICT', message='item revision changed', details={}))
+        if result.returncode != 0:
+            raise RuntimeError(f'job status write refused or UNKNOWN (sd exit {result.returncode})')
 
     def release_stranded(self, row, comment, *, operator_stopped=False):
         """One CAS transaction includes its preservation comment; no fallback."""
@@ -652,6 +694,33 @@ class SdTracker(BrTracker):
             raise RuntimeError("sd msg read receipts incomplete or unreadable")
         return Answer.complete_read(value, how="sd msg read: receipts cover every requested ID")
 
+    def ack_message(self, ident: str, *, to: str, window: str) -> bool | None:
+        """Conditionally mark one message read; None when this sd has no `msg ack`.
+
+        False means `to` had no unread message `ident` in `window`, and does not
+        say which part failed. Support is learned from the first call's refusal:
+        a `--help` probe would cost the call this verb exists to save.
+        """
+        if getattr(self, "_message_ack_unsupported", False):
+            return None
+        try:
+            result = self._bd("msg", "ack", ident, "--to", to, "--window", window, "--json")
+        except subprocess.TimeoutExpired as error:
+            # The mark may have landed. Repeating the same ack is safe.
+            raise RuntimeError(f"sd msg ack UNKNOWN: no answer in {error.timeout}s") from error
+        if result.returncode:
+            if _unknown_msg_ack(result):
+                self._message_ack_unsupported = True
+                return None
+            raise RuntimeError(f"sd msg ack UNKNOWN: {_failure_reason(result)}")
+        try:
+            value = json.loads(result.stdout)
+            if value["id"] != ident or type(value["marked"]) is not bool:
+                raise ValueError("receipt differs")
+        except (ValueError, KeyError, TypeError) as error:
+            raise RuntimeError("sd msg ack answer UNKNOWN") from error
+        return value["marked"]
+
     def create_inbox_message(self, title: str, *, delivery_key: str, **fields) -> WorkItem:
         """Retry only CAS conflicts, using the SDK's existing keyed create.
 
@@ -922,7 +991,7 @@ class SdTracker(BrTracker):
     def _blocker_result(self, *args):
         result = self._bd("blockers", *args, "--json")
         if result.returncode:
-            raise RuntimeError("selected Seeds blocker operation UNKNOWN")
+            raise BlockerCommandError(result.returncode)
         value = json.loads(result.stdout)
         if not isinstance(value,dict):
             raise ValueError("invalid blocker response")
@@ -986,6 +1055,12 @@ class SdTracker(BrTracker):
         value=self._blocker_result("ack",identifier,event_id,"--receipt",receipt)
         if "tx" not in value or (value["tx"] is not None and type(value["tx"]) is not int):
             raise ValueError("unlock ACK result UNKNOWN")
+
+    def board_dependencies(self, ids):
+        """One bounded detail read for links the open listing only counts."""
+        result = self._bd("show", *ids, "--comments-limit", "0", "--json")
+        result.check_returncode()
+        return json.loads(result.stdout)
 
     def blocked_alert_snapshot(self):
         """Keep dependency evidence local to one sweep. A correction can run between sweeps."""
@@ -1231,8 +1306,11 @@ class SdTracker(BrTracker):
                 self._directive_index = None
         return annotate(rows, self._directive_index)
 
-    def plate_rows(self, agent: str) -> Answer[list[dict]]:
+    def plate_rows(self, agent: str, *, readiness: bool = False) -> Answer[list[dict]]:
         """Query both accepted owner spellings before selecting the plate.
+
+        `readiness` adds a `ready` verdict to each projected row, inside the
+        same requests. Other transports cannot and return their rows without it.
 
         Reading every active issue and filtering its owner locally costs a
         whole-board read on a remote store. Selection still uses br's ranking,
@@ -1249,7 +1327,8 @@ class SdTracker(BrTracker):
         if projected:
             from .seeds_plate import owner_rows
             self._plate_projection_candidates.pop(agent, None)
-            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True)
+            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True,
+                              **({"readiness": True} if readiness else {}))
             self._decision_candidates[agent] = full
             answer = (Answer.complete_read([row for row in full.exact()
                       if row["status"] in PLATE_STATUSES], how=full.how)
@@ -1358,12 +1437,25 @@ class SdTracker(BrTracker):
         from .seeds_plate import comment_landed
         return comment_landed(self.prove_store(), identifier, index, body, timeout=self.timeout)
 
-    def closed_statuses(self, identifiers) -> Answer[dict[str, bool | None]] | None:
+    def pull_request_records(self, address: str, job: str | None = None) -> Answer[list[dict]] | None:
+        """None when this board is not the shared one, so nothing is recorded there."""
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import pull_request_records
+        return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
+
+    def review_results(self, repo: str, pr: int) -> Answer[list[dict]] | None:
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import review_results
+        return review_results(self.prove_store(), repo, pr, timeout=self.timeout)
+
+    def closed_statuses(self, identifiers, *, batch_size=25) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():
             return None
         from .seeds_plate import closed_statuses
         return Answer.complete_read(
-            closed_statuses(self.prove_store(), identifiers, timeout=self.timeout),
+            closed_statuses(self.prove_store(), identifiers, timeout=self.timeout, batch_size=batch_size),
             how="candidate condition map; every requested target present, unknown verdicts explicit")
 
     @staticmethod
@@ -1383,7 +1475,8 @@ class SdTracker(BrTracker):
         return sorted(rows, key=key)
 
     def tend_rows(self, owners):
-        result = self.feed_rows(owners)
+        # The sweep reads its anchors separately and logs their gates there.
+        result = self.feed_rows(owners, log=lambda text: None)
         if result is None:
             return None
         ready, active = result
@@ -1423,7 +1516,10 @@ class SdTracker(BrTracker):
             proof, None, feed_owners=(owner,), active_only=True,
             include_waits=True, timeout=self.timeout).exact())
         # Active status proves neither closed dependencies nor a lapsed external
-        # gate. The shared readiness projection reobserves both each pass.
+        # gate. The shared readiness projection reobserves both each pass, but
+        # it drops a gated item without a word, so name those first.
+        from .plate_capacity import drop_gated
+        rows = drop_gated(rows)
         ready = self._candidate_ready(rows, proof)
         return Answer.complete_read(self._tend_order([r for r in rows if r["id"] in ready]),
                                     how="owner-scoped unblocked haul active anchors")
@@ -1449,7 +1545,7 @@ class SdTracker(BrTracker):
         from .seeds_plate import ready_count
         return ready_count(self.prove_store(), timeout=self.timeout)
 
-    def feed_rows(self, owners: list[str]) -> tuple[list[dict], list[dict]] | None:
+    def feed_rows(self, owners: list[str], *, log=None) -> tuple[list[dict], list[dict]] | None:
         """Complete Rule Zero fields scoped to idle workers and unassigned work.
 
         A failed native projection raises; it cannot authorize a hydration
@@ -1463,7 +1559,9 @@ class SdTracker(BrTracker):
                                     feed_owners=tuple(owners),
                                     timeout=self.timeout).exact())
         ready = [row for row in rows if row["status"] == "open"]
-        active = [row for row in rows if row["status"] == "in_progress"]
+        # Readiness drops a gated item without a word; name it here.
+        from .plate_capacity import drop_gated
+        active = drop_gated([row for row in rows if row["status"] == "in_progress"], log)
         ids = self._candidate_ready(ready + active)
         return ([row for row in ready if row["id"] in ids],
                 [row for row in active if row["id"] in ids])
@@ -1879,7 +1977,7 @@ class SdTracker(BrTracker):
             finally:
                 # A write that timed out or raised may still have landed.
                 if not read_only:
-                    if (translated[:2] in (["msg", "send"], ["msg", "read"])
+                    if (translated[:2] in (["msg", "send"], ["msg", "read"], ["msg", "ack"])
                             and result is not None and result.returncode == 0):
                         seeds_read_cache.invalidate_stale(message_only=True)
                     else:

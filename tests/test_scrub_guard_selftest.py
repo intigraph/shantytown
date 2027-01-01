@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+import pytest
+
 
 def snapshot(root):
     return {str(p.relative_to(root)): (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
@@ -99,6 +101,10 @@ exec "$REAL_GIT" "$@"
                 'stdout': result.stdout, 'stderr': result.stderr}
 
 
+# Each test runs several full guard --selftest probes (up to 90 s each); the
+# global 120 s pytest timeout ends the worker under load. Same as the slow
+# hook test in test_push_every_remote.py.
+@pytest.mark.timeout(400)
 class SelftestSetupFailureTests(unittest.TestCase):
     guard = Path(__file__).resolve().parents[1] / 'scripts' / 'pre-push-scrub-guard.sh'
 

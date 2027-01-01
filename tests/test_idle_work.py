@@ -40,7 +40,8 @@ def test_idle_page_retry_and_metric_reset(tmp_path):
     assert push.call_count == 3
     tick(1900, {})
     assert 'shantytown_crew_idle_ready_over_15m 0' in idle_work.metrics(tmp_path, now=1901)
-    expired = idle_work.metrics(tmp_path, now=3000)
+    assert 'coverage_seconds_24h' in idle_work.metrics(tmp_path, now=1900 + idle_work.MAX_GAP)
+    expired = idle_work.metrics(tmp_path, now=1901 + idle_work.MAX_GAP)
     assert 'idle_ready_timestamp_seconds 1900\n' in expired
     assert 'idle_ready_over_15m 0\n' in expired
     assert 'coverage_seconds_24h' not in expired
@@ -227,9 +228,10 @@ def test_tend_rate_limits_repeated_terminal_notice_without_losing_it(tmp_path,mo
 def test_unknown_fetch_retries_on_next_natural_tend_tick(tmp_path,monkeypatch):
     import subprocess
     from shantytown import cli
-    from tests.test_tend import _Args,_Panes,_roster
+    from tests.test_tend import _Args,_Panes,_roster,_wired
     _roster(tmp_path,{'worker':{'role':'worker','pane':'p-worker'}})
-    monkeypatch.setattr(cli,'Tmux',lambda *a,**kw:_Panes(live={'p-worker'}))
+    monkeypatch.setattr(cli, "Tmux", lambda *a, **kw: _Panes(
+        live={"p-worker"}, cmdlines={"p-worker": _wired(tmp_path / "settings.json")}))
     requests=cycle.Requests(tmp_path);requests.request('worker','checkpoint')
     calls=[]
     def timeout(*a,**kw):
@@ -297,7 +299,7 @@ def test_coverage_follows_rotating_crew_and_excludes_long_gaps(tmp_path):
     tick(300, 'three')
     tick(600)
     tick(900, 'one')
-    sample = tick(1801, 'one')
+    sample = tick(901 + idle_work.MAX_GAP, 'one')
     assert sample[prefix + 'over_15m'] == '0'
     assert float(sample[prefix + 'crew_seconds_24h']) == 900
     assert float(sample[prefix + 'coverage_seconds_24h']) == 900

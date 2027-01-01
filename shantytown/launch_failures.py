@@ -23,11 +23,13 @@ import re
 import stat
 import sys
 
+from . import job_names
+
 MAX_AGE = 90 * 86400
 MAX_COUNT = 1024
 #: Five frames of 16 KiB, each byte escaped at worst sixfold, fit in this.
 TRACE_READ_BYTES = 1024 * 1024
-_FILE = re.compile(r'(eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?)\.([0-9]{1,16})\.json\Z')
+_FILE = re.compile(rf'({job_names.ANY})\.([0-9]{{1,16}})\.json\Z')
 _TICKET_REASON = 'startup delivery failed (PaneSubmissionUnverified: '
 
 

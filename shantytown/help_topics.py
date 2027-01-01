@@ -91,6 +91,12 @@ HAUL — the self-feeding queue
   A haul is the set of READY items already assigned to you. It advances itself:
   close one and the next is served at your stop. Nobody dispatches per item.
 
+  WITH AN EPHEMERAL POOL
+    Turn each item into a job, independent items at the same time. A lead or the
+    administrator starts it: st agent spawn --ephemeral --job task --item <id>
+    --repo OWNER/NAME. Others ask their lead. Do by hand only what improves your
+    lane or what no job can do.
+
   RELEASING AN ITEM — a bare status change does NOT stop the re-serve
     done            {close}
     CI/review wait  stay in_progress; record the exact wake on the item

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from forge_fixtures import FORGEJO
 from test_ephemeral import store  # noqa: F401
 
 from shantytown import cli, ephemeral as eph, pr_auto_merge as auto, pr_events as pe
@@ -608,6 +609,74 @@ def test_report_attempts_auto_merge_even_when_signed_record_is_unproved(store, m
     assert calls[0][1]["review_job"]["name"] == job["name"]
     summary = eph.read(root, job["name"])["result"]["summary"]
     assert "armed" in summary and problem in summary
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_review_only_host_approves_and_says_landing_is_elsewhere(store, monkeypatch, capsys, forge):
+    """A declared review-only host: the APPROVE stands, nothing is armed or
+    written, and both the result and the PR comment say where landing is."""
+    from shantytown import config, gate_verdict as gv
+    from test_ephemeral import _attended_review, _st
+    root, job = _attended_review(store, monkeypatch)
+    if forge == FORGEJO:
+        eph.write(root, dict(eph.read(root, job["name"]), forge="forgejo"))
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        config.Ephemeral(review_only=True), None))
+    bodies = []
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda rec, verdict, head, body:
+                        bodies.append(body)
+                        or ("https://example.test/review", "posted"))
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("armed"))
+    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a, **k: pytest.fail("landed"))
+    monkeypatch.setattr(gv, "write", lambda *a, **k: pytest.fail("verdict written"))
+    capsys.readouterr()
+    # The fixture's item/evidence stubs end CANNOT_TELL on their own; what
+    # matters is that no landing or verdict problem is added to them.
+    assert _st(root, "--report", "--verdict", "approve", "--head", HEAD,
+               "--summary", "reviewed") in (cli.OK, cli.CANNOT_TELL)
+    err = capsys.readouterr().err
+    assert "auto-merge" not in err and "verdict" not in err
+    rec = eph.read(root, job["name"])
+    summary = rec["result"]["summary"]
+    assert rec["result"]["verdict"] == "approve"
+    assert cli.REVIEW_ONLY_LANDING in summary and cli.REVIEW_ONLY_LANDING in bodies[0]
+    assert "unproved" not in summary and "verdict_graph is unset" not in summary
+    assert rec["landing"]["state"] == "elsewhere"
+    # Somebody must still land it: the result reaches a lead.
+    assert eph.lifecycle_route(rec) == eph.TO_LEAD
+
+
+def test_unset_verdict_graph_without_the_declaration_still_reports_as_today(store, monkeypatch, capsys):
+    """The control: the same host without review_only keeps today's warnings."""
+    from shantytown import config
+    from test_ephemeral import _attended_review, _st
+    root, job = _attended_review(store, monkeypatch)
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (config.Ephemeral(), None))
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("https://example.test/review", "posted"))
+    def refused(*a, **k):
+        raise eph.Refused("UNKNOWN signed veto state; auto-merge not armed")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", refused)
+    assert _st(root, "--report", "--verdict", "approve", "--head", HEAD,
+               "--summary", "reviewed") == cli.CANNOT_TELL
+    assert "auto-merge unproved (Refused)" in capsys.readouterr().err
+    rec = eph.read(root, job["name"])
+    summary = rec["result"]["summary"]
+    assert rec["result"]["verdict"] == "approve"
+    assert "verdict record not written: [ephemeral] verdict_graph is unset" in summary
+    assert "auto-merge unproved (Refused)" in summary
+    assert cli.REVIEW_ONLY_LANDING not in summary and rec["landing"]["state"] == "unproved"
+
+
+def test_review_only_config_parses_and_excludes_a_verdict_graph(tmp_path):
+    from shantytown import config
+    path = tmp_path / "shantytown.toml"
+    ok = config._ephemeral(path, {"review_only": True})
+    assert ok.review_only and not ok.verdict_graph
+    assert not config._ephemeral(path, {}).review_only
+    with pytest.raises(config.ConfigError, match="excludes"):
+        config._ephemeral(path, {"review_only": True, "verdict_graph": "urn:g"})
+    with pytest.raises(config.ConfigError, match="true or false"):
+        config._ephemeral(path, {"review_only": "yes"})
 
 
 @pytest.mark.parametrize("trust", ["unsigned", "unpinned", "unregistered"])
@@ -1737,3 +1806,186 @@ def test_duplicate_review_check_respects_scope_and_changes():
     assert not pe.completed_review_heads([changes, approval])
     assert key in pe.completed_review_heads([approval, dict(changes, forge="forgejo")])
     assert key in pe.completed_review_heads([approval, dict(changes, repo="o/other")])
+
+
+APPROVE, CHANGES = "approve", "changes"
+
+
+def _hold_drain(store, tmp_path, monkeypatch, f, history, *, checks="queued"):
+    """A review-required repository driven through the real drain and arm path.
+
+    `history` is the signed verdict history the gate reads, oldest first."""
+    from test_ephemeral import _st
+    root, panes, launched = store
+    disarmed = []
+
+    def run(argv, **kw):
+        if "--disable-auto" in argv:
+            disarmed.append(argv)
+            f.node["autoMergeRequest"] = None
+            return CompletedProcess(argv, 0, "", "")
+        if any("dequeuePullRequest(input:" in x for x in argv):
+            disarmed.append(argv)
+            f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+            return CompletedProcess(argv, 0, '{"data":{"dequeuePullRequest":{"clientMutationId":null}}}', "")
+        return f.run(argv, **kw)
+
+    def gh(path):
+        if "pulls?" in path:
+            return []
+        if path.endswith("/status"):
+            return {"sha": HEAD, "state": "pending", "total_count": 1}
+        if "/check-runs?" in path:
+            return {"total_count": 1, "check_runs": [dict(head_sha=HEAD, status=checks, conclusion=None)]}
+        return f.gh(path)
+
+    def signed(a, repo, pr, node_id, head, **kw):
+        rows = [dict(verdict=v, head=h, at=at, by=by) for v, h, at, by in history]
+        here = [r for r in rows if r["head"] == head]
+        return dict(approved=bool(here) and here[-1]["verdict"] == APPROVE,
+                    blocking=[r for r in here[-1:] if r["verdict"] == CHANGES], history=rows)
+
+    f.info["mergeable_state"] = "blocked"  # required checks have not finished
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(auto.subprocess, "run", run)
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", signed)
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "non-author")
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+                 head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(event) + "\n")
+    return SimpleNamespace(root=root, launched=launched, disarmed=disarmed, eid=event["event_id"],
+                           drain=lambda *extra: _st(root, "--drain-events", str(path), *extra))
+
+
+def test_approved_under_a_hold_arms_once_after_the_hold_is_lifted(store, tmp_path, monkeypatch):
+    f = Forge(); f.info["labels"] = [{"name": "hold"}]
+    d = _hold_drain(store, tmp_path, monkeypatch, f, [(APPROVE, HEAD, "2026-01-01T00:00:00Z", "peer")])
+    for _ in range(2):
+        assert d.drain() == cli.CANNOT_TELL
+        assert not f.calls and d.eid not in pe.settled(d.root)
+    f.info["labels"] = []
+    for _ in range(3):  # a replay finds the arm and requests nothing
+        assert d.drain() == cli.OK
+        assert len(f.calls) == 1
+    assert f.node["autoMergeRequest"] and not d.launched
+
+
+@pytest.mark.parametrize("case", ["newer-head", "changes-after", "changes-on-older-head",
+                                  "no-verdict", "unreadable-verdict", "unreadable-labels"])
+def test_a_lifted_hold_never_arms_without_the_newest_approve_at_this_head(
+        store, tmp_path, monkeypatch, case):
+    f = Forge(); f.info["labels"] = [{"name": "hold"}]
+    history = [(APPROVE, HEAD, "2026-01-01T00:00:00Z", "peer")]
+    d = _hold_drain(store, tmp_path, monkeypatch, f, history)
+    assert d.drain() == cli.CANNOT_TELL
+    f.info["labels"] = []
+    if case == "newer-head":
+        f.info["head"] = {**f.info["head"], "sha": "b" * 40}
+        f.node["headRefOid"] = "b" * 40
+    elif case == "changes-after":
+        history.append((CHANGES, HEAD, "2026-01-02T00:00:00Z", "other"))
+    elif case == "changes-on-older-head":
+        history.append((CHANGES, "d" * 40, "2026-01-02T00:00:00Z", "other"))
+    elif case == "no-verdict":
+        history.clear()
+    elif case == "unreadable-verdict":
+        monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
+    elif case == "unreadable-labels":
+        f.info["labels"] = None
+    for _ in range(2):
+        d.drain()
+        assert not f.calls and f.node["autoMergeRequest"] is None
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_a_hold_set_again_before_green_disarms_and_lifting_it_arms_again(
+        store, tmp_path, monkeypatch, queued):
+    """An admitted event was skipped while its PR carried a hold, so the arm it
+    left behind merged a held PR at green."""
+    f = Forge(); f.after = "queue" if queued else "auto"
+    d = _hold_drain(store, tmp_path, monkeypatch, f, [(APPROVE, HEAD, "2026-01-01T00:00:00Z", "peer")])
+    assert d.drain() == cli.OK and len(f.calls) == 1
+    f.info["labels"] = [{"name": "hold"}]
+    assert d.drain("--dry-run") == cli.CANNOT_TELL
+    assert not d.disarmed, "a preview changes nothing"
+    for _ in range(2):
+        assert d.drain() == cli.CANNOT_TELL
+        assert len(d.disarmed) == 1
+        assert not f.node["autoMergeRequest"] and not f.node["isInMergeQueue"]
+        assert d.eid not in pe.settled(d.root)
+    f.info["labels"] = []
+    assert d.drain() == cli.OK  # checks are still pending: GitHub owns that wait
+    assert len(f.calls) == 2 and not d.launched
+    assert pe.settled(d.root)[d.eid]["outcome"] == "admitted"
+
+
+def test_an_unproved_arm_state_under_a_hold_is_unknown(store, tmp_path, monkeypatch, capsys):
+    f = Forge()
+    d = _hold_drain(store, tmp_path, monkeypatch, f, [(APPROVE, HEAD, "2026-01-01T00:00:00Z", "peer")])
+    assert d.drain() == cli.OK
+    f.info["labels"] = [{"name": "hold"}]
+    f.node["isInMergeQueue"] = True  # no queue entry: inconsistent
+    assert d.drain() == cli.CANNOT_TELL
+    assert "reconciliation UNKNOWN" in capsys.readouterr().err
+    assert len(f.calls) == 1 and not d.disarmed
+
+
+def _listed(n, **over):
+    return {**Forge().info, "number": n, "auto_merge": None, **over}
+
+
+@pytest.mark.parametrize("outcome,over,first", [
+    (None, {}, True),
+    ("admitted", {}, True),
+    ("admitted", {"labels": [{"name": "hold"}], "auto_merge": {"enabled_by": {}}}, True),
+    ("admitted", {"auto_merge": {"enabled_by": {}}}, False),
+    (None, {"labels": [{"name": "hold"}]}, False),
+    (None, {"labels": None}, False),
+    (None, {"draft": True}, False),
+    (None, {"head": {"sha": "b" * 40}}, False),
+    ("expired", {}, False),
+])
+def test_only_a_landing_request_that_can_act_goes_first(outcome, over, first):
+    from shantytown.pr_drain_budget import _landing
+    assert _landing(_listed(7, **over), {("o/n", 7, HEAD): outcome}, "o/n") is first
+    assert not _landing(_listed(8, **over), {("o/n", 7, HEAD): outcome}, "o/n")
+
+
+def _plans(landing, held=()):
+    """The PRs each of 200 drains selects among 120 open ones, 16 at a time."""
+    from shantytown.pr_drain_budget import Budget, Discovery, active
+    numbers = range(1, 121)
+    events = [dict(repo="o/n", pr=n, event_id=f"r{n}", job="review", head=HEAD) for n in numbers]
+    events += [dict(repo="o/n", pr=n, event_id=f"m{n}", job="auto-merge", head=HEAD) for n in landing]
+    rows = [_listed(n, labels=[{"name": "hold"}] if n in held else []) for n in numbers]
+    out = []
+    for tick in range(200):
+        reads = []
+        def read(path):
+            reads.append(path)
+            page = int(path.rsplit("=", 1)[1])
+            return rows[(page - 1) * 100:page * 100]
+        token = active.set(Budget(100, 1000))
+        try:
+            scan = Discovery(read)
+            scan.plan(events, {}, tick)
+        finally:
+            active.reset(token)
+        assert len(reads) == 2 and len(scan.selected) == len(set(scan.selected)) == 16
+        out.append([n for _, n in scan.selected])
+    return out
+
+
+def test_a_lifted_hold_is_reached_by_the_next_drain_among_many_open_prs():
+    """Its request was written, but the rotation passed it by for three drains."""
+    assert not all(57 in picked for picked in _plans([57, 90], held=[57])), "held: its ordinary turn"
+    assert all({57, 90} <= set(picked[:4]) for picked in _plans([57, 90]))
+
+
+def test_landing_requests_that_are_always_refused_do_not_crowd_out_the_rest():
+    ordinary, crowded = _plans([]), _plans(range(1, 61))
+    # The first place is what guarantees a turn when one PR uses every read.
+    assert [p[0] for p in crowded] == [p[0] for p in ordinary]
+    assert {n for p in crowded for n in p} == set(range(1, 121))
+    assert all(set(range(1, 61)) <= {n for p in crowded[t:t + 8] for n in p} for t in range(0, 192, 8))

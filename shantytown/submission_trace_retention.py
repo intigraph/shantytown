@@ -10,10 +10,12 @@ import re
 import stat
 import subprocess
 
+from . import job_names
+
 MAX_AGE = 7 * 86400
 MAX_COUNT = 256
 MAX_BYTES = 16 * 1024 * 1024
-TRACE = re.compile(r'(eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?)\.submission-[0-9a-f]{32}\.jsonl\Z')
+TRACE = re.compile(rf'({job_names.ANY})\.submission-[0-9a-f]{{32}}\.jsonl\Z')
 
 
 def pane_snapshot(panes):

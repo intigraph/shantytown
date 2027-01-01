@@ -199,3 +199,22 @@ def test_workspace_fallback_and_duplicates(ready):
     data['hooks']['Stop'] = [{'hooks': [{'command': 'python -m shantytown.stats capture --root /wrong'}]}]
     consent.write_text(json.dumps(data))
     assert rows(doc.snapshot(ready))['worker/Stop capture']['code'] == 1
+
+
+def test_checklist_names_the_metrics_prefix_fallback(ready, monkeypatch):
+    monkeypatch.delenv('SHANTY_METRICS_PREFIX', raising=False)
+    row = rows(doc.check(ready, local=True))['metrics prefix']
+    # A fresh install may run on the neutral name, but the line must say so.
+    assert row['code'] == 0
+    assert 'SHANTY_METRICS_PREFIX is not set' in row['detail']
+    assert "'shantytown'" in row['detail'] and 'will not see' in row['detail']
+    assert "'shantytown'" in doc.render(doc.check(ready, local=True))
+
+
+def test_checklist_is_red_for_a_declared_prefix_it_cannot_use(ready, monkeypatch):
+    monkeypatch.setenv('SHANTY_METRICS_PREFIX', '9legacy')
+    row = rows(doc.check(ready, local=True))['metrics prefix']
+    assert row['code'] == 1 and 'is not a valid metric name' in row['detail']
+    monkeypatch.setenv('SHANTY_METRICS_PREFIX', 'legacy')
+    row = rows(doc.check(ready, local=True))['metrics prefix']
+    assert row == doc._row('metrics prefix', 0, 'SHANTY_METRICS_PREFIX declared; series names follow it.')

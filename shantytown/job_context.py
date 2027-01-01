@@ -433,9 +433,11 @@ def _proven_checkpoint(root, item, row):
     """
     from . import bound_haul, ephemeral as eph
     author = str(row.get("author") or "").rsplit("/", 1)[-1]
-    if not eph.is_job_name(author, "task"):
+    if not eph.name_fits(author, "task"):
         return None
     rec = eph.read(root, author) or {}
+    if not eph.record_is_job(rec, "task"):
+        return None
     posted = next((m.get("checkpoint_comment") for m in (rec.get("bound_haul") or {}).get("members", ())
                    if m.get("id") == item), None)
     if not isinstance(posted, str) or not posted.startswith(bound_haul.CHECKPOINT_PREFIX):
