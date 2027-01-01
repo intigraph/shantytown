@@ -270,6 +270,31 @@ def _no_wait_for_the_disk():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _no_wait_for_a_fixture_server():
+    """`shutdown()` returns when the serving thread next looks, by default twice a
+    second. Every test with a local server waited for that look, about half a second
+    each on any runner. A caller that names its own interval keeps it."""
+    import socketserver
+    real = socketserver.BaseServer.serve_forever
+    patch = pytest.MonkeyPatch()
+    patch.setattr(socketserver.BaseServer, "serve_forever",
+                  lambda self, poll_interval=0.01: real(self, poll_interval))
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_translation_lookup():
+    """The commands have no translations, but argparse looked for a file of them for
+    every option of every parser a test built: tens of thousands of path lookups a
+    minute. C ends that search at once, and keeps the messages of git in English."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv("LANGUAGE", "C")
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _interpreter_asked_once():
     """Rendering one settings file starts this interpreter about eight times to ask
     whether it can import the package. The answer is the same for the whole run, so

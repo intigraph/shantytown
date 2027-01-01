@@ -24,6 +24,7 @@ from shantytown import ephemeral as eph  # noqa: E402
 from shantytown import gate_verdict as gv  # noqa: E402
 from shantytown import pr_preflight  # noqa: E402
 from test_pr_preflight import candidate  # noqa: E402,F401
+from sparql_once import ask  # noqa: E402
 
 HEAD = "a" * 40
 NODE = "PR_kwDOExample42"
@@ -50,7 +51,7 @@ class FakeQuipu:
 
     def query(self, sparql):
         rows = []
-        for r in self.ds.query(sparql):
+        for r in ask(self.ds, sparql):
             rows.append({k: (None if v is None else str(v)) for k, v in r.asdict().items()})
         return rows
 
