@@ -1,6 +1,8 @@
 """The ephemeral pool recruits from ranked ready work (shantytown/recruit.py)."""
+from forge_fixtures import GITHUB, FORGEJO
 import json
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -92,11 +94,9 @@ def test_fill_balances_each_reservation(tmp_path, verdict):
 
 
 def test_named_account_preference_only_routes_default_accounts(monkeypatch):
-    from types import SimpleNamespace
-
     account = SimpleNamespace(harness="claude", default=True)
     cfg = SimpleNamespace(accounts={"standard": account})
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "standard"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "standard"))
     assert cli._spawn_balance(None, cfg).prefer == "claude"
     account.default = False
     assert cli._spawn_balance(None, cfg) is None
@@ -134,7 +134,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     root, _, launched = store
     config = root / "shantytown.toml"
     config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2"))
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.REFRESH))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.REFRESH))
     for item in ("it-1", "it-2"):
         assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
     assert [card.harness for card in launched] == ["codex", "claude"]
@@ -144,7 +144,7 @@ def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
     ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
 def test_spawn_balance(store, monkeypatch, refused, override, expected):
     root, _, _ = store
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "base"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "base"))
     monkeypatch.setattr(cli, "_spawn_governor_refusal",
                         lambda a, card: "held" if card.harness == refused else "")
     args = ["--harness", override] if override else []
@@ -242,6 +242,38 @@ def test_unknown_ready_read_recruits_nothing(tmp_path):
         out, _ = fill(tmp_path, answer)
         assert out.queued == [] and "UNKNOWN" in out.line()
     assert eph.tickets(tmp_path) == []
+
+
+@pytest.mark.parametrize("answer,category", [
+    (RuntimeError("br ready failed: push read UNKNOWN [reason=proof_budget]: private"), "proof_budget"),
+    (RuntimeError("br ready failed: sd: push read UNKNOWN [reason=proof_budget]"), "proof_budget"),
+    (RuntimeError("br ready failed: push read UNKNOWN [reason=unavailable]: "
+                  "private [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("br ready failed: push read UNKNOWN: private [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("private [reason=proof_budget_extra]"), "unavailable"),
+    (RuntimeError("board down\nprivate [reason=proof_budget]"), "unavailable"),
+    (RuntimeError("x" * 300 + "[reason=proof_budget]"), "unavailable"),
+    (ConnectionError("private"), "unavailable"),
+    (["private"], "malformed"),
+])
+def test_unknown_ready_reason_is_bounded_and_single_read(tmp_path, answer, category):
+    out, reads = fill(tmp_path, answer, heads=lambda repo: pytest.fail("forge read"))
+    assert reads == [1] and not out.queued and not eph.tickets(tmp_path)
+    assert out.line() == f"recruit: UNKNOWN ready read ({category}); nothing recruited"
+    assert recruit._observations(tmp_path) == {
+        "at": NOW, "candidates": None, "skipped": {}, "totals": {"unknown": 1},
+        "unknown_reason": category,
+    }
+    assert recruit._ranked_evidence(tmp_path, NOW) == f"0m ago, candidates UNKNOWN ({category})"
+
+
+def test_unknown_reason_tracks_only_latest_ready_read(tmp_path):
+    fill(tmp_path, RuntimeError("[reason=proof_budget]"))
+    fill(tmp_path, [], now=NOW - 1)
+    fill(tmp_path, [], now=NOW + 1, disk_hold=lambda: "below floor")
+    assert recruit._observations(tmp_path)["unknown_reason"] == "proof_budget"
+    fill(tmp_path, [], now=NOW + 2)
+    assert "unknown_reason" not in recruit._observations(tmp_path)
 
 
 def test_disk_floor_holds_the_fill(tmp_path):
@@ -497,7 +529,7 @@ def test_recruitment_adapter_refuses_a_partial_ready_snapshot(tmp_path, monkeypa
                                                                caveat="truncated"))
     out = recruit.fill(tmp_path, policy(), read_ready=lambda: adapter.recruitment_ready().exact(),
                        admits=lambda h: True, pr_heads=lambda repo: [], now=NOW)
-    assert out.queued == [] and "UNKNOWN ready read" in out.line()
+    assert out.queued == [] and "UNKNOWN ready read (partial)" in out.line()
 
 
 # --- aegis-dj67: O(n) cooling, finished work, the spawn-queue feed ---------------
@@ -653,7 +685,6 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
     # AdmissionUnavailable used to print only, so the job ended
     # "launch refused (see the spawner's stderr)" with no recorded cause.
     import contextlib
-    from types import SimpleNamespace
     from shantytown import cli, fleet_governor as fg
 
     @contextlib.contextmanager
@@ -673,7 +704,6 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
 def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypatch):
     # Back-to-back launches each hit the busy admission lock and
     # each refusal ended a job. The drain must stop at the first one, recruit included.
-    from types import SimpleNamespace
     from shantytown import cli
     for item in ("it-1", "it-2", "it-3"):
         req = eph.Request(job="task", item=item, repo="o/n", harness="claude")
@@ -817,7 +847,7 @@ def test_an_unmapped_self_hosted_repo_is_read_and_recruited_on_its_own_forge(tmp
                   forge_token=True, forge_of=lambda repo: "forgejo" if repo == "o/m" else "github")
     by_item = {t["item"]: t for t in eph.tickets(tmp_path)}
     assert sorted(by_item) == ["a", "b"] and sorted(asked) == ["o/m", "o/n"]
-    assert by_item["a"]["forge"] == "forgejo" and by_item["b"]["forge"] == "github"
+    assert by_item["a"]["forge"] == FORGEJO and by_item["b"]["forge"] == GITHUB
     assert out.skipped == {}
 
 
@@ -893,7 +923,7 @@ def priority_lanes(monkeypatch, floors):
     monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
     monkeypatch.setattr(cli, "_governors", lambda a: (cli.config.load(a.root), {"base": object()}))
     monkeypatch.setattr(cli, "_governor_for", lane)
-    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "codex"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a, harnesses=None: gb.Balance(gb.PREFER, "codex"))
     monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
 
 
@@ -927,7 +957,6 @@ def test_drain_rechecks_priority_before_reservation(store, monkeypatch, pin, oth
 
 
 def test_recruit_checks_each_priority(store, monkeypatch):
-    from types import SimpleNamespace
     root, _, _ = store
     priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
     admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
@@ -952,6 +981,8 @@ def test_drain_keeps_same_ticket_when_alternative_account_is_busy(store, monkeyp
     assert not launched and not eph.live(root)
     # The refused launch never started an agent, so it leaves no clock running.
     held, = eph.tickets(root)
+    wait = held.pop("account_wait")
+    assert (wait["harness"], wait["why"]) == ("claude", "busy")
     assert ticket["enqueued_at"] <= held["item_priority_at"] <= recruit.time.time()
     assert held == dict(ticket, recoveries=0, item_priority=1,
                         item_priority_at=held["item_priority_at"])
@@ -997,7 +1028,6 @@ def test_drain_preview_counts_the_alternate_slot_once():
 
 
 def test_ready_event_uses_normalized_priority(store, monkeypatch):
-    from types import SimpleNamespace
     root, _, _ = store
     priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
     admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
@@ -1025,3 +1055,219 @@ def test_grouped_ready_requires_complete_list(monkeypatch):
                          (0, '[{"id":"it-a","issue_type":"haul"}]')]:
         with pytest.raises((RuntimeError, ValueError)):
             recruit.grouped_ready(tracker)
+
+
+@pytest.mark.parametrize("value", ['""', '"  "', '" sprint"', 'false', '1', '["sprint"]'])
+def test_invalid_required_ready_label(tmp_path, value):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f"[ephemeral.pool]\nrequire_ready_label = {value}\n")
+    with pytest.raises(config.ConfigError, match="require_ready_label"):
+        config.load(tmp_path)
+
+
+def sprint_task(item, **overrides):
+    return row(item, **{"labels": ["repo:o/n", "sprint"], "priority": 0,
+                        "issue_type": "task", **overrides})
+
+
+def test_labelled_refill_filters_before_pick_limit(tmp_path):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        '[ephemeral.pool]\nrequire_ready_label = "sprint"\nrecruit_max_priority = 0\n')
+    pol = config.load(tmp_path).ephemeral
+    assert not pol.recruit
+    rows = [sprint_task(f"epic-{i}", issue_type="epic") for i in range(recruit.PICK_LIMIT)]
+    rows += [row("missing", labels=["repo:o/n", "sprint"], priority=0),
+             sprint_task("haul", issue_type="haul"), sprint_task("group", bound_members=[]),
+             sprint_task("human", labels=["repo:o/n", "Sprint", "sprint-next"]),
+             sprint_task("lower", priority=1), sprint_task("owned", assignee="someone"),
+             sprint_task("work")]
+    from dataclasses import replace
+    fill(tmp_path, rows, pol=replace(pol, recruit=True, max_agents=4))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["work"]
+
+
+def test_labelled_refill_on_slot_release_skips_every_previous_attempt(tmp_path):
+    from shantytown import ephemeral_archive
+    pol = policy(max_agents=1, require_ready_label="sprint")
+    rows = [sprint_task(item) for item in ("a", "b", "c")]
+    failed = finished("eph-task-aaaaaa", "a", "failed", NOW - 86400)
+    eph.write(tmp_path, failed)
+    ephemeral_archive.move(tmp_path, failed)
+    probe = dict(finished("eph-task-bbbbbb", "b", "done", NOW), read_only=True)
+    eph.write(tmp_path, dict(probe, state=eph.LIVE))
+    assert fill(tmp_path, rows, pol=pol)[1] == []
+    eph.write(tmp_path, probe)
+    fill(tmp_path, rows, pol=pol, admits=lambda h: False)
+    assert not eph.tickets(tmp_path)
+    out, _ = fill(tmp_path, rows, pol=pol)
+    assert out.skipped["attempted"] == 2
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    fill(tmp_path, rows, pol=policy(max_agents=3, require_ready_label="sprint"))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    fill(tmp_path, rows, pol=policy(max_agents=3))
+    assert sorted(t["item"] for t in eph.tickets(tmp_path)) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_labelled_refill_rechecks_late_attempt(tmp_path, archive):
+    from shantytown import ephemeral_archive
+
+    def heads(repo):
+        with eph.lock(tmp_path):
+            probe = dict(finished("eph-task-aaaaaa", "a", "done", NOW), read_only=True)
+            eph.write(tmp_path, probe)
+            if archive:
+                ephemeral_archive.move(tmp_path, probe)
+        return []
+
+    fill(tmp_path, [sprint_task("a")], pol=policy(require_ready_label="sprint"), heads=heads)
+    assert not eph.tickets(tmp_path)
+
+
+def test_ranked_p0_room_after_ordinary_queue(tmp_path):
+    pol = policy(max_agents=10, priority_slots=2, recruit_reserve=1)
+    for suffix in "abcde":
+        eph.write(tmp_path, dict(name="eph-task-" + suffix * 6, state=eph.LIVE,
+                                 item=suffix, priority=1, harness="codex"))
+
+    def only_codex(h):
+        return h == "codex"
+
+    fill(tmp_path, [row("one", priority=1), row("two", priority=1)], pol=pol, admits=only_codex)
+    assert len(eph.tickets(tmp_path)) == 2
+    out, reads = fill(tmp_path, [row("ordinary")], pol=pol)
+    assert reads == [1] and not out.queued
+    status = recruit.status_lines(tmp_path, pol, eph.pool_state(tmp_path), eph.live(tmp_path),
+                                  eph.tickets(tmp_path), NOW)
+    assert "2 recruitable slot(s)" in status[0] and "2 P0-only" in status[0]
+    rows = [row("ordinary"), *(row(f"urgent-{i}", priority=0) for i in range(3))]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=only_codex)
+    assert out.free == len(out.queued) == 2
+    assert all(t["priority"] == 0 for t in out.queued)
+    assert fill(tmp_path, rows, pol=pol)[1] == []
+
+
+def test_ranked_parallel_releases_recount_p0_room(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    pol = policy(max_agents=2, priority_slots=1)
+    fill(tmp_path, [row("ordinary")], pol=pol)
+    ready = Barrier(2, timeout=5)
+
+    def release(item):
+        def heads(repo):
+            ready.wait()
+            return []
+
+        return fill(tmp_path, [row(item, priority=0)], pol=pol, heads=heads)[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(release, ["first", "second"]))
+    assert [out.free for out in results] == [1, 1]
+    assert sum(len(out.queued) for out in results) == 1
+    assert len(eph.tickets(tmp_path)) == 2
+
+
+def test_ranked_p0_respects_harness_cap_and_governor(tmp_path):
+    pol = policy(max_agents=5, priority_slots=1, max_agents_by_harness={"codex": 2})
+    rows = [row("first", priority=0), row("second", priority=0), row("third", priority=0)]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=lambda h: h == "codex")
+    assert [t["harness"] for t in out.queued] == ["codex", "codex"]
+
+
+def test_ranked_dry_run_shows_p0_only_room(recruiting, capsys):
+    root, _, _ = recruiting
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace("max_agents = 2", "max_agents = 2\npriority_slots = 1"))
+    fill(root, [row("ordinary")])
+    assert _st(root, "--recruit", "--dry-run") == cli.OK
+    assert "1 free slot(s) from ranked ready work (1 P0-only)" in capsys.readouterr().out
+    assert len(eph.tickets(root)) == 1
+
+
+def test_ranked_recounts_expired_hold_before_enqueue(tmp_path, monkeypatch):
+    pol = policy(priority_slots=1)
+    out, _ = fill(tmp_path, [row("ordinary"), row("held-job", priority=0)], pol=pol)
+    held, = [t for t in out.queued if t["priority"] == 0]
+    with eph.lock(tmp_path):
+        eph.release(tmp_path, held["id"], held="busy", not_before=NOW + 1)
+    monkeypatch.setattr(recruit.time, "time", lambda: NOW)
+
+    def heads(repo):
+        monkeypatch.setattr(recruit.time, "time", lambda: NOW + 1)
+        return []
+
+    out, _ = fill(tmp_path, [row("new", priority=0)], pol=pol, heads=heads, now=None)
+    assert out.free == 1 and not out.queued
+
+
+def ordinary_backlog(root, waiting):
+    for suffix in "abcde":
+        eph.write(root, dict(name="eph-task-" + suffix * 6, state=eph.LIVE,
+                             item=suffix, priority=1, harness="codex"))
+    with eph.lock(root):
+        for i in range(waiting):
+            req = eph.Request("task", f"waiting-{i}", repo="o/n")
+            eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=2,
+                                             requester="test", now=NOW))
+
+
+@pytest.mark.parametrize("waiting", [0, 1, 4])
+def test_ordinary_backlog_cannot_take_p0_slots(tmp_path, waiting):
+    pol = policy(max_agents=7, priority_slots=2, recruit_reserve=0)
+    ordinary_backlog(tmp_path, waiting)
+    assert recruit.slot_room(tmp_path, pol) == (2, 0)
+    assert not fill(tmp_path, [row("ordinary")], pol=pol)[0].queued
+    rows = [row(f"urgent-{i}", priority=0) for i in range(3)]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=lambda h: h == "codex")
+    assert out.free == len(out.queued) == 2
+    assert recruit.slot_room(tmp_path, pol) == (0, 0)
+    assert len(eph.tickets(tmp_path)) == waiting + 2
+
+
+def test_backlog_respects_queued_p0_review_reserve_and_unknown(tmp_path):
+    pol = policy(max_agents=8, priority_slots=2, recruit_reserve=1)
+    ordinary_backlog(tmp_path, 3)
+    out, reads = fill(tmp_path, RuntimeError("private"), pol=pol)
+    assert reads == [1] and out.free == 2 and not out.queued
+    assert out.line() == "recruit: UNKNOWN ready read (unavailable); nothing recruited"
+    assert len(fill(tmp_path, [row("first", priority=0)], pol=pol)[0].queued) == 1
+    assert recruit.slot_room(tmp_path, pol) == (1, 0)
+    rows = [row("second", priority=0), row("third", priority=0)]
+    assert len(fill(tmp_path, rows, pol=pol)[0].queued) == 1
+    assert recruit.slot_room(tmp_path, pol) == (0, 0)
+
+
+def test_backlog_cannot_hide_harness_limit(tmp_path):
+    pol = policy(max_agents=7, priority_slots=2, max_agents_by_harness={"codex": 6})
+    ordinary_backlog(tmp_path, 3)
+    rows = [row("first", priority=0), row("second", priority=0)]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=lambda h: h == "codex")
+    assert out.free == 2 and len(out.queued) == 1
+    assert not fill(tmp_path, rows, pol=pol, admits=lambda h: h == "codex")[0].queued
+
+
+def test_claim_counts_even_after_ordinary_limit_drops(tmp_path):
+    pol = policy(max_agents=7, priority_slots=2)
+    ordinary_backlog(tmp_path, 2)
+    waiting, claimed = eph.tickets(tmp_path)
+    claimed["state"] = eph.CLAIMED
+    assert recruit.slot_room(tmp_path, pol, queued=[waiting, claimed]) == (1, 0)
+
+
+@pytest.mark.parametrize("change, required, labels, refused", [
+    ({}, "sprint", ("Sprint",), True),
+    ({}, "sprint", ("sprint",), False),
+    ({}, None, (), False),
+    ({"recruit": {"requester": "chaski", "source": recruit.READY_WORK_SOURCE}}, "sprint", (), False),
+    ({"requester": "boss", "recruit": None}, "sprint", (), False),
+])
+def test_only_a_ranked_pick_is_refused_for_a_lost_label(change, required, labels, refused):
+    ticket = {"item": "a", "requester": recruit.REQUESTER,
+              "recruit": {"source": "drain", "tier": "now"}, **change}
+    why = recruit.label_refusal(ticket, required, SimpleNamespace(labels=labels))
+    assert bool(why) is refused
+    assert recruit.label_refusal(ticket, required, None) == ""

@@ -200,6 +200,7 @@ def test_a_retry_keeps_the_brief_and_cannot_drop_read_only(live, capsys):
     (("--read-only", "--summary", "  "), "must not be empty"),
     (("--read-only", "--summary", "x" * (ro.BRIEF_MAX_BYTES + 1)), "never truncated"),
     (("--summary", "bad \x1b[0m"), "control characters"),
+    (("--read-only", "--summary", "look", "--harness", "agy"), "not enforceable on harness agy"),
     (("--read-only", "--summary", "look", "--harness", "opencode"), "not enforceable on harness opencode"),
     (("--read-only", "--summary", "look", "--job", "triage"), "only to --job task"),
 ])
@@ -342,7 +343,7 @@ def test_a_refused_halt_status_does_not_read_as_halted(tmp_path, monkeypatch, ca
 @pytest.mark.parametrize("read_only", [True, False])
 def test_every_controller_publication_entry_checks_the_record(tmp_path, read_only):
     rec = dict(name="eph-task-abc123", job="task", item="it-1", repo="o/n", state=eph.LIVE,
-               workspace=str(tmp_path / "gone"), read_only=read_only)
+               workspace=str(tmp_path / "gone"), read_only=read_only, harness="agy")
     eph.write(tmp_path, rec)
     head = "a" * 40
     calls = [
@@ -674,6 +675,33 @@ def test_a_read_only_report_publishes_nothing_and_leaves_the_item_alone(live, mo
     assert ("local commits" in done["result"]["summary"]) is wrote
     assert git("-C", ws, "rev-parse", "HEAD").stdout.strip() == head   # no snapshot commit
     assert not {"publication", "branch_checkpoint"} & set(done) and done.get("pr") is None
+
+
+def test_codex_read_only_report_uses_the_delivered_file(live, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from shantytown.protocols import SubmissionObserved
+    root, panes, typed = live
+    _no_publication(monkeypatch)
+
+    def send(session, text):
+        typed.append(text)
+        return SubmissionObserved(session, hashlib.sha256(text.encode()).hexdigest())
+
+    monkeypatch.setattr(panes, "capture", lambda *a, **kw: "› ")
+    monkeypatch.setattr(panes, "send", send)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--harness", "codex",
+               "--item", "it-1", "--no-pr", "--read-only", "--summary", BRIEF) == cli.OK
+    rec, = eph.live(root)
+    _enter(monkeypatch, panes, rec)
+    command, = [line.strip() for line in typed[0].splitlines()
+                if line.strip().startswith("st agent spawn --report ")]
+    assert "--summary " not in command
+    path = Path(command.split("--summary-file ")[1])
+    path.write_text("Findings with `quotes`\nand a second line")
+    args = command.replace("<done|blocked|failed>", "done").split()[3:]
+    assert _st(root, *args) in (cli.OK, cli.CANNOT_TELL)
+    assert eph.read(root, rec["name"])["result"]["summary"].startswith(path.read_text())
 
 
 def test_an_ordinary_report_still_reaches_publication(live, monkeypatch):

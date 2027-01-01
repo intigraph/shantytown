@@ -20,7 +20,7 @@ def test_bound_codex_job_never_prompts_without_widening_sandbox(tmp_path, monkey
     (root/'shantytown.toml').write_text('[env]\nSHANTY_REMOTE_CONTROL = '+('"true"' if remote else '"false"')+'\n')
     cfg=root/'settings/codex/worker/config.toml'
     managed=cfg.parent/'packages/standalone/current/codex'
-    managed.parent.mkdir(parents=True);managed.write_text('')
+    managed.parent.mkdir(parents=True);managed.touch();managed.chmod(0o755)
     name='eph-'+job+'-abcdef'
     eph.write(root,dict(name=name,job=job,harness='codex',state=eph.LAUNCHING))
     line=harness.get('codex').launch(Agent(name=name,role='worker',workspace='/fixture'),str(cfg),root=root)
@@ -55,6 +55,9 @@ def test_only_bound_jobs_skip_remote_control(tmp_path, monkeypatch, program, nam
     eph.write(tmp_path, record)
     home = codex_daemon.runtime_home(name)
     if program == "codex":
+        worker = tmp_path / "settings/codex/worker/packages/standalone/current/codex"
+        worker.parent.mkdir(parents=True)
+        worker.touch(mode=0o755)
         assert eph.write_codex_job_sandbox(record, home, unattended=False, cache_home=tmp_path)
     line = launcher.launch(card, str(cfg), root=tmp_path)
     assert "remote-control" not in line
@@ -66,12 +69,13 @@ def test_only_bound_jobs_skip_remote_control(tmp_path, monkeypatch, program, nam
         assert 'approval_policy="never"' in line
 
 
-def test_missing_package_does_not_warn_for_job(tmp_path, monkeypatch, capsys):
+def test_missing_worker_package_refuses_job(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SHANTY_REMOTE_CONTROL", "true")
     name = "raptor-abcdef"
     eph.write(tmp_path, dict(name=name, job="task", harness="codex", state=eph.LAUNCHING))
-    harness.get("codex").launch(Agent(name=name, role="worker"), str(tmp_path / "config.toml"),
-                                root=tmp_path)
+    with pytest.raises(harness.Unsupported, match="executable worker Codex"):
+        harness.get("codex").launch(Agent(name=name, role="worker"),
+                                    str(tmp_path / "config.toml"), root=tmp_path)
     assert "Remote Control" not in capsys.readouterr().err
 
 

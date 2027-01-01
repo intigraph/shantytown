@@ -17,7 +17,7 @@ def command(tracker, verb, item, *args):
         raise eph.Refused(f"sd haul {verb} unavailable or refused for {item}: {error}") from error
 
 
-def resolve(tracker, request, policy, *, expected=None):
+def resolve(tracker, request, policy, *, expected=None, manual_snapshot=None):
     from .job_context import acceptance_field
     data = command(tracker, "show", request.item)
     try:
@@ -47,10 +47,13 @@ def resolve(tracker, request, policy, *, expected=None):
         req = replace(request, harness=harness, max_context_k=window, bound_members=ids)
         eph.context_budget(req, policy, harness)
         rows, shown = [], {}
+        revisions = [manual_snapshot.revision] if manual_snapshot is not None else []
         for index, key in enumerate(ids):
             item, raw = tracker.show_with_comments(key)
             if item.id != key or raw["id"] != key or item.issue_type == "haul":
                 raise eph.Refused(f"unproved bound haul member {key}")
+            if manual_snapshot is not None:
+                revisions.append(item.revision)
             if expected is not None:
                 revision = expected[index]["revision"]
                 if type(item.revision) is not int or item.revision != revision:
@@ -68,6 +71,10 @@ def resolve(tracker, request, policy, *, expected=None):
                              title=item.title, description=item.description or "",
                              acceptance=acceptance_field(raw),
                              dependencies=deps))
+        if revisions:
+            if any(type(r) is not int or r < 1 for r in revisions):
+                raise eph.Refused("bound haul revisions unproved")
+            req = replace(req, haul_revisions=tuple(revisions))
         # The raw rows stay outside the group, which is saved in the job ledger.
         return req, first, dict(plan=plan, members=rows), shown
     except eph.Refused:
@@ -153,6 +160,7 @@ def prepare(rec):
 
 
 def instructions(rec):
+    from .ephemeral import report_args
     group = rec["bound_haul"]
     text = brief(rec)
     if path := group.get("file"):
@@ -161,21 +169,22 @@ def instructions(rec):
                 + "\n".join(f"{m['position']}. {m['id']} {m['title']}"
                             + (f"\n{_notice(m)}" if _notice(m) else "") for m in group["members"])
                 + "\nPlan: " + json.dumps(group["plan"]))
-    return """
+    return f"""
 This is one bound haul. Work in order in this session and worktree, with ONE pull request.
 Run each st agent spawn --report or st haul handoff command alone in its own call, with no ;, &&, pipe or wrapper.
 Before working each member run st agent spawn --report --member ID --begin-member
 If you cannot begin the first member, run st haul handoff --reason blocked with
 --note ID "nothing started" "what is left" for every member. No push is needed.
 Finish it, make at least one commit per completed member, test, then record its result:
-st agent spawn --report --member ID --verdict done|blocked|failed --summary 'before -> after'
+st agent spawn --report --member ID --verdict done|blocked|failed {report_args(rec, "before -> after")}
+Use the format 'before -> after' for each member summary.
 Follow the boundary instruction. A yield ends the job inside that report and opens the
 pull request for the finished members, so test first and give each member a conventional
 type(scope): summary commit. If told to hand off, commit,
 test and publish first, then use st haul handoff --reason context|oversize|blocked|failing
 with --note ID "what was done" "what is left" for each unfinished member. The handoff opens
 the pull request for the finished members, and each note goes to the next job for its member. Skip dependents of failures. Never close members or open separate PRs.
-After all eligible members, publish the combined work and report once without --member.
+After all eligible members, publish the combined work and submit one accepted report without --member.
 """ + text + "\n"
 
 

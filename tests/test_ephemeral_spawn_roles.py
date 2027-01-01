@@ -1,6 +1,7 @@
 """Which crew roles may queue jobs, who hears the result, and queued applies."""
 import dataclasses
 import json
+import time
 import types
 
 import pytest
@@ -365,9 +366,11 @@ def test_a_queued_apply_whose_main_moved_on_is_refused_at_start(applies, capsys)
     assert line in capsys.readouterr().err
     assert not applies.launched and eph.tickets(applies.root) == []
     ((item, text),) = applies.comments
-    assert item == "it-1" and line in text
+    dropped, = eph.dropped(applies.root, time.time())
+    assert line in dropped["reason"]
+    assert item == "it-1" and "startup failed" in text and line not in text
     ((pane, text),) = sent
-    assert pane == "st-wkr" and line in text
+    assert pane == "st-wkr" and "startup failed" in text and line not in text
 
 
 def test_a_role_without_apply_cannot_queue_one(applies, capsys):

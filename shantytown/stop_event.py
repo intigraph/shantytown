@@ -66,7 +66,7 @@ from .runtime import ClaudeRuntime, live_wiring
 from .stopped import FilesStops
 from . import handoff_text
 from . import job_first
-from .tier import LeadStatus, deployment_catalog, is_governance, route_stop
+from .tier import STARTUP_REASONS, LeadStatus, deployment_catalog, is_governance, route_stop
 from .triage import running_shells, context_tokens_k, CYCLE_THRESHOLD_K
 from .tmux import Tmux, declared_socket
 
@@ -601,9 +601,10 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
         if not rec.get("bound_warned"):
             rec["bound_warned"] = cause
             eph.write(root, rec)
+            summary = eph.report_args(rec, "findings") if rec.get("harness") == "codex" else "--summary-file -"
             reason = (f"EPHEMERAL BOUND REACHED ({cause}). Stop working now and report "
                       f"one accepted result: `st agent spawn --report --verdict <blocked|done|...> "
-                      f"--summary-file -` with what you found. Your next stop ends this "
+                      f"{summary}` with what you found. Your next stop ends this "
                       f"job either way.")
             print(json.dumps({"decision": "block", "reason": reason}))
             return "warned"
@@ -1224,6 +1225,11 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
     """
     if not events:
         return ""
+    starts = [e for e in events if e.reason in STARTUP_REASONS]
+    events = [e for e in events if e.reason not in STARTUP_REASONS]
+    startup_lines = ["Ephemeral startup incidents"] if starts else []
+    startup_lines += [f"  - {_age(e.ts, now)}: {e.detail}"
+                      for e in sorted(starts, key=lambda e: (e.ts, e.id))]
     stalled = [e for e in events if e.reason == 'delivery-stalled']
     events = [e for e in events if e.reason != 'delivery-stalled']
     delivery_lines = ['⚠ Unconfirmed message delivery — inspect retained inbox/input:'] if stalled else []
@@ -1241,7 +1247,7 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
                      "these are alerts, not agent stops:"] if failures else []
     failure_lines += [f"  - {e.frm} ({_age(e.ts, now)}): {e.detail}"
                       for e in sorted(failures, key=lambda e: (e.ts, e.id))]
-    failure_lines = result_lines + delivery_lines + failure_lines
+    failure_lines = startup_lines + result_lines + delivery_lines + failure_lines
     if not events:
         return "\n".join(failure_lines)
     latest: dict[str, StopEvent] = {}

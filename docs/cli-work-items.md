@@ -223,6 +223,16 @@ Ordinary `st work defer` still requires its existing event and backstop checks.
 Open technical `blocks` edges also suppress native haul continuation; the next
 fresh blocker observation restores eligibility after closure.
 
+A started item also stays out of the haul while its Seeds gate waits for a
+recheck time that has not come. The stop hook, `st fleet tend`, automatic refill
+and the free list all apply this rule, the same one a context cycle uses, and
+each writes one log line with the gate's holder, reason and recheck time. The
+item returns to the haul when the recheck time passes. A gate that cannot be
+read leaves its item out as well, logged as `gate state UNKNOWN`, like an
+unreadable job record that names the item. A worker whose only started items are
+gated counts as free. The gates come from the board read each caller already
+makes; a transport whose rows carry no gate ledger is not judged here.
+
 Overseer decisions use Seeds' `ask` item type. They carry `unblocks` (the linked
 item or epic id), `default` (the fallback text), and `expires_at` (the decision
 deadline). Create them with `sd create --type ask --unblocks ID --default TEXT

@@ -21,6 +21,12 @@ at its own instant, because Prometheus answers for a past time. When the
 identity probe cannot be read, the run stops with UNKNOWN and keeps its state;
 a later start resumes from the same point.
 
+A spec with a `before` window also samples that window, first and at its own
+instants, and keeps it in the same state file. A restart reuses the retained
+baseline and never measures it again. At the end of the watch each compared
+metric's AFTER mean may exceed its BEFORE mean by its `maximum_increase` at
+most: more is a BREACH, and a missing sample on either side is UNKNOWN.
+
 Exit status: 0 PASS, 1 any other verdict, 2 refused (bad config or state).
 """
 from __future__ import annotations
@@ -36,9 +42,10 @@ from pathlib import Path
 from typing import Callable
 
 from .files import write_json_atomic
-from .watch_program import Observation, WatchRefused, WatchSpec, evaluate_watch, next_sample_at
+from .watch_program import (BeforeSample, Observation, WatchRefused, WatchSpec, compare_windows,
+                            evaluate_watch, next_sample_at)
 from .watch_replay import _json, _read
-from .watch_sampler import QuerySet, sample_at
+from .watch_sampler import QuerySet, sample_at, sample_before
 from . import watch_breach
 
 SCHEMA = 'shantytown.watch-run/v1'
@@ -101,9 +108,28 @@ def run_probe(argv, *, runner=subprocess.run) -> str | None:
     return text if text and '\n' not in text else None
 
 
-def _load_state(path: Path, config: RunnerConfig) -> list[Observation]:
-    if not path.exists():
+def _load_before(value: dict, spec: WatchSpec) -> list[BeforeSample]:
+    if spec.before is None:
+        if 'before' in value:
+            raise WatchRefused('state holds BEFORE samples the spec does not ask for')
         return []
+    rows = value.get('before')
+    if not isinstance(rows, list):
+        raise WatchRefused('state BEFORE samples required')
+    if any(not isinstance(row, dict) or set(row) != {'at', 'metrics'} for row in rows):
+        raise WatchRefused('exact state BEFORE fields required')
+    before = [BeforeSample(**row) for row in rows]
+    if [s.at for s in before] != list(spec.before.grid()[:len(before)]):
+        raise WatchRefused('state BEFORE samples are not a prefix of the frozen grid')
+    # BEFORE is always finished first, so this order means an edited state.
+    if value.get('samples') and len(before) != len(spec.before.grid()):
+        raise WatchRefused('state has AFTER samples but an unfinished BEFORE window')
+    return before
+
+
+def _load_state(path: Path, config: RunnerConfig) -> tuple[list[BeforeSample], list[Observation]]:
+    if not path.exists():
+        return [], []
     value = _json(_read(path))
     spec = config.spec
     if (not isinstance(value, dict) or value.get('schema') != SCHEMA
@@ -122,15 +148,18 @@ def _load_state(path: Path, config: RunnerConfig) -> list[Observation]:
     points = [s.at for s in samples]
     if points != list(spec.grid()[:len(points)]):
         raise WatchRefused('state samples are not a prefix of the frozen grid')
-    return samples
+    return _load_before(value, spec), samples
 
 
-def _save_state(path: Path, config: RunnerConfig, samples) -> None:
+def _save_state(path: Path, config: RunnerConfig, before, samples) -> None:
     spec = config.spec
-    write_json_atomic(path, {'schema': SCHEMA, 'run_id': spec.run_id,
-                             'source_digest': spec.source_digest,
-                             'config_sha256': config.digest,
-                             'samples': [asdict(s) for s in samples]})
+    value = {'schema': SCHEMA, 'run_id': spec.run_id,
+             'source_digest': spec.source_digest,
+             'config_sha256': config.digest,
+             'samples': [asdict(s) for s in samples]}
+    if spec.before is not None:
+        value['before'] = [asdict(s) for s in before]
+    write_json_atomic(path, value)
 
 
 def run(config: RunnerConfig, state_dir: Path, *, clock: Callable[[], float] = time.time,
@@ -139,8 +168,15 @@ def run(config: RunnerConfig, state_dir: Path, *, clock: Callable[[], float] = t
     spec = config.spec
     state_dir.mkdir(parents=True, exist_ok=True)
     state = state_dir / 'state.json'
-    samples = _load_state(state, config)
+    before, samples = _load_state(state, config)
     stop_reason = None
+    # BEFORE first: it is the older history, so the first to leave retention.
+    for at in spec.before.grid()[len(before):] if spec.before else ():
+        while (wait := at - clock()) > 0:
+            sleep(min(wait, 60))
+        before.append(sample_before(spec, config.queries, at, base_url=config.prometheus_url,
+                                    timeout=config.timeout, fetch=fetch))
+        _save_state(state, config, before, samples)
     while True:
         at = next_sample_at(spec, samples[-1].at if samples else None)
         if at is None:
@@ -156,14 +192,15 @@ def run(config: RunnerConfig, state_dir: Path, *, clock: Callable[[], float] = t
         samples.append(sample_at(spec, config.queries, at, identity=identity,
                                  base_url=config.prometheus_url, timeout=config.timeout,
                                  fetch=fetch))
-        _save_state(state, config, samples)
-        verdict = evaluate_watch(spec, samples, now=max(clock(), at), activation='UNKNOWN')
+        _save_state(state, config, before, samples)
+        verdict = evaluate_watch(spec, samples, now=max(clock(), at), activation='UNKNOWN',
+                                 before=before)
         if verdict.safety in ('BREACH', 'SUPERSEDED'):
             break  # Terminal already; the window need not be served out.
     activation = probe(config.activation_argv)
     activation = activation if activation in ('ACTIVE', 'INACTIVE') else 'UNKNOWN'
     result = evaluate_watch(spec, samples, now=max(clock(), samples[-1].at if samples else spec.start),
-                            activation=activation)
+                            activation=activation, before=before)
     reasons = list(result.reasons)
     if stop_reason:
         reasons.append(stop_reason)
@@ -176,6 +213,9 @@ def run(config: RunnerConfig, state_dir: Path, *, clock: Callable[[], float] = t
               'next_sample_at': None if safety in TERMINAL else next_sample_at(
                   spec, samples[-1].at if samples else None),
               'actions_executed': [], 'jobs_launched': []}
+    if spec.before is not None:
+        report['before'] = {'samples': len(before), 'grid': len(spec.before.grid()),
+                            'comparison': [asdict(c) for c in compare_windows(spec, before, samples)]}
     if safety == 'BREACH' and config.breach is not None:
         handled = watch_breach.handle(state_dir, report, config.breach, runner=command_runner)
         report['breach_handling'] = handled

@@ -13,6 +13,20 @@ python -m shantytown.decision_execution urn:quipu:attest:<nonce>            # ve
 python -m shantytown.decision_execution urn:quipu:attest:<nonce> --execute  # apply and record
 ```
 
+## Who may execute
+
+`--execute` requires the host's protected identity policy to prove, from a key,
+that this process is the policy's `writer`. The check runs before the receipt
+is read, a lock is taken or anything is written. It refuses (exit 1) when:
+
+- the host has no protected identity policy, even if `SHANTY_AGENT` names the
+  writer: a declared name is not proof;
+- the identity cannot be verified, or a declared name differs from it;
+- the proven identity is not the `writer`.
+
+Without `--execute` the command only verifies the receipt, and needs no writer
+identity.
+
 ## What it does
 
 1. Reads the exact receipt from Quipu's `/attest/receipt`.
@@ -57,7 +71,7 @@ group and others cannot write.
 | `audience`, `origin`, `rp_id`, `actor`, `signer` | The enrolled signing identity |
 | `cose_key` | The enrolled public key, as hex |
 | `label` | The label the disposition adds |
-| `writer` | The only agent name allowed to execute |
+| `writer` | The only authenticated principal allowed to execute |
 | `request_graph`, `answer_graph`, `item_graph`, `execution_graph` | Four different graphs |
 | `item_prefix`, `revision_predicate`, `status_predicate`, `open_status` | The item vocabulary the card signs |
 
@@ -69,7 +83,23 @@ A record binds the receipt, item, signed revision, changed predicate, outcome,
 resulting revision and time. All of its facts are written in one transaction,
 which Quipu's bounded receipt lookup requires.
 
-Before a deployment enables this, someone must accept the shape, choose the
-execution graph and its trusted writer, and authorize the read that shows the
-result. The writer name in the policy is a declared name. The proof of who
-wrote a record is the authenticated principal on its transaction.
+## Not proven yet
+
+Keep the policy absent or disabled until each of these is settled:
+
+- **Who wrote the record.** The executor proves its own identity before it
+  writes. It does not check which principal Quipu put on the transaction that
+  holds the record, and `read_record` does not either. The record is sent with
+  the host's Quipu write credential, which nothing here ties to the `writer`.
+  A reader must check the authenticated principal on the transaction, and must
+  show a record without that proof as unknown.
+- **Who wrote the ruling comment.** The executor compares the comment's author
+  name with `writer`. That name is not transaction proof.
+- **Writer isolation.** The execution graph needs one dedicated principal that
+  alone can write there. No such grant exists in this source.
+- **The shape.** It accepts any subject with a matching suffix and any IRI as
+  the target predicate. `read_record` requires the exact subject, item and
+  predicate, but the store would not. The vocabulary owner must also accept it.
+- **Review and live controls.** The root-owned policy needs an independent
+  review, the read that shows the result needs authorization, and one live
+  success and one live stale refusal must be observed.

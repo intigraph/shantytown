@@ -36,12 +36,17 @@ def test_scrollback_does_not_hide_normal_turn():
     assert ClaudeRuntime(panes, lambda _: None).shows_ready_ui(screen)
 
 
-@pytest.mark.parametrize("screen,refused", [(TASK_LIST, True), (TURN, False)])
+# Live Codex marks its composer in bold. The stripped TURN fixture
+# cannot establish an empty buffer even when the task list is absent.
+LIVE_TURN = TURN.replace("› ", "\x1b[1m›\x1b[0m ")
+
+
+@pytest.mark.parametrize("screen,refused", [(TASK_LIST, True), (LIVE_TURN, False)])
 def test_real_transport_refuses_before_any_keystroke(monkeypatch, screen, refused):
     calls = []
     panes = tmux.Tmux()
     monkeypatch.setattr(panes, "foreground", lambda _: "codex")
-    frames = iter([screen, screen.replace("› ", "\x1b[1m›\x1b[0m continue")])
+    frames = iter([screen, screen.replace("›\x1b[0m ", "›\x1b[0m continue")])
     monkeypatch.setattr(panes, "capture", lambda _, **kw: next(frames))
     # This case isolates task-list admission, not the submission observer.
     monkeypatch.setattr(panes, "_verify_codex_submission", lambda *_, **kw: None)
@@ -57,6 +62,18 @@ def test_real_transport_refuses_before_any_keystroke(monkeypatch, screen, refuse
         panes.send("%1", "continue")
         assert any("send-keys" in c for c in calls)
         assert calls[-1][-1] == "Tab"
+
+
+def test_stripped_turn_never_authorizes_typing(monkeypatch):
+    panes = tmux.Tmux()
+    calls = []
+    monkeypatch.setattr(panes, "foreground", lambda _: "codex")
+    monkeypatch.setattr(panes, "capture", lambda _, **kw: TURN)
+    monkeypatch.setattr(tmux, "_journal_send", lambda *_, **kw: None)
+    monkeypatch.setattr(tmux.subprocess, "run", lambda argv, **kw: calls.append(argv))
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        panes.send("%1", "continue")
+    assert not any("send-keys" in c for c in calls)
 
 
 def _root(tmp_path):

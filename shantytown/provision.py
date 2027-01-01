@@ -500,6 +500,12 @@ def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = 
     existing = config.read_text()
     if template is not None or profile is not None:
         current = tomllib.loads(existing)
+        if profile is not None:
+            from .job_tools import restrict_servers
+            try:
+                servers = restrict_servers(servers, current.get("mcp_servers", {}), profile)
+            except ValueError as exc:
+                raise ProvisionError(str(exc)) from exc
         current.pop("mcp_servers", None)
         existing = codex_mod.dumps(current)
     # THIS FILE NOW CARRIES THE BEARER (see _codex_servers), so it is written the
@@ -564,6 +570,29 @@ def preflight_credentials(card: Agent, root) -> None:
         raise ProvisionError(str(exc)) from None
 
 
+def _job_kit_constraints(card, root, servers, profile):
+    """Apply the same effective constraints at publication and manifest verification."""
+    if profile is None or card.harness != "codex":
+        return servers
+    from .job_tools import restrict_servers
+    settings = _codex_config(card, root)
+    if settings != Path(root) / "settings" / "codex" / f"agent-{card.name}" / "config.toml":
+        raise ProvisionError("job MCP projection requires job-owned Codex settings")
+    previous = tomllib.loads(settings.read_text()).get("mcp_servers", {})
+    if _job_root_denied(card, root):
+        from .job_ssh import without_remote_exec
+        servers = {k: without_remote_exec(v) for k, v in servers.items()}
+    result = restrict_servers(servers, previous, profile)
+    # First publication and re-projection must agree even when the manifest
+    # alone supplied restrictions before the runtime denial was added.
+    for name, entry in result.items():
+        if "disabled_tools" in entry:
+            result[name] = dict(entry, disabled_tools=sorted(set(entry["disabled_tools"])))
+    for name, names in profile["mcp_tools"].items():
+        result[name] = dict(result[name], enabled_tools=names)
+    return result
+
+
 def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) -> list[str]:
     ws = Path(card.workspace).expanduser()
     from .job_tools import selected as job_profile, filter_manifest
@@ -581,6 +610,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         from .crew_credentials import project as project_credentials
         rendered["mcpServers"] = project_credentials(
             rendered["mcpServers"], root, card.name, card.harness, materialize=False)
+        rendered["mcpServers"] = _job_kit_constraints(card, root, rendered["mcpServers"], spec)
     except (ProvisionError, ValueError):
         return ["tooling-source(unresolved credentials)"]
     gaps = []
@@ -1704,6 +1734,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         credential_kit = json.loads(rendered)
         credential_kit["mcpServers"] = project_credentials(
             credential_kit["mcpServers"], root, card.name, card.harness)
+        credential_kit["mcpServers"] = _job_kit_constraints(
+            card, root, credential_kit["mcpServers"], profile)
         rendered = json.dumps(credential_kit, indent=2)
     except (OSError, ValueError, TypeError) as exc:
         raise ProvisionError(f"invalid MCP containment policy: {exc}") from exc

@@ -51,6 +51,7 @@ loses work, so the default is the other one.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 from .operator_policy import QUIPU_REPO, normalize_label
 from .notice_bundle import Policy as NoticeBundle, parse as parse_notice_bundle
 from .admin_wake_budget import Policy as AdminWakeBudget, parse as parse_admin_wake_budget
@@ -201,7 +202,9 @@ class Ephemeral:
     # second recruiter beside Chaski's ready-work condition and launched jobs
     # nobody's condition had fired for. `recruit = true` opts back in.
     recruit: bool = False
+    ready_capacity: dict | None = field(default=None, kw_only=True)
     ready_hauls: bool = field(default=False, kw_only=True)
+    require_ready_label: str | None = field(default=None, kw_only=True)
     recruit_max_priority: int | None = None
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
@@ -264,6 +267,9 @@ class Ephemeral:
     # An ended start ticket that nothing replaced is STRANDED only after this long, so
     # a replacement still on its way is not reported (shantytown/stranded_starts.py).
     stranded_grace_minutes: int = 30
+    runtime_warn_percent: int = 80
+    # Accepted for compatibility only. A renamed child remains writable by fd.
+    runtime_grace_minutes: int = 0
     # aegis-xa6w: free-space floor, in GB, on the filesystem worktrees land on
     # (shantytown/disk.py). Below it a spawn queues and the drain holds; tend
     # drains once space returns. 0 = off. disk_path overrides the watched path
@@ -524,6 +530,7 @@ class Config:
     # administrator's delivery (aegis-oo2). None = the deployment never said.
     escalation_human_proxy: str | None = None
     publication_denylist: dict[str, str] = field(default_factory=dict)
+    publication_release_pins: dict = field(default_factory=dict)
     publication_item_prefix: str = ""
     publication_public_forgejo_repos: tuple[str, ...] = ()
     haul_frozen_items: tuple[str, ...] = ()
@@ -745,6 +752,30 @@ def _velocity(path, table) -> dict:
     return out
 
 
+def _release_pins(entries):
+    pins = {}
+    if not isinstance(entries, list):
+        raise ConfigError("publication.release_pins must be an array of tables")
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {
+                "forge", "repo", "path", "file_sha256", "checksums"}:
+            raise ConfigError("invalid publication.release_pins fields")
+        forge, repo, path = entry["forge"], entry["repo"], entry["path"]
+        checksums = entry["checksums"]
+        key = forge, repo, path
+        if (providers.lookup(forge) is None
+                or not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo)
+                or not isinstance(path, str) or not re.fullmatch(r"[\w./-]+", path)
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+                or not isinstance(checksums, list) or not checksums
+                or any(not isinstance(value, str) or not re.fullmatch("[a-f0-9]{64}", value)
+                       for value in [entry["file_sha256"], *checksums])
+                or len(set(checksums)) != len(checksums) or key in pins):
+            raise ConfigError("invalid or duplicate publication.release_pins proof")
+        pins[key] = entry["file_sha256"], frozenset(checksums)
+    return pins
+
+
 def load(root, *, refresh_source=False) -> Config:
     """Read <root>/shantytown.toml. Absent -> the built-in defaults. Malformed or
     unrecognised or unreadable -> ConfigError.
@@ -951,7 +982,7 @@ def _resolve(data: dict, path: Path) -> Config:
         raise ConfigError(f"{path}: overdue.spec_changes must be boolean")
     velocity = _velocity(path, _table(path, data, "velocity"))
     publication = _table(path, data, "publication")
-    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix", "public_forgejo_repos"})
+    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix", "public_forgejo_repos", "release_pins"})
     denylist = _table(path, publication, "denylist")
     for kind, pattern in denylist.items():
         if not re.fullmatch(r"[a-z][a-z0-9-]*", kind) or not isinstance(pattern, str) or not pattern:
@@ -998,6 +1029,7 @@ def _resolve(data: dict, path: Path) -> Config:
     return Config(capture=_capture_policy(path, data, capture_levels),
                   checkout_roots=_checkout_roots(path, _table(path, data, "checkouts")),
                   hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+                  publication_release_pins=_release_pins(publication.get("release_pins", [])),
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   **velocity,
@@ -1943,6 +1975,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
+                   "runtime_warn_percent", "runtime_grace_minutes",
                    "disk_floor_gb", "disk_path", "cache_before_spawn", "cache_target_gb", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
                    "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "cpu_quota_percent", "build_root", "build_idle_minutes",
@@ -1998,7 +2031,20 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
     pool = _table(path, tbl, "pool")
-    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve", "ready_hauls"})
+    _refuse_unknown(path, "ephemeral.pool", pool, {
+        "recruit_max_priority", "reserve", "ready_hauls", "ready_capacity", "require_ready_label",
+    })
+    if "require_ready_label" in pool:
+        label = pool["require_ready_label"]
+        if not isinstance(label, str) or not label.strip() or label != label.strip():
+            raise ConfigError(f"{path}: ephemeral.pool.require_ready_label must be a nonempty, unpadded string")
+        values["require_ready_label"] = label
+    if "ready_capacity" in pool:
+        from . import ready_capacity
+        try:
+            values["ready_capacity"] = ready_capacity.configuration(pool["ready_capacity"])
+        except ValueError as error:
+            raise ConfigError(f"{path}: ephemeral.pool.ready_capacity: {error}") from error
     values["ready_hauls"] = pool.get("ready_hauls", False)
     if type(values["ready_hauls"]) is not bool:
         raise ConfigError(f"{path}: ephemeral.pool.ready_hauls must be boolean")
@@ -2024,7 +2070,7 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     forges = tbl.get('forge_by_repo', {})
     if (not isinstance(forges, dict) or any(
             not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
-            or kind not in ('github', 'forgejo') for repo, kind in forges.items())):
+            or kind not in providers.SUPPORTED for repo, kind in forges.items())):
         raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
     values['forge_by_repo'] = dict(forges)
     holds = tbl.get('forge_hold_labels', {})
@@ -2058,13 +2104,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f'{path}: ephemeral.forge_review_token_ref must differ from '
                               'forge_token_ref (the job can read its own credential)')
         values['forge_review_token_ref'] = review_ref
-    for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+    for key in ("runtime_warn_percent", "runtime_grace_minutes",
+                "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
                 "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb",
                 "cache_target_gb", "test_workers", "cpu_weight", "cpu_quota_percent", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
-        floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
+        floor = 0 if key in ("runtime_grace_minutes", "max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
                              "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
                              "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight", "cpu_quota_percent",
                              "lifetime_minutes",
@@ -2073,6 +2120,8 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    if values["runtime_warn_percent"] > 100:
+        raise ConfigError(f"{path}: ephemeral.runtime_warn_percent must be <= 100")
     if values["priority_slots"] >= values["max_agents"] > 0:
         raise ConfigError(f"{path}: ephemeral.priority_slots must be below max_agents "
                           f"({values['max_agents']}), or ordinary work never runs; "

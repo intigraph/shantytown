@@ -6,6 +6,7 @@ own PR with the shared token, and GitHub merged it because branch protection
 saw no blocking review. Each check below is shown refusing, and each refusal
 has a control that shows the same fixture still arms or posts when it should.
 """
+from forge_fixtures import GITHUB
 import json
 from subprocess import CompletedProcess
 from types import SimpleNamespace
@@ -123,17 +124,50 @@ def test_changes_verdict_posts_a_real_review_and_disarms_with_read_back(tmp_path
     assert any("disarmed" in n for n in notes)
 
 
-def test_own_pr_review_refusal_is_reported_and_never_skips_the_disarm():
+def test_same_account_skips_only_review_and_reports_merge_controls(tmp_path):
     f = ReviewForge()
-    f.post_reply = "HTTP 422: Can not request changes on your own pull request"
-    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
+    f.info["user"]["login"] = f.login.upper()
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "a bug", gh=f.gh, run=f.run,
+                                                root=tmp_path)
+    assert problem == "" and not f.posted
+    (note,) = [n for n in notes if "same account" in n]
+    assert "no binding review" in note and "hold and disarm" in note
+    assert any("hold:" in n and "read back" in n for n in notes)
+    assert any("disarmed" in n and "read back" in n for n in notes)
+    assert f.node["autoMergeRequest"] is None
+
+
+@pytest.mark.parametrize("identity", ["different", "missing-author", "missing-login",
+                                      "blank", "malformed", "unavailable"])
+def test_other_or_unknown_identity_reports_review_refusal_and_disarms(identity):
+    f = ReviewForge()
+    if identity == "missing-author":
+        del f.info["user"]
+    elif identity == "missing-login":
+        f.login = None
+    elif identity == "blank":
+        f.info["user"]["login"] = f.login = " "
+    elif identity == "malformed":
+        f.info["user"]["login"] = f.login = 1
+
+    def gh(path):
+        if identity == "unavailable" and path == "user":
+            raise TimeoutError
+        return f.gh(path)
+
+    f.post_reply = "HTTP 422: Unprocessable Entity"
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=gh, run=f.run)
+    assert len(f.posted) == 1
     assert "REQUEST_CHANGES review NOT posted" in problem and "422" in problem
     assert len(f.disarms) == 1 and f.node["autoMergeRequest"] is None
     assert any("disarmed" in n for n in notes)
 
 
-def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success():
+@pytest.mark.parametrize("same_account", [False, True])
+def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success(same_account):
     f = ReviewForge()
+    if same_account:
+        f.login = f.info["user"]["login"]
     real = f.run
     def stuck(argv, **kw):
         if "--disable-auto" in argv:
@@ -144,7 +178,8 @@ def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success():
     assert not any("disarmed" in n for n in notes)
 
 
-@pytest.mark.parametrize("failure", ["422", "exception", "comment", "graphql", "moved", "missing", "stuck", "merged"])
+@pytest.mark.parametrize("failure", ["same-account", "422", "exception", "comment", "graphql",
+                                     "moved", "missing", "stuck", "merged"])
 def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch, failure):
     from test_ephemeral import _attended_review, _st
     root, rec = _attended_review(store, monkeypatch)
@@ -159,10 +194,15 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("changes never arms"))
     f = ReviewForge()
     f.info.update(number=3)
+    same = failure == "same-account"
+    if same:
+        f.info.update(user={"login": f.login}, labels=[{"name": "hold"}])
     f.node.update(number=3, isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
     events = []
 
     def gh(path):
+        if path == "user":
+            return f.gh(path)
         assert path == "repos/o/n/pulls/3"
         return f.info
 
@@ -204,16 +244,26 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
 
     monkeypatch.setattr(cli, "_gh_json", gh)
     monkeypatch.setattr("subprocess.run", run)
-    assert _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
-               "--summary", "1. a bug") == cli.CANNOT_TELL
-    expected = ["review", "read", "dequeue", "read"]
+    # The fixture's tracker can independently return UNKNOWN during teardown.
+    status = _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
+                 "--summary", "1. a bug")
+    assert status in (cli.OK, cli.CANNOT_TELL)
+    expected = ([] if same else ["review"]) + ["read", "dequeue", "read"]
     if failure not in {"moved", "merged"}:
         expected.extend(["disable", "read"])
     assert events == expected
-    result = eph.read(root, rec["name"])["result"]
+    record = eph.read(root, rec["name"])
+    result = record["result"]
     assert result["verdict"] == "request-changes"
     summary = result["summary"]
-    assert "signed changes" in summary and "review NOT posted" in summary
+    assert "signed changes" in summary
+    if same:
+        assert not record.get("lifecycle_refusal")
+        assert "comment posted" in summary and "same account" in summary
+        assert "hold:" in summary and "queue and auto-merge off (read back)" in summary
+        return
+    assert status == cli.CANNOT_TELL and record.get("lifecycle_refusal")
+    assert "review NOT posted" in summary
     assert ("RuntimeError" if failure == "exception" else "HTTP 422") in summary
     if failure == "comment":
         assert "comment unproved" in summary
@@ -502,7 +552,7 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
     assert any(item == rec["item"] and "fixture-456" in body for item, body in pointers)
     assert any(item == rec["item"] and url in body and "private signing receipt" in body
                and "private diagnostic" in body for item, body in items)
-    if forge == "github" and verdict == "request-changes":
+    if forge == GITHUB and verdict == "request-changes":
         assert [p["body"] for p in posted] == [cli._CHANGES_REVIEW_MARK + "\n" + expected]
     else:
         assert not posted
@@ -520,3 +570,112 @@ def test_unproved_scrub_withholds_findings_and_still_blocks(monkeypatch, tmp_pat
                                             root=tmp_path)
     assert not problem and f.disarms
     assert "[redacted]" in f.posted[0]["body"] and "private" not in f.posted[0]["body"]
+
+
+def test_request_changes_reports_unsupported_forge_without_contact():
+    def unexpected(*args, **kwargs):
+        pytest.fail("unsupported forge must never reach a client")
+
+    notes, problem = cli._spawn_request_changes(
+        dict(JOB, forge="unknown"), HEAD, "changes", gh=unexpected, run=unexpected)
+    assert notes == []
+    assert "unsupported forge" in problem
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_native_replay_still_disarms_without_reposting(tmp_path, timeout):
+    from shantytown import review_scope as scope
+    f = ReviewForge()
+    if timeout:
+        f.post_reply = "timeout"
+    summary = f"REQUEST CHANGES\n{scope.IN}\n1. Fix save | loss\n{scope.OUT}\nPrivate note"
+    for _ in range(2):
+        f.node["autoMergeRequest"] = {"enabledAt": "rearmed"}
+        notes, problem = cli._spawn_request_changes(
+            dict(JOB, review_scope="save"), HEAD, summary, root=tmp_path,
+            gh=f.gh, run=f.run, comment_posted=True)
+        assert bool(problem) == timeout
+        assert f.node["autoMergeRequest"] is None
+    assert len(f.posted) == 1
+    assert f.posted[0]["body"] == (
+        f"{cli._CHANGES_REVIEW_MARK}\nREQUEST CHANGES at head {HEAD}\n\nIndependent review by st.\n")
+    if timeout:
+        assert "UNKNOWN" in problem
+    else:
+        assert any("review" in note and "read back" in note for note in notes)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_direct_comment_reuses_only_current_verdict_evidence(tmp_path, monkeypatch, timeout):
+    calls = []
+
+    def post(job, verdict, head, summary):
+        calls.append((head, verdict))
+        return ("", "timeout") if timeout else ("https://example.test/comment", "posted")
+
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", post)
+    def send(head, verdict):
+        return cli._spawn_direct_review_comment(tmp_path, JOB, verdict, head, "report")
+
+    url, _ = send(HEAD, "approve")
+    replay, note = send(HEAD, "approve")
+    assert replay == url and ("UNKNOWN" if timeout else "already posted") in note
+    send(HEAD, "request-changes")
+    send(HEAD, "approve")
+    send(OLD, "approve")
+    assert calls == [(HEAD, "approve"), (HEAD, "request-changes"),
+                     (HEAD, "approve"), (OLD, "approve")]
+
+
+@pytest.mark.parametrize("state", ["CHANGES_REQUESTED", "UNKNOWN", "DISMISSED", "wrong-head", "wrong-id"])
+def test_native_veto_after_approval(tmp_path, monkeypatch, state):
+    f = ReviewForge()
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("https://example.test/c", ""))
+
+    def report(verdict):
+        cli._spawn_direct_review_comment(tmp_path, JOB, verdict, HEAD, "report")
+        if verdict == "approve":
+            return cli._spawn_clear_own_changes(JOB, HEAD, gh=f.gh, run=f.run)
+        return cli._spawn_request_changes(JOB, HEAD, "report", root=tmp_path, gh=f.gh, run=f.run)
+
+    assert not report("request-changes")[1]
+    old = f.reviews[-1]
+    old["state"] = state
+    if state == "wrong-head":
+        old.update(state="DISMISSED", commit_id=OLD)
+    if state == "wrong-id":
+        old.update(state="DISMISSED", id=999)
+    assert not report("approve")[1]
+    for _ in range(2):
+        notes, problem = report("request-changes")
+        assert bool(problem) == (state not in ("CHANGES_REQUESTED", "DISMISSED"))
+        assert f.node["autoMergeRequest"] is None
+    assert len(f.posted) == (2 if state == "DISMISSED" else 1)
+    if state == "DISMISSED":
+        assert f.reviews[-1]["state"] == "CHANGES_REQUESTED"
+        assert any(f"review {f.reviews[-1]['id']} " in note for note in notes)
+
+
+def test_direct_interleaved_blockers_keep_their_own_receipts(tmp_path, monkeypatch):
+    from shantytown import review_scope as scope
+    bodies = []
+
+    def send(finding, note):
+        summary = f"REQUEST CHANGES\n{scope.IN}\n1. Fix {finding} | loss\n{scope.OUT}\nPrivate {note}"
+        return cli._spawn_direct_review_comment(
+            tmp_path, dict(JOB, review_scope="save"), "request-changes", HEAD, summary)
+
+    def post(job, verdict, head, body):
+        bodies.append(body)
+        if len(bodies) == 1:
+            assert send("load", "first")[0] == "https://example.test/load"
+            assert "UNKNOWN" in send("save", "pending")[1]
+            return "https://example.test/save", "posted"
+        return "https://example.test/load", "posted"
+
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", post)
+    assert send("save", "first")[0] == "https://example.test/save"
+    for finding in ("save", "load"):
+        assert send(finding, "edited")[0] == f"https://example.test/{finding}"
+    assert len(bodies) == 2
+    assert all("Private" not in body for body in bodies)

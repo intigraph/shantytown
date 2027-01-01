@@ -224,7 +224,7 @@ class Refiller:
         # An existing workable queue belongs to haul, including active work.
         # A blocked plate does not monopolize the member's remaining capacity.
         queues = feed_check.hauls([row for row in ready if workable(row)],
-                                 [row for row in active if workable(row)])
+                                 [row for row in active if workable(row)], log=self.log)
         owned_idle = [name for name in free if queues.get(name) and name not in pending]
         free = [name for name in free if not queues.get(name) and name not in pending]
         after = state.get('last_worker')

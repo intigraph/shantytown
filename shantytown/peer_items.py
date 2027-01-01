@@ -48,7 +48,7 @@ def report_rows(recs, now):
     recruits it again; a blocked report holds it for the window the spawn guard
     refuses a fresh job in. A newer report of any other verdict releases it."""
     from . import ephemeral as eph
-    from . import recruit
+    from . import job_item_status, recruit
     newest = {}
     for rec, verdict, ended in recruit.finished_tasks(recs):
         if rec['item'] not in newest or ended > newest[rec['item']][2]:
@@ -60,9 +60,36 @@ def report_rows(recs, now):
         elif verdict != 'blocked' or not 0 <= now - ended <= eph.AFTER_REPORT_WINDOW_S:
             continue
         repo, pr, head = eph.reported_pr_head(rec)
+        # What the ending left on the board. A reader that sees the item open
+        # again since knows that it was reopened (report_holds).
+        settled = job_item_status.settled_status(rec)
         rows.append(dict(item=item, name=str(rec.get('name') or ''), verdict=verdict,
-                         ended_at=ended, repo=repo, pr=pr, head=head))
+                         ended_at=ended, repo=repo, pr=pr, head=head,
+                         **({'settled': list(settled)} if settled else {})))
     return rows
+
+
+def report_holds(row, board_row, now):
+    """Does this report still hold its item, by the clock and board of the reader?
+
+    A blocked report holds for the spawn guard's window from its own end. Its
+    census can be 15 minutes old, and judged when the census was taken it held
+    that much longer. A report that left the item in review or closed stops
+    holding it once the board shows it open and changed since: a pull request
+    closed unmerged and an item put back to open left ready work that nobody was
+    offered. `updated_at` guards against a cached board row from before the job."""
+    from . import ephemeral as eph
+    from .item_status import REVIEW_WAITS
+    if row['verdict'] == 'blocked':
+        return now - row['ended_at'] <= eph.AFTER_REPORT_WINDOW_S
+    settled = row.get('settled')
+    if (not isinstance(settled, list) or len(settled) != 2
+            or settled[0] not in (*REVIEW_WAITS, *eph.CLOSED_STATUSES)
+            or type(settled[1]) not in (int, float)
+            or not board_row or board_row.get('status') != 'open'):
+        return True
+    changed = eph._comment_time(board_row.get('updated_at'))
+    return changed is None or changed <= settled[1]
 
 
 def census_reports(root, *, now=None):
@@ -123,7 +150,9 @@ def admission(fleet, item, *, members=(), recruit=False):
     proceeds and the caller prints the warning naming the unknown."""
     held, unknown = holders(fleet, {item, *members})
     if held:
-        return (f"{item} already has a task job on another host: {', '.join(held)}; "
+        from .ephemeral import DuplicateText
+        return DuplicateText(
+                f"{item} already has a task job on another host: {', '.join(held)}; "
                 "nothing was launched. Wait for it to end, or pass --despite-live REASON "
                 "for a deliberate parallel slice"), ''
     if unknown:
@@ -212,6 +241,46 @@ def cached_census(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
     return rows, reports, unknown, unreported
 
 
+# Review jobs and tickets, by pull request. KEY carries only task work, so a
+# review that still ran on another host was invisible to the landing here. A
+# census without this key comes from an older st: its reviews are UNKNOWN.
+REVIEWS_KEY = 'pr_reviews'
+
+
+def review_rows(root):
+    """This host's unfinished review jobs and tickets, and its finished reviews
+    whose rejection never reached the tracker; None when unreadable.
+
+    `head` is None while nobody has read it yet. Only a finished review has
+    `verdict` and `ended_at`. Without those rows a rejection whose tracker write
+    timed out stopped the landing until the teardown, and then no more."""
+    from . import ephemeral as eph
+    try:
+        unreadable = []
+        # Hot records only: the archive takes neither kind (keep_reason).
+        found = [(r['name'], r) for r in eph.records(
+            root, unreadable=unreadable, only=lambda r: eph._is_live(r) or eph.unposted_rejection(r))]
+        found += [(t['id'], t) for t in eph.tickets(root, strict=True)]
+        if unreadable:
+            return None
+        return [dict(name=name, state=str(r.get('state') or 'queued'), forge=r.get('forge') or 'github',
+                     repo=r['repo'], pr=str(r['pr']),
+                     **(dict(head=eph.reported_review_head(r), verdict=r['result']['verdict'],
+                             ended_at=float(r['result']['at'])) if eph.unposted_rejection(r)
+                        else dict(head=r.get('head') or r.get('seen_head'))))
+                for name, r in found if r.get('job') == 'review' and r.get('repo') and r.get('pr')]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, eph.Refused):
+        return None
+
+
+def _valid_review(row):
+    return (isinstance(row, dict)
+            and all(isinstance(row.get(key), str) for key in ('name', 'state', 'forge', 'repo', 'pr'))
+            and (row.get('head') is None or isinstance(row['head'], str))
+            and ('verdict' not in row or (isinstance(row['verdict'], str)
+                                          and type(row.get('ended_at')) in (int, float))))
+
+
 # Every start a host made per item, whatever its kind or ending. The job and
 # report lists above carry only task work that holds an item, so a later review,
 # or a later start that also failed, on another host was invisible here, and a
@@ -270,17 +339,25 @@ def _valid_start(row):
 def cached_starts(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
     """(rows, unknown): every peer's start rows as (host, row), and each peer
     whose starts the saved census cannot show."""
+    return _cached_rows(root, peers, STARTS_KEY, _valid_start, 'start', now, max_age)
+
+
+def cached_reviews(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
+    """(rows, unknown): every peer's review_rows, read as cached_starts."""
+    return _cached_rows(root, peers, REVIEWS_KEY, _valid_review, 'review', now, max_age)
+
+
+def _cached_rows(root, peers, key, valid, what, now, max_age):
     import time
     clock = time.time() if now is None else now
     rows, unknown = [], []
     for peer in sorted(peers.values(), key=lambda p: p.name):
         census, problem = _read_census(root, peer, clock, max_age)
-        starts = None if census is None else census.get(STARTS_KEY)
-        if census is not None and (not isinstance(starts, list)
-                                   or not all(_valid_start(r) for r in starts)):
-            problem = f'{peer.name} (census carries no start list)'
+        found = None if census is None else census.get(key)
+        if census is not None and (not isinstance(found, list) or not all(valid(r) for r in found)):
+            problem = f'{peer.name} (census carries no {what} list)'
         if problem:
             unknown.append(problem)
             continue
-        rows += [(peer.name, r) for r in starts]
+        rows += [(peer.name, r) for r in found]
     return rows, unknown
