@@ -12830,7 +12830,12 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     if not dry_run:     # before the mailbox and the merges, which come first in a pass
         job_caller.require(a.root, "clean up jobs")
     with one_fetch_per_repository():
-        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
+        result = _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
+    from . import codex_retirement
+    cfg, _ = config.load_or_default(Path(a.root))
+    if line := codex_retirement.warning(cfg.ephemeral.runtime_warn_percent):
+        print(f"  {line}", file=sys.stderr)
+    return result
 
 
 def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
