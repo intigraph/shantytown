@@ -1302,8 +1302,13 @@ A queued job and a retry are checked again when they launch.
 
 The start text of every job says what to do about a refused step: do not do it
 another way, go on with other work, name it in the result under the heading
-`REFUSED` and leave the decision to the lead. Jobs that change source are also told
-to write files with their file tool from the start, not with a shell here-document.
+`REFUSED` and leave the decision to the lead. The notice to the lead then ends with a
+line such as `REFUSED: 2 entries, first: git push origin main`, also when the notice is
+cut or only points to an evidence item. Messages that st signs (the line typed into a
+pane and the notice bundle) give the number only, because the entry is the job's own
+text. `REFUSED: none` adds nothing, and a section st cannot read is named as such. Jobs that
+change source are also told to write files with their file tool from the start, not with
+a shell here-document.
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,

@@ -78,7 +78,7 @@ def intent(job: str, brief: str | None, read_only: bool | None, *, old=None):
                        "would only have the item's own, broader instructions")
     if read_only:
         from .brief_orders import refusal
-        if why := refusal(brief):
+        if why := refusal(brief, retry_of=old):
             raise _refused(why)
     return brief, bool(read_only)
 

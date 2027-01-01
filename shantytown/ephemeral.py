@@ -7256,8 +7256,12 @@ def wake_text(rec: dict) -> str:
     receipt = rec.get("report_evidence") or {}
     pointer = f"{report_head(rec)} for {rec['item']}."
     if receipt.get("item") and (receipt.get("state") == "posted" or not requires_alert_evidence(rec)):
-        return f"{pointer} Read the result on evidence item {receipt['item']}."
-    return f"{pointer} Read the result on the item."
+        pointer += f" Read the result on evidence item {receipt['item']}."
+    else:
+        pointer += " Read the result on the item."
+    from .refused_steps import notice
+    refused = notice(rec, words=False)
+    return pointer + (f" {refused}." if refused else "")
 
 
 #: Crew roles whose own job's result goes back to them, not to the
@@ -7395,6 +7399,19 @@ def failure_recipient(name, card_of, administrator):
     return administrator
 
 
+NOTICE_CHARS = 600
+
+
+def _bounded_notice(text: str, evidence, refused: str) -> str:
+    """The notice within its limit. Cut is the middle: the evidence ID and the line
+    about refused steps stand at the end and are what the lead must not miss."""
+    room = NOTICE_CHARS - (len(refused) + 1 if refused else 0)
+    if len(text) > room:
+        pointer = f" Evidence: {evidence}."
+        text = text[:room - len(pointer)] + pointer if text.endswith(pointer) else text[:room]
+    return text + ("\n" + refused if refused else "")
+
+
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
            wake=None, assignee_of=None, paused=(), legacy=False, bundle=None) -> list[str]:
     """Tell whoever is waiting on the job (result_recipient) and the item. Each
@@ -7426,7 +7443,10 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     else:
         text = report_text(rec)
     from .job_evidence import AUTHOR_WARNING, authorship_failure
-    if authorship_failure(rec) and AUTHOR_WARNING not in text[:600]:
+    from .refused_steps import notice
+    # An alert's report stays out of the notice until its evidence is proven.
+    refused = notice(rec, words=not alert or receipt.get("state") == "posted")
+    if authorship_failure(rec) and AUTHOR_WARNING not in _bounded_notice(text, receipt.get("item"), refused):
         text = AUTHOR_WARNING + " " + text
     spawner = rec.get("spawned_by")
     # A paused requester may have no pane until its next turn.
@@ -7476,7 +7496,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
             return problems
         try:
             persist_event(to=to, frm=rec["name"], reason=RESULT_REASON, rose=True,
-                          item=rec["item"], item_status=None, detail=f"({why}) {text}"[:600],
+                          item=rec["item"], item_status=None,
+                          detail=_bounded_notice(f"({why}) {text}", receipt.get("item"), refused),
                           key=f"ephemeral:{rec['name']}:result")
         except Exception as exc:  # noqa: BLE001
             problems.append(f"result event for {to} NOT written ({type(exc).__name__})")
@@ -7504,7 +7525,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         to = failure_recipient(origin, card_of, rec["administrator"])
         why = f"{origin} paused, job failed"
     detail = (f"({why}) " if why else "") + text
-    if rec.get("report_evidence") and len(detail) > 600:
+    if rec.get("report_evidence") and len(detail) > NOTICE_CHARS - len(refused) - bool(refused):
         # The routing note is optional. The evidence ID at the end is essential.
         detail = text
     commented = False
@@ -7525,7 +7546,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     try:
         event = persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
                               rose=bool(why), item=rec["item"], item_status=None,
-                              detail=detail[:600], key=f"ephemeral:{rec['name']}:result")
+                              detail=_bounded_notice(detail, receipt.get("item"), refused),
+                              key=f"ephemeral:{rec['name']}:result")
     except Exception as exc:  # noqa: BLE001
         problems.append(f"result event for {to} NOT written ({type(exc).__name__})")
     if wake is not None and to not in paused and (escalation or to != rec["administrator"]):
@@ -8312,8 +8334,15 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
            assignee_of=None, create_evidence=None, finish_group=None, duplicate=False) -> tuple[dict, list[str]]:
+    from . import refused_steps
     from .mini_dispatch import settle
     group_problems = []
+    if cause == "report" and (refused := refused_steps.parse(summary)):
+        # Before the lines st adds below, which could be read as refused steps.
+        with lock(root):
+            if (current := read(root, name)) and current.get("result") is None:
+                current["refused_steps"] = refused
+                write(root, current)
     with run_lock(root, name):
         current = read(root, name)
         if current and current.get('mini') and current.get('result') is None:

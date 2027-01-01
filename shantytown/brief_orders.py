@@ -155,13 +155,22 @@ def find(brief: str) -> list[tuple[str, str]]:
     return list(found.items())
 
 
-def refusal(brief: str) -> str:
-    """Why a read-only job cannot be started with this brief, or ''."""
+def refusal(brief: str, *, retry_of: dict | None = None) -> str:
+    """Why a read-only job cannot be started with this brief, or ''.
+
+    A retry keeps its job's brief and may not drop its read-only mode, so advice to
+    do either would only lead to the next refusal."""
     orders = find(brief)
     if not orders:
         return ""
     sentence = orders[0][1]
+    if retry_of is None:
+        way = ("Take the step out of the brief, or pass --no-read-only for an ordinary task "
+               "that may write")
+    else:
+        way = "A retry keeps the brief of its job. Spawn a fresh job with a brief without the step"
+        if not retry_of.get("read_only"):
+            way += ", or retry without --read-only"
     return (f"the task brief orders {', '.join(f'`{name}`' for name, _ in orders)} "
             f"({sentence if len(sentence) <= 120 else sentence[:117] + '...'!r}), and a --read-only job "
-            "is refused that, so it could only end blocked; nothing launched. Take the step out of "
-            "the brief, or pass --no-read-only for an ordinary task that may write")
+            f"is refused that, so it could only end blocked; nothing launched. {way}")
