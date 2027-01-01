@@ -538,19 +538,21 @@ PROOF_BUDGET = ("push read UNKNOWN [reason=proof_budget]: push read UNKNOWN: rea
                 "proof budget (bound 6168 ms, cap 5000 ms); no primary polling fallback")
 
 
-def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4):
+def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4, seeds=False):
     """One pass over the real tracker reader. Each reply answers one tracker
     child: a refusal text, or rows. Returns the census, the children run, the
     waits and the pass's elapsed seconds, all on a fake clock."""
     from types import SimpleNamespace
     from shantytown import cli
     from shantytown.br import BrTracker
+    from shantytown.sd import SdTracker
+    tmp_path.mkdir(exist_ok=True)
     cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n'
                 % (tmp_path / "out" / "v.json"))
     (tmp_path / "dispatch-receipts").mkdir()
     clock, children, waits, replies = [0.0], [], [], list(replies)
 
-    class Tracker(BrTracker):
+    class Tracker(SdTracker if seeds else BrTracker):
         def _bd(self, *args):
             children.append(args[0])
             clock[0] += seconds
@@ -584,17 +586,126 @@ READY = [{"id": "w-1", "priority": 0, "assignee": "lead-a"}]
 
 
 def test_a_ready_read_refused_once_still_gives_a_full_census(tmp_path, monkeypatch):
-    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, PROOF_BUDGET, READY, [])
+    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, PROOF_BUDGET, READY)
     assert data["complete"] is True and data["ready_p0"] == 1
-    assert children == ["ready", "ready", "list"] and waits == [cv.REFUSED_WAIT_S]
+    assert children == ["ready", "ready"] and waits == [cv.REFUSED_WAIT_S]
 
 
-def test_a_refused_second_half_reads_the_whole_snapshot_again(tmp_path, monkeypatch):
-    # The first ready answer is dropped with its refused half, never combined.
-    data, children, _, _ = _refused_reads(
-        tmp_path, monkeypatch, READY * 2, PROOF_BUDGET, READY, [])
-    assert data["complete"] is True and data["ready_p0"] == 1
-    assert children == ["ready", "list", "ready", "list"]
+# The shapes the census tells apart. No reader may drop, add or reorder one.
+MIXED_READY = [
+    {"id": "w-1", "priority": 0, "assignee": "lead-a", "status": "open",
+     "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z"},
+    {"id": "w-2", "priority": 1, "assignee": "lead-a", "status": "open",
+     "defer_until": "2999-01-01T00:00:00Z"},
+    {"id": "w-3", "priority": 1, "assignee": None, "status": "open"},
+    {"id": "w-4", "priority": None, "assignee": "lead-a", "issue_type": "ask"},
+    {"id": "w-5", "priority": 0, "assignee": "other", "title": "[message] to lead-a"},
+]
+ACTIVE = [{"id": "w-9", "priority": 0, "assignee": "lead-a", "status": "in_progress"}]
+
+
+def _both_halves(monkeypatch):
+    """The reader the census used before: both lists, then only the first."""
+    from shantytown import cli
+    monkeypatch.setattr(cli, "_ready_snapshot",
+                        lambda a, tracker: cli._priority_snapshot(a, tracker=tracker)[0])
+
+
+@pytest.mark.parametrize("seeds", [False, True], ids=["br", "sd"])
+def test_the_census_reads_only_the_ready_half_and_publishes_the_same_record(
+        tmp_path, monkeypatch, seeds):
+    swept = []
+    monkeypatch.setattr(cv.time, "time", lambda: NOW)
+    monkeypatch.setattr(cv.StaleReady, "sweep", lambda self, candidates: swept.append(
+        list(candidates)) or {"merged_on_main": 0, "unverified": 0, "closed": 0})
+    from shantytown import ephemeral as eph
+    monkeypatch.setattr(eph, "records", lambda root, **kw: [
+        {"item": item, "repo": "o/r", "pr": 5, "name": "j", "forge": "github"}
+        for item in ("w-1", "w-3", "w-9")])
+    monkeypatch.setattr(eph, "live", lambda root: [])
+    monkeypatch.setattr(vf.Forges, "prefetch", lambda self, links: None)
+    with monkeypatch.context() as patch:
+        _both_halves(patch)
+        before, both, _, _ = _refused_reads(
+            tmp_path / "before", patch, MIXED_READY, ACTIVE, seeds=seeds)
+    after, one, waits, _ = _refused_reads(
+        tmp_path / "after", monkeypatch, MIXED_READY, seeds=seeds)
+    assert both == ["ready", "list"] and one == ["ready"] and waits == []
+    assert after == before and after["complete"] is True
+    assert (after["ready_p0"], after["ready_p1"]) == (2, 2)
+    assert len(after["lead_work"]["lead-a"]["items"]) == 3
+    # Stale-ready closure considers the same items in the same order.
+    assert swept == [["w-1", "w-3"]] * 2
+
+
+@pytest.mark.parametrize("refusal,reads", [
+    (PROOF_BUDGET, 3),
+    ("push read UNKNOWN: local transport or pinned input unavailable", 1),
+], ids=["proof-budget", "transport"])
+def test_a_failed_ready_read_publishes_the_same_partial_record(
+        tmp_path, monkeypatch, refusal, reads):
+    """Only the unused list is gone. A ready read that fails still fails."""
+    monkeypatch.setattr(cv.time, "time", lambda: NOW)
+    with monkeypatch.context() as patch:
+        _both_halves(patch)
+        before, old, _, _ = _refused_reads(tmp_path / "before", patch, *[refusal] * 9)
+    after, new, _, _ = _refused_reads(tmp_path / "after", monkeypatch, *[refusal] * 9)
+    # No count survives a failed read: the consumer must drop the sample.
+    assert after == before == {"schema": cv.SCHEMA, "complete": False, "timestamp": NOW,
+                               "why": after["why"]} and refusal[:40] in after["why"]
+    assert new == old == ["ready"] * reads
+
+
+def test_an_unreadable_active_list_no_longer_ends_the_census(tmp_path, monkeypatch):
+    # No census field comes from that list, yet its refusal ended the pass or
+    # had the good ready answer read again.
+    refusal = "push read UNKNOWN: local transport or pinned input unavailable"
+    with monkeypatch.context() as patch:
+        _both_halves(patch)
+        before, _, _, _ = _refused_reads(tmp_path / "before", patch, READY, refusal)
+    after, children, _, _ = _refused_reads(tmp_path / "after", monkeypatch, READY, refusal)
+    assert before["complete"] is False
+    assert after["complete"] is True and after["ready_p0"] == 1 and children == ["ready"]
+
+
+def test_every_extra_store_is_still_read_for_ready_work(monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import cli
+    from shantytown.br import BrTracker
+    children = []
+
+    class Tracker(BrTracker):
+        def _bd(self, *args):
+            return self._bd_in(self.repo, *args)
+
+        def _bd_in(self, repo, *args):
+            children.append((repo, args[0]))
+            return subprocess.CompletedProcess(args, 0, json.dumps([{"id": repo}]), "")
+
+    tracker = Tracker("/primary")
+    tracker.extra_repos = ["/extra"]
+    rows = cli._ready_snapshot(SimpleNamespace(root="."), tracker)
+    assert rows == [{"id": "/primary"}, {"id": "/extra"}]
+    assert children == [("/primary", "ready"), ("/extra", "ready")]
+
+
+def test_other_backends_keep_their_own_ready_rule(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import cli, feed_check
+    from shantytown.files import FilesTracker
+    for row in (dict(id="free", status="open"), dict(id="busy", status="in_progress"),
+                dict(id="held", status="open", dependencies=[{"id": "busy"}]),
+                dict(id="parked", status="open", defer_until="2999-01-01T00:00:00Z")):
+        (tmp_path / f"{row['id']}.json").write_text(json.dumps(row))
+    a = SimpleNamespace(root=str(tmp_path))
+    assert [r["id"] for r in cli._ready_snapshot(a, FilesTracker(tmp_path))] == ["free"]
+    # An unknown backend goes through the shared queue reader, once.
+    seen = []
+    monkeypatch.setattr(cli, "_registry", lambda a: None)
+    monkeypatch.setattr(feed_check, "queue_state",
+                        lambda root, reg, tracker: seen.append(tracker) or (READY, ACTIVE))
+    other = object()
+    assert cli._ready_snapshot(a, other) == READY and seen == [other]
 
 
 def test_an_always_refused_ready_read_is_partial_inside_the_limit(tmp_path, monkeypatch):
@@ -616,7 +727,7 @@ def test_a_refusal_without_time_for_the_wait_is_not_read_again(tmp_path, monkeyp
     "push read UNKNOWN: local transport or pinned input unavailable",
 ])
 def test_another_ready_error_is_not_read_again(tmp_path, monkeypatch, refusal):
-    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, refusal, READY, [])
+    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, refusal, READY)
     assert data["complete"] is False and refusal[:40] in data["why"]
     assert children == ["ready"] and waits == []
 
@@ -737,8 +848,8 @@ def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=(), accepted=()):
                         [r for r in records if where is None or where(r)])
     monkeypatch.setattr(eph, "live", lambda root: [dict(r) for r in live])
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
-    monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a, **kw: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
+    monkeypatch.setattr(cli, "_ready_snapshot",
+                        lambda a, tracker: [{"id": "w-1", "priority": 0, "assignee": "lead-a"}])
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
     monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
     monkeypatch.setattr(vf.Forges, "repo_events",
