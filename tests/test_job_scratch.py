@@ -11,6 +11,7 @@ import pytest
 
 from shantytown import ephemeral as eph, event_cleanup, job_scratch as js, scratch_git_work as work
 from shantytown.stats import _claude_project_dir
+from test_ephemeral import UNSAFE, _make_unsafe
 
 
 @pytest.fixture(autouse=True)
@@ -394,3 +395,45 @@ def test_usage_resumes_across_passes(host, monkeypatch, elapsed):
     assert calls == [(str(first), 2), (str(second), 2)]
     rows = eph.read(host.root, name)["scratch_usage"]["folders"]
     assert [(r["path"], r["bytes"]) for r in rows] == [(str(first), 1024), (str(second), 1024)]
+
+
+@pytest.mark.parametrize("unsafe", UNSAFE)
+@pytest.mark.parametrize("when", ["before the scan", "after the scan"])
+def test_the_record_is_checked_before_its_scratch_folder_goes(host, monkeypatch, unsafe, when):
+    """The folder went first, and only the receipt's write refused the record."""
+    spoiled = host.job("eph-task-aaaaaa", age_h=2)
+    healthy = host.job("eph-task-bbbbbb")
+    path, scan, restore = eph.record_path(host.root, "eph-task-aaaaaa"), eph.records, None
+    if when == "before the scan":
+        restore = _make_unsafe(monkeypatch, path, unsafe)
+    else:
+        def records(*a, **k):
+            nonlocal restore
+            rows = scan(*a, **k)
+            restore = restore or _make_unsafe(monkeypatch, path, unsafe)
+            return rows
+        monkeypatch.setattr(eph, "records", records)
+    modes, real = [], js.remove
+    monkeypatch.setattr(js, "remove", lambda folder, rec, **k: (
+        modes.append(path.stat().st_mode & 0o022), real(folder, rec, **k))[1])
+    rows = host.sweep()
+    assert not healthy.exists()         # one bad record does not stop the pass
+    if unsafe == "mode":
+        assert len(rows) == 2 and not spoiled.exists() and modes == [0, 0]
+        return
+    assert [row["name"] for row in rows] == ["eph-task-bbbbbb"] and spoiled.exists()
+    restore()
+    assert [row["name"] for row in host.sweep()] == ["eph-task-aaaaaa"] and not spoiled.exists()
+
+
+def test_a_record_that_changed_since_the_scan_is_judged_again(host, monkeypatch):
+    folder, scan = host.job("eph-task-aaaaaa"), eph.records
+
+    def records(*a, **k):
+        rows = scan(*a, **k)
+        rec = eph.read(host.root, "eph-task-aaaaaa")
+        with eph.lock(host.root):
+            eph.write(host.root, dict(rec, result=dict(rec["result"], verdict="failed")))
+        return rows
+    monkeypatch.setattr(eph, "records", records)
+    assert host.sweep() == [] and folder.exists()
