@@ -98,6 +98,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class DuplicateRefused(Refused):
+    """Admission found an existing holder or review verdict."""
+
+
 class MemberNotSaved(Refused):
     """Validation stopped before the first member transition."""
 
@@ -145,12 +149,18 @@ class Passing(Refused):
         self.red_base, self.lane = red_base, lane
 
 
+class DuplicateText(str):
+    """A peer census proved another job holds the item."""
+
+
 class PassingText(str):
     """A reason some check returned as text, for a state that ends by itself."""
 
 
 def refused(why, **kw) -> Refused:
     """The refusal for a reason text; passing when the check marked it so."""
+    if isinstance(why, DuplicateText):
+        return DuplicateRefused(why)
     return Passing(why, **kw) if isinstance(why, PassingText) else Refused(why)
 
 
@@ -437,9 +447,13 @@ def _read_ended(root, path, *, repair=False):
 
 
 def _write_record(root, path, data):
+    _replace_record(root, path, data, _trusted_file)
+
+
+def _replace_record(root, path, data, check_existing):
     with _ledger_directory(root, path.parent, create=True) as directory:
         try:
-            _trusted_file(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+            check_existing(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
         except FileNotFoundError:
             pass
         tmp = f".{path.name}.{secrets.token_hex(8)}.tmp"
@@ -1575,6 +1589,16 @@ def reported_review_head(rec: dict) -> str | None:
             or rec.get("head"))
 
 
+def unposted_rejection(rec: dict) -> bool:
+    """A finished review that rejected its head, with no proof on the tracker.
+
+    Only `posted` is proof: a reporter that was killed leaves `creating`."""
+    result = rec.get("result")
+    return (rec.get("job") == "review" and isinstance(result, dict)
+            and result.get("verdict") in ("request-changes", "blocked")
+            and (rec.get("report_evidence") or {}).get("state") != "posted")
+
+
 def review_verdicts_at(root, repo, pr, head, *, forge=None,
                        superseded: str | None = None) -> list[str]:
     """Review jobs, archived ones included, that reported approve or
@@ -1673,6 +1697,7 @@ class Request:
     tags: str | None = None
     max_context_k: int | None = None
     bound_members: tuple[str, ...] = ()
+    haul_revisions: tuple[int, ...] = ()  # manual ticket: haul, then members in plan order
     memory_max: int | None = None
     memory_swap_max: int | None = None
     # The administrator's declared reason to let this job run as root. Only
@@ -2323,6 +2348,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
         "id": f"{TICKET_PREFIX}{token()}", "job": req.job, "item": req.item,
         **req.memory_fields(),
         **({"bound_members": list(req.bound_members)} if req.bound_members else {}),
+        **({"haul_revisions": list(req.haul_revisions)} if req.haul_revisions else {}),
         **compact_fields(req, harness),
         **({"max_context_k": req.max_context_k} if req.max_context_k is not None else {}),
         "repo": req.repo, "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "head": req.head,
@@ -2682,7 +2708,8 @@ def released_ticket(ticket, *, recovered=False, not_before=None, held=None, acco
                 **(account_waiting(*account_wait) if account_wait else {}))
 
 
-def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
+def drop(root, tid: str, reason: str, now: float, *, lost: bool = False,
+         refused: bool = False) -> str:
     """Remove a ticket that must never launch, keeping it and its reason under
     queue/dropped/ as the log. Returns the line to print. `lost`: the launch died
     rather than being refused, so the item gets a comment too."""
@@ -2692,9 +2719,19 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
     d = queue_dir(root) / "dropped"
     d.mkdir(parents=True, exist_ok=True)
     out = d / f"{tid}.json"
-    out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason,
-                                   **({"lost": True} if lost else {})),
-                              indent=2, sort_keys=True))
+    incident = False
+    if lost or refused:
+        from . import startup_alert
+        incident = startup_alert.stage(root, t, reason, now)
+    # A retry must pass the trusted ledger read even under a group-writable umask.
+    saved = dict(t, state="dropped", dropped_at=now, reason=reason)
+    if incident is not False:
+        saved["startup_incident"] = True
+    if incident is None:
+        saved["startup_retry"] = True
+    if lost:
+        saved["lost"] = True
+    _write_record(root, out, saved)
     _ticket_path(root, tid).unlink()
     _forget_root_grant(root, tid)
     line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
@@ -2733,12 +2770,13 @@ def requeue_hint(root, ticket: dict) -> str:
 
 def write_kept(path: Path, ticket: dict) -> None:
     """Replace under the ledger lock so a crash leaves either complete record."""
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
-    os.replace(tmp, path)
+    # Queue and cancellation files can inherit a group-writable umask.
+    # Check ownership before replacing them with a private ledger record.
+    _replace_record(path.parent, path, ticket, _owned_file)
 
 
-def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
+def dropped(root, now: float, within: float = DROPPED_VISIBLE_S, *,
+            include_retries=False) -> list[dict]:
     """Tickets dropped in the last `within` seconds, newest first, so --list
     shows a ticket that failed instead of letting it vanish (aegis-za4f.16)."""
     out = []
@@ -2747,7 +2785,7 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
             t = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if now - (t.get("dropped_at") or 0) <= within:
+        if now - (t.get("dropped_at") or 0) <= within or (include_retries and t.get("startup_retry")):
             out.append(t)
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
@@ -5397,6 +5435,28 @@ the first build. Then report done: a build hold is not a blocker, and a check it
 failure nor UNKNOWN evidence. This waives no CI, publication gate or refusal."""
 
 
+# Reviews found one variant per round: a parser fix met truncated input, then
+# ambiguous headers, then chunk framing, then folded headers, each on a new head.
+# Listing the earlier findings did not help, because each fix answered the last
+# example only. So the author looks for the siblings before anyone reviews.
+REGRESSION_PASS = """
+REGRESSION PASS, when your change alters behavior, before the first publication and every repair push:
+Reproduce the defect or missing behavior first. Name the boundary involved and every entrypoint that reaches it.
+Add regression tests for the sibling cases that apply (malformed, truncated, ambiguous, oversized, concurrent,
+another caller or harness) and for one valid control that must keep working.
+On a repair, reconcile all earlier in-scope blockers together before you push. Test each failure class
+across the affected callers, not only the last example.
+Put this evidence briefly in your normal report, never in a PR comment or checklist. It adds no gate, review
+or permission. Leave unrelated low-risk work out of the change and name it in the report."""
+
+
+def regression_pass(rec: dict) -> str:
+    """The author's own check, only for a job that may change source it has."""
+    fixes = source_job(rec) or (rec.get("job") == "triage" and not rec.get("uid_binding")
+                                and rec.get("work_class") != "dream")
+    return REGRESSION_PASS if fixes and rec.get("worktree_of") and not rec.get("read_only") else ""
+
+
 _TASK_VALIDATION = """{source}
 Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
 For repository-wide validation, run `{validate} -- just check`
@@ -5452,8 +5512,8 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
    newer run still running is pending, not red. Report `hold` separately from CI.
    If the read is refused, CI is UNKNOWN: say so, never guess it.
-4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
-   findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
+4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with only
+   numbered blockers. Keep optional findings and notes private. Use `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
 5. NEVER push, never merge, never edit the branch. Report with the head you read and the comment's URL:
      st agent spawn --report --verdict <approve|request-changes> --head <sha> --evidence <comment-url> {review_args}
@@ -5472,10 +5532,10 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    newer run still running is pending, not red. Report `hold` separately from CI.
    If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Do NOT comment on the PR, push, merge or edit source: your permissions allow only the commands above.
-   st posts your summary as the ONE verdict comment on the PR.
+   st posts ONE verdict comment on the PR with only the blockers or an approval receipt.
 5. Report with a summary headed APPROVE or REQUEST CHANGES with numbered findings:
      st agent spawn --report --verdict <approve|request-changes> --head <sha> {review_args}
-   st posts it on the PR, then signs the verdict record naming you as the reviewer.""",
+   st posts the verdict comment, then signs the verdict record naming you as the reviewer.""",
     "merge": """JOB: merge {repo}#{pr} at EXACTLY head {head} THROUGH THE SERIALIZED MERGE LANE. st holds the lane for {repo}
 for you for as long as you live; it is why no other merge can run beside you. Never merge any other PR or head.
 1. `gh pr view {pr} --repo {repo} --json headRefOid,mergeable,mergeStateStatus,reviews,author,isDraft`
@@ -5502,7 +5562,7 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
 3. A fix goes on your own branch and a PR, never main; small source defects only, otherwise describe it.
    Do not ACK/silence alerts, restart services or change live configuration. Missing read access is blocked,
    not a reason to request broader credentials or try an unrelated tool.
-4. Report --verdict done with the diagnosis and evidence, or blocked with the exact missing evidence.""",
+4. Report --verdict done with the diagnosis and evidence, or blocked with the exact missing evidence.{regression}""",
     "task": """JOB: do {item}'s acceptance criteria. Read it with `st work item show {item}`.
 """ + _TASK_VALIDATION + """If this job already names a PR, repair that PR: after validation is publication eligible, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
@@ -5837,6 +5897,7 @@ def prompt(rec: dict) -> str:
                    "Publication refuses if the PR branch or head has moved since launch.")
     if rec.get("worktree_of"):
         source += main_check_guidance()
+    source += regression_pass(rec)
     from .mini_dispatch import proposal_instructions
     source += proposal_instructions(rec)
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
@@ -5874,7 +5935,7 @@ def prompt(rec: dict) -> str:
                      "publish through --publish. Reuse this repair instead of redoing it.")
     from .job_item_status import instructions as item_statement
     fields = dict(rec, pr_metadata=metadata if rec["job"] == "task" and not slim_task(rec) else "",
-                  target=target, target_short=target, source=source,
+                  target=target, target_short=target, source=source, regression=regression_pass(rec),
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
                   report_args=report_args(rec, "<nonempty summary, under 1500 chars>"),
@@ -7015,7 +7076,7 @@ def delivered_with_residuals(rec: dict | None, verdict: str, cause: str) -> bool
 
 
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
-                  now: float, *, residuals: bool = False) -> dict:
+                  now: float, *, residuals: bool = False, duplicate: bool = False) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
     the first result, so the administrator never hears two different stories."""
     # Read transcripts OUTSIDE the ledger lock; stored only with the first result.
@@ -7074,6 +7135,15 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 # timeout or teardown ending has no such words to parse.
                 from .entities_used import parse
                 rec["result"]["entities_used"] = parse(summary)
+                if (rec.get("job") == "review" and rec.get("tagged_followups")
+                        and verdict in ("approve", "request-changes")):
+                    from . import review_scope
+                    try:
+                        _, optional = review_scope.groups(summary, verdict=verdict, tagged_followups=True)
+                    except ValueError:
+                        pass  # An unreadable count must never prevent recording the verdict.
+                    else:
+                        rec["result"]["optional_followups"] = len(optional)
             if rec.get("job") == "review" and verdict == "request-changes":
                 from . import pr_events as pe
                 target = pe.scope(rec)
@@ -7084,6 +7154,11 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                     rec["review_capped"] = True
             if residuals:
                 rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
+            from .job_evidence import NEVER_RAN
+            failed_start = (cause in NEVER_RAN or cause == "launch stalled"
+                            or (rec["state"] == LAUNCHING and cause in ("launcher died", "died", "timeout")
+                                and not rec.get("turns") and not (rec.get("bound_haul") or {}).get("started")
+                                and (rec.get("delivery") or {}).get("state") != "verified"))
             rec["state"] = ENDING
             rec["ended_at"] = now
             if cause == "usage limit":
@@ -7100,7 +7175,15 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
+            if failed_start and not (duplicate and cause == "launch refused"):
+                from . import startup_alert
+                startup_alert.stage_job(root, rec)
             write(root, rec)
+        elif rec.get("startup_retry"):
+            from . import startup_alert
+            startup_alert.stage_job(root, rec)
+            if not rec.get("startup_retry"):
+                write(root, rec)
     return rec
 
 
@@ -7359,7 +7442,12 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         route = TO_LEAD
     elif route is not None and queued_by_crew(rec, card_of, is_up):
         route = TO_LEAD     # result_recipient below names the spawner
+    def incident_for(to):
+        return rec.get("startup_incident") and to == rec["administrator"]
+
     def bundled(to, recorded):
+        if incident_for(to):
+            return True
         if bundle is None or to not in bundle[1].agents:
             return False
         from . import notice_bundle
@@ -7420,7 +7508,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         # The routing note is optional. The evidence ID at the end is essential.
         detail = text
     commented = False
-    if bundle is not None and to in bundle[1].agents:
+    # Even without bundling the incident owns administrator delivery. Keep
+    # the item receipt, but never send a second event with launch diagnostics.
+    if incident_for(to) or (bundle is not None and to in bundle[1].agents):
         recorded = receipt.get("state") == "posted"
         if not alert and not receipt:
             commented = True
@@ -7483,10 +7573,19 @@ def _push_timeout():
     # Match repo push's hook allowance; a declared hook budget also needs time
     # for transport. Never shorten a hook or disable it to fit the old 60s cap.
     from .workspace import DEFAULT_PUSH_TIMEOUT
-    declared = os.environ.get("AEGIS_PREPUSH_LINT_TIMEOUT", "120")
-    value = int(declared)
+    from .deployment_values import deprecated_once
+    name, old = "SHANTY_PREPUSH_LINT_TIMEOUT", "AEGIS_PREPUSH_LINT_TIMEOUT"
+    if name not in os.environ and old in os.environ:
+        deprecated_once(old, name)
+        name = old
+    # A malformed value refuses under the name it was read from. It never falls
+    # back: a push cut off by a budget nobody declared looks like a hook failure.
+    try:
+        value = int(os.environ.get(name, "120"))
+    except ValueError:
+        value = 0
     if not 1 <= value <= 3540:
-        raise ValueError("pre-push lint timeout must be between 1 and 3540 seconds")
+        raise ValueError(f"{name}: pre-push lint timeout must be between 1 and 3540 seconds")
     return max(DEFAULT_PUSH_TIMEOUT, value + 60)
 
 
@@ -8218,7 +8317,7 @@ def launch_requeued(result: dict) -> bool:
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
-           assignee_of=None, create_evidence=None, finish_group=None) -> tuple[dict, list[str]]:
+           assignee_of=None, create_evidence=None, finish_group=None, duplicate=False) -> tuple[dict, list[str]]:
     from .mini_dispatch import settle
     group_problems = []
     with run_lock(root, name):
@@ -8308,7 +8407,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             summary += f'\nauthorship {failure}; auto-merge will refuse'
     if residuals and not group_problems:
         verdict = "done"
-    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
+    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals, duplicate=duplicate)
+    if rec.get("startup_incident"):
+        from . import startup_alert
+        startup_alert.flush(root, wake)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
     if launch_requeued(rec["result"]):
@@ -8585,13 +8687,15 @@ def _settings_candidates(root) -> list[dict]:
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None, orphan_budget_s=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None, rejection_over=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
-    `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
+    `prompt_wait_s` apart ends the job as blocked instead of idling to TTL.
+
+    `rejection_over` goes to archive_pass."""
     if not dry_run:
         from . import job_caller
         job_caller.require(root, "clean up jobs")
@@ -8632,7 +8736,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     from .ephemeral_archive import archive_pass
     with measure("ledger-archive", enabled=not dry_run):
         out.extend(archive_pass(root, now, skip={r["name"] for r in settings_work},
-                                dry_run=dry_run))
+                                dry_run=dry_run, rejection_over=rejection_over))
     # Aggregate trace retention shares the ledger lock with launch/teardown.
     # Failures remain visible without preventing other reaper recovery work.
     from . import submission_trace_retention

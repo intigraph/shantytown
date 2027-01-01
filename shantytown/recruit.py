@@ -25,6 +25,7 @@ from functools import cache
 from types import SimpleNamespace
 
 from . import ephemeral as eph, queue_priority
+from .answer import PartialAnswer
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
@@ -67,6 +68,8 @@ class State:
     review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
     haul_requests: frozenset = frozenset()
+    require_ready_label: str | None = None
+    attempted: frozenset = frozenset()
 
 
 def repo_of(row) -> str | None:
@@ -122,6 +125,13 @@ def skip_reason(row, state: State) -> str | None:
     the counts: the first reason that applies is the one recorded."""
     from .ask_visibility import is_ask
     from .priority_advisory import priority
+    if state.require_ready_label is not None:
+        labels = row.get("labels")
+        if (row.get("issue_type") != "task" or "bound_members" in row
+                or not isinstance(labels, list) or state.require_ready_label not in labels):
+            return "ineligible"
+        if row.get("id") in state.attempted:
+            return "attempted"
     if state.max_priority is not None:
         level = priority(row)
         if level is None or not 0 <= level <= state.max_priority:
@@ -170,6 +180,21 @@ def skip_reason(row, state: State) -> str | None:
     if any(item.lower() in str(head).lower() for head in heads):
         return "open-pr"
     return None
+
+
+def label_refusal(ticket: dict, required: str | None, item) -> str:
+    """Why a ranked pick must not launch now that its item was read again, or "".
+
+    The fill checks the label once, then the ticket waits for its launch. An
+    item whose label was removed in that gap still launched. `item` is the
+    drain's own claim read; None (nothing read) refuses nothing. Chaski events
+    and manual launches never had this rule, so they do not gain it here."""
+    source = ticket.get("recruit")
+    if (required is None or item is None or ticket.get("requester") != REQUESTER
+            or not isinstance(source, dict) or source.get("requester") is not None
+            or required in item.labels):
+        return ""
+    return f"item {ticket['item']} no longer has the required label {required}"
 
 
 def rank(items, state: State) -> list[dict]:
@@ -230,12 +255,31 @@ def harness_for(policy, room, admitted, balance, default):
     return eph.balanced_harness(policy, default, room, eligible, balance)
 
 
+_READY_FAILURES = ("proof_budget", "partial", "malformed", "unavailable")
+
+
+def _ready_failure(error: Exception) -> str:
+    if isinstance(error, PartialAnswer):
+        return "partial"
+    if isinstance(error, ValueError):
+        return "malformed"
+    # Tracker errors can include item text. Inspect only the diagnostic header
+    # and never copy the message or an adapter-defined class name into status.
+    if isinstance(error, RuntimeError) and error.args and isinstance(error.args[0], str):
+        diagnostic = error.args[0][:256].removeprefix("br ready failed: ").removeprefix("sd: ")
+        header = diagnostic.partition("\n")[0].partition(":")[0]
+        if header in ("push read UNKNOWN [reason=proof_budget]", "[reason=proof_budget]"):
+            return "proof_budget"
+    return "unavailable"
+
+
 @dataclass
 class Fill:
     free: int = 0
     queued: list = field(default_factory=list)
     reason: str = ""
     skipped: dict = field(default_factory=dict)
+    unknown_reason: str | None = None
 
     def line(self) -> str:
         if self.reason:
@@ -265,6 +309,10 @@ def _observe(root, result, now, outcome, log, candidates=None):
             # Full and held attempts count, but neither observed tracker readiness.
             if outcome not in ("full", "held") and now >= state.get("at", 0):
                 state.update(at=now, candidates=candidates, skipped=result.skipped)
+                if result.unknown_reason:
+                    state["unknown_reason"] = result.unknown_reason
+                else:
+                    state.pop("unknown_reason", None)
             write_json_atomic(eph.ledger_dir(root) / "recruit.json", state)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         log(f"recruit: metrics UNKNOWN ({type(error).__name__})")
@@ -312,9 +360,11 @@ def _admission_times(root, jobs, queued):
 
 def status_lines(root, policy, pool, jobs, queued, now):
     """Event admissions and ranked reads are independent evidence of recruitment."""
-    free = free_slots(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
+    total, ordinary = slot_room(root, policy, eph.live_jobs(jobs), queued, pool=pool, now=now)
+    free = max(0, total if policy.recruit else ordinary)
+    split = f" ({max(0, ordinary)} ordinary, {free - max(0, ordinary)} P0-only)" if policy.recruit else ""
     source = "Chaski ready-work events" + (" + ranked drain" if policy.recruit else " (ranked drain off)")
-    lines = [f"recruiter: {source}; {max(0, free)} recruitable slot(s) after queue "
+    lines = [f"recruiter: {source}; {free} recruitable slot(s){split} after queue "
              f"and explicit reserve {policy.recruit_reserve}"]
     try:
         times = list(_admission_times(root, jobs, queued))
@@ -327,11 +377,11 @@ def status_lines(root, policy, pool, jobs, queued, now):
     lines.append(f"last local ready-work admission: {event}"
                  + ("; check the event feed" if check_feed and free > 0 else ""))
     if policy.recruit:
-        lines.append("last ranked ready read: " + _ranked_evidence(root, now))
+        lines.append("last ranked ready read: " + _ranked_evidence(root, now, policy.require_ready_label))
     return lines
 
 
-def _ranked_evidence(root, now):
+def _ranked_evidence(root, now, label=None):
     try:
         state = _observations(root)
         if not isinstance(state, dict):
@@ -341,12 +391,18 @@ def _ranked_evidence(root, now):
         age = _age(state["at"], now)
         count = state["candidates"]
         if count is None:
-            return f"{age}, candidates UNKNOWN"
+            reason = state.get("unknown_reason")
+            suffix = f" ({reason})" if reason in _READY_FAILURES else ""
+            return f"{age}, candidates UNKNOWN{suffix}"
         if type(count) is not int or count < 0:
             raise ValueError("invalid candidate count")
         skips = [f"{reason} {n}" for reason, n in sorted(state.get("skipped", {}).items())
                  if re.fullmatch("[a-z-]{1,40}", reason) and type(n) is int and n > 0]
-        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "")
+        # Hundreds of "ineligible" rows read as a fault in the pool, when the
+        # sprint had simply run out of labelled tasks.
+        gate = (f'; only tasks labelled "{label}" can be recruited'
+                if label is not None and state.get("skipped", {}).get("ineligible") else "")
+        return f"{age}, {count} candidate(s) then" + ("; skipped " + ", ".join(skips) if skips else "") + gate
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return "UNKNOWN (unreadable observation)"
 
@@ -391,27 +447,74 @@ def metrics(root):
 
 
 def target(policy) -> int:
-    """Keep room for review launches even when ranked work is plentiful, and the
-    reserved slots free: the pool filling itself is never the P0 somebody waits for."""
+    """Ordinary recruitment leaves both review and priority slots available."""
     return max(0, policy.max_agents - policy.recruit_reserve
                - eph.reserved_slots(policy.max_agents, policy.priority_slots))
 
 
 def free_slots(root, policy, live=None, queued=None, *, pool=None, now=None) -> int:
-    """target - live - queued, where P0 work counts against the reserved slots
-    first. A count that decides needs eph.lock(). Pass the live records
-    and tickets already read under that lock to avoid reading them again."""
+    """Signed ordinary room, including the backlog even when already over capacity."""
+    usage = _slot_usage(root, policy, live, queued, pool, now)
+    if usage is None:
+        return 0
+    holders, waiting = usage
+    used = [*holders, *waiting]
+    return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
+               target(policy) - sum(not eph.urgent(job) for job in used))
+
+
+def slot_room(root, policy, live=None, queued=None, *, pool=None, now=None) -> tuple[int, int]:
+    """Total and ordinary room after the review reserve. Recount under eph.lock before enqueue."""
+    usage = _slot_usage(root, policy, live, queued, pool, now)
+    if usage is None:
+        return 0, 0
+    return _remaining(*usage, policy.max_agents - policy.recruit_reserve, target(policy))
+
+
+def _slot_usage(root, policy, live, queued, pool, now):
     pool = eph.pool_state(root) if pool is None else pool
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
-        return 0
+        return None
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
     # A ticket kept for a passing reason wants no slot until it is due. Counting
     # it let one red repository stop recruitment for all the others.
     now = time.time() if now is None else now
-    used = [*eph.slot_holders(live), *(t for t in eph.taking_slots(queued) if not eph.on_hold(t, now))]
-    return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
-               target(policy) - sum(1 for job in used if not eph.urgent(job)))
+    waiting = [t for t in eph.taking_slots(queued) if not eph.on_hold(t, now)]
+    return eph.slot_holders(live), waiting
+
+
+def _remaining(holders, tickets, cap, ordinary_cap):
+    """Only waiting ordinary tickets are limited to the ordinary share.
+
+    Live jobs and claims already own their slots, even if the cap was
+    lowered. Every queued P0 also needs a slot before we recruit another.
+    """
+    fixed = [*holders, *(t for t in tickets if t.get("state") == eph.CLAIMED)]
+    total = cap - len(fixed)
+    ordinary = ordinary_cap - sum(not eph.urgent(job) for job in fixed)
+    for ticket in tickets:
+        if ticket.get("state") == eph.CLAIMED:
+            continue
+        if not eph.urgent(ticket):
+            if ordinary <= 0:
+                continue
+            ordinary -= 1
+        total -= 1
+    return max(0, total), max(0, min(total, ordinary))
+
+
+def _ranked_harness_rooms(policy, live, queued, now):
+    holders = eph.slot_holders(live)
+    waiting = [t for t in eph.taking_slots(queued) if not eph.on_hold(t, now)]
+    total, ordinary = {}, {}
+    for harness in eph.BALANCE_HARNESSES:
+        cap = eph.harness_cap(policy, harness)
+        total[harness], ordinary[harness] = _remaining(
+            [job for job in holders if job.get("harness") == harness],
+            [t for t in waiting if t.get("harness") == harness],
+            cap, cap - eph.reserved_slots(cap, policy.priority_slots))
+    return total, ordinary
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:
@@ -428,12 +531,25 @@ def _live(recs) -> list[dict]:
     return [r for r in recs if r.get("state") in (eph.LAUNCHING, eph.LIVE, eph.ENDING)]
 
 
-def occupancy(root, policy):
-    if not policy.ready_hauls:
+def _archive_cursor(root):
+    """An archive move appends to the index before removing the hot record."""
+    from .ephemeral_archive import index_path
+    try:
+        stat = index_path(root).stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size
+
+
+def occupancy(root, policy, *, attempted=None):
+    if not policy.ready_hauls and attempted is None:
         return eph.live(root), eph.tickets(root)
     # A skipped ledger file could be the one holding the other members.
     try:
-        return eph.live_jobs(eph.records(root, strict=True)), eph.tickets(root, strict=True)
+        jobs = eph.records(root, strict=True)
+        if attempted is not None:
+            attempted.update(job.get("item") for job in jobs)
+        return eph.live_jobs(jobs), eph.tickets(root, strict=True)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         raise eph.Refused("pool occupancy UNKNOWN") from error
 
@@ -498,7 +614,7 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             now=None, max_priority=None, forge_of=None) -> State:
+             now=None, max_priority=None, forge_of=None, require_ready_label=None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown).
@@ -517,7 +633,10 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # changes by including them.
     items = {r.get("id") for r in rows} - {None}
     recs = eph.records(root, include_archive=True, where=lambda row: (
-        row.get("job") in ("task", "review") and row.get("item") in items))
+        row.get("item") in items and (require_ready_label is not None or row.get("job") in ("task", "review"))))
+    # A labelled task gets one automatic attempt even if an earlier probe
+    # was read-only or a failure has already cooled out of the retry window.
+    attempted = frozenset(r.get("item") for r in recs) if require_ready_label is not None else frozenset()
     from . import pr_events as pe
     history = pe.change_requests(recs)
     capped = frozenset(i for i in items if pe.change_rounds(history, i) >= pe.MAX_REVIEW_ROUNDS)
@@ -548,7 +667,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # Even a partial handoff consumes that event after its claims are released.
     haul_requests = frozenset(r["request_id"] for r in (*recs, *queued)
                               if r.get("bound_members") and r.get("request_id"))
-    return State(haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+    return State(require_ready_label=require_ready_label, attempted=attempted,
+                 haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
                  blocked_reports=blocked, review_capped=capped)
@@ -567,11 +687,12 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     tracker and forge reads, so a spawn or a tend never waits on them. The
     recount under the lock is the one that decides, so concurrent triggers
     cannot recruit past the target (aegis-dj67)."""
+    fixed_time = now is not None
     now = time.time() if now is None else now
     result = Fill()
     # An early exit only, read without the lock (ledger and ticket writes are
     # atomic renames): the recount under the enqueue lock below decides.
-    result.free = free_slots(root, policy)
+    result.free, _ = slot_room(root, policy, now=now)
     if result.free <= 0:
         result.reason = "pool full; nothing read"
         return _observe(root, result, now, "full", log)
@@ -583,11 +704,14 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
-        result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
+        result.unknown_reason = _ready_failure(error)
+        result.reason = f"UNKNOWN ready read ({result.unknown_reason}); nothing recruited"
         return _observe(root, result, now, "unknown", log)
+    labelled = policy.require_ready_label is not None
+    cursor = _archive_cursor(root) if labelled else None
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
                      forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority,
-                     forge_of=forge_of)
+                     forge_of=forge_of, require_ready_label=policy.require_ready_label)
     forgejo = state.forgejo
     ranked = rank(rows, state)
     picks = ranked[:PICK_LIMIT]
@@ -607,15 +731,29 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
         # read of the live jobs and the queue; the loop counts its own adds.
-        live_now, queued_now = occupancy(root, policy)
-        room = free_slots(root, policy, live_now, queued_now)
+        # A probe can finish during forge reads. Count even ended jobs in
+        # the same hot pass. If any moved to cold storage, defer to a fresh
+        # snapshot instead of scanning the archive under the lock.
+        attempted = set() if labelled else None
+        live_now, queued_now = occupancy(root, policy, attempted=attempted)
+        if labelled and cursor != _archive_cursor(root):
+            result.reason = "archive changed during ranking; refill deferred"
+            picks = []
+        # A hold may have expired while the tracker or forge was answering.
+        checked_at = now if fixed_time else time.time()
+        total, ordinary = slot_room(root, policy, live_now, queued_now, now=checked_at)
         taken = claimed(root, live_now, queued_now)
-        rooms = eph.harness_rooms(policy, live_now, queued_now)
+        if attempted:
+            taken.update(attempted)
+        all_rooms, ordinary_rooms = _ranked_harness_rooms(policy, live_now, queued_now, checked_at)
         for pick in picks:
-            if room <= 0:
+            if total <= 0:
                 break
-            if pick["item"] in taken:
+            urgent = eph.urgent(pick)
+            if (not urgent and ordinary <= 0) or pick["item"] in taken:
                 continue
+            # A P0 can use a harness reserve without consuming ordinary room.
+            rooms = all_rooms if urgent else ordinary_rooms
             harness = harness_for(policy, rooms, admitted[pick["item"]], balance, default)
             if harness is None:
                 refused.update(eph.BALANCE_HARNESSES)
@@ -630,9 +768,14 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
             eph.enqueue(root, ticket)
             taken.add(pick["item"])
-            rooms[harness] -= 1
+            all_rooms[harness] -= 1
+            if not urgent:
+                ordinary_rooms[harness] -= 1
+            ordinary_rooms[harness] = min(ordinary_rooms[harness], all_rooms[harness])
             result.queued.append(ticket)
-            room -= 1
+            total -= 1
+            if not urgent:
+                ordinary -= 1
     if refused and not result.queued:
         result.reason = ("governor or harness cap refused " + ", ".join(sorted(refused))
                          + "; nothing recruited")

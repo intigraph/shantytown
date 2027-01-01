@@ -3,6 +3,7 @@ concurrency and the queue TTL. Each check here is also shown saying no."""
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -162,7 +163,10 @@ def test_the_drain_applies_the_configured_age_limit(store, monkeypatch):
     assert _st(root, "--drain") == cli.OK
     assert eph.tickets(root) == [] and not launched
     # Lost work is told on the item, like a launch whose claimer died.
-    assert comments[0][0] == "it-1" and "waited 48h" in comments[0][1]
+    dropped, = eph.dropped(root, time.time())
+    assert "waited 48h" in dropped["reason"]
+    assert comments[0][0] == "it-1" and "startup failed" in comments[0][1]
+    assert "waited 48h" not in comments[0][1]
 
 
 # --- per-job concurrency -------------------------------------------------------------
@@ -297,6 +301,17 @@ def test_ticket_fit_uses_local_caps_and_item_wait(tmp_path):
     out = _status(tmp_path, max_agents=3)
     assert "blocked: item wait" in out and out.count("dependency pending") == 1
     assert "fits general" not in out
+
+
+@pytest.mark.parametrize("reason", ["proof_budget", "private", ["private"], None])
+def test_ranked_status_only_displays_known_reasons(tmp_path, reason):
+    path = eph.ledger_dir(tmp_path) / "recruit.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"at": NOW, "candidates": None, "unknown_reason": reason}))
+    out = _status(tmp_path, max_agents=3, recruit=True)
+    suffix = " (proof_budget)" if reason == "proof_budget" else ""
+    assert f"last ranked ready read: 0m ago, candidates UNKNOWN{suffix}" in out.splitlines()
+    assert "private" not in out
 
 
 def test_event_and_ranked_evidence_are_independent(tmp_path):

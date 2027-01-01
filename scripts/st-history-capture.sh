@@ -24,6 +24,16 @@
 # session's jsonl is appended to, so the newest capture must win.
 set -uo pipefail
 
+# An explicit AGY request must never fall through to the other harnesses.
+# See history_agy.py for the proofs needed before native capture can run.
+for arg in "$@"; do
+  case "$arg" in
+    --agy|--agy-*|--agy=*)
+      echo 'harness=agy status=UNKNOWN captured=0 missing=verified-single-session-export,crew-binding'
+      exit 1 ;;
+  esac
+done
+
 DEST="${ST_HISTORY_DIR:-$HOME/gt/shantytown/.shanty/history}"
 CODEX_ROOT="${ST_CODEX_ROOT:-/run/user/$(id -u)/shantytown/codex}"
 CLAUDE_ROOT="${ST_CLAUDE_ROOT:-$HOME/.claude/projects}"

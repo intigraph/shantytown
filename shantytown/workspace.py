@@ -36,6 +36,7 @@ concurrent operations on a shared checkout swallowed one agent's commit and
 BOTH SIDES reported success. Present means present. That is the whole check.
 """
 from __future__ import annotations
+import fcntl
 import os
 import re
 import shutil
@@ -434,7 +435,24 @@ def git_worktree_add(shared: Path, dest: Path, agent: str, base: str) -> None:
         # launch contend for the same repository's config.lock.
         cmd = ["git", "-C", str(shared), "worktree", "add", "--no-track", "-b", branch,
                str(dest), start]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # Git can scan another add's worktrees/<name>/commondir while it is
+    # still empty. Linked checkouts share that registry and must lock the
+    # same directory inode. Keep fetch outside this critical section.
+    common = subprocess.run(
+        ["git", "-C", str(shared), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True)
+    directory = common.stdout.removesuffix("\n")
+    if common.returncode or not os.path.isabs(directory):
+        raise WorkspaceError(f"cannot find Git common directory for {shared}: {common.stderr.strip()}")
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise WorkspaceError(f"git worktree add for {agent} off {shared} failed: {exc}") from exc
     if r.returncode != 0:
         detail = (r.stderr or r.stdout).strip()
         error = WorktreeConfigBusy if any(
@@ -764,7 +782,9 @@ def _git(dest: Path | str, *args: str, timeout: float = 60) -> "tuple[int, str]"
     r = run_with_group_timeout(["git", "-C", str(dest), *args], timeout,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True)
-    return r.returncode, (r.stdout or "").strip()
+    # Publication compares blob sizes and hashes, including the last newline.
+    out = r.stdout or ""
+    return r.returncode, out if args[:1] == ("show",) or "-z" in args else out.strip()
 
 
 def _git_push(dest: Path | str, *args: str,

@@ -186,8 +186,8 @@ def test_agy_stop_translation(bridge, reason, idle):
     expected = {"decision": "continue", "reason": "more"} if idle and reason == "NO_TOOL_CALL" else {}
     assert answer == expected
     if expected:
-        agy_hooks.dispatch("Stop", native, path, runner=run)
-        assert active == [False, False]
+        assert agy_hooks.dispatch("Stop", native, path, runner=run) == {}
+        assert active == [False, True]
 
 
 @pytest.mark.parametrize("provider", [claude_submission, codex_submission])

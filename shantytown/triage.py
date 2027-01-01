@@ -49,6 +49,7 @@ INFLIGHT_MARKERS = ("esc to interrupt", "Running…", "Running...", "tokens · e
 # contains every one of these strings.
 _TAIL_LINES = 8
 _CODEX_COMPOSER_ROWS = 80
+CODEX_CONFLICT_ROWS = _CODEX_COMPOSER_ROWS + _TAIL_LINES
 
 # --- attributes: the one bit `capture-pane -p` throws away (aegis-x6xh) ------
 #
@@ -461,11 +462,23 @@ def _separate_codex_frames(rows: list[str], first: int, second: int) -> bool:
                                   r'\s+·\s+(?:~/|/)\S+\s*', strip_attrs(rows[-1]))))
 
 
+class ComposerRefusal(Enum):
+    UNSTYLED = "prompt-style-absent"
+    CONFLICT = "conflicting-cues"
+    CLIPPED = "clipped-view"
+    QUEUED = "queued"
+    UNKNOWN = "unknown"
+
+
 def conflicting_codex_prompts(lines: list[str]) -> bool:
     """Veto ambiguous input before either reader can adopt a continuation."""
+    return _codex_prompt_conflict(lines) is not None
+
+
+def _codex_prompt_conflict(lines: list[str]) -> ComposerRefusal | None:
     # Recovery can look 80 rows above a footer anywhere in the tail.
     # Scan that entire range even if the footer is displaced or invalid.
-    limit = _CODEX_COMPOSER_ROWS + _TAIL_LINES
+    limit = CODEX_CONFLICT_ROWS
     rows = lines[-limit:]
     # tmux captures only visible rows. Even a short capture can start in
     # the middle of a draft. A model footer requires a real live prompt,
@@ -484,7 +497,7 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
                 and any(strip_attrs(line).lstrip().startswith(_PROMPT_GLYPHS)
                         for line in rows[-_TAIL_LINES:])
                 and _codex_footerless_composer(rows) is None):
-            return True
+            return ComposerRefusal.CONFLICT
     history = False
     first = None
     for i, raw in enumerate(rows):
@@ -492,7 +505,7 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
         if not row.startswith(_PROMPT_GLYPHS):
             continue
         if clipped_codex:
-            return True
+            return ComposerRefusal.CLIPPED
         # The version banner starts with >_ and can precede a live prompt.
         if first is None and re.match(r">_\s+OpenAI Codex\b", row):
             continue
@@ -503,7 +516,7 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
             if not (row.startswith('›') and row[1:].strip() and '\x1b' not in raw
                     and any(strip_attrs(line).strip() == '? for shortcuts'
                             for line in rows[-_TAIL_LINES:])):
-                return True
+                return ComposerRefusal.CONFLICT
         # Codex also draws earlier user turns with a bold *dim* chevron.
         # Only discard a prefix of those rows when a bold, non-dim live
         # glyph follows. Never skip a continuation inside an active draft.
@@ -514,12 +527,12 @@ def conflicting_codex_prompts(lines: list[str]) -> bool:
                 continue
             history = False
         if history:
-            return True
+            return ComposerRefusal.CONFLICT
         if first is not None and not _separate_codex_frames(rows, first, i):
-            return True
+            return ComposerRefusal.CONFLICT
         if row.startswith('›'):
             first = i
-    return history
+    return ComposerRefusal.CONFLICT if history else None
 
 
 def _wrapped_codex_body(lines: list[str]) -> list[str] | None:
@@ -558,10 +571,15 @@ def _wrapped_codex_observation(lines: list[str], body: list[str]) -> str | None:
     return '\n'.join(lines[-9:-2])
 
 
-def _input_lines(screen, *, for_submission=False):
+def _trimmed_input_lines(screen: str) -> list[str]:
     lines = screen.splitlines()
     while lines and not strip_attrs(lines[-1]).strip():
         lines.pop()
+    return lines
+
+
+def _input_lines(screen, *, for_submission=False):
+    lines = _trimmed_input_lines(screen)
     if conflicting_codex_prompts(lines):
         return None
     framed = codex_composer(screen)
@@ -646,6 +664,17 @@ def input_state(screen: str, *, for_submission: bool = False) -> str:
             return INPUT_EMPTY
         return INPUT_EMPTY
     return INPUT_ABSENT
+
+
+def composer_refusal(screen: str, state: str) -> ComposerRefusal:
+    """Explain a veto without projecting screen text or future state names."""
+    if state == INPUT_QUEUED:
+        return ComposerRefusal.QUEUED
+    if state != INPUT_UNKNOWN:
+        return ComposerRefusal.UNKNOWN
+    # Only two paths return INPUT_UNKNOWN. After the frame veto, the other
+    # is an unstyled prompt, even when unrelated rows have attributes.
+    return _codex_prompt_conflict(_trimmed_input_lines(screen)) or ComposerRefusal.UNSTYLED
 
 
 def input_evidence(screen: str) -> str:

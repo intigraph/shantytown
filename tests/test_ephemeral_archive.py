@@ -31,7 +31,8 @@ def _job(root, name, *, ended=NOW - 2 * DAY, delivered=True, state=eph.DONE, **e
     rec = dict(name=name, state=state, job="review", repo="o/r", pr=7, head="h1",
                forge="github", item="it-1", spawned_at=ended - 60, ended_at=ended,
                torn_down_at=ended, result={"verdict": "done", "cause": "report",
-                                           "summary": "ok", "at": ended})
+                                           "summary": "ok", "at": ended},
+               report_evidence={"state": "posted", "item": "it-1.1"})
     rec.update(extra)
     eph.write(root, rec)
     key = hashlib.sha256(f"ephemeral:{name}:result".encode()).hexdigest()

@@ -1734,3 +1734,383 @@ def test_script_lock_patch_must_match_post_image(script_repo):
 
     with pytest.raises(guard.Refused, match="patch mismatch"):
         guard.staged(mismatch, "lock", public=True)
+
+
+_TARGET = "example/project"
+_PINS = "fixtures/artifacts.toml"
+_SOURCE = "sample/installer.rs"
+_SUM = hashlib.sha256(b"archive").hexdigest()
+_OTHER = hashlib.sha256(b"wheel").hexdigest()
+_TABLE = f'[checksums]\nlinux = "{_SUM}"\nmac = "{_OTHER}"\n'
+_CODE = f'''const WHEEL_SHA256: &str =
+    "{_OTHER}";
+
+fn install() {{
+    let wheel = download();
+    verify(wheel, WHEEL_SHA256);
+}}
+'''
+
+
+def _proof(path, text, checksums):
+    import json
+    return f"""
+[[publication.release_pins]]
+forge = "github"
+repo = "{_TARGET}"
+path = "{path}"
+file_sha256 = "{hashlib.sha256(text.encode()).hexdigest()}"
+checksums = {json.dumps(checksums)}
+"""
+
+
+@pytest.fixture
+def pins_repo(script_repo, tmp_path, tmp_path_factory, publication_policy, monkeypatch):
+    read, *_ = script_repo
+    root = tmp_path_factory.mktemp("policy")
+    config = root / "shantytown.toml"
+    config.write_text((publication_policy / config.name).read_text()
+                      + _proof(_PINS, _TABLE, [_SUM, _OTHER])
+                      + _proof(_SOURCE, _CODE, [_OTHER]))
+    monkeypatch.setenv("SHANTY_ROOT", str(root))
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
+
+    def stage(path, text):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        read("add", path)
+        return file
+
+    return read, stage, config
+
+
+def _check_both(read, error=None, repo=_TARGET, forge="github"):
+    from contextlib import nullcontext
+
+    def check():
+        return pytest.raises(guard.Refused, match=error) if error else nullcontext()
+
+    base = read("rev-parse", "HEAD")
+    with check():
+        guard.staged(read, "pin", public=True, repo=repo, forge=forge)
+    read("commit", "-qm", "pin")
+    with check():
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=repo, forge=forge)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_reviewed_release_uses_index_and_each_commit(pins_repo, path, text):
+    read, stage, _ = pins_repo
+    bad = text.replace(_OTHER, "ab" * 32)
+    stage(path, text.replace(_OTHER, "old"))
+    read("commit", "-qm", "baseline")
+    stage(path, text).write_text(bad)
+    _check_both(read)
+    base = read("rev-parse", "HEAD")
+    stage(path, bad).write_text(text)
+    _check_both(read, "digest")
+    stage(path, text)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("repo,forge,prefix", [
+    (None, "github", ""),
+    ("other/project", "github", ""),
+    (_TARGET, "forgejo", ""),
+    (_TARGET, None, ""),
+    (_TARGET, "github", "other/"),
+])
+def test_reviewed_release_scope(pins_repo, path, text, repo, forge, prefix):
+    read, stage, _ = pins_repo
+    stage(prefix + path, text)
+    _check_both(read, "digest", repo, forge)
+
+
+@pytest.mark.parametrize("text", [
+    f'version = "1"\nsha256 = "{_SUM}"\n',
+    'assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "' + _SUM + '"\n);\n',
+])
+@pytest.mark.parametrize("repo", ["other/project", _TARGET])
+def test_generic_proofs_only_excluded_for_bound_target(pins_repo, text, repo):
+    read, stage, _ = pins_repo
+    stage(_PINS, text)
+    _check_both(read, "digest" if repo == _TARGET else None, repo)
+
+
+@pytest.mark.parametrize("path,text", [
+    (_SOURCE, _CODE.replace("    let wheel", '    let decoy = r##"\n    let wheel')
+     .replace("\n}", '\n"##;\n}')),
+    (_SOURCE, _CODE.replace("verify(", "skip(")),
+    (_SOURCE, _CODE.replace("download()", "different()")),
+    (_SOURCE, _CODE.replace("const WHEEL", "// const WHEEL")),
+    (_PINS, _TABLE.replace("linux", "other")),
+    (_PINS, _TABLE.replace("[checksums]", "[other]")),
+    (_PINS, _TABLE + f'# {_OTHER}\n'),
+    (_PINS, _TABLE.replace(_SUM, _OTHER)),
+    (_PINS, _TABLE.replace(_SUM, "short")),
+    (_PINS, _TABLE + 'other_sha256 = "' + "aa" * 32 + '"\n'),
+])
+def test_unreviewed_post_image_refused(pins_repo, path, text):
+    read, stage, _ = pins_repo
+    stage(path, text)
+    _check_both(read, "digest provenance")
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("failure", ["missing", "shift", "size", "configured", "configured-binary", "unlisted"])
+def test_proof_fails_closed(pins_repo, path, text, failure):
+    read, stage, config = pins_repo
+    stage(path, text)
+    if failure == "configured-binary":
+        stage(".gitattributes", f"{path} binary\n")
+    if failure.startswith("configured"):
+        config.write_text(config.read_text().replace(
+            "[publication.denylist]", "[publication.denylist]\ndigest = '[a-f0-9]{64}'"))
+    if failure == "unlisted":
+        config.write_text(config.read_text().replace(_OTHER, "ac" * 32))
+
+    def inconsistent(*args):
+        if args[0] == "show":
+            if failure == "missing":
+                raise OSError
+            if failure == "shift":
+                return "\n" + read(*args)
+        if args[0] == "ls-tree" and failure == "size":
+            return read(*args).replace(f"{len(text)}\t", "0\t")
+        return read(*args)
+
+    _check_both(inconsistent, "configured-digest" if failure.startswith("configured") else "digest")
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_candidate_cannot_supply_policy(pins_repo, publication_policy, monkeypatch, explicit):
+    read, stage, config = pins_repo
+    (publication_policy / config.name).write_text(config.read_text())
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: publication_policy)
+    if explicit:
+        monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    else:
+        monkeypatch.delenv("SHANTY_ROOT")
+    stage(_SOURCE, _CODE)
+    _check_both(read, "origin unproved" if explicit else "digest")
+
+
+@pytest.mark.parametrize("extra,kind", [
+    ("# " + _SUM, "digest"),
+    ('token = "' + "z" * 30 + '"', "token"),
+    ("# node.example.test", "configured-internal-host"),
+    ("# " + _OTHER, "ambiguous"),
+])
+def test_reviewed_file_other_hits_refuse(pins_repo, extra, kind):
+    read, stage, config = pins_repo
+    text = _CODE + extra + "\n"
+    config.write_text(config.read_text().replace(
+        _proof(_SOURCE, _CODE, [_OTHER]), _proof(_SOURCE, text, [_OTHER])))
+    stage(_SOURCE, text)
+    _check_both(read, kind)
+
+
+@pytest.mark.parametrize("repo,allowed", [(_TARGET, True), ("other/project", False)])
+def test_release_pin_commit_hook_uses_job_binding(pins_repo, tmp_path, repo, allowed):
+    from shantytown import job_commit
+
+    read, *_ = pins_repo
+    job = tmp_path / "job"
+    read("worktree", "add", "-b", "pins", str(job))
+    assert job_commit.install(job, public=True, repo=repo) == "installed"
+    pins = job / _PINS
+    pins.parent.mkdir()
+    pins.write_text(_TABLE)
+    read("-C", str(job), "add", _PINS)
+    result = git("-C", job, "commit", "-m", "pin")
+    if allowed:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode and "digest" in result.stderr
+
+
+def test_release_proof_requires_regular_file(pins_repo, tmp_path):
+    read, stage, _ = pins_repo
+    source = stage(_SOURCE, _CODE)
+    source.unlink()
+    source.symlink_to(_CODE)
+    read("add", _SOURCE)
+    _check_both(read, "digest provenance")
+
+
+@pytest.mark.parametrize("change", ["path", "digest", "duplicate", "forge", "empty", "extra"])
+def test_release_proof_configuration_refuses_invalid_entries(pins_repo, change):
+    _, _, config = pins_repo
+    original = _proof(_SOURCE, _CODE, [_OTHER])
+    invalid = {
+        "path": original.replace(_SOURCE, "../file"),
+        "digest": original.replace(_OTHER, "short"),
+        "duplicate": original + original,
+        "forge": original.replace("github", "unknown"),
+        "empty": _proof(_SOURCE, _CODE, []),
+        "extra": original + "unverified = true\n",
+    }
+    config.write_text(config.read_text().replace(original, invalid[change]))
+    with pytest.raises(guard.Refused, match="configuration unreadable"):
+        guard.policy()
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_default_push_reader_preserves_reviewed_file(pins_repo, tmp_path, monkeypatch, path, text):
+    from shantytown import workspace
+
+    read, stage, _ = pins_repo
+    base = read("rev-parse", "HEAD")
+    read("remote", "add", "origin", f"https://github.com/{_TARGET}.git")
+    monkeypatch.setattr(p, "github", lambda url: {"visibility": "public"}
+                        if url == f"repos/{_TARGET}" else {"sha": base})
+    run = workspace.run_with_group_timeout
+
+    def local_fetch(command, *args, **kwargs):
+        if command[3] == "fetch":
+            command = [*command[:-2], str(tmp_path), base]
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "run_with_group_timeout", local_fetch)
+    pushes = []
+
+    def push(*args):
+        pushes.append(args)
+        return 0, "", ""
+
+    stage(path, text)
+    read("commit", "-qm", "pin")
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert result.ok, result.reason
+    base = read("rev-parse", "HEAD")
+    stage(path, text.rstrip())
+    read("commit", "-qm", "remove final newline")
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert not result.ok and "digest provenance" in result.reason
+    assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("staged", [True, False])
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_binary_change_to_reviewed_file_refused(pins_repo, staged, path, text):
+    read, stage, _ = pins_repo
+    stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "reviewed baseline")
+    base = read("rev-parse", "HEAD")
+    stage(path, text + "changed\n")
+    assert "Binary files" in read("diff", "--cached")
+    if not staged:
+        read("commit", "-qm", "change binary")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        if staged:
+            guard.staged(read, "pin", public=True, repo=_TARGET)
+        else:
+            guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("binary", [False, True])
+def test_merge_only_release_change(pins_repo, path, text, binary):
+    read, stage, _ = pins_repo
+    if binary:
+        stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "baseline")
+    base = read("rev-parse", "HEAD")
+    tree = read("write-tree").strip()
+    other = read("commit-tree", tree, "-p", base, "-m", "other").strip()
+    read("commit", "--allow-empty", "-qm", "topic")
+    read("merge", "--no-commit", other)
+    stage(path, text + "changed\n")
+    _check_both(read, "digest provenance")
+    stage(path, text)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_binary_merge_differs_only_from_second_parent(pins_repo, allowed):
+    read, stage, _ = pins_repo
+    stage(".gitattributes", f"{_SOURCE} binary\n")
+    stage(_SOURCE, _CODE if allowed else _CODE + "changed\n")
+    read("commit", "-qm", "baseline")
+    stage(_SOURCE, "other\n")
+    other = read("commit-tree", read("write-tree").strip(), "-p", "HEAD", "-m", "other").strip()
+    read("restore", "--staged", "--worktree", "--", _SOURCE)
+    read("merge", "--no-commit", "--no-ff", "-s", "ours", other)
+    if not allowed:
+        _check_both(read, "digest provenance")
+        return
+    base = read("rev-parse", "HEAD")
+    guard.staged(read, "merge", public=True, repo=_TARGET)
+    read("commit", "-qm", "merge")
+    head = read("rev-parse", "HEAD")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, head, repo=_TARGET)
+    guard.commits(read, base, head, repo=_TARGET, public_base=lambda: other)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("binary", [False, True])
+def test_restored_side_history(pins_repo, path, text, binary, tmp_path, monkeypatch):
+    from shantytown import workspace
+
+    read, stage, _ = pins_repo
+    if binary:
+        stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "baseline")
+    base = read("rev-parse", "HEAD")
+    tree = read("write-tree")
+    stage(path, text + "unreviewed\n")
+    bad = read("commit-tree", read("write-tree"), "-p", base, "-m", "change")
+    restored = read("commit-tree", tree, "-p", bad, "-m", "restore")
+    read("restore", "--staged", "--worktree", "--", path)
+    read("commit", "--allow-empty", "-qm", "topic")
+    read("merge", "--no-edit", restored)
+    head = read("rev-parse", "HEAD")
+    guard.commits(read, restored, head, repo=_TARGET)
+    guard.commits(read, base, head, repo="other/project")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, head, repo=_TARGET)
+
+    # A tracking ref alone must not exempt a side branch from the push check.
+    read("update-ref", "refs/remotes/origin/main", restored)
+    read("remote", "add", "origin", f"https://github.com/{_TARGET}.git")
+    main = base
+
+    def github(url):
+        return {
+            f"repos/{_TARGET}": {"visibility": "public", "default_branch": "main"},
+            f"repos/{_TARGET}/commits/topic": {"sha": base},
+            f"repos/{_TARGET}/git/ref/heads/main": {"object": {"sha": main}},
+        }[url]
+
+    run = workspace.run_with_group_timeout
+
+    def local_fetch(command, *args, **kwargs):
+        if command[3] == "fetch":
+            command = [*command[:-2], str(tmp_path), command[-1]]
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(p, "github", github)
+    monkeypatch.setattr(workspace, "run_with_group_timeout", local_fetch)
+    pushes = []
+
+    def push(*args):
+        pushes.append(args)
+        return 0, "", ""
+
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert not result.ok and "digest provenance" in result.reason
+    assert not pushes
+    main = restored
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert result.ok, result.reason
+    assert len(pushes) == 1

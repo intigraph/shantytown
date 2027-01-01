@@ -502,7 +502,7 @@ class ClaudeHarness:
             "SHANTY_REMOTE_CONTROL must be true or false; refusing to guess "
             f"the external-relay posture from {raw!r}")
 
-    def launch(self, card: Agent, settings_path: str, root=None) -> str:
+    def launch(self, card: Agent, settings_path: str, root=None, *, prepare=True) -> str:
         # --no-chrome: crew agents do not use the Chrome integration, and WITHOUT
         # this a first-run claude stops at a "Claude in Chrome extension detected"
         # consent prompt that BLOCKS the ready UI — so st agent new's verify never sees
@@ -524,6 +524,7 @@ class ClaudeHarness:
         # one card, never a default anybody inherits.
         from . import harness_options
         harness_options.warn_unsupported(card, self.name)
+        from .memory_lifecycle import launch_settings
         chrome = "--chrome" if harness_options.chrome(card) else "--no-chrome"
         flags = chrome
         from . import ephemeral
@@ -557,6 +558,7 @@ class ClaudeHarness:
         # card; nobody else inherits it (the pilot, aegis-qdal.5).
         if card.dangerous:
             flags += " --dangerously-skip-permissions"
+        settings_path = launch_settings(settings_path, prepare=prepare)
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17, the other half of #9).
         # The field was persisted so a restart would not silently revert to the
         # default — and then the launcher never read it, so it reverted anyway.
@@ -645,7 +647,7 @@ class ClaudeHarness:
         launch = (
             f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{claude_env(root, card.name)}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
-            f"claude {flags} --settings {settings_path}"
+            f"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude {flags} --settings {shlex.quote(str(settings_path))}"
         )
         if overridden:
             # A long-lived tmux server can have a different environment
@@ -1208,9 +1210,11 @@ class CodexHarness:
         credential_target = 'jobs' if is_ephemeral_name(card.name) else 'crew'
         has_delivered_credentials = bool(root and any(
             credential_target in row['to'] for row in load_launch_config(root).credentials))
-        capture_flags = (' -c features.shell_snapshot=false -c features.shell_snapshot_v2=false'
-                         if has_delivered_credentials else '')
-        flags += capture_flags
+        shared_flags = ""
+        if has_delivered_credentials:
+            shared_flags += " -c features.shell_snapshot=false -c features.shell_snapshot_v2=false"
+        flags += shared_flags
+        client_args = []
         # A bound job has no human to answer approval (aegis-8et). Tighten
         # approval only; keep its sandbox and exact command rules unchanged.
         # Use the controller ledger, not a name prefix as job authority.
@@ -1378,6 +1382,7 @@ class CodexHarness:
             # Same contract as the TUI flag: opt-in on ONE card, never a default.
             # A card without `dangerous` keeps codex's sandbox exactly as before.
             daemon_sandbox = ""
+            daemon_args = []
             if card.dangerous:
                 daemon_sandbox = ("-c sandbox_mode=\"danger-full-access\" "
                                   "-c approval_policy=\"never\" ")
@@ -1387,9 +1392,7 @@ class CodexHarness:
                 # roots, written by the spawner into this card's own daemon
                 # home. Every other card reads nothing here.
                 from .ephemeral import codex_daemon_sandbox_args
-                job_args = codex_daemon_sandbox_args(card.name, daemon_home, job_record)
-                if job_args:
-                    daemon_sandbox += " ".join(shlex.quote(x) for x in job_args) + " "
+                daemon_args = codex_daemon_sandbox_args(card.name, daemon_home, job_record) or []
 
             # Start is idempotent for THIS card, then attach its TUI to its Unix
             # socket. The per-card identity prefix is load-bearing: it is the
@@ -1405,7 +1408,7 @@ class CodexHarness:
                 f"env -u TMUX_PANE -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}"
                 f"{codex_mod().HOME_VAR}={daemon_home} "
                 "codex remote-control start "
-                f"{daemon_sandbox}{capture_flags + ' ' if capture_flags else ''}"
+                f"{daemon_sandbox}{shlex.join(codex_mod().memory_args(daemon_args))}{shared_flags} "
                 "--json"
             )
             stop = (
@@ -1474,9 +1477,8 @@ class CodexHarness:
             # StoreUnproven, the same no-network failure the profile fixes.
             from .ephemeral import codex_daemon_sandbox_args
             from .codex_daemon import runtime_home
-            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name), job_record)
-            if job_args:
-                flags += " " + " ".join(shlex.quote(x) for x in job_args)
+            client_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name), job_record) or []
+        flags += " " + shlex.join(codex_mod().memory_args(client_args))
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17/#9), same as claude.
         # `--model` is codex's long form of -m (shared_options.rs). Same
         # card -> role -> fleet ladder as ClaudeHarness: resolving in ONE helper
