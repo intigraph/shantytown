@@ -48,7 +48,7 @@ def no_job_reason(item) -> str:
     is lacks_repo_label, shown rather than consumed.
 
     "" also when the labels were not read: an empty label set is no evidence,
-    and a stop that used to say "start a job" keeps saying it."""
+    so the stop is delivered."""
     from .work_labels import _repo_state
     labels = _read_labels(item)
     if labels and _repo_state(set(labels)) == "exempt":

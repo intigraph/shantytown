@@ -1279,6 +1279,23 @@ def _compose_notices(events: list[StopEvent], now: float) -> str:
         for e in sorted(events, key=lambda e: (e.ts, e.id))])
 
 
+def carries_more(e, not_idle=()) -> str:
+    """Why event `e` says more than "this agent ended a turn", or "".
+
+    Measured in review: a lead past the cycle threshold, a stop whose Jev
+    intent was "blocked", and a pane waiting on a question were each consumed
+    as an idle turn end on a standing item, so the administrator never saw
+    them. So was a lead whose login had expired or whose pane was gone. Each is
+    something the administrator must act on, so none is quiet."""
+    if e.context_k is not None and e.context_k >= CYCLE_THRESHOLD_K:
+        return f"past the cycle threshold at {int(e.context_k)}k"
+    if e.detail and "Stop intent (Jev inferred" in e.detail:
+        return "carries a stop intent"
+    if e.frm in not_idle:
+        return "its pane is not at an idle prompt, or could not be read"
+    return ""
+
+
 def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
                     deferred: int = 0,
                     current_items: dict[
@@ -1326,8 +1343,17 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
         if e.shells:
             tag += f" — {e.shells} background shell(s) running"
         if not e.rose and (why := (standing or {}).get(name)):
+            # "Information only" is a claim that nobody needs to act. Said of a
+            # lead waiting on a question, it told the reader to skip the one
+            # line that needed an answer. Every stop of the batch counts, since
+            # only the latest is printed.
+            held_id, held_status = (current_items or {}).get(name) or (None, None)
+            quiet = (verdicts.get(name) == triage.IDLE and held_status != "blocked"
+                     and all(x.item == held_id and not x.rose and not carries_more(x)
+                             for x in events if x.frm == name))
             tag += (f" — idle on its standing item, no job can do it ({why}): "
-                    "information only")
+                    "information only" if quiet else
+                    f" — no job can do the item it holds ({why})")
         elif not e.rose and (held := (unlabelled or {}).get(name)):
             tag += (f" — {held} lacks a repository label (repo:<name>): label it, "
                     "or label it no-repo if no job can do it; shown once per state")
@@ -1608,7 +1634,32 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
         payload = json.dumps({"decision": "block", "reason": reason})
     # Deliver to the MODEL via the block protocol. reason, never systemMessage.
     print(payload, flush=True)
+    _record_unlabelled(root, claimed, unlabelled, current_items)
     return 0
+
+
+def _record_unlabelled(root, claimed, unlabelled, current_items) -> None:
+    """Record each item lacking a repository label as shown, once its stop was
+    claimed and printed.
+
+    It was recorded before delivery, for every such stop of the block. When the
+    claim then failed, the next stop read the state as shown and kept the event
+    quiet, although nobody had seen it."""
+    if root is None:
+        return
+    latest = {e.frm: e for e in sorted(claimed, key=lambda e: (e.ts, e.id))}
+    for name, e in latest.items():
+        # Only a line that said so (_compose_reason), about the item it stopped on.
+        if e.rose or is_governance(e.reason) or is_notice(e.reason):
+            continue
+        if name not in unlabelled or e.item != unlabelled[name]:
+            continue
+        try:
+            from .stop_policy import UnlabelledLedger, unlabelled_state
+            UnlabelledLedger(root).record(name, unlabelled_state(*current_items[name]))
+        except Exception as exc:  # noqa: BLE001 — unrecorded: shown again
+            print(f"stop_event: unlabelled-item ledger write FAILED ({exc!r})",
+                  file=sys.stderr)
 
 
 def _pane_up(panes, card) -> bool:

@@ -131,19 +131,23 @@ that cannot finish. Three rules, all read at the stop:
 - **No job can do the held item.** The item is labelled `no-repo` and names no
   repository: the state `work_labels` calls exempt. A stop whose sender holds that
   same item now is consumed without a block. When a block happens anyway, the
-  drain tags the agent "idle on its standing item, no job can do it" and the
-  workflow lists it as information, never as "start a job". Labels that were not
-  read are no evidence: the old advice stands.
+  drain says that no job can do the item. It adds "idle on its standing item" and
+  "information only" when the pane is at an idle prompt, the item is not blocked
+  and no stop of that agent in the block carries more than a turn end. The
+  workflow never lists it as "start a job". Labels that were not read are no
+  evidence: the stop is delivered.
 - **The held item lacks a repository label.** An item with labels but no `repo:`,
   `project:` or `no-repo` label is unclassified, not exempt: a job can still do it
   with `--repo`. It is never consumed. Its stop is shown the first time a holder,
   item and status are seen, with the words that it lacks a repository label, and
-  is recorded as shown once that stop blocks (`<root>/stop-policy/<holder>.unlabelled.json`).
+  the drain records it as shown after it claimed and printed that stop
+  (`<root>/stop-policy/<holder>.unlabelled.json`). A claim that fails records
+  nothing, so the next stop shows it.
   A later stop in the same state waits pending for the next block; a new item or
   status is shown again. A lost ledger shows it again.
 - **A lead between two turns.** A lead's ordinary turn end younger than the quiet
   time, with its plate unchanged since the stop, does not block, unless it holds
-  an item a job could start in a free slot now. The quiet time is the idle time
+  an item a job could start in a free slot now, read from the same pool as §3.4. The quiet time is the idle time
   of the `idle-with-ready` directive check: a deployment that binds it
   (`[directives.<key>] check = "idle-with-ready:idle_minutes=N"`) sets it, and
   15 minutes is only the default. The event stays pending and is never dropped:
@@ -159,8 +163,9 @@ that cannot finish. Three rules, all read at the stop:
 
 None of these rules applies to a stop that carries more than a turn end: one
 past the 400k cycle threshold, one whose detail carries a Jev stop intent, or
-one whose sender's pane waits on a question. Each is delivered at once, never
-consumed and never held for the quiet time.
+one whose sender's pane is not at an idle prompt: it waits on a question, is gone,
+is logged out, is out of budget or cannot be read. Each is delivered at once,
+never consumed and never held for the quiet time.
 
 Every read these rules make fails toward a block: an unreadable plate, sender
 card, pane, pool or ledger leaves the stop deliverable, and an error in the whole

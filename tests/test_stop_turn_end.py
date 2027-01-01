@@ -52,11 +52,11 @@ def _ev(item, *, age_s=60.0, frm="lee", eid="ev-1", reason=None, rose=False,
                      context_k=context_k, detail=detail)
 
 
-def _quiet(events, held, *, free=0, roles=None, shown=None, limit=15.0, waiting=()):
+def _quiet(events, held, *, free=0, roles=None, shown=None, limit=15.0, not_idle=()):
     return sp.quiet_stops(None, _Reg(roles or {"lee": "lead"}), events, now=NOW,
                           plate=lambda who: held, spawnable=lambda: free,
                           shown=shown or (lambda who: None), limit=limit,
-                          waiting=waiting)[:2]
+                          not_idle=not_idle)
 
 
 # --- which items no job can do ------------------------------------------------
@@ -254,36 +254,29 @@ def test_a_ticket_at_the_default_age_limit_still_drops_and_is_reported(tmp_path)
 UNLABELLED = WorkItem("u-1", "tidy the docs", "in_progress", "lee", labels=("lane:ops",))
 
 
-def test_an_unlabelled_item_is_shown_once_per_state_and_never_consumed(tmp_path):
+def test_an_unlabelled_item_is_shown_once_per_state_and_never_consumed(
+        tmp_path, monkeypatch, capsys):
     """Only no-repo is consumed. An item that merely lacks a repository label
     is shown the first time, not the second, and again when its state changes."""
-    ledger = sp.UnlabelledLedger(tmp_path)
-    reg = _Reg({"lee": "worker"})
-
-    def stops(held, eid):
-        return sp.quiet_stops(tmp_path, reg, [_ev(held, eid=eid)], now=NOW,
-                              plate=lambda who: held, spawnable=lambda: 0)
-
-    standing, quiet, shown = stops(UNLABELLED, "ev-1")
-    assert standing == set() and quiet == {}                  # first time: shown
-    assert shown == {"ev-1": ("lee", "u-1|in_progress")}
-    inp = sp.Inputs(me="boss", role="administrator", pending=[_ev(UNLABELLED)],
-                    unlabelled=shown)
-    verdict = sp.decide(inp)
-    assert verdict.block
-    sp.record_unlabelled(tmp_path, inp, verdict)
-    standing, quiet, shown = stops(UNLABELLED, "ev-2")
-    assert standing == set() and shown == {}                  # never consumed
-    assert "lacks a repository label" in quiet["ev-2"]        # second time: quiet
+    root, events = _world(tmp_path, monkeypatch, UNLABELLED)
+    first = _gathered(root, events)
+    assert first.quiet == {} and sp.decide(first).block       # first time: shown
+    assert "lacks a repository label" in _drain_text(root, events, UNLABELLED, capsys)
+    _stop_of(events, UNLABELLED)
+    second = _gathered(root, events)
+    assert len(second.pending) == 1 and not sp.decide(second).block   # never consumed
+    assert "lacks a repository label" in next(iter(second.quiet.values()))
     blocked = WorkItem("u-1", "tidy the docs", "blocked", "lee", labels=("lane:ops",))
-    standing, quiet, shown = stops(blocked, "ev-3")
-    assert quiet == {} and shown == {"ev-3": ("lee", "u-1|blocked")}   # state changed
+    monkeypatch.setattr(se, "_plate_reader", lambda *a, **k: lambda who: blocked)
+    later = _stop_of(events, blocked)
+    third = _gathered(root, events)
+    assert later.id not in third.quiet and sp.decide(third).block     # state changed
 
 
-def test_an_allowed_stop_does_not_mark_an_unlabelled_item_shown(tmp_path):
-    inp = sp.Inputs(me="boss", role="administrator", unlabelled={"e": ("lee", "u-1|x")})
-    sp.record_unlabelled(tmp_path, inp, sp.Verdict(False, "", sp.BY_NOTHING))
-    assert sp.UnlabelledLedger(tmp_path).last("lee") is None
+def test_an_allowed_stop_does_not_mark_an_unlabelled_item_shown(tmp_path, monkeypatch):
+    root, events = _world(tmp_path, monkeypatch, UNLABELLED)
+    _gathered(root, events)
+    assert sp.UnlabelledLedger(root).last("lee") is None
 
 
 def test_the_drain_says_an_unlabelled_item_lacks_a_repository_label(tmp_path, capsys):
@@ -304,7 +297,7 @@ def test_the_quiet_time_is_read_from_the_deployment_configuration(tmp_path):
     assert sp.quiet_turn_minutes(tmp_path) == 30.0
     reg = _Reg({"lee": "lead"})
     twenty = _ev(REPO_ITEM, age_s=20 * 60)
-    _, quiet, _ = sp.quiet_stops(tmp_path, reg, [twenty], now=NOW,
+    _, quiet = sp.quiet_stops(tmp_path, reg, [twenty], now=NOW,
                                  plate=lambda who: REPO_ITEM, spawnable=lambda: 0)
     assert set(quiet) == {"ev-1"} and "under 30 min" in quiet["ev-1"]
     assert sp.quiet_turn_minutes(tmp_path / "none") == 15.0   # nothing bound
@@ -384,7 +377,7 @@ def test_an_unreadable_pool_in_quiet_stops_delivers(tmp_path):
     def spawnable():
         raise RuntimeError("ephemeral queue unreadable")
     reg = _Reg({"lee": "lead"})
-    _, quiet, _ = sp.quiet_stops(tmp_path, reg, [_ev(REPO_ITEM)], now=NOW,
+    _, quiet = sp.quiet_stops(tmp_path, reg, [_ev(REPO_ITEM)], now=NOW,
                                  plate=lambda who: REPO_ITEM, spawnable=spawnable,
                                  shown=lambda who: None, limit=15.0)
     assert quiet == {}
@@ -413,9 +406,9 @@ def test_a_stop_that_carries_more_is_delivered_not_consumed_or_held(held, carry)
 
 @pytest.mark.parametrize("held", [STANDING, REPO_ITEM])
 def test_a_stop_whose_pane_waits_on_a_question_is_delivered_at_once(held):
-    standing, quiet = _quiet([_ev(held)], held, waiting={"lee"})
+    standing, quiet = _quiet([_ev(held)], held, not_idle={"lee"})
     assert standing == set() and quiet == {}
-    assert _quiet([_ev(held)], held, waiting={"other"}) != (set(), {})
+    assert _quiet([_ev(held)], held, not_idle={"other"}) != (set(), {})
 
 
 def test_an_unlabelled_item_already_shown_is_delivered_when_the_stop_carries_more():
@@ -453,3 +446,137 @@ def test_a_standing_stop_from_a_waiting_or_unread_pane_blocks_and_is_kept(
     # The control: an idle pane on the same standing item is consumed.
     idle, kept = _gather_verdict(tmp_path / "idle", monkeypatch, "idle")
     assert idle.pending == [] and kept.pending("boss") == []
+
+
+# --- what the drain says, and what it records as shown ----------------------------
+
+def _world(tmp_path, monkeypatch, held, verdict="idle", **event):
+    """One stop of `lee` in a real store, drained by the administrator."""
+    root = _crew(tmp_path)
+    events = FilesEvents(root / "events")
+    monkeypatch.setattr(se, "_liveness", lambda reg, panes, ready, name, *a: verdict)
+    monkeypatch.setattr(se, "_plate_reader", lambda *a, **k: lambda who: held)
+    # An empty board: the other ranks must not ask the host's own tracker.
+    monkeypatch.setattr(sp.feed_mod, "queue_state", lambda *a, **k: ([], []))
+    _stop_of(events, held, **event)
+    return root, events
+
+
+def _stop_of(events, held, frm="lee", **event):
+    return events.persist(to="boss", frm=frm, reason=None, rose=False,
+                          **{"item": held.id, "item_status": held.status, **event})
+
+
+def _drain_text(root, events, held, capsys):
+    capsys.readouterr()
+    se._drain(events, "boss", FilesRegistry(root / "crew"),
+              NullPanes(live={"p-boss", "p-lee"}), lambda s: True,
+              plate=lambda who: held, root=root)
+    out = capsys.readouterr().out
+    return json.loads(out)["reason"] if out else ""
+
+
+def _gathered(root, events):
+    panes = NullPanes(live={"p-boss", "p-lee"})
+    return sp.gather(root, "boss", reg=FilesRegistry(root / "crew"), panes=panes,
+                     runtime=_Runtime(), events=events)
+
+
+@pytest.mark.parametrize("verdict,event,status", [
+    ("waiting", {}, "in_progress"),
+    ("auth-dead", {}, "in_progress"),
+    ("down", {}, "in_progress"),
+    ("?", {}, "in_progress"),
+    ("idle", {"detail": BLOCKED_INTENT}, "in_progress"),
+    ("idle", {"context_k": 450.0}, "in_progress"),
+    ("idle", {"item": "x-9"}, "in_progress"),       # it stopped on other work
+    ("idle", {}, "blocked"),
+])
+def test_an_actionable_stop_on_a_standing_item_is_not_called_idle(
+        tmp_path, monkeypatch, capsys, verdict, event, status):
+    held = WorkItem("ops-1", "duty", status, "lee", labels=("no-repo",))
+    root, events = _world(tmp_path, monkeypatch, held, verdict, **event)
+    text = _drain_text(root, events, held, capsys)
+    assert "no job can do" in text and "labelled no-repo" in text      # the fact stays
+    assert "information only" not in text and "idle on its standing item" not in text
+    assert ("BLOCKED ON A QUESTION" in text) is (verdict == "waiting")
+
+
+def test_an_earlier_stop_that_carries_more_keeps_the_line_actionable(
+        tmp_path, monkeypatch, capsys):
+    """One line per agent shows the latest stop; the earlier one still counts."""
+    root, events = _world(tmp_path, monkeypatch, STANDING, detail=BLOCKED_INTENT)
+    _stop_of(events, STANDING)
+    assert "information only" not in _drain_text(root, events, STANDING, capsys)
+
+
+def test_an_idle_stop_on_a_standing_item_is_information(tmp_path, monkeypatch, capsys):
+    root, events = _world(tmp_path, monkeypatch, STANDING)
+    text = _drain_text(root, events, STANDING, capsys)
+    assert "idle on its standing item, no job can do it" in text
+    assert "information only" in text
+
+
+@pytest.mark.parametrize("verdict", ["down", "auth-dead", "limited", "wedged", "?"])
+def test_a_standing_stop_from_a_pane_that_is_not_at_its_prompt_is_kept(
+        tmp_path, monkeypatch, verdict):
+    """Only a pane read as idle is between two turns. The others need someone."""
+    inp, events = _gather_verdict(tmp_path, monkeypatch, verdict)
+    assert len(events.pending("boss")) == 1 and sp.decide(inp).block
+
+
+def test_a_failed_claim_is_not_recorded_as_shown_and_the_retry_delivers(
+        tmp_path, monkeypatch, capsys):
+    root, events = _world(tmp_path, monkeypatch, UNLABELLED)
+    monkeypatch.setenv("SHANTY_AGENT", "boss")
+    monkeypatch.setattr(sp, "stop_advice", lambda *a, **k: False)
+    panes = NullPanes(live={"p-boss", "p-lee"})
+    monkeypatch.setattr(se, "Tmux", lambda **k: panes)
+    monkeypatch.setattr(se, "_stop_identity", lambda *a: "boss")
+
+    def stop():
+        capsys.readouterr()
+        sp.run(root, "boss", reg=FilesRegistry(root / "crew"), panes=panes,
+               runtime=_Runtime(), events=FilesEvents(root / "events"))
+        return capsys.readouterr().out
+
+    with monkeypatch.context() as broken:
+        broken.setattr(FilesEvents, "_claim", lambda self, event, **k: False)
+        assert "lee stopped" not in stop()
+    assert len(events.pending("boss")) == 1
+    assert sp.UnlabelledLedger(root).last("lee") is None
+    assert "u-1 lacks a repository label" in stop()           # the retry delivers it
+    assert events.pending("boss") == []
+    assert sp.UnlabelledLedger(root).last("lee") == "u-1|in_progress"
+    _stop_of(events, UNLABELLED)                              # same state again
+    assert "lee stopped" not in stop()
+    assert len(events.pending("boss")) == 1                   # quiet, not lost
+
+
+def test_a_partial_delivery_records_only_the_claimed_holder(tmp_path, monkeypatch, capsys):
+    root, events = _world(tmp_path, monkeypatch, UNLABELLED)
+    other = _stop_of(events, UNLABELLED, frm="solo")
+    claim = FilesEvents._claim
+    with monkeypatch.context() as broken:
+        broken.setattr(FilesEvents, "_claim", lambda self, event, **k: (
+            False if event.id == other.id else claim(self, event, **k)))
+        text = _drain_text(root, events, UNLABELLED, capsys)
+    assert "lee stopped" in text and "solo stopped" not in text
+    ledger = sp.UnlabelledLedger(root)
+    assert ledger.last("lee") == "u-1|in_progress" and ledger.last("solo") is None
+    assert [e.id for e in events.pending("boss")] == [other.id]
+    assert other.id not in _gathered(root, events).quiet
+
+
+def test_a_slot_no_harness_may_use_is_no_free_slot_for_a_young_lead_stop(tmp_path, monkeypatch):
+    """Free slots that no task may take cannot start the lead's item."""
+    root, events = _world(tmp_path, monkeypatch, REPO_ITEM)
+    monkeypatch.setattr(sp.stop_pool, "launch_gate", lambda *a: "")
+    monkeypatch.setattr("shantytown.disk.read", lambda *a, **k: type(
+        "D", (), {"refusal": lambda self: ""})())
+    monkeypatch.setattr("shantytown.host_admission.read", lambda *a, **k: type(
+        "H", (), {"refusal": ""})())
+    assert _gathered(root, events).quiet == {}                 # a slot is free
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 3\n[ephemeral.max_agents_by_harness]\nclaude = 0\ncodex = 0\n")
+    assert len(_gathered(root, events).quiet) == 1
