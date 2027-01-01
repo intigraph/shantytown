@@ -18,6 +18,13 @@ open, it types nothing more and answers `not delivered: a question is open`. If
 the question opened after the text was typed, the answer also says that the line
 was typed but not submitted. `st` does not send a refused or unconfirmed line again.
 
+`st` types only into an input line that the screen proves empty. Otherwise it types
+nothing and answers `not delivered: the input line is not empty` or `not delivered:
+the input line is not readable`. A line that was typed but not submitted can cause
+this. In a Claude job `st` leaves that text alone, because somebody else may have
+typed it: clear the input line in the pane, then send again. In a Codex job `st`
+may submit or clear the exact line that it typed itself, never other text.
+
 `delivered` means that `st` saw this pane take this line. Without that proof the
 answer is `delivery UNCONFIRMED`; inspect the log before you send it again.
 Delivery to the pane does not establish that the job acted on the message.

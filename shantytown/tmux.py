@@ -423,6 +423,26 @@ def _guard_job_line(pane, screen):
         raise PaneNotAgent(f"not delivered: a question is open in {pane}")
 
 
+def _refuse_occupied_input(pane, screen, *, codex):
+    """Type a job line only into an input line that this screen proves empty.
+
+    A line that was typed and then refused stays in the box. The next line was
+    appended to it, and one Enter submitted both while st reported the second as
+    delivered. The draft is left alone: st cannot tell who typed it.
+    """
+    from . import ephemeral, triage
+    state = triage.input_state(screen)
+    empty = state in (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER)
+    readable = empty or state == triage.INPUT_QUEUED
+    if not codex:
+        # Without its frame, the last prompt row can be an old message, and a
+        # draft can continue below an empty first row.
+        readable = readable and ephemeral._composer(screen) is not None
+        empty = empty and ephemeral.box_state(screen, "") == ephemeral.EMPTY
+    if not (readable and empty):
+        raise PaneNotAgent(f"not delivered: the input line is not {'empty' if readable else 'readable'} in {pane}")
+
+
 class _JobLine:
     """Authorizes every key of one line typed into a job's pane.
 
@@ -433,6 +453,7 @@ class _JobLine:
 
     def __init__(self, panes, pane, process):
         self.panes, self.pane, self.process = panes, pane, process
+        self.codex = False
         self.runtime = panes.runtime_identity(pane)
         self.typed = self.submitted = False
 
@@ -440,7 +461,7 @@ class _JobLine:
         return bool(self.panes.runs_process(self.pane, self.process) and self.runtime
                     and self.panes.runtime_identity(self.pane) == self.runtime)
 
-    def check(self) -> None:
+    def check(self, *, typing: bool = False) -> None:
         pane = self.pane
         try:
             self.panes._refuse_in_mode(pane, sent=int(self.typed))
@@ -455,6 +476,8 @@ class _JobLine:
                 raise PaneNotAgent(f"not delivered: cannot inspect {pane}") from exc
             _refuse_task_list(pane, screen)
             _guard_job_line(pane, screen)
+            if typing and not self.typed:
+                _refuse_occupied_input(pane, screen, codex=self.codex)
         except PaneNotAgent as exc:
             if self.submitted:
                 # The first submit key may have landed: not proof of a refusal.
@@ -1039,6 +1062,8 @@ class Tmux:
                     claude_birth = self.session_created(pane)
             if guard and not codex and (claude_before is None or claude_birth is None):
                 raise PaneNotAgent(f"not delivered: cannot verify the job runtime in {pane}")
+            if guard:
+                guard.codex = codex
             if codex:
                 from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
                 from .codex_auth import signed_out
@@ -1084,6 +1109,8 @@ class Tmux:
                         # every later send refuse here; unjournaled, a 64-minute
                         # outage on tim read as an empty send log, not a deaf pane.
                         _journal_send(pane, "<refused:occupied-composer:" + text + ">")
+                        if guard:
+                            _refuse_occupied_input(pane, before, codex=True)
                         raise PaneSubmissionUnverified(
                             f"UNVERIFIED: empty composer in {pane} not confirmed; nothing added")
         # -l sends the text literally; the separate Enter is the submit.
@@ -1156,7 +1183,7 @@ class Tmux:
                      *(argv for chunk in chunks for argv in _chunk_argvs(chunk)),
                      ["-H", "1b", "5b", "32", "30", "31", "7e"]]
             command = [part for argv in frame for part in (";", "send-keys", "-t", pane, *argv)]
-            guard.check()
+            guard.check(typing=True)
             subprocess.run(self._cmd(*command[1:]), check=True)
             guard.typed = True
             chunks, bracketed = [], False
@@ -1172,7 +1199,7 @@ class Tmux:
                 self._refuse_in_mode(pane, sent=n)
             for argv in _chunk_argvs(chunk):
                 if guard:
-                    guard.check()
+                    guard.check(typing=True)
                 subprocess.run(self._cmd("send-keys", "-t", pane, *argv),
                                check=True)
                 if guard:
@@ -2087,6 +2114,7 @@ class NullPanes:
                 if not self.runs_process(pane, job_line):
                     raise PaneNotAgent(f"not delivered: cannot verify that {pane} still runs the recorded job")
                 _guard_job_line(pane, self.screen)
+                _refuse_occupied_input(pane, self.screen, codex=self.foreground_cmd == "codex")
         self.sent.append((pane, text))
         # A real pane shows what was just typed into it, so capture() must
         # reflect the send — otherwise this double models a pane that silently
