@@ -21,7 +21,7 @@ def _literal() -> str:
     commands = []
     for program, *rest in CODEX_FORBID:
         # `git -C DIR merge` is the same command.
-        words = [program + (r"(?:\s+-\S+(?:\s+\S+)?)*?" if program == "git" else "")]
+        words = [program + (r"(?:\s+-\S+(?:\s+[^-\s]\S*)?)*?" if program == "git" else "")]
         words += ["(?:" + "|".join(map(re.escape, [w] if isinstance(w, str) else w)) + ")" for w in rest]
         commands.append(r"\s+".join(words))
     return r"(?<![\w./-])(?:" + "|".join(commands) + r")(?![\w-])"
@@ -64,7 +64,7 @@ _DO = re.compile(r"\b(?:run|execute|use|do|perform|issue|call|invoke|try)\s+$", 
 _BY = re.compile(r"\b(?:by running|by|with|via|using)\s+$", re.IGNORECASE)
 _SMALL = re.compile(r"(?:\b(?:the|a|an|one|exactly|only|plain|local|commands?|following|both)\s+)+$", re.IGNORECASE)
 #: Commands standing before this one: "run git fetch and git merge".
-_CHAIN = re.compile(r"(?<![\w./-])(?:git|gh|st|sd)\s[^;]*?(?:,|&&|\b(?:and|or|then)\b)[\s,]*(?:(?:and|or|then)\s+)?$")
+_CHAIN = re.compile(r"(?<![\w./-])(?:git|gh|st|sd)\s[^;]{0,200}?(?:,|&&|\b(?:and|or|then)\b)[\s,]*(?:(?:and|or|then)\s+)?$")
 #: "Fetch main and merge it" is an order, "the lead will review and merge it" is not.
 _IMPERATIVE = re.compile(
     r"^\W*(?:\w{1,2}[.)]\s+)?(?:(?:please|then|first|next|finally|also|now|afterwards)\W+)*"

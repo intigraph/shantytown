@@ -1,6 +1,8 @@
 """A read-only job was told to run `git merge`, was refused, and could only end
 blocked. Such a launch now refuses. A brief that only forbids the command, or
 talks about it, must still start, so both sides are tested on real launches."""
+import time
+
 import pytest
 
 from shantytown import brief_orders, cli, ephemeral as eph, read_only_job as ro
@@ -90,6 +92,15 @@ def test_every_command_the_harness_refuses_is_known():
         for last in [rest[-1]] if isinstance(rest[-1], str) else rest[-1]:
             command = " ".join([program, *rest[:-1], last])
             assert brief_orders.find(f"Run `{command} x`."), command
+
+
+@pytest.mark.parametrize("unit", ["git merge ", " -a", "git push, ", "merge a ", "- git push\n"])
+def test_the_longest_brief_is_read_in_bounded_time(unit):
+    """The check runs in front of every read-only launch: no pattern may run away."""
+    brief = "git" + (unit * ro.BRIEF_MAX_BYTES)[:ro.BRIEF_MAX_BYTES - 3]
+    start = time.process_time()
+    brief_orders.find(brief)
+    assert time.process_time() - start < 20
 
 
 @pytest.mark.parametrize("harness", ro.HARNESSES)
