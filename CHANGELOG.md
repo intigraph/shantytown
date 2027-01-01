@@ -52,6 +52,27 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.74.0](https://github.com/intigraph/shantytown/compare/v0.73.3...v0.74.0) (2027-01-01)
+
+
+### Features
+
+* **storage:** reclaim idle tool caches before disk admission ([#1788](https://github.com/intigraph/shantytown/issues/1788)) ([d00d1e6](https://github.com/intigraph/shantytown/commit/d00d1e671032073c335f18f7e91d3e72df633311))
+
+
+### Bug Fixes
+
+* **ephemeral:** check the job record before a stop or teardown acts on it ([#1671](https://github.com/intigraph/shantytown/issues/1671)) ([592aa19](https://github.com/intigraph/shantytown/commit/592aa19909e28763f5f77301b362dcc3afda0e16))
+* **ephemeral:** delete an ended job's files after the crew restarts, in bounded time ([#1920](https://github.com/intigraph/shantytown/issues/1920)) ([6e79164](https://github.com/intigraph/shantytown/commit/6e7916440e0bd29ec2c446a57f214caec3ea6816))
+* **hooks:** keep yupana hook lines quiet on a host without yupana ([#1922](https://github.com/intigraph/shantytown/issues/1922)) ([0714841](https://github.com/intigraph/shantytown/commit/071484155c461a5e2dd06b7fa473ade51fac781a))
+* **pool:** request a refill when the last job exits with no queued work ([#1810](https://github.com/intigraph/shantytown/issues/1810)) ([fa8f3f6](https://github.com/intigraph/shantytown/commit/fa8f3f6518205b95705aa1d2c71134abc0494f0a))
+* **session_budget:** resolve the context window apart from thresholds ([#1650](https://github.com/intigraph/shantytown/issues/1650)) ([05efc3e](https://github.com/intigraph/shantytown/commit/05efc3e318ad931c259613e453f54b3f6211965f))
+
+
+### Continuous Integration
+
+* **forge:** run the shared direct-comparison lint beside the own one ([#1905](https://github.com/intigraph/shantytown/issues/1905)) ([dcb5b67](https://github.com/intigraph/shantytown/commit/dcb5b671ea62bd4971daa3e7abe754c2edf15ad8))
+
 ## [0.73.3](https://github.com/intigraph/shantytown/compare/v0.73.2...v0.73.3) (2027-01-01)
 
 
