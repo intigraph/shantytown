@@ -3,7 +3,9 @@
 Two copies of `pr-risk.py` on one host, both weeks old, once gave opposite
 answers for the same pull request, and a job reported one of them as the
 verdict. The execution copy is the only one that counts, and only while it is
-proved to match its own main branch. Everything else is UNKNOWN.
+proved to match its own main branch. The scorer it loads from a second checkout
+feeds the tier too, so that checkout is proved against its own main in the same
+way. Everything else is UNKNOWN.
 
 `python -m shantytown.classifier_currency` prints the answer: exit 0 when
 current, exit 2 when UNKNOWN. It reads local git state and changes nothing.
@@ -62,6 +64,91 @@ def _path(node, script: Path) -> Path | None:
     return None
 
 
+def _owners(tree) -> dict:
+    """The function or class whose names each node sees, by node id."""
+    owner = {}
+    for scope in ast.walk(tree):  # from the outside in, so the innermost stays
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for statement in scope.body:
+                owner.update((id(node), scope) for node in ast.walk(statement))
+    return owner
+
+
+def _local(node, scope, owner):
+    """What a local name stands for, when one plain assignment is all that binds it."""
+    if scope is None or not isinstance(node, ast.Name):
+        return None
+    def binds(other):
+        if isinstance(other, (ast.Constant, ast.Attribute, ast.keyword)):
+            return False  # the same word, but not a name in this scope
+        if isinstance(other, ast.Name) and isinstance(other.ctx, ast.Load):
+            return False
+        fields = [value if isinstance(value, list) else [value] for _, value in ast.iter_fields(other)]
+        return any(value == node.id for values in fields for value in values)
+    bound = [other for other in ast.walk(scope) if binds(other)]
+    values = [other.value for other in ast.walk(scope)
+              if isinstance(other, ast.Assign) and other.targets == bound and owner.get(id(other)) is scope]
+    return values[0] if len(bound) == len(values) == 1 else None
+
+
+def _installed(node) -> Path | None:
+    """The file `Path(os.environ.get(NAME, "~/...")).expanduser()` names, else None.
+
+    Only the default is a place this check knows. A variable that names another
+    one could point at any copy, so it is refused and not followed."""
+    match node:
+        case ast.Call(func=ast.Attribute(attr="expanduser", value=ast.Call(
+                func=ast.Name(id="Path"), keywords=[], args=[ast.Call(
+                    func=ast.Attribute(attr="get", value=ast.Attribute(
+                        attr="environ", value=ast.Name(id="os"))),
+                    args=[ast.Constant(value=str(variable)), ast.Constant(value=str(default))],
+                    keywords=[])])), args=[], keywords=[]):
+            if not default.startswith("~/") or ".." in Path(default).parts:
+                return None
+            path = Path(default).expanduser()
+            if Path(os.environ.get(variable, default)).expanduser() != path:
+                raise ValueError(f"{variable} names another file than the installed one")
+            return path
+    return None
+
+
+def _private_module(node, scope, owner, script: Path) -> tuple[Path, str] | None:
+    """(folder, module) for `import_module(name + ".module")`, else None.
+
+    A script loaded by absolute path has no package, so it makes one: a module
+    under a constant name whose `__path__` is a single folder. The import then
+    searches that folder only. Every step must be readable, in one function."""
+    match node:
+        case ast.BinOp(left=ast.Name() as name, op=ast.Add(), right=ast.Constant(value=str(tail))):
+            pass
+        case _:
+            return None
+    package = _constant(_local(name, scope, owner))
+    if not package or not package.isidentifier() or tail[:1] != "." or not tail[1:].isidentifier():
+        return None
+    own = [other for other in ast.walk(scope) if isinstance(other, ast.Assign) and owner.get(id(other)) is scope]
+    paths = [other for other in ast.walk(scope) if isinstance(other, ast.Attribute)
+             and other.attr == "__path__"]
+    for made in own:
+        match made:
+            case ast.Assign(targets=[ast.Attribute(value=ast.Name() as module, attr="__path__")],
+                            value=ast.List(elts=[folder])) if paths == made.targets:
+                break
+    else:
+        return None
+    match _local(module, scope, owner):
+        case ast.Call(func=ast.Attribute(value=ast.Name(id="types"), attr="ModuleType"),
+                      args=[ast.Name(id=made_as)], keywords=[]) if made_as == name.id:
+            pass
+        case _:
+            return None
+    wanted = ast.unparse(ast.parse(f"sys.modules[{name.id}] = {module.id}"))
+    if [ast.unparse(other) for other in own].count(wanted) != 1:
+        return None
+    found = _path(folder, script)
+    return (found, tail[1:]) if found and ".." not in found.parts else None
+
+
 def _not_python(node) -> bool:
     """Whether a computed file name surely ends in something other than .py."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -91,15 +178,19 @@ def _module(base: Path, dotted: str, names=()) -> tuple[set[Path], set[Path]]:
     return compare, {path for path in follow if path.suffix == ".py"}
 
 
-def _loads(text: str, script: Path, scripts: Path) -> tuple[set[Path], set[Path]]:
-    """(compare, follow): the paths one script loads, by path and by import.
+def _loads(text: str, script: Path, scripts: Path, folders) -> tuple[set[Path], set[Path], set[Path]]:
+    """(compare, follow, installed): the paths one script loads, by path and by
+    import, and the files it loads from another checkout. `folders` are compared
+    as a whole.
 
     The syntax tree, not a pattern: the classifier imports inside functions too,
     and a pattern that misses one import calls a stale rule current. A load whose
     target cannot be read from the source raises, because the file it would run
     was never compared. Code that hides a loader, for example behind getattr, or
     that imports from a folder it adds to sys.path, is not seen."""
-    compare, follow, called = set(), set(), set()
+    compare, follow, installed, called = set(), set(), set(), set()
+    tree = ast.parse(text)
+    owner = _owners(tree)
 
     def unresolved(node):
         raise ValueError(f"{script.name}:{node.lineno} loads code from a path that cannot be resolved")
@@ -111,7 +202,7 @@ def _loads(text: str, script: Path, scripts: Path) -> tuple[set[Path], set[Path]
         return found[1]
 
     # ast.walk goes from the outside in, so a call is seen before its own name.
-    for node in ast.walk(ast.parse(text)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 module(scripts, alias.name)
@@ -136,13 +227,28 @@ def _loads(text: str, script: Path, scripts: Path) -> tuple[set[Path], set[Path]
             called.add(id(node.func))
             if name in _PATH_LOADERS:
                 at = _PATH_LOADERS[name]
-                target = _path(node.args[at], script) if len(node.args) > at else None
+                named = node.args[at] if len(node.args) > at else None
+                named = _local(named, owner.get(id(node)), owner) or named
+                other = _installed(named)
+                if other:
+                    installed.add(other)
+                    continue
+                target = _path(named, script)
                 if target is None:
                     unresolved(node)
                 compare.add(target)
                 follow.add(target)
             elif name in _NAME_LOADERS:
-                dotted = _constant(node.args[0]) if len(node.args) == 1 and not node.keywords else None
+                only = node.args[0] if len(node.args) == 1 and not node.keywords else None
+                private = name == "import_module" and _private_module(only, owner.get(id(node)), owner, script)
+                if private:
+                    folder, dotted = private
+                    if not any(folder.is_relative_to(whole) for whole in folders):
+                        unresolved(node)
+                    if not any(path.is_file() for path in module(folder, dotted)):
+                        unresolved(node)
+                    continue
+                dotted = _constant(only)
                 if not dotted or dotted.startswith("."):
                     unresolved(node)
                 module(scripts, dotted)
@@ -158,7 +264,7 @@ def _loads(text: str, script: Path, scripts: Path) -> tuple[set[Path], set[Path]
         elif isinstance(node, (ast.Name, ast.Attribute)) and id(node) not in called:
             if getattr(node, "attr", getattr(node, "id", None)) in _LOADERS:
                 unresolved(node)  # passed on or renamed: its calls are not visible here
-    return compare, follow
+    return compare, follow, installed
 
 
 def _refuse_links(root: Path, path: Path) -> None:
@@ -175,8 +281,9 @@ def _refuse_links(root: Path, path: Path) -> None:
             raise ValueError(f"{found.relative_to(root)} is a link, and its target is not compared")
 
 
-def _closure(scripts: Path) -> list[str]:
-    """The classifier and the sibling code it loads, by path or by import.
+def _closure(entry: Path, root: Path, folders) -> tuple[list[str], list[str], set[Path]]:
+    """(compared, run, installed): the entry script and the sibling code it loads,
+    by path or by import, and what it loads from another checkout.
 
     The checkout moves only after its own CI, so it is almost always some
     commits behind main. Comparing all of it would make every answer UNKNOWN.
@@ -184,9 +291,7 @@ def _closure(scripts: Path) -> list[str]:
     An import with no file beside the script is the standard library or a
     package, so it is not followed. Its name is still compared: git then shows a
     sibling that was deleted here, or that exists only on main."""
-    root = scripts.parent
-    seen, pending, compared = set(), {scripts / "pr-risk.py"}, {root / name for name in _DATA}
-    compared |= pending
+    seen, pending, compared, run, installed = set(), {entry}, {entry, *folders}, [], set()
     while pending:
         script = min(pending)  # in order, so the same cause gives the same line
         pending.remove(script)
@@ -197,50 +302,99 @@ def _closure(scripts: Path) -> list[str]:
         try:
             text = script.read_text()
         except (FileNotFoundError, NotADirectoryError):
-            if script == scripts / "pr-risk.py":
+            if script == entry:
                 raise
             continue
-        compare, follow = _loads(text, script, scripts)
+        run.append(script.relative_to(root).as_posix())
+        compare, follow, elsewhere = _loads(text, script, entry.parent, folders)
         compared |= compare
+        installed |= elsewhere
         pending |= follow - seen
     paths = sorted(path.relative_to(root) for path in compared)
     for path in paths:
         _refuse_links(root, path)
-    return [path.as_posix() for path in paths]
+    return [path.as_posix() for path in paths], run, installed
 
 
 def _unknown(why) -> str:
     return f"UNKNOWN: classifier currency unproved ({why}); take no tier or verdict from any copy"
 
 
+# RuntimeError: no home folder, or a source nested too deeply to walk. The parser
+# itself reports such a source as MemoryError.
+_UNPROVED = (OSError, SyntaxError, ValueError, RuntimeError, MemoryError, subprocess.SubprocessError)
+
+
+def _why(error) -> str:
+    return str(error) if type(error) is ValueError else type(error).__name__
+
+
+def _prove(entry: Path, root: Path, folders, git, now) -> tuple[str, list[str], set[Path]]:
+    """(revision, compared, installed) when what `entry` runs matches main; else raises."""
+    paths, files, installed = _closure(entry, root, folders)
+    head = git(root, "rev-parse", "HEAD").stdout.strip()
+    main = git(root, "rev-parse", "refs/remotes/origin/main").stdout.strip()
+    if not _SHA.fullmatch(head) or not _SHA.fullmatch(main):
+        raise ValueError("revision unreadable")
+    fetched = Path(git(root, "rev-parse", "--absolute-git-dir").stdout.strip()) / "FETCH_HEAD"
+    age = (time.time() if now is None else now) - fetched.stat().st_mtime
+    if not -60 <= age <= MAX_FETCH_AGE:
+        raise ValueError(f"main was last fetched {age / 3600:.1f} h ago")
+    if git(root, "status", "--porcelain", "--", *paths).stdout.strip():
+        raise ValueError("the execution copy has local changes")
+    # status says nothing about an ignored file, and Python runs it all the same.
+    if git(root, "ls-files", "--error-unmatch", "--", *files, ok=(0, 1)).returncode:
+        raise ValueError("the execution copy runs a file that git does not track")
+    if git(root, "diff", "--quiet", head, main, "--", *paths, ok=(0, 1)).returncode:
+        raise ValueError(f"the execution copy at {head[:12]} is behind main {main[:12]}")
+    return head, paths, installed
+
+
+def _prove_installed(script: Path, git, now) -> tuple[str, list[str]]:
+    """(revision, names beside the script) for a file loaded from a second checkout.
+
+    It puts its own folder on sys.path, so that whole folder is compared."""
+    home = Path("~").expanduser()
+    _refuse_links(home, script.relative_to(home))
+    root = Path(git(script.parent, "rev-parse", "--show-toplevel").stdout.strip())
+    script = script.resolve()  # git names the real folder, also when the home is a link
+    head, paths, installed = _prove(script, root, {script.parent}, git, now)
+    if installed:
+        raise ValueError("it loads code from a third checkout")
+    return head, _names(paths, script.parent, root)
+
+
+def _names(paths, folder: Path, root: Path) -> list[str]:
+    return [Path(path).name for path in paths if (root / path).parent == folder]
+
+
 def read(path: Path, *, run=subprocess.run, now=None) -> tuple[str | None, str]:
     """(revision, line): the revision when the classifier is current, else None."""
     root = path.parents[1]
 
-    def git(*argv, ok=(0,)):
-        result = run(["git", "-C", str(root), *argv], capture_output=True, text=True, timeout=30)
+    def git(where, *argv, ok=(0,)):
+        result = run(["git", "-C", str(where), *argv], capture_output=True, text=True, timeout=30)
         if result.returncode not in ok:
             raise ValueError(f"git {argv[0]} failed")
         return result
 
     try:
-        paths = _closure(path.parent)
-        head = git("rev-parse", "HEAD").stdout.strip()
-        main = git("rev-parse", "refs/remotes/origin/main").stdout.strip()
-        if not _SHA.fullmatch(head) or not _SHA.fullmatch(main):
-            raise ValueError("revision unreadable")
-        fetched = Path(git("rev-parse", "--absolute-git-dir").stdout.strip()) / "FETCH_HEAD"
-        age = (time.time() if now is None else now) - fetched.stat().st_mtime
-        if not -60 <= age <= MAX_FETCH_AGE:
-            raise ValueError(f"main was last fetched {age / 3600:.1f} h ago")
-        if git("status", "--porcelain", "--", *paths).stdout.strip():
-            raise ValueError("the execution copy has local changes")
-        if git("diff", "--quiet", head, main, "--", *paths, ok=(0, 1)).returncode:
-            raise ValueError(f"the execution copy at {head[:12]} is behind main {main[:12]}")
-    except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as error:
-        why = str(error) if type(error) is ValueError else type(error).__name__
-        return None, _unknown(why)
-    return head, f"current: {path} at {head}"
+        head, paths, installed = _prove(path, root, {root / name for name in _DATA}, git, now)
+        line = f"current: {path} at {head}"
+        for script in sorted(installed):
+            try:
+                revision, names = _prove_installed(script, git, now)
+            except _UNPROVED as error:
+                raise ValueError(f"{script.name} from a second checkout: {_why(error)}") from error
+            # Both folders are on sys.path, so a name in both can run either file.
+            both = [name for name in _names(paths, path.parent, root) if (script.parent / name).exists()]
+            both += [name for name in names if (path.parent / name).exists()]
+            if both:
+                raise ValueError(f"{both[0]} is in both checkouts, and either one could be loaded")
+            line += f"; {script} at {revision}"
+    except _UNPROVED as error:
+        return None, _unknown(_why(error))
+    return head, line
 
 
 def main() -> int:

@@ -65,7 +65,7 @@ SIBLINGS = [f"scripts/{name}.py" for name in ("scorer", "bridge", "head_skips", 
 
 def test_only_files_beside_the_script_are_followed(copies):
     source, root = copies
-    paths = currency._closure(root / "scripts")
+    paths = currency._closure(_helper(), root, {root / name for name in currency._DATA})[0]
     assert set(SIBLINGS) <= set(paths)
     # `json` and `os` have no file here. Their names are compared, nothing more.
     assert [p for p in paths if p.endswith(".py") and not (root / p).exists()] == [
@@ -262,6 +262,263 @@ def test_a_link_is_refused_because_its_target_can_change(copies, path):
     assert git(root, "rev-parse", "HEAD") == git(root, "rev-parse", "origin/main")
     revision, line = currency.read(_helper())
     assert revision is None and "is a link" in line
+
+
+OPERATIONS = """import importlib, sys, types
+from pathlib import Path
+def operations(**kwargs):
+    name = '_private_operations'
+    if name not in sys.modules:
+        package = types.ModuleType(name)
+        package.__path__ = [str(Path(__file__).resolve().parent)]
+        sys.modules[name] = package
+    return importlib.import_module(name + '.operations').Operations(**kwargs)
+"""
+
+
+@pytest.fixture
+def private_package(copies):
+    """A script loaded by path that imports a sibling through a package it makes."""
+    source, root = copies
+    publish(source, "scripts/lib/operations.py", "from .helper import rule\n")
+    publish(source, "scripts/lib/helper.py", OPERATIONS)
+    publish(source, "scripts/scorer.py", "from lib import helper\n")
+    pull(root)
+    revision, line = currency.read(_helper())
+    assert revision, line
+    return source, root
+
+
+def test_the_private_package_form_runs_the_file_that_is_compared(private_package):
+    """The form is resolved from its text, so the text must do what is claimed."""
+    source, root = private_package
+    publish(source, "scripts/lib/operations.py", "class Operations:\n    where = __file__\n")
+    pull(root)
+    code = (f"import runpy; print(runpy.run_path({str(root / 'scripts/lib/helper.py')!r})"
+            "['operations']().where)")
+    ran = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
+    assert ran.stdout.strip() == str(root / "scripts/lib/operations.py")
+    files = currency._closure(_helper(), root, {root / name for name in currency._DATA})[1]
+    assert "scripts/lib/operations.py" in files
+
+
+@pytest.mark.parametrize("case,why", [
+    ("stale", "behind main"), ("changed", "local changes"), ("linked", "is a link"),
+    ("missing", "cannot be resolved"), ("old-fetch", "last fetched"), ("ignored", "does not track"),
+    ("loads-more", "cannot be resolved")])
+def test_an_unproved_module_of_a_private_package_is_unknown(private_package, case, why):
+    source, root = private_package
+    module = root / "scripts/lib/operations.py"
+    if case == "stale":
+        publish(source, "scripts/lib/operations.py", "rule = 2\n")
+        git(root, "fetch", "-q", "origin", "main")
+    elif case == "changed":
+        module.write_text("rule = 2\n")
+    elif case == "linked":
+        module.rename(root.parent / "operations.py")
+        module.symlink_to(root.parent / "operations.py")
+    elif case == "missing":
+        module.unlink()
+    elif case == "old-fetch":
+        then = time.time() - currency.MAX_FETCH_AGE - 60
+        os.utime(root / ".git/FETCH_HEAD", (then, then))
+    elif case == "ignored":  # deleted on main, kept here, and hidden from git status
+        publish(source, ".gitignore", "operations.py\n")
+        git(source, "rm", "-q", "scripts/lib/operations.py")
+        git(source, "commit", "-qm", "gone")
+        pull(root)
+        module.write_text("rule = 2\n")
+        assert not git(root, "status", "--porcelain")
+    elif case == "loads-more":
+        publish(source, "scripts/lib/operations.py", "import_module(name)\n")
+        pull(root)
+    revision, line = currency.read(_helper())
+    assert revision is None and line.startswith("UNKNOWN") and why in line
+
+
+@pytest.mark.parametrize("old,new", [
+    ("name = '_private_operations'", "name = kwargs['name']"),
+    ("name = '_private_operations'", "name = 'lib.private'"),
+    ("    if name not", "    name = other()\n    if name not"),
+    ("    if name not", "    name += other\n    if name not"),
+    ("    if name not", "    for name in other: pass\n    if name not"),
+    ("operations(**kwargs)", "operations(name, **kwargs)"),
+    ("name = '_private_operations'", "global name\n    name = '_private_operations'"),
+    ("    name = '_private_operations'\n", "    def late():\n        name = '_private_operations'\n"),
+    ("str(Path(__file__).resolve().parent)", "kwargs['folder']"),
+    ("str(Path(__file__).resolve().parent)", "str(Path(__file__).resolve().parent), kwargs['folder']"),
+    ("str(Path(__file__).resolve().parent)", "str(Path(__file__).resolve().parents[1])"),
+    ("str(Path(__file__).resolve().parent)", "str(Path(__file__).resolve().parent / '../../other')"),
+    ("        sys.modules[name] = package", "        package.__path__.append(other)\n        sys.modules[name] = package"),
+    ("        sys.modules[name] = package", "        pass"),
+    ("types.ModuleType(name)", "types.ModuleType(other)"),
+    ("name + '.operations'", "name + kwargs['module']"), ("name + '.operations'", "name + '.absent'"),
+    ("name + '.operations'", "name")])
+def test_any_other_computed_module_name_is_unknown(private_package, old, new):
+    source, root = private_package
+    assert OPERATIONS.count(old) == 1
+    for folder in ("scripts", "other"):  # a wrong answer would find a file here
+        publish(source, f"{folder}/operations.py", "")
+    publish(source, "scripts/lib/helper.py", OPERATIONS.replace(old, new))
+    pull(root)
+    revision, line = currency.read(_helper())
+    assert revision is None and "cannot be resolved" in line
+
+
+INSTALLED = """def score(state):
+    source = Path(
+        os.environ.get("SCORER_MODULE", "~/.local/share/model-src/model/scripts/model_mcp.py")
+    ).expanduser()
+    spec = importlib.util.spec_from_file_location("installed_model", source)
+"""
+
+
+@pytest.fixture
+def scorer(copies, tmp_path, monkeypatch):
+    """A classifier that loads its scorer from a second checkout on this host."""
+    monkeypatch.delenv("SCORER_MODULE", raising=False)
+    source, root = copies
+    publish(source, "scripts/scorer.py", INSTALLED)
+    pull(root)
+    model = tmp_path / "model-source"
+    model.mkdir()
+    git(model, "init", "-qb", "main")
+    publish(model, ".gitignore", "local_*.py\n")
+    publish(model, "scripts/model_mcp.py", "import sys\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parent))\nimport client\n")
+    publish(model, "scripts/client.py", "def ask():\n    import rules\n")
+    publish(model, "scripts/rules.py", "")
+    second = tmp_path / "home/.local/share/model-src/model"
+    second.parent.mkdir(parents=True)
+    git(tmp_path, "clone", "-q", str(model), str(second))
+    git(second, "fetch", "-q", "origin", "main")
+    revision, line = currency.read(_helper())
+    assert revision == git(root, "rev-parse", "HEAD"), line
+    assert line.endswith(f"{second}/scripts/model_mcp.py at {git(second, 'rev-parse', 'HEAD')}")
+    return model, second
+
+
+# The loaded file, its import, and the import behind that one.
+MODEL = [f"scripts/{name}.py" for name in ("model_mcp", "client", "rules")]
+
+
+@pytest.mark.parametrize("path", MODEL)
+@pytest.mark.parametrize("case,why", [("stale", "behind main"), ("changed", "local changes"),
+                                      ("linked", "is a link"), ("missing", "")])
+def test_an_unproved_file_of_the_second_checkout_is_unknown(scorer, path, case, why):
+    model, second = scorer
+    script = second / path
+    if case == "stale":
+        publish(model, path, "changed = 1\n")
+        git(second, "fetch", "-q", "origin", "main")
+    elif case == "changed":
+        script.write_text("changed = 1\n")
+    elif case == "linked":
+        script.rename(second.parent / script.name)
+        script.symlink_to(second.parent / script.name)
+    elif case == "missing":
+        script.unlink()
+    revision, line = currency.read(_helper())
+    assert revision is None and line.startswith("UNKNOWN") and why in line
+    assert "second checkout" in line
+
+
+@pytest.mark.parametrize("case,why", [
+    ("old-fetch", "last fetched"), ("never-fetched", "FileNotFoundError"), ("no-main", "rev-parse"),
+    ("no-git", "rev-parse"), ("absent", "rev-parse"), ("linked-folder", "is a link"),
+    ("linked-checkout", "is a link"), ("linked-in-main", "is a link"), ("unresolved", "cannot be resolved"),
+    ("third", "third checkout"), ("outside", "outside the compared"), ("ignored", "does not track"),
+    ("not-python", "SyntaxError"), ("too-deep", "")])
+def test_an_unproved_second_checkout_is_unknown(scorer, case, why):
+    model, second = scorer
+    then = time.time() - currency.MAX_FETCH_AGE - 60
+    text = {"unresolved": "import_module(name)\n", "third": INSTALLED.replace("model_mcp", "third"),
+            "outside": "run_path(Path(__file__).parents[2] / 'x.py')\n", "not-python": "def (:\n",
+            "too-deep": "x = " + "-" * 100000 + "1\n", "ignored": "import local_rules\n"}.get(case)
+    if text:
+        publish(model, "scripts/client.py", text)
+        pull(second)
+    if case == "old-fetch":
+        os.utime(second / ".git/FETCH_HEAD", (then, then))
+    elif case == "never-fetched":
+        (second / ".git/FETCH_HEAD").unlink()
+    elif case == "no-main":
+        git(second, "update-ref", "-d", "refs/remotes/origin/main")
+    elif case == "no-git":
+        (second / ".git").rename(second / "git")
+    elif case == "absent":
+        second.rename(second.parent / "moved")
+    elif case == "linked-folder":
+        (second / "scripts").rename(second.parent / "scripts")
+        (second / "scripts").symlink_to(second.parent / "scripts")
+    elif case == "linked-checkout":
+        second.rename(second.parent / "moved")
+        second.symlink_to(second.parent / "moved")
+    elif case == "linked-in-main":  # git sees no difference on either side
+        (model / "scripts/rules.py").unlink()
+        (model / "scripts/rules.py").symlink_to("client.py")
+        git(model, "add", "-A")
+        git(model, "commit", "-qm", "link")
+        pull(second)
+    elif case == "ignored":
+        assert currency.read(_helper())[0]  # no such file: an import of something installed
+        (second / "scripts/local_rules.py").write_text("")
+        assert not git(second, "status", "--porcelain")
+    revision, line = currency.read(_helper())
+    assert revision is None and line.startswith("UNKNOWN") and why in line
+    assert "second checkout" in line
+
+
+def test_the_second_checkout_is_compared_with_its_own_main(scorer, copies):
+    """A fresh classifier says nothing about the scorer, and the other way round."""
+    model, second = scorer
+    source, root = copies
+    publish(source, "scripts/scorer.py", INSTALLED + "changed = 1\n")
+    git(root, "fetch", "-q", "origin", "main")
+    revision, line = currency.read(_helper())
+    assert revision is None and "behind main" in line and "second checkout" not in line
+
+
+def test_a_change_outside_the_scorer_folder_leaves_it_current(scorer):
+    model, second = scorer
+    publish(model, "docs/page.md", "text\n")
+    git(second, "fetch", "-q", "origin", "main")
+    assert currency.read(_helper())[0]
+
+
+@pytest.mark.parametrize("value,current", [
+    ("~/.local/share/model-src/model/scripts/model_mcp.py", True), ("", False),
+    ("~/.local/share/model-src/model/scripts/client.py", False), ("/elsewhere/model_mcp.py", False)])
+def test_a_variable_may_only_name_the_installed_scorer(scorer, monkeypatch, value, current):
+    monkeypatch.setenv("SCORER_MODULE", value)
+    revision, line = currency.read(_helper())
+    assert bool(revision) is current
+    assert current or "SCORER_MODULE names another file" in line
+
+
+@pytest.mark.parametrize("old,new", [
+    ('"~/.local', '"/opt'), ('"~/.local', '"~/../other'), ('"~/.local', 'PREFIX + "~/.local'),
+    ("os.environ.get(", "settings.get("), (").expanduser()", ") / name"),
+    ("    spec =", "    source = other(source)\n    spec ="), ("score(state)", "score(state, source=None)"),
+    ("    spec =", "    if state:\n        source = other\n    spec =")])
+def test_any_other_installed_path_is_unknown(scorer, copies, old, new):
+    source, root = copies
+    assert INSTALLED.count(old) == 1
+    publish(source, "scripts/scorer.py", INSTALLED.replace(old, new))
+    pull(root)
+    revision, line = currency.read(_helper())
+    assert revision is None and "cannot be resolved" in line
+
+
+@pytest.mark.parametrize("where,path", [("model", "scripts/head_skips.py"), ("model", "scripts/lib/new.py"),
+                                        ("source", "scripts/client.py")])
+def test_a_name_in_both_checkouts_is_unknown(scorer, copies, where, path):
+    """Both folders are on sys.path. Which file an import runs depends on the order."""
+    (model, second), (source, root) = scorer, copies
+    publish(model if where == "model" else source, path, "")
+    pull(second if where == "model" else root)
+    revision, line = currency.read(_helper())
+    assert revision is None and "is in both checkouts" in line
 
 
 def test_the_landing_pause_stays_until_the_load_can_be_resolved(copies, tmp_path):

@@ -2720,10 +2720,16 @@ incomplete, the original stays open.
   configuration match `origin/main`, have no local changes, and that `main` was
   fetched in the last two hours. Other commits do not matter. A package folder
   beside the script is compared as a whole. A link in the compared paths is
-  refused, because git compares only the text of its target. A script that loads
-  code from a path the check cannot read from the source, for example one from a
-  variable or the environment, is also not proved; the reason names the file and
-  line, and landings stay paused until that script changes. If any of this is
+  refused, because git compares only the text of its target. A file that runs
+  but that git does not track is refused too. The scorer comes from a second
+  checkout, at the default path below the home folder that the script names. That
+  checkout must pass the same checks against its own `origin/main`, with the
+  scorer's whole folder compared. If the script's environment variable names
+  another file, if that checkout loads from a third one, or if a module name
+  exists in both script folders, the answer is UNKNOWN. A script that loads code
+  from any other path the check cannot read from the source is also not proved;
+  the reason names the file and line, and landings stay paused until that script
+  changes. If any of this is
   not proved, the landing prints `held` with an UNKNOWN reason, settles nothing,
   and is offered again. The drain exits 2 with reason `classifier-currency`.
   Governor telemetry exports
