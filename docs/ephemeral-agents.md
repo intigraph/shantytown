@@ -2084,8 +2084,10 @@ configured tracker:
   `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
 - Open answers last an hour. A closure saves reads for at most six hours.
   A newer failed start or a listing showing the item open ends that wait early.
-  Once the closure expires, the item is UNKNOWN until checked again within
-  the same oldest-first read budget.
+- A closure is read again in its last 15 minutes, within the same limits and turns,
+  so that it does not expire between the reap and the metrics of one tend pass. If that
+  read fails, the closure still ends at six hours and is tried again on the next pass.
+  Once it expires, the item is UNKNOWN until a read succeeds.
 - An item that was not reached is UNKNOWN and is counted on its own line.
 
 Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
@@ -6022,6 +6024,14 @@ An ordinary task also refuses a merged PR found through item links or a resumed
 publication. A `--read-only` task can check the item after a merge without an
 override. The queue preserves this flag. A brief alone cannot grant the
 exception, and an unreadable linked PR still refuses launch.
+
+A merged link can point to earlier members of a yielded Haul. The refusal
+identifies an unstarted member at yield only when its checkpoint matches the
+job ledger and the merged head matches the verified publication. Check the
+member report and compare the remaining acceptance criteria with current main.
+If ownership is unconfirmed, reconcile the PR and job records first. For verified
+remaining work, submit a fresh task with `--despite-landed REASON` explaining
+the outstanding scope. The queue never supplies that reason automatically.
 
 Both modes refuse an open PR with approval on its current head. This
 check covers explicit, adopted and resumed PRs. It recognizes trusted verdict
