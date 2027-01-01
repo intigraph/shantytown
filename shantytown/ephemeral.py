@@ -4737,15 +4737,20 @@ def make_job_tmpdir(rec: dict) -> None:
         os.close(parent)
 
 
-def remove_job_tmpdir(rec: dict) -> str:
+def remove_job_tmpdir(rec: dict, root=None) -> str:
+    """With a state root the files go later (discard.py); the name is free at once."""
     path = job_tmpdir(rec)
     if path is None or not path.exists() and not path.is_symlink():
         return "none"
     try:
         make_job_tmpdir(rec)
-        shutil.rmtree(path)
+        if root is None:
+            shutil.rmtree(path)
+        else:
+            from . import discard
+            discard.aside(root, path, owner=rec["name"])
         return "removed"
-    except (Refused, OSError):
+    except (Refused, OSError, ValueError):
         return "kept (TMPDIR identity uncertain)"
 
 
@@ -7839,7 +7844,10 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
-    await_exit(dest)
+    if event_cleanup.out_of_time():
+        return f"kept (time for this pass used up; the ended-tree sweep goes on): {dest}"
+    with _part("processes"):
+        await_exit(dest)
     rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec,
                                  retain_until=retain_until(rec), dry_run=False)
     _storage_job_end(root)
@@ -7866,8 +7874,10 @@ def storage_once(root):
         yield
     finally:
         _STORAGE_PASS.reset(token)
+        from .sweep_rotation import measure
         for path in owed.values():
-            _storage_job_end(path)
+            with measure("job-end-storage"):
+                _storage_job_end(path)
 
 
 def _storage_job_end(root) -> None:
@@ -8012,6 +8022,27 @@ def _teardown_lock(root, name: str):
 
 def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     """Remove a frozen job's destinations. Runs WITHOUT the ledger lock."""
+    with _part("checkout"):
+        out = _teardown_trees(root, name, rec, git=git)
+    # Workspace stashes preserve source, not unrelated database/test scratch.
+    # The job has ended; TMPDIR retains its own identity checks and receipt.
+    with _part("scratch"):
+        out['tmpdir_teardown'] = remove_job_tmpdir(rec, root)
+        if rec.get("scratch_identity"):
+            from . import job_tmp
+            out["scratch_teardown"] = job_tmp.remove(rec, root)
+    # Exact external owner declarations also apply to scratch-only jobs.
+    from . import event_cleanup
+    with _part("checkout"):
+        try:
+            out['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec,
+                                                              dry_run=False)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            out['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
+    return out
+
+
+def _teardown_trees(root, name: str, rec: dict, *, git) -> dict:
     out = {"workspace_teardown": _try_remove_workspace(rec, root, git=git)}
     if rec.get("codex_rules"):
         out["codex_rules_teardown"] = remove_codex_job_rules(rec)
@@ -8028,19 +8059,6 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
         owned.update(entry, name=name)
         results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
     out['worktree_teardowns'] = results
-    # Workspace stashes preserve source, not unrelated database/test scratch.
-    # The job has ended; TMPDIR retains its own identity checks and receipt.
-    out['tmpdir_teardown'] = remove_job_tmpdir(rec)
-    if rec.get("scratch_identity"):
-        from . import job_tmp
-        out["scratch_teardown"] = job_tmp.remove(rec)
-    # Exact external owner declarations also apply to scratch-only jobs.
-    from . import event_cleanup
-    try:
-        out['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec,
-                                                          dry_run=False)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        out['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
     return out
 
 
@@ -8101,8 +8119,89 @@ def _usage_ticket(rec):
     return place(ticket, rec.get("item_priority"), rec.get("item_priority_at") or 0)
 
 
+#: Where a teardown's time goes. Everything that is none of the first three
+#: (ledger, run, settings, final check) counts as receipts.
+TEARDOWN_PARTS = ("processes", "checkout", "scratch", "receipts")
+#: Looking through ended jobs' trees in one fleet pass. A tree whose turn comes
+#: after this stays, and the ended-tree sweep takes it.
+TEARDOWN_PASS_S = 60.0
+
+
+class _Clock:
+    """Time per part. A part inside another is taken off the outer one."""
+
+    def __init__(self):
+        self.seconds = dict.fromkeys(TEARDOWN_PARTS, 0.0)
+        self._part, self._at = "receipts", time.monotonic()
+
+    def turn(self, part: str) -> str:
+        now = time.monotonic()
+        self.seconds[self._part] += now - self._at
+        before, self._part, self._at = self._part, part, now
+        return before
+
+    def read(self) -> dict:
+        self.turn(self._part)
+        return {part: round(seconds, 3) for part, seconds in self.seconds.items()}
+
+
+_CLOCK: ContextVar[_Clock | None] = ContextVar("ephemeral_teardown_clock", default=None)
+_IN_PASS: ContextVar[bool] = ContextVar("ephemeral_reap_pass", default=False)
+
+
+@contextmanager
+def _part(part: str):
+    clock = _CLOCK.get()
+    if clock is None:
+        yield
+        return
+    before = clock.turn(part)
+    try:
+        yield
+    finally:
+        clock.turn(before)
+
+
+@contextmanager
+def reap_pass():
+    """A pass over many jobs, with crew restarts or other jobs waiting behind it.
+
+    Inside, a teardown says where its time went, looks through trees for
+    TEARDOWN_PASS_S in all, and leaves the deletion of files to the caller."""
+    from . import discard, event_cleanup
+    token = _IN_PASS.set(True)
+    try:
+        with discard.later(), event_cleanup.bounded(TEARDOWN_PASS_S):
+            yield
+    finally:
+        _IN_PASS.reset(token)
+
+
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,
              requeue: dict | None = None, session_exists=None) -> dict:
+    """End the job, then delete its files with no lock held and the slot free.
+
+    The files of one job took 12 minutes, and every pass that met the job
+    waited for its teardown lock that long."""
+    from . import discard
+    clock = _Clock()
+    token = _CLOCK.set(clock)
+    try:
+        with discard.later():
+            rec = _teardown(root, name, kill_session=kill_session, git=git, now=now,
+                            requeue=requeue, session_exists=session_exists)
+    finally:
+        _CLOCK.reset(token)
+        if _IN_PASS.get():
+            parts = clock.read()
+            print(f"  tend teardown={name} wall_s={sum(parts.values()):.3f} "
+                  + " ".join(f"{part}_s={seconds:.3f}" for part, seconds in parts.items()),
+                  file=sys.stderr)
+    discard.finish(root, name)
+    return rec
+
+
+def _teardown(root, name: str, *, kill_session, git, now, requeue, session_exists) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
     from . import job_caller
@@ -8130,7 +8229,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         requeue = rec.get("requeue_ticket")
     if requeue is None:
         # Before the card, the pane and the scope: a report needs all three.
-        _await_report(root, rec)
+        with _part("processes"):
+            _await_report(root, rec)
         if _pane_at_risk(root, name):
             raise Refused("reporter separation unproven; teardown deferred")
     if 'uid_binding' in rec:
@@ -8138,7 +8238,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # No pane/tree observation can establish termination of a separate UID.
         # Preserve card, lane/cap, workspace and ENDING state on any uncertainty.
         try:
-            job_launch.stop(root, rec)
+            with _part("processes"):
+                job_launch.stop(root, rec)
         except (job_launch.IdentityError, OSError, subprocess.SubprocessError) as error:
             raise Refused('job UID termination unproven; lane retained: ' + type(error).__name__) from None
     card = Path(root) / "crew" / f"{name}.json"
@@ -8149,7 +8250,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     if "terminal_scope" not in rec:
         shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
     try:
-        kill_session(f"st-{name}")
+        with _part("processes"):
+            kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
     if "terminal_scope" in rec and (session_exists is None or session_exists(f"st-{name}") is not False):
@@ -8186,7 +8288,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # Never for a job that is already DONE. The pass that finished it goes on
         # to drain the queue from inside this same scope, and that is no leftover.
         if snapshot["state"] == ENDING and requeue is None:
-            _stop_left_over(root, name, snapshot)
+            with _part("processes"):
+                _stop_left_over(root, name, snapshot)
         if "terminal_scope" in snapshot:
             from .terminal_verification import finalize, verify
             if snapshot["state"] == DONE:
@@ -8234,6 +8337,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                     enqueue(root, ticket)
                 rec["capacity_ticket"] = ticket["id"]
             rec.update(done)
+            if clock := _CLOCK.get():
+                rec["teardown_seconds"] = clock.read()
             rec["state"] = DONE
             for key in ("relaunch", "launcher", "requeue_ticket"):
                 rec.pop(key, None)
@@ -8560,7 +8665,7 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     PRESSURE_HEADROOM_GB every ended tree is a candidate, trees on the pressured
     filesystem first, until space is back or PRESSURE_BUDGET_S has passed.
     Returns one receipt per reaped job."""
-    from . import disk, job_caller
+    from . import discard, disk, job_caller
     job_caller.require(root, "clean up ended jobs' trees")
     now = time.time() if now is None else now
     deadline = time.monotonic() + PRESSURE_BUDGET_S
@@ -8579,7 +8684,9 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     def attempt(rec, trigger):
         attempted.add(rec["name"])
         try:
-            out.append(_reap(root, rec, trigger, git=git, busy=busy, now=now))
+            # The files of one big tree can outlast the deadline that admitted it.
+            with discard.until(deadline):
+                out.append(_reap(root, rec, trigger, git=git, busy=busy, now=now))
         except _RECORD_ERRORS as error:
             _skip_record(_path(root, rec["name"]), error)
 

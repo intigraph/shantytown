@@ -90,11 +90,44 @@ ancestors and descendants. Do not register paths owned by another agent.
 `cleanup/lock` covers only local file work: reading the policy, each delete
 with its re-check that the path is still a real, idle directory, and the
 receipts. Git and gh work (inventory, fetch, rescue push, status) runs outside
-it. A worktree's files are removed under the lock and `git worktree prune`
+it. An ended job's worktree is renamed away under the lock, as the next section
+describes; in a crew cycle its files are removed under the lock. `git worktree prune`
 follows outside it. While it holds the lock, the holder writes its pid into the
 lock file. A cleanup that finds the lock held prints the holder's pid on
 stderr. If the lock is still held after `LOCK_WAIT_S` (30 s), the cleanup
 refuses with a `cleanup refused:` row and deletes nothing.
+
+## Files of ended jobs go later
+
+One job can leave hundreds of thousands of small files, and deleting them can take
+minutes on a busy disk. A job end (`ephemeral`, `pressure`, `sweep`) therefore deletes
+in two steps. After all the checks above, st writes a receipt to
+`cleanup/discards/<token>.json` and renames the folder to `.st-discard-<token>` beside
+it (build output inside a worktree goes beside the worktree). The old place is free at
+once. The job's private TMPDIR goes the same way. The files are deleted afterwards,
+with no lock held:
+
+- A teardown on its own deletes them to the end, after it freed the job's slot.
+- `st fleet tend` and `st agent spawn --reap` delete for at most 60 seconds per pass,
+  oldest folder first. The next pass goes on with the rest.
+
+A process that ends at any point leaves either the folder in its place or a receipt
+that names where it is. Before anything is deleted, the folder must have the device and
+inode of its receipt and no mount inside; links are removed and never followed. A
+folder that fails this check, or a file that cannot be deleted, stays with its receipt,
+and every pass names it (`discarded folder kept`). Do not delete a receipt by hand while
+its folder exists: nothing else knows about the folder.
+
+A tend pass ends jobs first, before any hold can stop it. The deletion, the ended-tree
+sweep and the storage passes come after the crew restarts, also in a pass that returns
+early. Each teardown in a pass prints `tend teardown=<job> wall_s=…` with its parts
+`processes_s`, `checkout_s`, `scratch_s` and `receipts_s`; the job's record keeps them
+as `teardown_seconds`.
+
+The bytes of a row are counted when the folder leaves its place. Sizing a folder stops
+after 10 seconds, and the number is then a lower bound. The search for links and mounts
+always covers the whole folder. One pass gives the endings of its jobs 60 seconds
+together for it; a tree that gets no time is kept and the ended-tree sweep takes it.
 
 Per-path dispositions (including allocated bytes removed) are appended to
 `cleanup/events.jsonl` under the state root. Counter totals persist in

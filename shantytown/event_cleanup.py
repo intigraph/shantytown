@@ -6,6 +6,7 @@ checkout is never removed. External targets require an explicit owner/repo row.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -142,6 +143,29 @@ def projected_skill_links(tree):
                      if (tree / harness / 'skills' / name).is_symlink())
 
 
+# Sizing reads every file's inode, which on a busy disk costs as much as the
+# deletion. After this long a folder's size is a lower bound: the walk goes on
+# with the directories alone, because the refusals below need those.
+SIZE_S = 10.0
+#: Until when this process may look through ended jobs' trees; None: no limit.
+_WALK_UNTIL: ContextVar[float | None] = ContextVar('cleanup_walk_until', default=None)
+
+
+@contextmanager
+def bounded(seconds):
+    """One time limit for all the trees that are looked through inside."""
+    token = _WALK_UNTIL.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _WALK_UNTIL.reset(token)
+
+
+def out_of_time():
+    until = _WALK_UNTIL.get()
+    return until is not None and time.monotonic() >= until
+
+
 def allocated(path, links=frozenset(), *, uv_cache=False):
     """Allocated bytes, matching du; never follow links or cross mounts.
 
@@ -151,10 +175,15 @@ def allocated(path, links=frozenset(), *, uv_cache=False):
     device = path.stat().st_dev
     seen = set()
     total = 0
+    sized_until = time.monotonic() + SIZE_S
     def unreadable(error):
         raise error
     for folder, dirs, files in os.walk(path, followlinks=False, onerror=unreadable):
+        if out_of_time():
+            raise ValueError('time for this pass used up; a later pass looks again')
         for p in [Path(folder), *(Path(folder) / f for f in files)]:
+            if time.monotonic() >= sized_until and p != Path(folder):
+                break
             st = p.lstat()
             if st.st_dev != device:
                 raise ValueError('nested filesystem')
@@ -593,6 +622,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
         if why := job_caller.refusal(root, 'clean up worktrees', owner=owner, trees=trees):
             log(f'cleanup {trigger}: refused: {why}')
             return [dict(path=str(root), bytes=0, reason='cleanup refused: ' + why)]
+    from . import discard
     busy = in_use if busy is None else busy
     rows = []
     state = Path(root) / 'cleanup'
@@ -758,7 +788,18 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     blocked.add(repository)
                     rows.append(dict(path=str(path), bytes=0, reason=str(error)))
                     continue
-                shutil.rmtree(path)
+                if trigger in ENDED:
+                    # Beside the tree, not in it: a hidden folder inside would
+                    # read as untracked work and keep the tree.
+                    try:
+                        discard.aside(root, path, owner=owner, identity=identity,
+                                      beside=repository.parent if inside(path, repository) else None)
+                    except (OSError, ValueError) as error:
+                        blocked.add(repository)
+                        rows.append(dict(path=str(path), bytes=0, reason=f'removal refused: {error}'))
+                        continue
+                else:
+                    shutil.rmtree(path)
             rows.append(dict(path=str(path), bytes=size, reason=reason))
         for tree in trees:
             if not real_directory(tree):
@@ -804,9 +845,10 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 rows.append(dict(path=str(tree), bytes=0, planned_bytes=max(0, size),
                                  reason='would remove clean remote-backed worktree'))
                 continue
-            # The delete itself is local: the files go under the lock after
-            # a re-check, and git forgets the tree by `worktree prune` after
-            # it. --force removal was needed for ignored files only; the
+            # The delete itself is local: the tree leaves its place under the
+            # lock after a re-check, and git forgets it by `worktree prune`
+            # after it. An ended job's files go later, outside the lock: one
+            # big tree held it past every waiter's LOCK_WAIT_S. --force removal was needed for ignored files only; the
             # clean status, stash and remote proof above precede both.
             with held(state):
                 if (not real_directory(tree) or not (tree / '.git').is_file()
@@ -814,10 +856,13 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     rows.append(dict(path=str(tree), bytes=0, reason='use changed or unknown'))
                     continue
                 try:
-                    shutil.rmtree(tree)
-                except OSError as error:
+                    if trigger in ENDED:
+                        discard.aside(root, tree, owner=owner)
+                    else:
+                        shutil.rmtree(tree)
+                except (OSError, ValueError) as error:
                     rows.append(dict(path=str(tree), bytes=0,
-                                     reason=f'removal refused: {type(error).__name__}'))
+                                     reason=f'removal refused: {type(error).__name__}: {error}'))
                     continue
             if tree.exists():
                 rows.append(dict(path=str(tree), bytes=0, reason='removal refused'))
@@ -854,6 +899,9 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 log('cleanup counter unavailable; no invented total')
     except LockBusy as error:
         log(f'cleanup {trigger}: receipt and counter not written: {error}')
+    if trigger in ENDED:
+        for line in discard.finish(root, owner):
+            log(f'cleanup {trigger}: {line}')
     return rows
 
 
