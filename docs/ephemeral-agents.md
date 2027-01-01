@@ -11,13 +11,23 @@ st agent log rex-123abc
 
 Anyone who may [queue that kind of job](#who-may-queue-a-job) can send one
 printable line. Jobs cannot steer other jobs. Delivery is live only, even
-with `-d`. Jobs have no durable inbox. A permission prompt or picker blocks
-typing. If delivery is unconfirmed, inspect the log before retrying. Delivery
-to the pane does not establish that the job acted on the message.
+with `-d`. Jobs have no durable inbox.
 
-A launching job cannot accept a line yet. An ended job reports its end time
-and item. The log shows the live pane or, after teardown, the recorded verdict,
-summary and any retained diagnostic labels. Raw pane history is not saved.
+Before each key, `st` reads the pane again. If a permission prompt or picker is
+open, it types nothing more and answers `not delivered: a question is open`. If
+the question opened after the text was typed, the answer also says that the line
+was typed but not submitted. `st` does not send a refused or unconfirmed line again.
+
+`delivered` means that `st` saw this pane take this line. Without that proof the
+answer is `delivery UNCONFIRMED`; inspect the log before you send it again.
+Delivery to the pane does not establish that the job acted on the message.
+
+Both commands work only on [the recorded process](#the-session-process) of the
+job. If the session was replaced, or its process was not recorded, they refuse.
+A launching job accepts no line and shows no log yet. An ended job reports its
+end time and item. The log shows the live pane or, after teardown, the recorded
+verdict, summary and any retained diagnostic labels. Known secret formats are
+masked. Raw pane history is not saved.
 
 ## Review to auto-merge
 
@@ -1557,7 +1567,8 @@ How to use it:
   the three values.
 - A reader in another PID namespace, such as a sandboxed tool shell, sees other
   pids and cannot match.
-- It is evidence for readers, not a permission. No check of st uses it.
+- It is evidence, not a permission. `st inbox` and `st agent log` check it before they
+  reach the pane of a job.
 
 Names are generated as `eph-<job>-<6 hex>`. Each agent has its own worktree on
 branch `wt/<name>` when `--repo` names a checkout. New worktree branches

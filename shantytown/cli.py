@@ -15444,7 +15444,9 @@ def _authorize_job_line(a, job, sender):
 def _job_pane(a, panes, *, text=None, sender=None):
     """Resolve the local ledger before touching a session. Cards disappear at teardown."""
     import subprocess
-    from . import ephemeral as eph
+    from . import ephemeral as eph, session_process
+    from .jobs import mask_secrets
+    from .protocols import SubmissionObserved
     name = a.agent
     session = f"st-{name}"
     try:
@@ -15466,19 +15468,28 @@ def _job_pane(a, panes, *, text=None, sender=None):
             if text is not None:
                 raise eph.Refused(line)
             print(line)
-            print(result.get("verdict", "UNKNOWN"), result.get("cause", ""))
-            print(result.get("summary", ""))
-            for row in (rec.get("exit_diagnostics") or {}).get("last_lines", []):
-                print(row)
+            print(mask_secrets("\n".join(map(str, (
+                f"{result.get('verdict', 'UNKNOWN')} {result.get('cause', '')}", result.get("summary", ""),
+                *(rec.get("exit_diagnostics") or {}).get("last_lines", []))))))
             return OK
-        if rec.get("state") == eph.LAUNCHING and text is not None:
+        if rec.get("state") == eph.LAUNCHING:
             raise eph.Refused(f"{name} is launching")
-        if rec.get("state") not in (eph.LIVE, eph.LAUNCHING):
+        if rec.get("state") != eph.LIVE:
             raise eph.Refused(f"unknown job state for {name}")
         if not panes.exists(session):
             raise eph.Refused(f"{name} pane not found")
+        process = rec.get(session_process.FIELD)
+
+        def same_session():
+            # The name alone can belong to a later session with other output.
+            if not panes.runs_process(session, process):
+                raise eph.Refused(f"cannot verify that {session} is still the recorded session of "
+                                  f"{name}: replaced, or its process was not recorded")
+        same_session()
         if text is None:
-            print(panes.capture(session, check=True))
+            screen = panes.capture(session, check=True, join=True)
+            same_session()          # it can be replaced while it is read
+            print(mask_secrets(screen))
             return OK
         if not text.strip() or not text.isprintable() or text.startswith("[from "):
             raise eph.Refused("send one printable line without a sender prefix")
@@ -15488,13 +15499,16 @@ def _job_pane(a, panes, *, text=None, sender=None):
             print(f"  would send one live line to {session} (no durable copy)")
             return OK
         _capture_operator_inbox(a, sender, name, text)
-        panes.send(session, attribute(text, sender), job_line=True)
+        body = attribute(text, sender)
+        proof = panes.send(session, attribute(text, sender), job_line=process)
+        if not isinstance(proof, SubmissionObserved) or not proof.matches(session, body):
+            raise PaneSubmissionUnverified(f"no proof that {session} took this line")
         if _looks_stranded(panes, session):
             raise PaneSubmissionUnverified(f"message still in {session} input box")
         print(f"  delivered to {session} (live only, no durable copy)")
         return OK
     except PaneSubmissionUnverified as exc:
-        print(f"  delivery unconfirmed: {exc}", file=sys.stderr)
+        print(f"  delivery UNCONFIRMED: {exc}", file=sys.stderr)
         return CANNOT_TELL
     except (eph.Refused, PaneNotAgent) as exc:
         print(f"  refused: {exc}", file=sys.stderr)

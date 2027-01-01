@@ -1,23 +1,34 @@
 """Job messages use local job identity and never fall through to crew mail."""
 import pytest
 
-from shantytown import cli, ephemeral as eph, tmux
+from shantytown import cli, ephemeral as eph, session_process, tmux
 from tests.test_ephemeral import _rec, store  # noqa: F401
 from tests.test_ephemeral_spawn_roles import worker, _allow  # noqa: F401
+
+
+PROCESS = {"pid": 4242, "start": 99, "boot": "0b7c1f3e-5a62-4d0e-9c1b-2f6f0a4d9e11"}
+QUESTIONS = ["Do you want to proceed?", "Enter to select · ↑/↓ to navigate", "Choose\n❯ 1. Yes\n  2. No"]
 
 
 def run(root, *args):
     return cli.main(["--root", str(root), *args])
 
 
+def live(root, panes, screen="working", **kw):
+    """A live job whose pane runs the process its record names."""
+    name = _rec(root, state=eph.LIVE, **{session_process.FIELD: PROCESS}, **kw)["name"]
+    panes.new_session("st-" + name)
+    panes.processes["st-" + name] = PROCESS
+    panes.screen = screen
+    return name
+
+
 @pytest.mark.parametrize("flags", [[], ["-d"]])
 def test_live_job_once_and_log_without_card(store, capsys, flags):
     root, panes, _ = store
-    name = _rec(root, name="rex-123abc", state=eph.LIVE)["name"]
-    panes.new_session("st-" + name)
-    panes.screen = "working on tests"
+    name = live(root, panes, "working on tests", name="rex-123abc")
     assert run(root, "inbox", *flags, name, "pause") == cli.OK
-    assert "delivered" in capsys.readouterr().out
+    assert "delivered to" in capsys.readouterr().out
     assert panes.sent == [("st-" + name, "[from boss] pause")]
     assert run(root, "agent", "log", name) == cli.OK
     assert panes.screen in capsys.readouterr().out
@@ -54,9 +65,7 @@ def test_lifecycle_refusals(store, capsys):
 
 
 def test_queue_authority_including_kind_and_enclosing_job(worker, monkeypatch):
-    name = _rec(worker.root, state=eph.LIVE)["name"]
-    worker.panes.new_session("st-" + name)
-    worker.panes.screen = "working"
+    name = live(worker.root, worker.panes)
     args = worker.root, "inbox", name, "pause"
     _allow(worker.root, 'apply = ["worker"]\n')
     assert run(*args) == cli.REFUSED
@@ -68,13 +77,10 @@ def test_queue_authority_including_kind_and_enclosing_job(worker, monkeypatch):
     assert worker.panes.sent == [("st-" + name, "[from wkr] pause")]
 
 
-@pytest.mark.parametrize("screen", ["Do you want to proceed?", "Enter to select · ↑/↓ to navigate",
-                                   "Ready to submit your answers?", "Choose\n❯ 1. Yes\n  2. No", ""])
+@pytest.mark.parametrize("screen", [*QUESTIONS, "Ready to submit your answers?", ""])
 def test_no_typing_on_unsafe_screen(store, screen):
     root, panes, _ = store
-    name = _rec(root, state=eph.LIVE)["name"]
-    panes.new_session("st-" + name)
-    panes.screen = screen
+    name = live(root, panes, screen)
     assert run(root, "inbox", name, "pause") == cli.REFUSED
     assert not panes.sent
 
@@ -82,45 +88,309 @@ def test_no_typing_on_unsafe_screen(store, screen):
 @pytest.mark.parametrize("body", ["a\nb", "a\rb", "\x1b", "[from another] pause"])
 def test_no_multiline_controls_or_forged_sender(store, body):
     root, panes, _ = store
-    name = _rec(root, state=eph.LIVE)["name"]
-    panes.new_session("st-" + name)
-    panes.screen = "working"
+    name = live(root, panes)
     assert run(root, "inbox", name, body) == cli.REFUSED
     assert not panes.sent
-
-
-@pytest.mark.parametrize("observed", [True, False])
-def test_busy_job_attempts_one_verified_submission(monkeypatch, tmp_path, observed):
-    import hashlib
-    from test_delivery_custody import local, keys, BUSY, BODY, OWNED, QUEUED
-    panes, calls = local(monkeypatch, tmp_path, [BUSY] + [
-        "Working (1s • esc to interrupt)\n" + OWNED
-    ] * tmux._CODEX_LAUNCH_STABLE_POLLS + [QUEUED])
-    name = "st-rex-123abc"
-    if observed:
-        proof = tmux.SubmissionObserved(name, hashlib.sha256(BODY.encode()).hexdigest())
-        monkeypatch.setattr(panes, "_codex_native_probe", lambda *a: lambda: proof)
-        assert panes.send(name, BODY, job_line=True).matches(name, BODY)
-    else:
-        with pytest.raises(tmux.PaneSubmissionUnverified):
-            panes.send(name, BODY, job_line=True)
-    assert [c[-1] for c in keys(calls)] == [BODY, "Tab"]
 
 
 def test_job_parent_cannot_borrow_an_administrator_identity(store, monkeypatch):
     from shantytown import job_caller
     root, panes, _ = store
-    name = _rec(root, state=eph.LIVE)["name"]
-    panes.new_session("st-" + name)
-    panes.screen = "working"
+    name = live(root, panes)
     monkeypatch.setattr(job_caller, "current", lambda **kw: name)
     assert run(root, "inbox", name, "pause") == cli.REFUSED
     assert not panes.sent
 
 
+def no_proof(body):
+    return None
+
+
+def other_pane(body):
+    import hashlib
+    return tmux.SubmissionObserved("st-other", hashlib.sha256(body.encode()).hexdigest())
+
+
+def other_text(body):
+    import hashlib
+    return tmux.SubmissionObserved("st-rex-123abc", hashlib.sha256(b"[from boss] other").hexdigest())
+
+
+def unsigned_text(body):
+    import hashlib
+    return tmux.SubmissionObserved("st-rex-123abc", hashlib.sha256(b"pause").hexdigest())
+
+
+@pytest.mark.parametrize("answer", [no_proof, other_pane, other_text, unsigned_text])
+def test_without_proof_for_this_pane_and_line_it_is_unconfirmed(store, monkeypatch, capsys, answer):
+    root, panes, _ = store
+    name = live(root, panes, name="rex-123abc")
+    monkeypatch.setattr(panes, "send", lambda pane, body, **kw: answer(body))
+    assert run(root, "inbox", name, "pause") == cli.CANNOT_TELL
+    got = capsys.readouterr()
+    assert "UNCONFIRMED" in got.err and "delivered to" not in got.out
+
+
+@pytest.mark.parametrize("args", [("inbox", "pause"), ("agent", "log")])
+@pytest.mark.parametrize("recorded, running", [
+    (PROCESS, dict(PROCESS, start=100)), (PROCESS, dict(PROCESS, pid=4243)),
+    (PROCESS, None), (None, PROCESS), (None, None)])
+def test_only_the_recorded_session_is_read_or_typed_into(store, capsys, args, recorded, running):
+    root, panes, _ = store
+    name = live(root, panes, "unrelated output")
+    eph.write(root, dict(eph.read(root, name), **{session_process.FIELD: recorded}))
+    panes.processes["st-" + name] = running
+    argv = ("inbox", name, "pause") if args[0] == "inbox" else ("agent", "log", name)
+    assert run(root, *argv) == cli.REFUSED
+    got = capsys.readouterr()
+    assert "recorded session" in got.err and "unrelated" not in got.out + got.err
+    assert not panes.sent
+
+
+def test_a_session_replaced_during_the_capture_is_not_shown(store, monkeypatch, capsys):
+    root, panes, _ = store
+    name = live(root, panes)
+
+    def capture(pane, **kw):
+        panes.processes[pane] = dict(PROCESS, start=100)
+        return "unrelated output"
+    monkeypatch.setattr(panes, "capture", capture)
+    assert run(root, "agent", "log", name) == cli.REFUSED
+    assert "unrelated" not in capsys.readouterr().out
+
+
+def test_a_launching_job_has_no_log_yet(store, capsys):
+    root, panes, _ = store
+    name = live(root, panes, "unrelated output")
+    eph.write(root, dict(eph.read(root, name), state=eph.LAUNCHING))
+    assert run(root, "agent", "log", name) == cli.REFUSED
+    got = capsys.readouterr()
+    assert "is launching" in got.err and "unrelated" not in got.out
+
+
+SECRET = "ghp_" + "a1B2" * 9
+
+
+def test_the_log_masks_secrets(store, capsys):
+    root, panes, _ = store
+    name = live(root, panes, f"step one\nexport GH={SECRET}\nAuthorization: Bearer {SECRET}")
+    assert run(root, "agent", "log", name) == cli.OK
+    out = capsys.readouterr().out
+    assert "step one" in out and "REDACTED" in out and SECRET not in out
+    eph.write(root, dict(eph.read(root, name), state=eph.DONE, ended_at=60,
+                         result={"verdict": "failed", "summary": "used " + SECRET},
+                         exit_diagnostics={"last_lines": ["token " + SECRET]}))
+    assert run(root, "agent", "log", name) == cli.OK
+    out = capsys.readouterr().out
+    assert "failed" in out and out.count("REDACTED") == 2 and SECRET not in out
+
+
+# --- the real transport, its tmux calls recorded ------------------------------
+
+def rail(monkeypatch, tmp_path, frames=None):
+    """An idle or busy Codex job. Returns its panes, the tmux calls and the state
+    a test changes to model what happens between two keys."""
+    from test_delivery_custody import local, BUSY, OWNED, QUEUED
+    panes, calls = local(monkeypatch, tmp_path, frames or [BUSY] + [
+        "Working (1s • esc to interrupt)\n" + OWNED])
+    now = {"runs": True, "runtime": "fixture-runtime", "question": None}
+    frame = panes.capture
+
+    def capture(pane, **kw):
+        # Codex takes the body out of the composer at the first key.
+        taken = QUEUED if not frames and "Tab" in typed(calls) else None
+        return now["question"] or taken or frame(pane, **kw)
+    monkeypatch.setattr(panes, "capture", capture)
+    monkeypatch.setattr(panes, "runs_process", lambda pane, process: now["runs"] and process == PROCESS)
+    monkeypatch.setattr(panes, "runtime_identity", lambda pane: now["runtime"])
+    return panes, calls, now
+
+
+def typed(calls):
+    """What reached the pane: the body (inside one framed command) and submit keys."""
+    out = []
+    for call in calls:
+        if "send-keys" in call:
+            out.append(call[call.index("-l") + 2] if "-l" in call else call[-1])
+    return out
+
+
+def states(root):
+    from test_delivery_custody import records
+    return [r["state"] for r in records(root)]
+
+
+JOB_PANE = "st-rex-123abc"
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_busy_job_attempts_one_verified_submission(monkeypatch, tmp_path, observed):
+    import hashlib
+    from test_codex_submission import BODY
+    panes, calls, _ = rail(monkeypatch, tmp_path)
+    if observed:
+        proof = tmux.SubmissionObserved(JOB_PANE, hashlib.sha256(BODY.encode()).hexdigest())
+        monkeypatch.setattr(panes, "_codex_native_probe", lambda *a: lambda: proof)
+        assert panes.send(JOB_PANE, BODY, job_line=PROCESS).matches(JOB_PANE, BODY)
+        assert states(tmp_path) == ["delivered"]
+    else:
+        with pytest.raises(tmux.PaneSubmissionUnverified):
+            panes.send(JOB_PANE, BODY, job_line=PROCESS)
+        # Terminal: no later pass may type or submit a line reported as unconfirmed.
+        assert states(tmp_path) == ["superseded"]
+    assert typed(calls) == [BODY, "Tab"]
+
+
+CHANGES = [("question", q, "a question is open") for q in QUESTIONS] + [
+    ("runs", False, "recorded job"), ("runtime", "other", "recorded job"), ("runtime", None, "recorded job")]
+
+
+@pytest.mark.parametrize("what, value, why", CHANGES)
+def test_a_change_during_the_runtime_checks_gets_no_key(monkeypatch, tmp_path, what, value, why):
+    from test_codex_submission import BODY
+    panes, calls, now = rail(monkeypatch, tmp_path)
+    confirmed = panes._confirmed_codex
+
+    def confirm(*a):
+        now[what] = value           # after the first screen read, before the first key
+        return confirmed(*a)
+    monkeypatch.setattr(panes, "_confirmed_codex", confirm)
+    with pytest.raises(tmux.PaneNotAgent, match=why) as caught:
+        panes.send(JOB_PANE, BODY, job_line=PROCESS)
+    assert not isinstance(caught.value, tmux.PaneSubmissionUnverified)
+    assert typed(calls) == []
+
+
+@pytest.mark.parametrize("what, value, why", CHANGES)
+def test_a_change_after_typing_gets_no_submit_key(monkeypatch, tmp_path, what, value, why):
+    from test_codex_submission import BODY
+    panes, calls, now = rail(monkeypatch, tmp_path)
+    # The last step before the submit key.
+    monkeypatch.setattr(panes, "_codex_native_probe", lambda *a: now.update({what: value}))
+    with pytest.raises(tmux.PaneNotAgent, match=why + ".*typed but not submitted") as caught:
+        panes.send(JOB_PANE, BODY, job_line=PROCESS)
+    assert not isinstance(caught.value, tmux.PaneSubmissionUnverified)
+    assert typed(calls) == [BODY]
+    assert states(tmp_path) == ["superseded"]
+
+
+@pytest.mark.parametrize("what, value, why", CHANGES)
+def test_a_change_after_the_submit_key_gets_no_second_one(monkeypatch, tmp_path, what, value, why):
+    """The first key may have landed, so this is unconfirmed and not a refusal."""
+    from test_codex_submission import BODY, OWNED, READY
+    panes, calls, now = rail(monkeypatch, tmp_path, [READY] + [OWNED] * 80)
+    refuse = panes._refuse_in_mode
+
+    def mode(pane, sent=0):
+        if sent and "Enter" in typed(calls):
+            now[what] = value
+        return refuse(pane, sent=sent)
+    monkeypatch.setattr(panes, "_refuse_in_mode", mode)
+    with pytest.raises(tmux.PaneSubmissionUnverified, match=why):
+        panes.send(JOB_PANE, BODY, job_line=PROCESS)
+    assert typed(calls) == [BODY, "Enter"]
+
+
+def test_activity_of_a_replacement_session_is_no_proof(monkeypatch, tmp_path):
+    from test_codex_submission import BODY
+    panes, calls, now = rail(monkeypatch, tmp_path)
+    monkeypatch.setattr(panes, "_verify_codex_submission", lambda *a, **kw: now.update(runs=False))
+    with pytest.raises(tmux.PaneSubmissionUnverified, match="changed"):
+        panes.send(JOB_PANE, BODY, job_line=PROCESS)
+
+
+@pytest.mark.parametrize("question", QUESTIONS)
+@pytest.mark.parametrize("after, keys", [(0, 0), (1, 1), (2, 2)])
+def test_claude_job_gets_no_key_once_a_question_opens(monkeypatch, question, after, keys):
+    """A long line is typed in two writes; the question opens before any key."""
+    from test_codex_submission import transport
+    panes, calls = transport(monkeypatch, ["❯ "], foreground="claude")
+    monkeypatch.setattr(panes, "capture", lambda *a, **kw:
+                        question if len(typed(calls)) >= after and history else "working")
+    history = []
+    monkeypatch.setattr(panes, "_claude_history", lambda _: history.append(1) or "❯ ")
+    monkeypatch.setattr(panes, "session_created", lambda _: 17.0)
+    monkeypatch.setattr(panes, "runs_process", lambda *a: True)
+    monkeypatch.setattr(panes, "runtime_identity", lambda _: "runtime")
+    with pytest.raises(tmux.PaneNotAgent, match="a question is open"):
+        panes.send(JOB_PANE, "x" * (tmux._SEND_CHUNK + 1), job_line=PROCESS)
+    assert len(typed(calls)) == keys and "Enter" not in typed(calls)
+
+
+def test_claude_job_line_is_proven_by_its_own_text(monkeypatch):
+    from test_codex_submission import transport
+    panes, calls = transport(monkeypatch, ["working"], foreground="claude")
+    frames = iter(["❯ ", "❯ pause\n\x1b[1m●\x1b[0m working\n❯ "])
+    monkeypatch.setattr(panes, "capture", lambda *a, **kw: "working")
+    monkeypatch.setattr(panes, "_claude_history", lambda _: next(frames, None))
+    monkeypatch.setattr(panes, "session_created", lambda _: 17.0)
+    monkeypatch.setattr(panes, "runs_process", lambda *a: True)
+    monkeypatch.setattr(panes, "runtime_identity", lambda _: "runtime")
+    assert panes.send(JOB_PANE, "pause", job_line=PROCESS).matches(JOB_PANE, "pause")
+    assert typed(calls) == ["pause", "Enter"]
+
+
 def test_unrecognized_runtime_receives_no_keys(monkeypatch):
-    from test_codex_submission import transport, keys, READY
+    from test_codex_submission import transport, READY
     panes, calls = transport(monkeypatch, [READY], foreground=None)
+    monkeypatch.setattr(panes, "runtime_identity", lambda _: "runtime")
     with pytest.raises(tmux.PaneNotAgent, match="cannot verify"):
-        panes.send("st-rex-123abc", "pause", job_line=True)
-    assert not keys(calls)
+        panes.send(JOB_PANE, "pause", job_line=PROCESS)
+    assert not typed(calls)
+
+
+@pytest.fixture
+def server(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    if not shutil.which("tmux"):
+        pytest.skip("tmux is not installed")
+    socket = f"st-test-job-line-{os.getpid()}"
+    yield tmux.Tmux(socket=socket)
+    subprocess.run(["tmux", "-L", socket, "kill-server"], capture_output=True)
+
+
+def test_a_real_session_of_the_same_name_is_another_process(server):
+    import subprocess
+    session = "job-line"
+    start = ["new-session", "-d", "-s", session, "sleep 60"]
+    subprocess.run(server._cmd(*start), check=True)
+    recorded = session_process.read(server.pane_pid(session))
+    assert server.runs_process(session, recorded)
+    assert not server.runs_process(session, None)
+    assert not server.runs_process(session, {})
+    # A second pane takes the keys and the captures: it is not the job.
+    subprocess.run(server._cmd("split-window", "-t", session, "sleep 60"), check=True)
+    assert not server.runs_process(session, recorded)
+    subprocess.run(server._cmd("kill-session", "-t", session), check=True)
+    assert not server.runs_process(session, recorded)
+    subprocess.run(server._cmd(*start), check=True)
+    assert not server.runs_process(session, recorded)
+
+
+def test_real_tmux_types_the_framed_line_in_one_command(server, monkeypatch):
+    """`;` separates tmux commands, also where it ends the body."""
+    import subprocess
+    import time
+    session, body = "job-line", "-pause; then wait;"
+    subprocess.run(server._cmd("new-session", "-d", "-s", session, "stty -echo; exec cat -v"), check=True)
+    time.sleep(0.3)
+    monkeypatch.setattr(server, "foreground", lambda _: "codex")
+    monkeypatch.setattr(server, "runs_process", lambda *a: True)
+    monkeypatch.setattr(server, "runtime_identity", lambda _: "runtime")
+    from test_codex_submission import READY
+    monkeypatch.setattr(server, "capture", lambda *a, **kw: READY)
+    monkeypatch.setattr(tmux, "_codex_framed_body", lambda *a: True)
+    monkeypatch.setattr(tmux, "_CODEX_TYPED_POLLS", 1)
+    with pytest.raises(tmux.PaneSubmissionUnverified, match="typed Codex input not observed"):
+        server.send(session, body, job_line=PROCESS)
+    subprocess.run(server._cmd("send-keys", "-t", session, "Enter"), check=True)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        shown = subprocess.run(server._cmd("capture-pane", "-p", "-t", session),
+                               capture_output=True, text=True).stdout
+        if body in shown:
+            break
+        time.sleep(0.05)
+    assert f"^[[200~{body}^[[201~" in shown
