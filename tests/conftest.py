@@ -255,6 +255,53 @@ def dead_forge_transport(_no_real_fleet, monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _no_wait_for_the_disk():
+    """A test's files need not survive a power cut, and no test can see whether they
+    would. Each job record write syncs a file and its folder, so the serial suite
+    spent minutes waiting for the runner's disk, and how many depended on the disk.
+    A bad descriptor is still refused. Child processes keep the real call, and a
+    test of the call itself patches it or watches a child."""
+    import os
+    patch = pytest.MonkeyPatch()
+    patch.setattr(os, "fsync", lambda fd: os.fstat(fd) and None)
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _interpreter_asked_once():
+    """Rendering one settings file starts this interpreter about eight times to ask
+    whether it can import the package. The answer is the same for the whole run, so
+    it is asked once, here, before any test can patch what the question uses. Any
+    other interpreter is still asked each time. Yields the real check, for its tests."""
+    import sys
+    from shantytown import runtime
+    real, this = runtime._usable, sys.executable
+    answer = real(this)
+    patch = pytest.MonkeyPatch()
+    patch.setattr(runtime, "_usable", lambda py: answer if py == this else real(py))
+    yield real
+    patch.undo()
+
+
+@pytest.fixture(scope="session")
+def one_commit_checkout(tmp_path_factory):
+    """The checkout of `o/n` that the spawn fixtures copy: one empty commit, one
+    remote. Building it takes three git processes, and two thousand tests need one.
+    Copy it, never change it."""
+    import subprocess
+    src = tmp_path_factory.mktemp("one-commit") / "checkout"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(src), "remote", "add", "origin",
+                    "https://github.com/o/n.git"], check=True)
+    for sample in (src / ".git" / "hooks").glob("*.sample"):
+        sample.unlink()
+    return src
+
+
 @pytest.fixture(autouse=True)
 def _not_inside_a_job(monkeypatch):
     """Jobs run this suite too, and there every cleanup test would be refused.
