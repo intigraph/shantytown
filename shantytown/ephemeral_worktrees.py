@@ -119,6 +119,18 @@ def _orphan_settings(root, tree, run, now):
     return hashlib.sha256(body).hexdigest()
 
 
+def _submodules(tree, run):
+    """True when the tree has submodules, whose own commits no check here reads.
+
+    Git refused to remove such a tree without --force; a rename does not ask git."""
+    index = run('-C', tree, 'ls-files', '--stage', '-z')
+    gitdir = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-dir')
+    if index.returncode or gitdir.returncode:
+        raise ValueError('git proof unavailable: submodules')
+    return (any(row.startswith('160000 ') for row in index.stdout.split('\0'))
+            or (Path(gitdir.stdout.strip()) / 'modules').exists())
+
+
 def inspect_tree(tree, rec, run=event_cleanup.git, *, orphan=False, root=None, now=None):
     """Prove the primary checkout, HEAD and owned kit stashes together."""
     def git(*args):
@@ -354,7 +366,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
     result and to save the attempt times: every decision, rescue push, fetch,
     stash bundle and removal runs outside it (2026-12-12: holding it across the
     whole pass queued spawns behind the reap)."""
-    from . import ephemeral as eph, job_caller
+    from . import discard, ephemeral as eph, job_caller
     if not dry_run and (why := job_caller.refusal(root, "clean up job worktrees")):
         return ['job worktrees: refused: ' + why]
     now = time.time() if now is None else now
@@ -425,6 +437,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             def inspect():
                 return inspect_tree(tree, rec, orphan=orphan, root=root, now=now)
 
+            identity = event_cleanup.directory_identity(tree)
             proof = inspect()
             primary, _, stashes, settings_hash = proof
             if (use := event_cleanup.in_use(tree)) is not False:
@@ -449,8 +462,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             if refusal:
                 raise ValueError(refusal)
             if orphan:
-                # Even without --force, Git discards ignored files. The
-                # preservation check above can take time and ignores them.
+                if _submodules(tree, event_cleanup.git):
+                    raise ValueError('submodules present')
+                # The ignored files go with the tree. The preservation check
+                # above can take time and ignores them.
                 if _orphan_settings(root, tree, event_cleanup.git, now) != settings_hash:
                     raise ValueError('settings changed during sweep')
                 if (use := event_cleanup.in_use(tree)) is not False:
@@ -459,10 +474,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                 # The process probe and claim can both outlive the last inventory.
                 if _orphan_settings(root, tree, event_cleanup.git, now) != settings_hash:
                     raise ValueError('settings changed during sweep')
-            force = () if orphan else ('--force',)
-            result = event_cleanup.git('-C', primary, 'worktree', 'remove', *force, tree)
-            if result.returncode or tree.exists():
-                raise ValueError('git removal unproved')
+            # `git worktree remove` deleted the files here, before the crew
+            # restarts, and its time limit left a big tree half deleted, which no
+            # later pass could judge. Moved away whole, the files can go later.
+            discard.aside(root, tree, owner=tree.name, identity=identity)
             retire(root, tree.name, tree)
             pruned = event_cleanup.git('-C', primary, 'worktree', 'prune')
             claimed = False
@@ -475,6 +490,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             except eph._RECORD_ERRORS as error:
                 line += f'; ledger not updated ({error})'
             out.append(line)
+            out += discard.finish(root, tree.name)
         except (*eph._RECORD_ERRORS, subprocess.SubprocessError) as error:
             kept = 'kept (' + str(error) + ')'
             out.append(label + ': ' + kept)

@@ -395,6 +395,78 @@ def test_a_pass_without_time_left_keeps_the_trees_for_the_sweep(fleet, monkeypat
     assert not Path(rec["workspace"]).exists()
 
 
+@pytest.fixture
+def kept(fleet, monkeypatch):
+    """An ended job whose tree got no time, as the walk over ended trees meets it.
+
+    That walk runs in the next pass, also before the crew restarts."""
+    from shantytown import ephemeral_worktrees as ew
+    rec = fleet.job(NAMES[0])
+    with monkeypatch.context() as patch:
+        patch.setattr(eph, "TEARDOWN_PASS_S", 0.0)
+        cli._spawn_reap(fleet.args, quiet=True, reclaim=False)
+    tree = Path(rec["workspace"])
+    assert tree.is_dir()
+    discard.drain(fleet.root)                               # its TMPDIR, which did go
+    assert receipts(fleet.root) == []
+    monkeypatch.setattr(ew, "inventory", lambda: [tree] if tree.exists() else [])
+    return tree
+
+
+def test_the_walk_over_ended_trees_deletes_nothing_before_the_crew_restarts(
+        fleet, kept, disk, capsys):
+    files = sum(len(names) for _d, _s, names in os.walk(kept))
+    assert cli._spawn_reap(fleet.args, quiet=True, reclaim=False) == cli.OK
+    (receipt,) = receipts(fleet.root)
+    row = json.loads(receipt.read_text())
+    assert (row["source"], row["owner"]) == (str(kept), kept.name)
+    assert disk.deleted == [] and left(fleet.root) == files > 60
+    assert not kept.exists()
+    assert git("-C", fleet.primary, "worktree", "list").count("\n") == 0
+    assert f"{kept}: removed" in capsys.readouterr().err
+    assert eph.read(fleet.root, kept.name)["worktree_sweep"]["result"] == "removed orphan"
+    while receipts(fleet.root):
+        cli._spawn_reclaim(fleet.args)
+    assert len(disk.deleted) == files and not Path(row["path"]).exists()
+
+
+@pytest.mark.parametrize("step", ["aside", "prune"])
+def test_the_walk_killed_around_the_rename_loses_no_folder(fleet, kept, monkeypatch, step):
+    real = event_cleanup.git
+
+    def killed(*args, **kw):
+        if step == "aside" or "prune" in args:
+            raise Killed
+        return real(*args, **kw)
+    with monkeypatch.context() as patch:
+        patch.setattr(*((discard, "aside") if step == "aside" else (event_cleanup, "git")), killed)
+        with pytest.raises(Killed):
+            cli._spawn_reap(fleet.args, quiet=True, reclaim=False)
+    assert kept.is_dir() == (step == "aside") and len(receipts(fleet.root)) == (step == "prune")
+    # The walk tries one tree only every few hours; the next one is due now.
+    monkeypatch.setattr(eph, "SWEEP_INTERVAL_S", 0)
+    cli._spawn_reap(fleet.args, quiet=True)
+    assert not kept.exists() and receipts(fleet.root) == []
+    assert not list(fleet.root.parent.rglob(discard.PREFIX + "*"))
+
+
+def test_the_walk_keeps_a_tree_that_cannot_be_moved(fleet, kept, monkeypatch, capsys):
+    table = fleet.root / "mountinfo"
+    table.write_text(f"1 1 0:1 / {kept}/target/d1 rw - ext4 /dev/x rw\n")
+    monkeypatch.setattr(job_tmp, "_MOUNTINFO", table)
+    cli._spawn_reap(fleet.args, quiet=True, reclaim=False)
+    assert f"{kept}: kept (mount inside)" in capsys.readouterr().err
+    assert len(list((kept / "target").rglob("f*"))) == 30 and receipts(fleet.root) == []
+    assert "worktree_reaping" not in eph.read(fleet.root, kept.name)
+    assert str(kept) in git("-C", fleet.primary, "worktree", "list")
+
+
+def test_the_walk_on_its_own_deletes_the_files_itself(fleet, kept):
+    from shantytown import ephemeral_worktrees as ew
+    assert ew.reap_worktrees(fleet.root, pane_alive=lambda _p: False)[0].endswith(": removed")
+    assert receipts(fleet.root) == [] and not list(fleet.root.parent.rglob(discard.PREFIX + "*"))
+
+
 def test_a_slow_size_walk_ends_but_still_finds_a_foreign_link(tmp_path, monkeypatch):
     tree = fill(tmp_path / "tree")
     full = event_cleanup.allocated(tree)

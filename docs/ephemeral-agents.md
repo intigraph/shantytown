@@ -3429,8 +3429,10 @@ It never drops, pops or rewrites the repository-wide stash refs.
 Provisioning receipts and legacy kit digests prove projected files; instruction
 edits must stay inside the tooling block, and `.bobbin/` and `.work/` are accepted
 runtime kit. Commits must be reachable from a fetched origin ref or have every
-patch represented on the default branch. Eligible trees are removed through
-`git worktree remove`, followed by prune. Each candidate reports removal or its
+patch represented on the default branch. An eligible tree is renamed away, followed by
+`git worktree prune`, and its files go later
+([Files of ended jobs go later](event-cleanup.md#files-of-ended-jobs-go-later)). A tree
+with no ledger record that has submodules stays. Each candidate reports removal or its
 retention reason; `--reap -n` previews without removing trees.
 
 ## Configuration

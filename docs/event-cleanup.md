@@ -104,8 +104,9 @@ minutes on a busy disk. A job end (`ephemeral`, `pressure`, `sweep`) therefore d
 in two steps. After all the checks above, st writes a receipt to
 `cleanup/discards/<token>.json` and renames the folder to `.st-discard-<token>` beside
 it (build output inside a worktree goes beside the worktree). The old place is free at
-once. The job's private TMPDIR goes the same way. The files are deleted afterwards,
-with no lock held:
+once. The job's private TMPDIR goes the same way, and so does a tree that the walk over
+ended trees finds at the start of a pass. The files are deleted afterwards, with no lock
+held:
 
 - A teardown on its own deletes them to the end, after it freed the job's slot.
 - `st fleet tend` and `st agent spawn --reap` delete for at most 60 seconds per pass,
