@@ -186,7 +186,10 @@ m=types.ModuleType('shantytown.cli')
 def main():
  child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])
  mask=signal.pthread_sigmask(signal.SIG_BLOCK,set())
- pathlib.Path({str(ready)!r}).write_text(json.dumps(dict(pids=[os.getpid(),child.pid],mask=list(mask))))
+ ready=pathlib.Path({str(ready)!r})
+ pending=ready.with_suffix('.tmp')
+ pending.write_text(json.dumps(dict(pids=[os.getpid(),child.pid],mask=list(mask))))
+ os.replace(pending,ready)
  time.sleep(30)
 m.main=main
 sys.modules['shantytown.cli']=m

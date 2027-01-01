@@ -267,6 +267,23 @@ pane or an absent/unknown composer. Those composer states cannot establish idle
 or busy. The event includes the elapsed backlog age, input classification and busy state,
 not the message body. A continuing backlog does not generate another event,
 even after its first event was drained. An empty backlog rearms detection.
+
+An administrator's own stalled delivery keeps its original event and skips the
+self-wake. For a declared pool with positive capacity, tend also records one
+body-free availability alert per continuous backlog. It checks
+`[notice_bundle] agents` in order for a local, active lead authorized to receive
+stops on a distinct live pane. The gate setting `[escalation] human_proxy` has
+no effect on this choice. If the lead goes down before receipt, tend moves
+the same pending alert to the next eligible lead without revisiting previous
+recipients. With no eligible lead, tend retains the original and retries on
+a later observation. A missing
+administrator pane triggers this path immediately for pending mail, custody,
+or an unconsumed startup incident with a pending or unconfirmed wake.
+The alert leaves the incident with the administrator. An interrupted pane
+send stays unconfirmed and is never automatically retyped.
+Other runtimes outside Codex recovery use the absolute ceiling. The backup
+event neither acknowledges mail nor confirms submission.
+
 For legacy rows, age starts at the first observation; it is not a guessed row
 creation time. A working tend schedule is required: the threshold is not a
 promise to deliver an alert while supervision itself is stopped. Persistence,

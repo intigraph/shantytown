@@ -187,7 +187,7 @@ def test_clear_accepts_a_suggestion_repainted_over_the_empty_buffer():
     assert ("p", "C-u") in panes.controls
 
 
-def test_a_pane_that_never_repaints_is_NOT_reported_as_failure():
+def test_a_pane_that_never_repaints_is_NOT_reported_as_failure(monkeypatch):
     """THE REPAINT TRAP, pinned. `capture-pane` returns the last painted FRAME,
     not the buffer: after a real C-u every capture still showed the original
     text because the TUI had not redrawn — the keys HAD landed.
@@ -196,6 +196,15 @@ def test_a_pane_that_never_repaints_is_NOT_reported_as_failure():
     escalates a stall that does not exist. "The pane never repainted" and "the
     clear did not work" are different facts and must not collapse.
     """
+    from types import SimpleNamespace
+
+    # A descheduled poll can otherwise miss the entire nudge window.
+    now = 0.0
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(input_box, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
     panes = _Panes(_pane(TYPED_LINE))              # next_screen stays None
     rep = input_box.clear(panes, "p")
     assert rep.changed is False

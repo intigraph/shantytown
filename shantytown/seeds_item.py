@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote
 
 from .item_status import KNOWN_STATUSES
 from . import query_terms
-from .beads import _is_placeholder_dep
+from .beads import _is_placeholder_dep, is_open_blocker
 from .protocols import WorkItem, blocker_kind, rank_order
 from .seeds_plate import SCHEMA, SEEDS, BLOCKED_ON, blocked_on, _iri, typed_cells_query as _query
 
@@ -34,12 +34,7 @@ FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
           SEEDS + "ontology/rank", SEEDS + "ontology/lane", *EDGES)
 TARGET_FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
                  SEEDS + "ontology/status")
-def wire_fields():
-    return (*FIELDS, *blocked_on()[1:])
 
-
-def wire_edges():
-    return (*EDGES, *blocked_on()[1:])
 CAP = 10000
 XSD = "http://www.w3.org/2001/XMLSchema#"
 
@@ -85,16 +80,16 @@ def _time(value):
 UNREPORTED = "unreported"
 
 
-def _value(row):
-    predicate, value, kind = row["p"], row["o"], row["kind"]
-    if predicate not in wire_fields():
+def _value(row, predicate):
+    value, kind = row["o"], row["kind"]
+    if predicate not in FIELDS:
         raise ValueError("unexpected item predicate")
     if predicate == SEEDS + "ontology/lane":
         return value if kind == XSD + "string" and value in (
             'now', 'next', 'later', 'triage', 'icebox') else None
     if kind == UNREPORTED:
         raise ValueError(f"item field {predicate} has a type the store did not report")
-    if predicate == TYPE or predicate in wire_edges() or predicate == SEEDS + "ontology/unblocks":
+    if predicate == TYPE or predicate in EDGES or predicate == SEEDS + "ontology/unblocks":
         if kind != "iri":
             raise ValueError("item reference is not an IRI")
     elif predicate == SEEDS + "ontology/expiresAt":
@@ -145,7 +140,7 @@ def _name(facts):
 ROW_KEYS = frozenset({"graph", "s", "p", "o", "kind"})
 
 
-def _subject_facts(rows, graphs, subject):
+def _subject_facts(rows, graphs, subject, aliases):
     found = {}
     unreadable_lanes = set()
     for row in rows:
@@ -162,8 +157,8 @@ def _subject_facts(rows, graphs, subject):
             raise ValueError("item field scope unreadable")
         if row["s"] == subject:
             facts = found.setdefault(row["graph"], {})
-            predicate = BLOCKS if row["p"] in blocked_on() else row["p"]
-            value = _value(row)
+            predicate = BLOCKS if row["p"] in aliases else row["p"]
+            value = _value(row, predicate)
             if predicate == SEEDS + "ontology/lane" and value is None:
                 unreadable_lanes.add((row["o"], row["kind"]))
             facts.setdefault(predicate, set()).add(value)
@@ -190,10 +185,12 @@ def _target_id(subject):
 LEGACY = SEEDS + "ontology/revision"
 
 
-def _fields_query(graphs, subject, *, check_schema=False):
-    source_fields = " || ".join(f"?p = {_iri(p)}" for p in wire_fields())
+def _fields_query(graphs, subject, *, check_schema=False, aliases=None):
+    if aliases is None:
+        aliases = blocked_on()[1:]
+    source_fields = " || ".join(f"?p = {_iri(p)}" for p in (*FIELDS, *aliases))
     target_fields = " || ".join(f"?p = {_iri(p)}" for p in TARGET_FIELDS)
-    edges = " || ".join(f"?edge = {_iri(p)}" for p in wire_edges())
+    edges = " || ".join(f"?edge = {_iri(p)}" for p in (*EDGES, *aliases))
     branches = []
     for graph in graphs:
         if check_schema:
@@ -282,7 +279,7 @@ def present_items(tracker, identifiers) -> set[str]:
     return present
 
 
-def read_item(tracker, identifier, *, display=False):
+def read_item(tracker, identifier, *, display=False, root=None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier):
         raise ValueError("item ID must be an opaque identifier, not a path")
     # A positive old-format observation keeps its SDK adapter. An unreadable
@@ -296,7 +293,9 @@ def read_item(tracker, identifier, *, display=False):
     subject = SEEDS + "item/" + quote(identifier, safe="")
     # /query's default flat formatter compacts IRI values to CURIEs. Machine
     # identity/predicate readers require the expanded wire representation.
-    query = _fields_query(graphs, subject, check_schema=display)
+    # Use the selected board’s vocabulary for both the query and its decoding.
+    aliases = blocked_on(root)[1:]
+    query = _fields_query(graphs, subject, check_schema=display, aliases=aliases)
     result = _query(proof, query, tracker.timeout, verbose=True)
     if query_terms.enabled() and set(result["columns"]) != {"graph", "s", "p", "value"}:
         raise ValueError("unexpected item projection columns")
@@ -310,7 +309,7 @@ def read_item(tracker, identifier, *, display=False):
         for graph in graphs
     ):
         return tracker.get(identifier)
-    facts = _subject_facts(rows, graphs, subject)
+    facts = _subject_facts(rows, graphs, subject, aliases)
     if not facts:
         from .tracker_result import ItemNotFound
         raise ItemNotFound("exact native item absent")
@@ -327,7 +326,7 @@ def read_item(tracker, identifier, *, display=False):
     for edge in EDGES:
         for target in sorted(facts.get(edge, set())):
             target_id = _target_id(target)
-            other = _subject_facts(rows, graphs, target)
+            other = _subject_facts(rows, graphs, target, aliases)
             if other and (other.get(TYPE) != {SCHEMA + "Action"}
                           or _one(other, SCHEMA + "identifier") != target_id):
                 raise ValueError("dependency identity unsupported")
@@ -345,9 +344,7 @@ def read_item(tracker, identifier, *, display=False):
         close_reason=_one(facts, SCHEMA + "result"),
         updated_at=_one(facts, SCHEMA + "dateModified", ""),
         blocker_kind=blocker_kind(sorted(facts.get(SCHEMA + "keywords", set()))),
-        open_blockers=tuple(d["id"] for d in dependencies
-                            if d["dependency_type"] == "blocks" and d["status"] != "closed"
-                            and not _is_placeholder_dep(d)),
+        open_blockers=tuple(d["id"] for d in dependencies if is_open_blocker(d)),
         unreadable_deps=sum(_is_placeholder_dep(d) for d in dependencies),
         rank=_one(facts, SEEDS + "ontology/rank"),
         lane=_one(facts, SEEDS + "ontology/lane"),

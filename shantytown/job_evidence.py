@@ -58,7 +58,15 @@ def summary(rec, evidence):
     repo = publication.get('repo') or rec.get('repo')
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
+    if rec['job'] == 'review':
+        # The PR can move after the launch. A receipt that named the launch head
+        # would leave the head that was really rejected without a record.
+        head = ephemeral.reported_review_head(rec) or head
     parts = [f"Ephemeral {rec['job']}: {result['verdict'].upper()}."]
+    held = ending.get("hold") or {}
+    if (result.get("verdict") == "done" and held.get("set") is False
+            and held.get("draft") is True and held.get("controller") != "queued"):
+        parts.append("hold missing, still a draft.")
     if result.get('cause') in NEVER_RAN:
         parts.append(NEVER_RAN_NOTE.format(cause=result['cause'].capitalize()))
     kept = ephemeral.work_kept(rec)

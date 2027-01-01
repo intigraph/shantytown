@@ -424,3 +424,37 @@ def test_display_detects_legacy_elsewhere_on_board_in_one_query(monkeypatch, gra
 def test_review_wait_status_preserved(monkeypatch, status):
     value, _ = tracker(monkeypatch, rows(**{seeds_item.SEEDS + "ontology/status": status}))
     assert seeds_item.read_item(value, "test-one").status == status
+
+
+@pytest.mark.parametrize("status", ["in_progress", "open", "closed"])
+def test_show_uses_selected_board_blocker_vocabulary(tmp_path, monkeypatch, status):
+    from rdflib import Dataset, Literal, URIRef
+    from shantytown import config, operator_policy
+    from shantytown.notify import _stall_blocked
+
+    def policy(root=None):
+        return config.OperatorPolicy(vocabulary_aliases=(OLD_NS,) if root == tmp_path else ())
+
+    monkeypatch.setattr(operator_policy, "current", policy)
+    edge = OLD_NS + "blockedOn"
+    target = seeds_item.SEEDS + "item/test-two"
+    store = Dataset()
+    graph = store.graph(URIRef(GRAPH))
+    graph.add((URIRef(SUBJECT), URIRef(edge), URIRef(target)))
+    for row in rows() + rows(target, **{seeds_item.SEEDS + "ontology/status": status,
+                                        seeds_item.SCHEMA + "keywords": "parked:by-design"}):
+        obj = (URIRef(row["o"]) if row["kind"] == "iri"
+               else Literal(row["o"], datatype=URIRef(row["kind"])))
+        graph.add((URIRef(row["s"]), URIRef(row["p"]), obj))
+    value, calls = tracker(monkeypatch, [])
+
+    def query(proof, text, timeout, *, verbose):
+        calls.append(text)
+        return {"rows": [{str(k): str(v) for k, v in row.asdict().items()}
+                         for row in store.query(text)]}
+
+    monkeypatch.setattr(seeds_item, "_query", query)
+    item = work_item.command(Namespace(root=tmp_path, item="test-one", item_action="show"), value)
+    assert item["open_blockers"] == (() if status == "closed" else ("test-two",))
+    assert _stall_blocked(item) is (status != "closed")
+    assert len(calls) == 1 and f"<{edge}>" in calls[0]

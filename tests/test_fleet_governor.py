@@ -1087,8 +1087,18 @@ def test_remote_holder_has_bounded_lifetime(tmp_path, release):
     import subprocess
     import sys
     import time
+    # Hold the actual select until the parent has observed the lock.
+    # EOF stays readable. For expiry consume one byte and leave stdin open.
+    handshake = '''
+import os, select
+real_select = select.select
+def synchronized(read, write, error, timeout):
+    os.read(0, 1)
+    return real_select(read, write, error, timeout)
+select.select = synchronized
+'''
     process = subprocess.Popen(
-        [sys.executable, '-u', '-c', fg._REMOTE_LOCK, str(tmp_path), '.25'],
+        [sys.executable, '-u', '-c', handshake + fg._REMOTE_LOCK, str(tmp_path), '.25'],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         assert fg._await_locked(process, 3)
@@ -1096,6 +1106,9 @@ def test_remote_holder_has_bounded_lifetime(tmp_path, release):
         started = time.monotonic()
         if release == 'eof':
             process.stdin.close()
+        else:
+            process.stdin.write(b'!')
+            process.stdin.flush()
         process.wait(timeout=3)
         assert process.returncode == (fg.REMOTE_LOCK_EXPIRED if release == 'deadline' else 0)
         assert time.monotonic() - started < 2

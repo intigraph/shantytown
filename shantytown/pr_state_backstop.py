@@ -18,6 +18,8 @@ import json
 import re
 from datetime import datetime, timezone
 
+from . import publication_providers as providers
+
 CONDITION = "pr_state_backstop"
 REASON_PREFIX = "pr-state-"
 HOLD_NOTICE = "hold-notice"
@@ -116,18 +118,19 @@ def parse(ev: dict) -> dict:
     if ev["event_id"] != want:
         raise ValueError("backstop event_id does not match its forge, PR, scope and class")
     own = consumer_id(want)
+    provider = providers.provider_for(forge)
     if cls == "held":
         out = dict(event_id=own, repo=repo, pr=pr, head=head, job=None, item=item,
                    reason=ev["reason"], observed_at=stamp, held_by=holder, day=ev["day"])
-        if forge == "forgejo":
+        if provider.namespaced_events:
             out["forge"] = forge
     else:
         from . import pr_events as pe
         step, reason = CLASSES[cls][2][forge]
-        identity = repo if forge == "github" else f"forgejo:{repo}"
+        identity = provider.event_repo(repo)
         wire = dict(event_id=pe.event_id(identity, pr, head, step), repo=repo, pr=pr, head=head,
                     job=step, item=item, reason=reason, observed_at=stamp)
-        if forge == "forgejo":
+        if provider.namespaced_events:
             wire["forge"] = forge
         out = pe.parse(json.dumps(wire))
     out.update(backstop=cls, backstop_id=own, producer_event_id=want)

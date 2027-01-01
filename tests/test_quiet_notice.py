@@ -407,3 +407,171 @@ def test_a_crew_member_without_a_card_still_stays_pending(tmp_path):
     assert data['pending'] == ['worker']
     assert data.get('receipts') == {}
     assert 'pending_by_reason{reason="no-card"} 1\n' in quiet_notice.metrics(tmp_path, now=1000)
+
+
+def test_single_timeout_changes_build_gate_without_crew_notices(tmp_path, monkeypatch):
+    from shantytown import cli
+
+    (tmp_path / 'shantytown.toml').write_text('''
+[[quiet_time.detector]]
+name="media"
+kind="process"
+effect="no-heavy-builds"
+executable="private-fixture"
+''')
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    sent = []
+    for active in (False, None, False):
+        monkeypatch.setitem(detectors.READERS, 'process', lambda *a: detectors.Signal(active))
+        status = quiet.probe(tmp_path)
+        quiet_notice.sweep(tmp_path, status, roster(), SimpleNamespace(exists=lambda p: True),
+                           push=lambda *a: sent.append(a) or True, page=lambda *a: True)
+        if active is None:
+            assert json.loads((tmp_path/'quiet_time/media/state.json').read_text())['state'] == 'unknown'
+            assert 'probe_ok{reason="media"} 0' in quiet.metrics(status)
+            for flag in ('--status', '--builds-status'):
+                assert cli.main(['--root', str(tmp_path), 'hold', 'all', flag]) == cli.CANNOT_TELL
+    assert sent == []
+
+
+def test_crew_unknown_requires_three_consecutive_probes_then_one_recovery(tmp_path):
+    pages = []
+    def run(state):
+        status = quiet.Status((('media', quiet.Observation(state)),))
+        return quiet_notice.sweep(tmp_path, status, roster(), SimpleNamespace(exists=lambda p: True),
+                                  push=lambda *a: True, page=lambda *a: pages.append(a) or True)
+
+    both = ['sattler', 'worker']
+    for state in ('unknown', 'unknown', 'clear', 'unknown', 'unknown'):
+        assert run(state) == []
+    assert run('unknown') == both
+    assert run('unknown') == []
+    assert len(pages) == 2
+    assert run('clear') == both
+    assert run('clear') == []
+    assert run('unknown') == []
+    assert run('active') == both
+
+
+@pytest.mark.parametrize('fail_first', [False, True])
+def test_slow_hold_push_resumes_without_starving_other_panes(tmp_path, monkeypatch, fail_first):
+    clock = 0
+    attempts = []
+    monkeypatch.setattr(quiet_notice, 'time', SimpleNamespace(monotonic=lambda: clock))
+    def push(reg, panes, name, message):
+        nonlocal clock
+        attempts.append(name)
+        clock += 30
+        return not fail_first or len(attempts) > 1
+
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    def run():
+        return quiet_notice.sweep(tmp_path, held, roster(), SimpleNamespace(exists=lambda p: True),
+                                  now=1000, push=push)
+
+    assert run() == ([] if fail_first else ['sattler'])
+    assert attempts == ['sattler']
+    assert run() == ['worker']
+    assert run() == (['sattler'] if fail_first else [])
+    assert run() == []
+    assert attempts == ['sattler', 'worker'] + (['sattler'] if fail_first else [])
+
+
+def test_uncertain_build_notice_waits_for_exact_proof_across_sweeps(tmp_path):
+    import hashlib
+    from shantytown.protocols import SubmissionObserved
+    from shantytown.tmux import PaneSubmissionUnverified
+
+    typed, probes = [], []
+    proof = None
+
+    def send(pane, text):
+        typed.append((pane, text))
+        if pane == '%worker':
+            raise PaneSubmissionUnverified('submission not observed')
+
+    def observe(*args):
+        probes.append(args)
+        return proof
+
+    def run(t, state='active'):
+        status = quiet.Status((('media', quiet.Observation(state)),),
+                              (('media', 'no-heavy-builds'),))
+        panes = SimpleNamespace(exists=lambda p: True, send=send,
+                                session_created=lambda p: 42, runtime_identity=lambda p: 'runtime',
+                                observed_submission=observe)
+        return quiet_notice.sweep(tmp_path, status, _crew(), panes, now=t)
+
+    assert run(1000) == ['sattler']
+    pane, body = typed[-1]
+    assert 'HEAVY BUILDS HELD' in body
+    assert run(1060) == []
+    assert len(typed) == 2
+    assert probes == [(pane, body, 42, 1000, 'runtime', 'worker')]
+    proof = SubmissionObserved(pane, 'wrong')
+    assert run(1120) == []
+    metric = quiet_notice.metrics(tmp_path, now=1120)
+    assert 'pending_by_reason{reason="submission-unverified"} 1' in metric
+    assert 'pending_oldest_seconds 120' in metric
+    proof = SubmissionObserved(pane, hashlib.sha256(body.encode()).hexdigest())
+    assert run(1180) == ['worker']
+    assert run(1240) == []
+    assert len(typed) == 2
+    assert 'notice_pending 0\n' in quiet_notice.metrics(tmp_path)
+    assert run(1300, 'clear') == ['sattler']
+    assert 'LIFTED' in typed[-1][1]
+    assert run(1360) == ['sattler']
+    assert typed[-1] == (pane, body)
+    assert len(typed) == 6
+
+
+def test_legacy_uncertain_recipient_is_not_retyped_or_assumed_delivered(tmp_path):
+    path = tmp_path / 'notify/quiet_time_delivery.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps(dict(key='held:media', since=1000, message='hold',
+        pending=['worker', 'peer'], deferred={'worker': dict(
+            first_deferred=1010, reason='submission-unverified')})))
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    attempts = []
+    for t in (1100, 1200):
+        quiet_notice.sweep(tmp_path, held, roster(), None, now=t,
+                           push=lambda r, p, n, text: attempts.append(n) or n)
+    assert attempts == ['peer']
+    assert json.loads(path.read_text())['pending'] == ['worker']
+    assert 'pending_oldest_seconds 190' in quiet_notice.metrics(tmp_path, now=1200)
+
+
+@pytest.mark.parametrize('refusal', ['nothing typed', 'nothing added'])
+def test_explicit_no_input_refusal_retries(tmp_path, refusal):
+    from shantytown.tmux import PaneSubmissionUnverified
+
+    typed = []
+
+    def send(pane, text):
+        if pane == '%worker' and len(typed) == 1:
+            raise PaneSubmissionUnverified(f'UNVERIFIED: {refusal}')
+        typed.append(pane)
+
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    panes = SimpleNamespace(exists=lambda p: True, send=send)
+    assert quiet_notice.sweep(tmp_path, held, _crew(), panes) == ['sattler']
+    panes.send = lambda pane, text: typed.append(pane)
+    assert quiet_notice.sweep(tmp_path, held, _crew(), panes) == ['worker']
+    assert typed == ['%sattler', '%worker']
+
+
+def test_interrupted_send_does_not_replay_or_block_peer(tmp_path):
+    typed = []
+
+    def send(pane, text):
+        typed.append(pane)
+        if len(typed) == 1:
+            raise InterruptedError
+
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    panes = SimpleNamespace(exists=lambda p: True, send=send)
+    with pytest.raises(InterruptedError):
+        quiet_notice.sweep(tmp_path, held, _crew(), panes)
+    assert quiet_notice.sweep(tmp_path, held, _crew(), panes) == ['worker']
+    assert typed == ['%sattler', '%worker']
+    assert 'pending_by_reason{reason="submission-unverified"} 1' in quiet_notice.metrics(tmp_path)

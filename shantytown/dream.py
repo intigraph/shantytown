@@ -39,6 +39,12 @@ class SprintPolicy:
     codex_pct: float = 85.0
     claude_pct: float = 85.0
     podcast_to: str = ""
+    drain_pct: dict[str, float] = field(default_factory=dict)
+    keep: tuple[str, ...] = ()
+    retro: tuple[str, ...] = ()
+    priority_max: int = 0
+    retro_wait_minutes: int = 60
+    drain_notice_hours: int = 3
 
 
 @dataclass(frozen=True)

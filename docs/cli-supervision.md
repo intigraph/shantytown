@@ -298,8 +298,16 @@ remains visible independently of automatic enablement. Existing gaming metrics
 still describe gaming only.
 
 Scheduled probes deliver operational hold/lift transitions to live crew panes,
-separately from routine budget advice. Failed pane deliveries to crew remain
-pending. An ephemeral job's notice settles instead, with a receipt in the
+separately from routine budget advice. Crew receive an aggregate UNKNOWN notice
+on the third consecutive UNKNOWN probe. A shorter outage and its recovery
+send no crew notices. Status, metrics, administrator warnings and admission
+checks still reflect the first sample. Each sweep stops starting deliveries
+after 30 seconds. The current push finishes and remaining recipients stay
+pending for the next probe. Definite refusals move behind other recipients
+for retry. If a send may have typed the notice, later probes check for proof
+of that exact submission in the original session without typing it again.
+Unproven sends remain visible as `submission-unverified` until settled or
+superseded by a new transition. An ephemeral job's notice can also settle with a receipt in the
 delivery ledger. If the job has ended, the notice is dropped (`recipient-ended`).
 If the job is live but has no card, it gets one try at its `st-<name>` pane
 (`delivered-pane`); when that fails, the notice is skipped (`skipped-no-card`).
@@ -648,6 +656,22 @@ item, requester and target, so a repeated request retains its original age.
 A target's comment or applied/merged/reviewed/built announcement resolves the
 request; closing the item resolves it too. Observation failures are reported as
 UNKNOWN without changing the outcome of an already successful send or comment.
+
+Either participant can withdraw a request by sending the other participant
+`st inbox -d OTHER "withdrawn ITEM"`. Use that exact message with the item ID.
+The send clears only that pair's handoff on the host observing the send.
+
+A new handoff has a 15-minute grace period even if its requester was already
+idle. When a stall notice is due and the recipient can receive it, tend batches
+the item status checks and reads each distinct pull request once. Closed
+items and merged or closed pulls silently clear their handoffs, including
+older saved requests. A request missing from the active list gets the same
+checks after the idle threshold, without generating a notice from absence.
+For a bare pull number, supply `--repo OWNER/REPO` or a unique `repo:OWNER/REPO`
+item label. An ambiguous or unavailable status keeps the request and marks
+its notice UNKNOWN. Tend checks again before each eligible digest, including
+escalation to administrators within an hour of the lead's notice. If the
+oldest request clears, the next request keeps its own 15-minute grace period.
 
 The normal tend pass separately observes prompt-idle pane state. After 15
 minutes of observed idle time, a holder of in-progress work is reported in a

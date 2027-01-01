@@ -545,7 +545,7 @@ def current_bytes(scope: str) -> int | None:
         return None
 
 
-def apply_to_scope(scope: str, lim: Limits | JobLimits) -> Applied:
+def apply_to_scope(scope: str, lim: Limits | JobLimits | JobCPU) -> Applied:
     """Set the ceiling on one scope. --runtime because a transient scope has no
     persistent unit file to write to; the setting lives as long as the scope,
     which is exactly as long as the pane."""
@@ -670,33 +670,55 @@ class JobLimits:
 
 
 @dataclass(frozen=True)
-class JobWeight:
-    weight: int
+class JobCPU:
+    setting: str
 
     def properties(self):
-        return [f"CPUWeight={self.weight}"]
+        return [self.setting]
+
+
+def quota_percent(timespan: str) -> float | None:
+    """systemctl renders CPU time per second as a duration, e.g. 1s 250ms."""
+    import re
+    from decimal import Decimal
+
+    if timespan == "infinity":
+        return None
+    units = {"min": 60000000, "s": 1000000, "ms": 1000, "us": 1}
+    total = Decimal(0)
+    for part in timespan.split():
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(min|s|ms|us)", part)
+        if not match:
+            raise ValueError(f"unrecognized CPU quota {timespan!r}")
+        total += Decimal(match[1]) * units[match[2]]
+    if not timespan.strip():
+        raise ValueError("unreadable CPU quota")
+    return float(total / 10000)
 
 
 def weigh_job(pid, weight: int) -> Applied:
-    """Lower one job pane's share of a busy host, and read it back.
+    return _apply_job_cpu(pid, f"CPUWeight={weight}", "CPUWeight", str(weight))
 
-    Weight only matters under contention: an idle host still gives the job every
-    CPU. Never raises and never refuses a launch, because an unweighted job is slower for
-    others, not unsafe."""
+
+def quota_job(pid, percent: int) -> Applied:
+    return _apply_job_cpu(pid, f"CPUQuota={percent}%", "CPUQuotaPerSecUSec", percent)
+
+
+def _apply_job_cpu(pid, setting, prop, expected) -> Applied:
     try:
         scope, why = resolve_pane_scope(pid)
         if not scope:
             return Applied(False, None, why)
-        applied = apply_to_scope(scope, JobWeight(weight))
+        applied = apply_to_scope(scope, JobCPU(setting))
         if not applied:
             return applied
-        r = subprocess.run(["systemctl", "--user", "show", scope, "-p", "CPUWeight", "--value"],
+        r = subprocess.run(["systemctl", "--user", "show", scope, "-p", prop, "--value"],
                            capture_output=True, text=True)
+        got = r.stdout.strip()
+        if r.returncode or not got or (quota_percent(got) if prop == "CPUQuotaPerSecUSec" else got) != expected:
+            return Applied(False, scope, f"read-back {prop}={got or 'unreadable'}")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         return Applied(False, None, f"{type(e).__name__}: {e}")
-    got = r.stdout.strip()
-    if r.returncode or got != str(weight):
-        return Applied(False, scope, f"read-back CPUWeight={got or 'unreadable'}")
     return Applied(True, scope, "ok")
 
 

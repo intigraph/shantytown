@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from .beads import (BeadsTracker, _PLATE_RANK, _priority, plate_key,
+from .beads import (BeadsTracker, _PLATE_RANK, _priority, plate_key, plate_signals,
                     ready_ids_or_none, name_the_blocker)
 from .protocols import is_blocked
 from .inbox import OperationClaimRefused, is_deploy_operation, drop_parked, is_board_message, is_ops_record, is_unworkable
@@ -241,6 +241,18 @@ def _close_diagnostic(text: str) -> str:
 
 
 _TIMING = re.compile(r"sd [a-z-]+: \w*phase_span ")
+
+
+def _unknown_msg_ack(result) -> bool:
+    # A server can quote the parser error in either stream. Only clap's own
+    # usage failure proves that no write ran, before _failure_reason extracts
+    # JSON messages or truncates the diagnostic.
+    return (result.returncode == 2 and not result.stdout
+            and re.fullmatch(
+                r"error: unrecognized subcommand 'ack'"
+                r"(?:\n\nUsage: sd msg (?:\[OPTIONS\] )?<COMMAND>"
+                r"\n\nFor more information, try '--help'\.)?\n?",
+                result.stderr) is not None)
 
 
 def _failure_reason(r) -> str:
@@ -520,7 +532,7 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn, *, held=None
     item = WorkItem(id=row.get("id", ""), title=row.get("title", ""),
                     status=row.get("status", "open"),
                     assignee=row.get("assignee"), priority=_priority(row),
-                    updated_at=row.get("updated_at"),
+                    updated_at=row.get("updated_at"), **plate_signals(row),
                     revision=revision if type(revision) is int and 1 <= revision < 2**64 else None,
                     tx=tx if type(tx) is int and 0 <= tx < 2**64 else None)
     # Same rule as beads.plate: a blocked plate must name its blocker. One extra

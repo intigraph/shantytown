@@ -504,7 +504,7 @@ admission tier; fresh/read-consistency requirements still apply.
 ### Owner-read cache consistency
 
 Complete owner displays have a separate invalidation generation from generic
-stale reads. A successful native `sd msg send` or `sd msg read` invalidates
+stale reads. A successful native `sd msg send`, `sd msg read` or `sd msg ack` invalidates
 generic and mailbox observations while preserving the bounded board-owner
 display: message windows are outside that board. Board writes, unknown commands,
 failed commands and uncertain outcomes invalidate both generations. This does
@@ -562,7 +562,16 @@ request budget or prove the SDK's internal request count.
 Owner projections additionally certify their queried graphs from the oldest
 consumed query/cache observation to a fixed post-read watermark using the bounded
 change feed. Query misses are published into the shared cache only after this
-whole-projection proof succeeds. Default roster status admission shares its
+whole-projection proof succeeds. On older boards, an HTTP 400 naming the exact
+unknown `#seeds-ephemeral` sibling on its first change page triggers a full
+uncached read within the existing retry budget. Recovery requires a complete
+JSON body matching a single valid `Content-Length` of at most 4,096 bytes.
+Folded or malformed headers, any `Transfer-Encoding` (including valid chunked
+framing) or any `Content-Encoding` prevent recovery. Owner and deferred projections
+then require the same store and log epoch and an unchanged global watermark
+across that fresh read. The reader never creates the graph.
+
+Default roster status admission shares its
 candidate query; explicitly shared render observations retain their scope.
 Duplicate per-query watermark reads are not
 needed inside that fence. Field requests bind at most 1,000 subjects while

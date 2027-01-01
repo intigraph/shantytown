@@ -278,17 +278,19 @@ def test_a_raise_to_p0_needs_a_reason_and_the_list_shows_who(pool, capsys):
     assert _st(pool.root, *TASK, "it-1", "--priority", "0") == cli.REFUSED
     err = capsys.readouterr().err
     assert "it-1 is P2" in err and "--priority-reason" in err
+    assert _st(pool.root, *TASK, "it-2", "--priority", "1") == cli.REFUSED      # P1 is a raise too
+    assert "it-2 is P2" in capsys.readouterr().err
     assert not pool.launched and eph.tickets(pool.root) == []
     assert _st(pool.root, *TASK, "it-1", *WHY) == cli.REFUSED       # a reason for nothing
     capsys.readouterr()
     assert _st(pool.root, *TASK, "it-1", "--priority", "0", *WHY) == cli.OK
-    assert _st(pool.root, *TASK, "it-2", "--priority", "1") == cli.OK
+    assert _st(pool.root, *TASK, "it-2", "--priority", "1", *WHY) == cli.OK
     pool.level["it-3"] = 0
     assert _st(pool.root, *TASK, "it-3", "--priority", "0") == cli.OK   # its item says so
     by_item = {r["item"]: r for r in eph.live(pool.root)}
     assert {k: v for k, v in by_item["it-1"]["raised"].items() if k != "at"} == {
-        "from": 2, "by": "boss", "reason": "a person waits"}
-    assert "reason" not in by_item["it-2"]["raised"] and "raised" not in by_item["it-3"]
+        "from": 2, "to": 0, "by": "boss", "reason": "a person waits"}
+    assert by_item["it-2"]["raised"]["to"] == 1 and "raised" not in by_item["it-3"]
     # The pool is full for the next one: its ticket carries the raise, then its job does.
     pool.level["it-4"] = 0
     assert _st(pool.root, *TASK, "it-4") == cli.OK
@@ -315,10 +317,12 @@ def test_an_item_of_unknown_priority_does_not_prove_a_p0(pool, monkeypatch, caps
     assert eph.live(pool.root)[0]["raised"]["from"] is None
 
 
-def test_without_reserved_slots_a_raise_needs_no_reason_and_the_list_adds_no_line(pool, capsys):
+def test_without_reserved_slots_the_list_adds_no_line_and_a_raise_still_needs_a_reason(pool, capsys):
     toml = pool.root / "shantytown.toml"
     toml.write_text(toml.read_text().replace("priority_slots = 1", "priority_slots = 0"))
-    assert _st(pool.root, *TASK, "it-1", "--priority", "0") == cli.OK
+    assert _st(pool.root, *TASK, "it-1", "--priority", "0") == cli.REFUSED
+    assert _st(pool.root, *TASK, "it-1", "--priority", "0", *WHY) == cli.OK
+    capsys.readouterr()
     assert _st(pool.root, "--list") == cli.OK
     assert "priority slots" not in capsys.readouterr().out
 
@@ -334,6 +338,21 @@ def test_a_retry_keeps_the_slot_its_job_held(pool):
 
 
 # --- who is told that a slot is free ---------------------------------------------
+
+def test_held_p0_leaves_the_reserved_slot_for_another_p0(tmp_path, monkeypatch):
+    monkeypatch.setattr(recruit.time, "time", lambda: NOW)
+    policy = _pol(2, 1)
+    held = _ticket(tmp_path, "it-held", 0, NOW, "a" * 12)
+    with eph.lock(tmp_path):
+        eph.release(tmp_path, held["id"], held="main is red", not_before=NOW + 60)
+    _ticket(tmp_path, "it-ready", 0, NOW, "b" * 12)
+    assert recruit.free_slots(tmp_path, policy) == 1
+    assert recruit.harness_room(tmp_path, policy, "claude") == 1
+    assert _claim(tmp_path, policy) == "it-ready"
+    monkeypatch.setattr(recruit.time, "time", lambda: NOW + 60)
+    assert recruit.free_slots(tmp_path, policy) == 0
+    assert recruit.harness_room(tmp_path, policy, "claude") == 0
+
 
 def test_ordinary_work_never_sees_a_reserved_slot_as_free(tmp_path):
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 10\npriority_slots = 2\n")

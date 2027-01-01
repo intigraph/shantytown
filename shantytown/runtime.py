@@ -41,7 +41,7 @@ import shutil
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
@@ -1087,7 +1087,7 @@ def session_start_hooks(root=None) -> list[dict]:
     knows about the item on its hook.
 
     MATCHER-FREE, which is what makes it emittable for a harness whose tool
-    vocabulary we have not measured (codex.MATCHERS_NOT_EMITTED).
+    vocabulary we have not measured.
 
     Plus the RESUME BRIEF (_resume_brief_cmd), which is what makes a cycle
     survivable in place: the clear command fires SessionStart on its way out, so
@@ -1138,14 +1138,8 @@ def bash_guard_group(root=None) -> dict | None:
     translation at all — both were run against a real codex payload and refused
     the two commands they exist to refuse, while benign commands passed.
 
-    DELIBERATELY NOT GENERALISED TO THE OTHER TWO GUARDS. The yupana edit guard
-    (`Edit|Write|MultiEdit`) and the MCP guard (`mcp__.*`) stay Claude-only,
-    because that probe run only ever made codex call a SHELL tool — no edit and
-    no MCP call happened, so those six silent candidates are silent about
-    everything except shell. Absence of an observation is not an observation of
-    absence, and emitting on the strength of it would rebuild the exact defect
-    this function's evidence retires. See codex.MATCHERS_NOT_EMITTED, which now
-    names those two and no longer names PreToolUse itself.
+    The shell probe establishes only the Bash contract. Worker edit and
+    MCP projections have separate payload fixtures.
     """
     guard_cmd = bash_guard_command(root)
     if not guard_cmd:
@@ -1228,9 +1222,6 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     WITHOUT emitting guards that would read as wired and fire zero times
     (aegis-ac5x/18e0 is that exact bill, already paid once).
 
-    Codex now shares the BASH leg of this via bash_guard_group — its vocabulary
-    for that one tool has been measured. The other two legs remain Claude-only;
-    see bash_guard_group for why that is a scope limit and not an oversight.
     """
     pre_tool = [_guard_hook()]
     # NOTE: the untracked-work nudge (PreToolUse, aegis-fv2zc) is NOT here — it
@@ -1247,6 +1238,12 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     # bash_guard_group so the codex emitter and this one cannot drift into two
     # different matchers for one measured fact.
     pre_tool.append(bash_group(root))
+    if group := mcp_guard_group(root):
+        pre_tool.append(group)
+    return pre_tool
+
+
+def mcp_guard_group(root=None) -> dict | None:
     # Deployment MCP guard (aegis-uy8e8). The matcher is a NAME REGEX covering
     # the whole MCP surface, because matchers cannot see ARGUMENTS — the handler
     # filters itself. That is not a style choice: `Bash(pattern)` matchers are
@@ -1255,9 +1252,32 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     # runs is worse than a broad one that does.
     mcp_cmd = mcp_guard_command(root)
     if mcp_cmd:
-        pre_tool.append({"matcher": "mcp__.*",
-                         "hooks": [{"type": "command", "command": mcp_cmd}]})
-    return pre_tool
+        return {"matcher": "mcp__.*",
+                "hooks": [{"type": "command", "command": mcp_cmd}]}
+    return None
+
+
+def notice_prompt_hooks(groups, agent, root):
+    """Refresh only the workspace hook owned by this deployment."""
+    import shlex
+    from .config import load_or_default
+    if root is None:
+        return groups
+    cfg, error = load_or_default(root)
+    enabled = not error and agent in cfg.notice_bundle.agents
+    if not enabled and not any(" -m shantytown.notice_bundle " in h.get("command", "")
+                               for g in groups for h in g.get("hooks", [])):
+        return groups
+    command = (f"{_hook_interpreter()} -m shantytown.notice_bundle --root "
+               + shlex.quote(str(Path(root).resolve())))
+    kept = []
+    for group in groups:
+        hooks = [h for h in group.get("hooks", []) if h.get("command") != command]
+        if hooks:
+            kept.append({**group, "hooks": hooks})
+    if enabled:
+        kept.append({"hooks": [{"type": "command", "command": command, "timeout": 5}]})
+    return kept
 
 
 def admin_budget_prompt_hooks(role: str, root=None) -> list:
@@ -1312,7 +1332,6 @@ def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> 
     from the three shared builders above.
     """
     capture = _capture_cmd(root)
-    from .memory_lifecycle import hooks as memory_hooks
     artifact_hooks = []
     # Deployment-owned publication policy must survive settings regeneration.
     # Scope it to administrators; workers and other harnesses do not publish
@@ -1323,14 +1342,14 @@ def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> 
             "matcher": "Artifact",
             "hooks": [{"type": "command", "command": artifact_guard, "timeout": 120}],
         })
-    return {
+    settings = {
         "hooks": {
             # QUERY-FIRST at session start (aegis-rcyd). See session_start_hooks.
-            "SessionStart": session_start_hooks(root) + memory_hooks(root, 'start'),
+            "SessionStart": session_start_hooks(root),
             "UserPromptSubmit": (incident_recall_hooks() + admin_budget_prompt_hooks(role, root)
                                  + operator_capture_hooks(role, root, agent)),
             "Stop": [{"hooks": role_stop_hooks(role, root=root)},
-                     {"hooks": [capture]}] + memory_hooks(root, 'stop'),
+                     {"hooks": [capture]}],
             # API errors bypass Stop. This handler is notification-only and
             # asynchronous: its network/plate reads cannot delay the harness.
             "StopFailure": stop_failure_hooks(root),
@@ -1360,6 +1379,9 @@ def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> 
         # which is the failure mode this repo keeps naming.
         "env": _settings_env(role, root),
     }
+    from .memory_lifecycle import disable_auto_memory
+    disable_auto_memory(settings)
+    return settings
 
 
 # Deployment-supplied environment for emitted settings. NOT a list of values —
@@ -1835,11 +1857,12 @@ class ClaudeRuntime:
     # text predicate in triage.py uses; the answered shape sits ~5 lines up.
     _QUESTION_TAIL_LINES = 8
 
-    def __init__(self, panes, resolve_settings: SettingsResolver, root=None) -> None:
+    def __init__(self, panes, resolve_settings: SettingsResolver, root=None,
+                 *, preview_settings: Callable[[Agent], str | tuple[str, str] | None] | None = None) -> None:
         self._panes = panes
         self._resolve = resolve_settings
+        self._preview_settings = preview_settings or resolve_settings
         self._root = root
-        self._memory_settings = {}
 
     def hooks(self, card: Agent) -> HookSpec:
         # FORWARDS to the card's harness — the single source of truth for this
@@ -1850,7 +1873,7 @@ class ClaudeRuntime:
         from . import harness as harness_mod
         return harness_mod.for_card(card, root=self._root).hooks(card)
 
-    def compose(self, card: Agent) -> str:
+    def compose(self, card: Agent, *, preview=False, provisioned_settings=None) -> str:
         """Build the launch string, or RAISE. Never returns a settings-less launch.
 
         Order matters. Resolve the harness the CARD names FIRST — an unknown one
@@ -1879,7 +1902,14 @@ class ClaudeRuntime:
         require_capability(program, card, consequence="Nothing launched.",
                            catalog=deployment_catalog(self._root))
         from .account_auth import settings_path as account_settings_path
-        settings_path = account_settings_path(card, self._resolve(card), self._root)
+        settings_path = provisioned_settings
+        source = None
+        if settings_path is None:
+            resolve = self._preview_settings if preview else self._resolve
+            resolved = resolve(card)
+            if isinstance(resolved, tuple):
+                resolved, source = resolved
+            settings_path = account_settings_path(card, resolved, self._root)
         if not settings_path:
             # A new store may have a card whose role has never been emitted.
             # Name the generating command, rooted to THIS store, so repair does
@@ -1893,23 +1923,21 @@ class ClaudeRuntime:
                 f"(role {card.role!r}); refusing to launch a settings-less agent. "
                 f"Emit the role settings with `{shlex.join(repair)}`, then retry."
             )
-        from .memory_lifecycle import prepare_launch
-        base_settings_path = settings_path
-        try:
-            settings_path = prepare_launch(self._root, card, settings_path)
-        except (OSError, ValueError):
-            raise SettingsError('native memory preparation UNKNOWN; nothing launched; '
-                                'preserve source and outbox') from None
-        if settings_path != base_settings_path:
-            self._memory_settings[card.name] = (base_settings_path, settings_path)
-        else:
-            self._memory_settings.pop(card.name, None)
         from .job_tools import prepare_settings as prepare_job_settings
         try:
-            settings_path = prepare_job_settings(self._root, card, settings_path)
+            # A saved card can inherit its harness from the role or fleet.
+            job_card = replace(card, harness=program.name) if not card.harness else card
+            if preview and provisioned_settings is None:
+                settings_path = prepare_job_settings(
+                    self._root, job_card, settings_path, preview=True, source=source)
+            elif provisioned_settings is None:
+                settings_path = prepare_job_settings(self._root, job_card, settings_path)
         except (OSError, ValueError) as exc:
             raise SettingsError(f"job tool profile not prepared: {exc}") from None
-        launch = program.launch(card, settings_path, root=self._root)
+        if preview and program.name == "claude":
+            launch = program.launch(card, settings_path, root=self._root, prepare=False)
+        else:
+            launch = program.launch(card, settings_path, root=self._root)
         # The invariant, asserted where it is made. If this ever fails, the bug is
         # here, not downstream — a settings-less string must be UNREACHABLE.
         # ASKED OF THE HARNESS, not grepped for `--settings`: that flag is Claude
@@ -1927,18 +1955,29 @@ class ClaudeRuntime:
         from . import job_launch
         prepared = job_launch.for_card(self._root, card)
         if prepared:
-            return prepared[0]['settings']
+            spec, _ = prepared
+            if spec['harness'] == 'claude' and Path(spec['argv'][0]).name == 'claude':
+                # The private copy is created after dropping identity. Never
+                # substitute the stale source when the controller cannot read it.
+                from .memory_lifecycle import launch_settings
+                try:
+                    effective = launch_settings(spec['settings'], prepare=False)
+                    return effective if Path(effective).is_file() else None
+                except (OSError, ValueError):
+                    return None
+            return spec['settings']
         from .account_auth import settings_path
         base = settings_path(card, self._resolve(card), self._root)
-        prepared = self._memory_settings.get(card.name)
-        from .memory_lifecycle import selected_settings
         try:
             from .job_tools import selected_settings as job_settings
-            memory = (prepared[1] if prepared is not None and prepared[0] == base
-                      else selected_settings(self._root, card, base))
-            return job_settings(self._root, card, memory)
+            selected = job_settings(self._root, card, base)
+            from .harness import name_for
+            if selected and name_for(card, self._root) == 'claude':
+                from .memory_lifecycle import launch_settings
+                return launch_settings(selected, prepare=False)
+            return selected
         except (OSError, ValueError):
-            raise SettingsError('native memory settings UNKNOWN; preserve prior artifacts') from None
+            raise SettingsError('job settings UNKNOWN; preserve prior artifacts') from None
 
     def prepare_account_settings(self, card: Agent) -> None:
         from . import job_launch
@@ -1947,7 +1986,7 @@ class ClaudeRuntime:
         from .account_auth import settings_path
         settings_path(card, self._resolve(card), self._root, prepare=True)
 
-    def start(self, card: Agent, pane: str) -> None:
+    def start(self, card: Agent, pane: str, *, launch=None) -> None:
         """The seam: compose (may refuse) THEN deliver via Panes. Panes stays
         runtime-blind — it only ever sees a finished string.
 
@@ -1964,8 +2003,10 @@ class ClaudeRuntime:
         # purpose — that is what starting an agent IS. The send guard
         # (tmux.PaneNotAgent) refuses shells for message traffic, and this
         # is the one caller for which a shell is the correct target.
-        self.prepare_account_settings(card)
-        self._panes.send(pane, self.compose(card), allow_shell=True)
+        if launch is None:
+            self.prepare_account_settings(card)
+            launch = self.compose(card)
+        self._panes.send(pane, launch, allow_shell=True)
 
     def is_live(self, screen: str) -> bool:
         """Is the runtime OBSERVED live in this captured pane? Runtime-specific:

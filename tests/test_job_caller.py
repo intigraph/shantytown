@@ -47,8 +47,7 @@ def _strange_tree(base: Path, name=OTHER) -> Path:
 
 
 def _reap(state: Path) -> list[str]:
-    """What the scratch test did: the real reaper on a state root with no records."""
-    state.mkdir()
+    state.mkdir(exist_ok=True)
     return eph.reap(state, pane_alive=lambda pane: False, end=lambda *a: None, now=NOW)
 
 
@@ -70,8 +69,12 @@ except Refused as why:
 """
 
 
-def test_a_scratch_test_inside_a_job_cannot_run_the_real_cleanup(tmp_path, _not_inside_a_job):
+@pytest.mark.parametrize("recorded", [False, True])
+def test_a_scratch_test_inside_a_job_cannot_run_the_real_cleanup(tmp_path, _not_inside_a_job, recorded):
     remote, state = _strange_tree(tmp_path), tmp_path / "state"
+    if recorded:
+        _record(state, name=OTHER, state=eph.DONE)
+    before = {p: p.read_bytes() for p in state.rglob("*") if p.is_file()}
     env = dict(os.environ, SHANTY_AGENT=JOB, GT_ROOT=str(tmp_path / "gt"),
                WORKSPACE_ROOT=str(tmp_path / "workspace"),
                PYTHONPATH=str(Path(job_caller.__file__).parent.parent))
@@ -80,7 +83,8 @@ def test_a_scratch_test_inside_a_job_cannot_run_the_real_cleanup(tmp_path, _not_
                           sys.executable, "-c", _CHILD, str(Path(__file__).parent), str(state)],
                          env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60)
     assert _branches(remote) == ["main"], out.stdout          # nothing was pushed
-    assert list(state.iterdir()) == []                         # and nothing was recorded
+    assert state.is_dir()
+    assert {p: p.read_bytes() for p in state.rglob("*") if p.is_file()} == before
     if sys.platform.startswith("linux"):
         caller = _not_inside_a_job() or JOB         # a job may run this suite, and it is the outer one
         assert out.stdout.startswith(f"REFUSED {caller} is a running job"), out.stdout + out.stderr
@@ -93,6 +97,8 @@ def test_control_the_same_cleanup_outside_a_job_does_push(
     remote = _strange_tree(tmp_path)
     monkeypatch.setattr(ephemeral_worktrees, "inventory", _no_host_job_worktree_inventory)
     monkeypatch.setenv("GT_ROOT", str(tmp_path / "gt"))
+    # Only a recorded job can authorize rescue of an unpushed commit.
+    _record(tmp_path / "state", name=OTHER, state=eph.DONE)
     _reap(tmp_path / "state")
     assert f"wt/rescue/{OTHER}" in _branches(remote)
 
@@ -382,6 +388,7 @@ def test_a_refused_drain_leaves_one_line_in_the_drain_log(tmp_path, inside, monk
 
 #: One refused use of each command in job_caller.FLEET_WRITES, at the least.
 COMMANDS = [
+    ["agent", "spawn", "--requeue", "q-000000000000"],
     ["agent", "spawn", "--reap"], ["agent", "spawn", "--drain"], ["agent", "spawn", "--recruit"],
     ["agent", "spawn", "--stop", OTHER], ["agent", "spawn", "--retry", OTHER],
     ["agent", "spawn", "--pool", "pause"], ["agent", "spawn", "--drain-events", "x.jsonl"],

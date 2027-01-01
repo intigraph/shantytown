@@ -1,6 +1,9 @@
 """Private GitHub lifecycle evidence produced only at final controller read-back."""
 from __future__ import annotations
 
+import json
+
+from . import publication_providers as providers
 from . import ephemeral as eph
 from .pr_preflight import BEAD
 
@@ -35,7 +38,7 @@ def _final(rec, name, repo, pr, branch):
     pub = rec.get('publication') or {}
     end = rec.get('end_publication') or {}
     head = pub.get('head')
-    return (rec.get('name') == name and eph.record_is_job(rec, 'task') and rec.get('forge', 'github') == 'github'
+    return (rec.get('name') == name and eph.record_is_job(rec, 'task') and providers.for_record(rec).result_urls
             and not rec.get('publication_refusal')
             and rec.get('repo') == pub.get('repo') == repo and pub.get('branch') == branch
             and all(type(n) is int and n == pr for n in (rec.get('pr'), pub.get('pr'), end.get('pr')))
@@ -44,11 +47,11 @@ def _final(rec, name, repo, pr, branch):
             and end.get('state') == 'published' and end.get('final') is True)
 
 
-def publish(root, rec, additional):
+def publish(root, rec, additional, *, board_binding=False):
     """Caller holds the ledger lock and just saved this DONE checkpoint."""
     pub = rec['publication']
     branch = pub.get('branch')
-    if rec.get('forge', 'github') != 'github' or not isinstance(branch, str) or not branch.startswith('wt/'):
+    if not providers.for_record(rec).result_urls or not isinstance(branch, str) or not branch.startswith('wt/'):
         return
     owner = branch[3:]
     publisher = rec['name']
@@ -83,4 +86,33 @@ def publish(root, rec, additional):
     document = dict(version=1, forge='github', repo=repo, pr=pr, branch=branch,
                     head=pub['head'], owner_job=owner, publisher_job=publisher,
                     items=linked, verified=True, final=True)
+    if board_binding:
+        # A crash after the branch file is replaced must leave enough evidence
+        # to distinguish this publication from a later repair, even at the same head.
+        rec['board_binding_intent'] = document
+        eph.write(root, rec)
     eph._write_record(root, eph.ledger_dir(root) / (owner + eph.BINDING_SUFFIX), document)
+    return document
+
+
+def recover(root, rec):
+    """Consume an interrupted intent under the result commit's ledger lock."""
+    document = rec.pop('board_binding_intent', None)
+    if not document:
+        return
+    try:
+        owner = document['owner_job']
+        if (not eph.name_fits(owner, 'task') or document['publisher_job'] != rec['name']
+                or document['head'] != rec['end_publication']['head']):
+            return
+        path = eph.ledger_dir(root) / (owner + eph.BINDING_SUFFIX)
+        if eph._read_record(root, path, trusted=True) == document:
+            rec['board_binding'] = document
+    except (OSError, ValueError, eph.Refused, TypeError, KeyError):
+        # An unreadable local record proves nothing and cannot prevent ending.
+        return
+
+
+def board_notes(document):
+    key = f"binding-v1 {document['forge']}:{document['repo']}#{document['pr']};"
+    return key + "\n" + json.dumps(document, separators=(',', ':'))

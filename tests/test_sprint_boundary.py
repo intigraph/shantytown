@@ -103,6 +103,13 @@ def test_each_lead_gets_one_report_and_the_compile_item_lists_them(tmp_path):
     assert "st writes no Quipu facts" in compiled.description
 
 
+def test_stop_boundary_compile_has_no_weekly_pr_review(tmp_path):
+    cfg, reg, tracker = setup(tmp_path)
+    step(tmp_path, cfg, reg, tracker, 40)
+    out = step(tmp_path, cfg, reg, tracker, 60)
+    assert "PR feedback review" not in tracker.get(out["compile"]).description
+
+
 def test_configured_lanes_and_administrator_win(tmp_path):
     cfg, reg, tracker = setup(tmp_path, lanes=("owen",), administrator="hammond")
     step(tmp_path, cfg, reg, tracker, 40)

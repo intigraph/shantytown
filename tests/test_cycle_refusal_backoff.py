@@ -78,10 +78,11 @@ def test_an_unreadable_refusal_time_fails_toward_serving():
 
 def _serve_with_pane(tmp_path, monkeypatch, screen):
     """Drive the real served path; record whether the costly tree guard ran."""
-    from tests.test_tend import _Args, _Panes, _roster
+    from tests.test_tend import _Args, _Panes, _roster, _wired
     _roster(tmp_path, {"worker": {"role": "worker", "pane": "p-worker"}})
     monkeypatch.setattr(cli, "Tmux",
-                        lambda *_a, **_k: _Panes(screens={"p-worker": screen}))
+                        lambda *_a, **_k: _Panes(screens={"p-worker": screen},
+                            cmdlines={"p-worker": _wired(tmp_path / "settings.json")}))
     cycle.Requests(tmp_path).request("worker", "ckpt")
     walked = []
 
@@ -117,10 +118,11 @@ def test_limited_boundary_keeps_account_switch_exception(
         tmp_path, monkeypatch, account_switch, expected_walk):
     """The early observation preserves the locked check's account-switch exception."""
     from types import SimpleNamespace
-    from tests.test_tend import _Args, _Panes, _roster, IDLE
+    from tests.test_tend import _Args, _Panes, _roster, _wired, IDLE
     _roster(tmp_path, {"worker": {"role": "worker", "pane": "p-worker"}})
     monkeypatch.setattr(cli, "Tmux",
-                        lambda *_a, **_k: _Panes(screens={"p-worker": IDLE}))
+                        lambda *_a, **_k: _Panes(screens={"p-worker": IDLE},
+                            cmdlines={"p-worker": _wired(tmp_path / "settings.json")}))
     monkeypatch.setattr(cli, "_cycle_stop_refusal", lambda *_a: "")
     monkeypatch.setattr(cli, "_runtime",
                         lambda *_a: SimpleNamespace(shows_ready_ui=lambda _p: True))

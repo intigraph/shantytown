@@ -146,13 +146,23 @@ class Duties:
         return result
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, wait=0):
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         lockpath = self.root / 'lock'
         if lockpath.is_symlink():
             raise ValueError('unsafe duty lock')
         with lockpath.open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Retry only acquisition. Replaying a handoff after a partial
+            # release could move work twice.
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
             yield
 
     def _save_registry(self, before, after):

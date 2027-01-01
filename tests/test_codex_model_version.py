@@ -126,3 +126,68 @@ def test_agent_new_checks_stale_and_fresh_lead_before_creating_session(tmp_path,
     else:
         assert 'would launch' in output.out and '--model gpt-6.1-sol' in output.out
     assert not panes.sent and not panes.exists('crew-ada')
+
+
+def _job(tmp_path, job):
+    from shantytown import ephemeral
+
+    root = tmp_path / 'root'
+    root.mkdir()
+    (root / 'shantytown.toml').write_text('[env]\nSHANTY_REMOTE_CONTROL="true"\n')
+    name = f'eph-{job}-abcdef'
+    ephemeral.write(root, dict(name=name, job=job, harness='codex', state=ephemeral.LAUNCHING))
+    card = Agent(name=name, role='worker', harness='codex', model='gpt-6.3-astra')
+    settings = root / 'settings/codex'
+    home = settings / f'agent-{name}'
+    home.mkdir(parents=True)
+    return root, card, home, settings / 'worker/packages/standalone'
+
+
+@pytest.mark.parametrize('job', ['task', 'review'])
+def test_job_probes_and_runs_same_worker_release_across_role_switch(tmp_path, monkeypatch, job):
+    root, card, home, package = _job(tmp_path, job)
+    worker = _binary(package / 'releases/worker build/bin/codex', '0.177.3')
+    (worker.parents[1] / 'codex').symlink_to('bin/codex')
+    current = package / 'current'
+    current.symlink_to('releases/worker build')
+    worker.write_text(
+        '#!/bin/sh\n'
+        'printf "%s %s %s\\n" "$0" "$CODEX_HOME" "$1" >> "$CODEX_HOME/calls"\n'
+        'echo "codex-cli 0.177.3"\n'
+    )
+    shim = tmp_path / 'codex'
+    shim.symlink_to(_binary(tmp_path / 'lead/codex', '0.161.0'))
+    monkeypatch.setenv('PATH', str(tmp_path), prepend=':')
+    line = harness.get('codex').launch(card, str(home / 'config.toml'), root=root)
+    assert 'remote-control' not in line and '--model gpt-6.3-astra' in line
+    assert 'approval_policy="never"' in line
+    assert shim.resolve() == tmp_path / 'lead/codex'
+    shim.unlink()
+    shim.symlink_to(_binary(tmp_path / 'other/codex', '0.160.0'))
+    current.unlink()
+    subprocess.run(['/bin/sh', '-c', line], check=True)
+    probe, run = (home / 'calls').read_text().splitlines()
+    assert probe == f'{worker} {home} --version'
+    assert run.startswith(f'{worker} {home} ')
+
+
+@pytest.mark.parametrize('failure', ['missing', 'old', 'unrecognized', 'outside', 'nonexecutable'])
+def test_astra_job_refuses_bad_worker_even_with_good_path(tmp_path, monkeypatch, failure):
+    root, card, home, package = _job(tmp_path, 'review')
+    other = _binary(tmp_path / 'codex', '0.177.3')
+    monkeypatch.setenv('PATH', str(tmp_path), prepend=':')
+    binary = package / 'current/codex'
+    if failure == 'outside':
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(other)
+    elif failure != 'missing':
+        _binary(binary, '0.161.0' if failure == 'old' else 'unknown')
+        if failure == 'nonexecutable':
+            binary.chmod(0o644)
+    with pytest.raises(harness.Unsupported) as error:
+        harness.get('codex').launch(card, str(home / 'config.toml'), root=root)
+    message = str(error.value)
+    assert str(binary) in message
+    if failure in ('old', 'unrecognized'):
+        assert 'gpt-6.3-astra' in message and '>= 0.177.3' in message
+        assert ('0.161.0' if failure == 'old' else 'unknown') in message

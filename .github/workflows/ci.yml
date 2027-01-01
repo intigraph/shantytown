@@ -63,6 +63,9 @@ jobs:
           python -m pip install ".[test]"
           python -m pip install pre-commit==4.6.1
 
+      - name: Check forge provider boundaries
+        run: python scripts/forge_lint.py
+
       - name: Deployment-configured name lint
         env:
           ST_NAME_DENYLIST: ${{ secrets.ST_NAME_DENYLIST || vars.ST_NAME_DENYLIST }}
@@ -165,8 +168,8 @@ jobs:
   # comparison downloaded nothing when these expired after 24 hours.
   order-whole:
     runs-on: ubuntu-22.04
-    # The serial run exhausted 20 minutes before producing comparison evidence.
-    timeout-minutes: 40
+    # The serial baseline ran out of time at 40 minutes before uploading results.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -217,7 +220,12 @@ jobs:
   order-independence:
     needs: [order-whole, order-alone]
     # A missing/failed producer must fail the required check, never skip it.
-    if: ${{ always() }}
+    # Not always(): under always() this job also ran in a run a newer run on
+    # the same head had cancelled, found its producers cancelled and concluded
+    # FAILURE, and reviewers blocked on that superseded red. !cancelled() still
+    # runs it after a failed or timed-out producer, and skips it only when the
+    # run itself was cancelled.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-22.04
     # One disagreement makes the compare step re-run the whole serial suite
     # (about 23 minutes) before naming it. Under 20 minutes the job was

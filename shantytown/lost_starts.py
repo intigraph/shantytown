@@ -16,7 +16,8 @@ tracker, a limited number at a time, and everybody else uses what it saved.
 
 A lost REVIEW is different: merging the pull request closes the item, and that is how a
 queued review came to be dropped with nobody told that the change went in unread. So a
-closed item settles a lost task but never a lost review.
+closed item settles a lost task but never a lost review. A verdict does, in st's own
+records or on the pull request itself (`lost_review_evidence`).
 
 Only what st recorded can be found. A spawn refused at the prompt of whoever typed it
 leaves no ticket and no job, and that caller has the refusal in hand.
@@ -34,7 +35,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import ephemeral as eph
+from . import ephemeral as eph, lost_review_evidence as evidence
 from .job_evidence import NEVER_RAN
 
 #: The class of a review that never ran although its item is closed.
@@ -73,7 +74,8 @@ _BOARD_KEYS = ("status", "priority", "labels", "defer_until", "issue_type", "tit
 def ended_with_outcome(rec: dict) -> bool:
     """An ended job that worked: neither a start that never ran nor one handed on."""
     result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
-    return result.get("cause") not in (*NEVER_RAN, *_CRASHED, *_HANDED_ON)
+    return not rec.get("startup_incident") and result.get("cause") not in (
+        *NEVER_RAN, *_CRASHED, *_HANDED_ON)
 
 
 def directory(root) -> Path:
@@ -151,7 +153,13 @@ def _review(rec: dict) -> dict:
     if rec.get("job") != "review":
         return {}
     return {"pull": f"{rec['repo']}#{rec['pr']}" if rec.get("repo") and rec.get("pr") else None,
-            "head": rec.get("head")}
+            "head": rec.get("head"), "forge": rec.get("forge") or "github"}
+
+
+def _place(rec: dict) -> tuple:
+    """The forge and pull request of a review. The same name on two forges is two."""
+    found = _review(rec)
+    return found.get("forge"), found.get("pull")
 
 
 def _about(rec: dict) -> set:
@@ -172,6 +180,7 @@ def _from_ticket(ticket: dict, path: Path) -> dict:
         start += "" if ticket.get("read_only") else " --no-read-only"
         start += f' --summary "$(jq -r .task_brief {shlex.quote(str(path))})"'
     return {"item": str(ticket["item"]), "at": at, "job": ticket.get("job"),
+            "startup_incident": ticket.get("startup_incident", False),
             "class": classify(reason, crashed=bool(ticket.get("lost"))), "reason": reason,
             "requester": ticket.get("requester"), "priority": ticket.get("priority"),
             "source": ticket.get("id"), "start": start, **_review(ticket)}
@@ -182,7 +191,8 @@ def _from_job(rec: dict, at: float) -> dict:
     reason = str(result.get("summary") or result.get("cause") or "").split("\n", 1)[0]
     again = int(rec.get("attempt") or 1) < eph.MAX_ATTEMPTS
     return {"item": str(rec["item"]), "at": at, "job": rec.get("job"),
-            "class": classify(reason, crashed=result.get("cause") in _CRASHED),
+            "startup_incident": rec.get("startup_incident", False),
+            "class": classify(reason, crashed=result.get("cause") in (*_CRASHED, "launcher died", "timeout")),
             "reason": reason, "requester": rec.get("spawned_by"), "priority": None,
             "source": rec["name"], "start": (f"st agent spawn --retry {rec['name']}" if again
                                              else _start_command(rec) + _override(reason)),
@@ -195,6 +205,7 @@ def _from_grant(found: dict) -> dict:
     kind = next((k for k in ("task", "review", "triage", "merge", "apply")
                  if eph.is_job_name(found["name"], k)), None)
     return {"item": found["item"], "at": found["at"], "job": kind, "class": "crash",
+            "grant_only": True,
             "reason": f"{found['name']} left only a grant, no job record or ticket",
             "requester": None, "priority": None, "source": found["name"],
             "start": "UNKNOWN, the request was not kept; spawn the job again by hand",
@@ -211,16 +222,62 @@ def _item_cache_lock(root):
         yield
 
 
-def save_board(root, rows, *, now=None) -> None:
+def _resolve_blockers(root, items, now, tracker):
+    from .item_status import ITEM_STATUSES
+
+    read = getattr(tracker, "board_dependencies", None)
+    if read is None:
+        return
+    _, unread = _silent(root, items, set(), now, [])
+    ids = [r["item"] for r in unread if eph._ITEM.fullmatch(r["item"])][:125]
+    if not ids:
+        return
+    try:
+        details = read(ids)
+    except Exception:  # A failed detail read must not cost the complete listing.
+        return
+    if not isinstance(details, list):
+        return
+    seen = set()
+    for row in details:
+        if not isinstance(row, dict) or (item := row.get("id")) not in ids:
+            continue
+        facts = items[item]
+        if item in seen:
+            facts.pop("has_open_blocker", None)
+            continue
+        seen.add(item)
+        deps = row.get("dependencies")
+        if (row.get("status") != "open" or not isinstance(deps, list)
+                or row.get("dependency_count") != len(deps)
+                or facts.get("dependency_count") != len(deps)):
+            continue
+        if any(not isinstance(d, dict) or not d.get("dependency_type")
+               or (d["dependency_type"] == "blocks" and
+                   (d.get("status") not in ITEM_STATUSES or not d.get("id")
+                    or str(d["id"]).startswith("external:"))) for d in deps):
+            continue
+        # Keep this evidence separate from the fields used for job admission.
+        facts["has_open_blocker"] = any(
+            d["dependency_type"] == "blocks" and d["status"] != "closed" for d in deps)
+
+
+def save_board(root, rows, *, now=None, tracker=None) -> None:
     """Keep the open listing a tend sweep just read. Only a COMPLETE listing may be
     passed so the silent priority count covers the whole board."""
     items = {str(row["id"]): {key: row[key] for key in _BOARD_KEYS if row.get(key) is not None}
              for row in rows if isinstance(row, dict) and row.get("id")}
     at = time.time() if now is None else now
+    _resolve_blockers(root, items, at, tracker)
     # A listing can disappear before the next evaluation. Forget superseded
     # closures when we see the reopening, even if no exact reads are due.
     path = directory(root) / "item-reads.json"
     with _item_cache_lock(root):
+        # Concurrent tend sweeps can finish in reverse order. A late copy
+        # would regress the fallback priority used by a new spawn.
+        previous, _ = _board(root, [])
+        if previous is not None and at < previous:
+            return
         seen = turns(path, [])
         reopened = {item for item, was in seen.items()
                     if item in items and at >= was["at"]
@@ -246,9 +303,8 @@ def _board(root, unknown: list) -> tuple[float | None, dict]:
         return None, {}
 
 
-def _parked(row: dict, now: float) -> bool:
-    """The item itself says that no job should start on it now."""
-    from .recruit import State, skip_reason
+def deferred(row: dict, now: float) -> bool:
+    """Whether the item is put off to a later date, or without one."""
     if row.get("status") == "deferred":
         return True
     until = row.get("defer_until")
@@ -259,9 +315,14 @@ def _parked(row: dict, now: float) -> bool:
             return False      # a date nobody can read parks nothing
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        if when.timestamp() > now:
-            return True
-    return skip_reason(dict(row, assignee=None), State()) in (
+        return when.timestamp() > now
+    return False
+
+
+def _parked(row: dict, now: float) -> bool:
+    """The item itself says that no job should start on it now."""
+    from .recruit import State, skip_reason
+    return deferred(row, now) or skip_reason(dict(row, assignee=None), State()) in (
         "held", "blocked", "parked", "decision-needed")
 
 
@@ -446,6 +507,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     kept = list(eph.kept_tickets(root, unreadable=unknown).values())
     held = {i for where, ticket in kept if where == "queued" for i in _items(ticket)}
     reviewing: set[str] = set()             # pull requests a review waits for or works on
+    named: set[tuple] = set()               # forge and pull request of every review
     unreadable: list[str] = []
     jobs = eph.records(root, unreadable=unreadable)
     unknown += unreadable
@@ -454,7 +516,8 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     waited: dict[str, dict] = {}            # item -> newest start refused for a holder
     reviews: dict[str, dict] = {}           # pull request, or item -> newest lost review
     def failure(row):
-        if re.search("already has a (task job|review)", row["reason"]):
+        # Only legacy records lack the incident decision made at admission.
+        if not row.get("startup_incident") and re.search("already has a (task job|review)", row["reason"]):
             # Refused because the work was running: nothing was lost while it runs. If
             # that holder then ended without an outcome, the item stood still anyway.
             if not row.get("closed") and row["at"] > waited.get(row["item"], {"at": -1})["at"]:
@@ -470,6 +533,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     for where, ticket in kept:
         if where == "queued" and ticket.get("job") == "review":
             reviewing.update(_about(ticket))
+            named.add(_place(ticket))
         if where == "cancelled":                              # taken out on purpose
             at = _number(ticket.get("cancelled_at"))
             for item in _items(ticket) if at is not None else ():
@@ -496,6 +560,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         if (rec.get("job") == "review" and result.get("cause") == "report"
                 and result.get("verdict") in ("approve", "request-changes")):
+            named.add(_place(rec))
             for key in _about(rec):
                 verdicts.setdefault(key, []).append(
                     (_read_head(rec), _number(rec.get("spawned_at")) or 0.0))
@@ -506,7 +571,8 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
             held.update(_items(rec))
             if rec.get("job") == "review":
                 reviewing.update(_about(rec))
-        elif cause in (*NEVER_RAN, *_CRASHED):
+                named.add(_place(rec))
+        elif rec.get("startup_incident") or cause in (*NEVER_RAN, *_CRASHED):
             at = _number(rec.get("ended_at")) or _number(rec.get("spawned_at"))
             if at is None or not rec.get("item"):
                 unknown.append(str(rec.get("name")))
@@ -548,9 +614,26 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         first[item] = min(first.get(item, row["at"]), row["at"])
     def later(rec):
         return rec.get("item") in first and (rec.get("spawned_at") or 0) > first[rec["item"]]
+    evidence_path = directory(root) / "review-reads.json"
+    known = evidence_was = turns(evidence_path, unknown)
     def reviewed(rec):
-        return rec.get("job") == "review" and not reviews.keys().isdisjoint(_about(rec))
+        if rec.get("job") != "review":
+            return False
+        if not reviews.keys().isdisjoint(_about(rec)):
+            return True
+        # A repository can have been renamed between the two reviews. Its identity is not
+        # known at first: name it here, the pass that may read asks, the next one matches.
+        forge, pull = _place(rec)
+        numbered = [row["pull"] for row in reviews.values() if pull and row.get("pull")
+                    and row.get("forge") == forge
+                    and row["pull"].rpartition("#")[2] == pull.rpartition("#")[2]]
+        if numbered:
+            named.add((forge, pull))
+        return any(evidence.same_pull(known, forge, pull, one) for one in numbered)
     for rec in archived_records(root, lambda r: later(r) or reviewed(r)):
+        for row in reviews.values():
+            if row["source"] == rec.get("name") and "forge" not in row:
+                row["forge"] = _place(rec)[0]        # carried by an st that did not keep it
         if later(rec):
             job(rec)
         verdict(rec)
@@ -625,9 +708,15 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     tasks = [row for row in failed.values() if not replaced(row) and not decided(row)]
     # While its item is open, a lost review is one more failed start of that item. Once
     # the item is closed nothing starts it again, so only a verdict or a holder ends it.
-    unread = {key: row for key, row in reviews.items() if key not in reviewing
-              and not _has_verdict(row, verdicts.get(key, ()))
-              and _solved_at(root, row["item"], unknown) < row["at"]}
+    def still_unread():
+        def covered(key, row):
+            names = {key} | {pull for forge, pull in named if forge == row.get("forge")
+                             and evidence.same_pull(known, row.get("forge"), row.get("pull"), pull)}
+            return any(name in reviewing or _has_verdict(row, verdicts.get(name, ()))
+                       for name in names)
+        return {key: row for key, row in reviews.items() if not covered(key, row)
+                and _solved_at(root, row["item"], unknown) < row["at"]}
+    unread = still_unread()
     waiting = [row for item, row in waited.items() if extras is not None
                and item not in failed and not replaced(row) and not decided(row)
                and done_at.get(item, 0.0) <= row["at"]]
@@ -648,13 +737,25 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         row["item"] in seen and not seen[row["item"]]["facts"]
         and now - seen[row["item"]]["at"] <= BOARD_STALE_S)}
 
+    owed = [row for row in unread.values() if row.get("closed") or is_closed(row)]
+    if reads > 0 and owed:
+        known = evidence.refresh(root, evidence_path, owed, named,
+                                 [(row.get("forge"), row.get("pull")) for row in reviews.values()],
+                                 now=now)
+        if known != evidence_was:
+            unread = still_unread()
+
     lost = [found for row in tasks if (found := candidate(row))]
     for row in unread.values():
         if row.get("closed") or is_closed(row):
+            approval = evidence.review(known, row)
+            if approval == evidence.APPROVED:
+                continue       # kept in `carried`: an approval can still be dismissed
             start = row["start"]
             if "--ephemeral" in start and "--despite-blocker" not in start:
                 start += " --despite-blocker 'WHY'"     # a closed item refuses without it
-            lost.append(dict(row, state="closed", start=start, **{"class": UNREVIEWED}))
+            lost.append(dict(row, state="closed", start=start, approval=approval,
+                             **{"class": UNREVIEWED}))
     lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
     if extras is not None:
         extras.update(ended=done_at, starts_unread=starts_unread, starts_since=since,
@@ -732,9 +833,8 @@ def _peer_starts(root, now) -> tuple[list, list, float]:
 def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
     """(P0 and P1 directive items nobody works on, those whose blockers st cannot see).
 
-    The listing counts an item's links and does not name them, and the link to its
-    parent is one of them. More links than that may be an open blocker, so such an
-    item is counted as unread and not called silent."""
+    A parent link alone needs no detail read. Other links need evidence
+    from the same board refresh before we can call the item silent."""
     from .feed_check import dispatchable
     from . import operator_policy
     labels = {"directive", *operator_policy.current(root).directive_labels}
@@ -747,7 +847,10 @@ def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
             continue
         links = facts.get("dependency_count")
         row = {"item": item, "priority": facts["priority"]}
-        known = type(links) is int and links <= (1 if facts.get("parent") else 0)
+        if facts.get("has_open_blocker") is True:
+            continue
+        known = (facts.get("has_open_blocker") is False
+                 or type(links) is int and 0 <= links <= (1 if facts.get("parent") else 0))
         (silent if known else unread).append(row)
     return silent, unread
 
@@ -780,9 +883,29 @@ def _one_line(text: str) -> str:
     return " ".join(text.splitlines())
 
 
+def _approval_note(row: dict) -> str:
+    """What is not known about approvals on the pull request. A plain "none" needs no note."""
+    if row["class"] != UNREVIEWED or row.get("approval") == evidence.NONE:
+        return ""
+    if row.get("approval") == evidence.UNPROVED:
+        return "  [approved at the merged head by its author's own login, reviewer UNKNOWN]"
+    return "  [approvals on the pull request UNKNOWN]"
+
+
 def line(row: dict, now: float) -> str:
-    """One line per lost start, with the one command that starts it again."""
-    reason = " ".join(row["reason"].split()).removeprefix("launch refused: ")
+    """One line per lost start, with a recovery step."""
+    # The diagnostic can contain arbitrary launcher output. Keep it in the
+    # evidence used for classification, out of the list and recurring Stop.
+    reason = f"item {row['item']} is closed" if row.get("closed") else "startup failed"
+    if row.get("grant_only"):
+        reason = f"{row['source']} left only a grant, no job record or ticket"
+    diagnostic = " ".join(row["reason"].split()).removeprefix("launch refused: ")
+    # A fresh spawn cannot prove which members the dropped ticket bound.
+    if diagnostic.partition(";")[0] in ("queued bound haul membership changed",
+                                    "queued bound haul identity unproved"):
+        recovery = f"inspect Haul {row['item']} and queue ticket {row['source']} to verify membership"
+    else:
+        recovery = f"start again: {row['start']}"
     what = row["class"]
     if what == UNREVIEWED:
         what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
@@ -790,9 +913,10 @@ def line(row: dict, now: float) -> str:
     return _one_line(
         f"{row['item']}  LOST START  {_p(row['priority'])}  "
         f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
-        f"{reason[:140]}{'...' if len(reason) > 140 else ''}"
+        f"{reason}"
         + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
-        + f"  start again: {row['start']}")
+        + _approval_note(row)
+        + f"  {recovery}")
 
 
 def render(result: dict) -> list[str]:
@@ -829,9 +953,9 @@ def unknown_line(names: list) -> str:
 
 
 SETTLE = ("A lost start stays until its item has a later job or is closed or parked; one that is "
-          "merged without review, until a review verdict at the merged head. Settled without a "
-          "job: `st work item comment ITEM --file F` with a line `PARKED: why` or "
-          "`DONE BY HAND: why`.")
+          "merged without review, until a review verdict or an independent approval at the merged "
+          "head. Settled without a job: `st work item comment ITEM --file F` with a line "
+          "`PARKED: why` or `DONE BY HAND: why`.")
 
 
 def metrics(root, *, now=None) -> str:

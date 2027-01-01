@@ -1,4 +1,5 @@
 """Controller reads before a drained job has a credential environment."""
+from forge_fixtures import FORGEJO
 import os
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def test_drained_binding(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_preflight.ForgejoAPI, '__call__', read)
     monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
     req = ephemeral.Request('task', 'item-1', repo='owner/repo')
-    assert cli._request_forge(req, cfg=cfg) == 'forgejo'
+    assert cli._request_forge(req, cfg=cfg) == FORGEJO
     cli._spawn_drop_landed_resume(rec, cfg=cfg)
     assert cli._spawn_task_publication_binding(rec, cfg=cfg)['branch'] == 'topic'
     assert len(paths) == 3 and all(not p.exists() for p in paths)
