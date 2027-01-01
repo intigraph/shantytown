@@ -95,7 +95,7 @@ def classify(rows, state, *, ready_hauls=False) -> dict:
     return {"p0": _tally(0, outcomes), "p1": _tally(1, outcomes)}
 
 
-def evidence(root, rows, policy, *, stamp, live, sources, open_heads, forge_token) -> dict:
+def evidence(root, rows, policy, *, stamp, sources, open_heads, forge_token) -> dict:
     """The census record. Raises when a local input cannot be read in full."""
     pool = eph.pool_state(root, strict=True)
     policy = eph.pooled(policy, pool)
@@ -128,8 +128,10 @@ def evidence(root, rows, policy, *, stamp, live, sources, open_heads, forge_toke
     counts = classify(rows, state, ready_hauls=policy.ready_hauls)
     total = ordinary = 0
     if not eph.pool_refusal(pool):
-        total, ordinary = recruit.slot_room(
-            root, policy, live, eph.tickets(root, strict=True), pool=pool, now=stamp)
+        # The queue first, then the jobs, both now. With the jobs from the start
+        # of the pass, a ticket launched since then would hold no slot at all.
+        queued = eph.tickets(root, strict=True)
+        total, ordinary = recruit.slot_room(root, policy, None, queued, pool=pool, now=stamp)
     return {"complete": not any(row["unknown"] for row in counts.values()), "timestamp": stamp,
             "recruit": policy.recruit, "label_required": policy.require_ready_label is not None,
             "room": {"total": total, "ordinary": ordinary}, **counts}

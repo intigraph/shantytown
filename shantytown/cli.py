@@ -25686,7 +25686,7 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
         if getattr(tracker, "skipped_stores", None):
             raise cv.Unknown("ready items of an extra store were not read")
         return demand.evidence(
-            root, rows, cfg.ephemeral, stamp=stamp, live=live,
+            root, rows, cfg.ephemeral, stamp=stamp,
             sources=forges.inventory(cfg.velocity_repos).values(), open_heads=forges.open_heads,
             forge_token=_recruit_forge_token(cfg.ephemeral, cfg))
 

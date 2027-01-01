@@ -22,8 +22,8 @@ OPEN = policy(max_agents=4)
 ON = vf.Source("github.com", "o/n", "github")
 
 
-def evidence(root, rows, pol=SPRINT, *, heads=(), sources=(ON,), live=(), token=False):
-    return rd.evidence(root, rows, pol, stamp=NOW, live=list(live), sources=sources,
+def evidence(root, rows, pol=SPRINT, *, heads=(), sources=(ON,), token=False):
+    return rd.evidence(root, rows, pol, stamp=NOW, sources=sources,
                        open_heads=lambda source: None if heads is None else list(heads),
                        forge_token=token)
 
@@ -79,12 +79,11 @@ def test_an_earlier_job_is_attempted_and_not_ineligible(tmp_path, archive, chang
 
 
 def test_reserved_room_does_not_hide_p1_demand(tmp_path):
-    live = [dict(name="eph-task-bbbbbb", state=eph.LIVE, item="x", priority=1, harness="codex"),
-            dict(name="eph-task-cccccc", state=eph.LIVE, item="y", priority=1, harness="codex")]
-    for job in live:
-        eph.write(tmp_path, job)
+    for suffix in "bc":
+        eph.write(tmp_path, dict(name="eph-task-" + suffix * 6, state=eph.LIVE, item=suffix * 2,
+                                 priority=1, harness="codex"))
     pol = replace(SPRINT, priority_slots=2)
-    got = evidence(tmp_path, [sprint_task("a"), sprint_task("b", priority=1)], pol, live=live)
+    got = evidence(tmp_path, [sprint_task("a"), sprint_task("b", priority=1)], pol)
     assert got["room"] == {"total": 2, "ordinary": 0}
     assert counts(got, "p0") == counts(got, "p1") == (1, 0, 0, 0)
 
