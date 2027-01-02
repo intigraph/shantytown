@@ -26,6 +26,8 @@ from .work_item import exact, opaque_id
 
 #: How long one reap pass may start new filings. The rest wait for the next pass.
 BUDGET_S = 30
+#: sd's exit code for an item that does not exist. An outage has other codes.
+SD_NOT_FOUND = 3
 
 
 def public_summary(summary):
@@ -90,13 +92,35 @@ def _lookup(tracker, fields):
     result = tracker._bd("list", "--json", "--all", "--title-contains",
                          fields["title"].split(":")[0], "--limit", "2")
     if result.returncode:
-        return None
+        raise RuntimeError("the board could not be searched")
     page = json.loads(result.stdout)
     if page["has_more"] is False and page["total"] == len(page["issues"]) == 1:
         return opaque_id(page["issues"][0]["id"])
 
 
-def _deliver(db, key, fields, tracker_of, source):
+class SourceAbsent(Exception):
+    """The board answered that the reviewed item does not exist. An outage is no answer."""
+
+
+def _read_source(tracker, source):
+    # prove_store only shows which store is configured: it passes while that store
+    # is down. This read is what shows that the board answers.
+    tracker.prove_store()
+    try:
+        exact(tracker, source)
+    except Exception:
+        if tracker._bd("show", source, "--json").returncode == SD_NOT_FOUND:
+            raise SourceAbsent from None
+        raise
+
+
+def _deliver(db, key, fields, tracker, source):
+    """True when filed, False when a person must decide. Raises on a failed read,
+    which a later pass may repeat: the row below stops a second creation."""
+    if not db.execute("SELECT 1 FROM filings WHERE key=?", (key,)).fetchone():
+        # Before the row. A row means that a creation may have been sent, so one
+        # written ahead of a failed read ended the filing without ever sending it.
+        _read_source(tracker, source)
     # Commit before either remote mutation. Only the insert winner may write,
     # including when a concurrent reap sees an unanswered request.
     with db:
@@ -107,11 +131,6 @@ def _deliver(db, key, fields, tracker_of, source):
     if state == "filed":
         return True
     fields = json.loads(saved)
-    tracker = tracker_of()
-    if not isinstance(tracker, SdTracker):
-        return False
-    tracker.prove_store()
-    exact(tracker, source)
     if fresh:
         try:
             # Creation cannot set a lane. A crash before the guarded update
@@ -146,6 +165,35 @@ def _deliver(db, key, fields, tracker_of, source):
     return True
 
 
+def _file(root, requests, tracker, source):
+    path = Path(root) / "review-followups.sqlite3"
+    path.touch(mode=0o600, exist_ok=True)
+    filed = waiting = 0
+    with closing(sqlite3.connect(path, timeout=2)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS filings (key TEXT PRIMARY KEY, "
+                   "fields TEXT NOT NULL, item TEXT, state TEXT NOT NULL)")
+        for key, fields in requests.items():
+            try:
+                if _deliver(db, key, fields, tracker, source):
+                    filed += 1
+                    continue
+            except SourceAbsent:
+                return dict(state="refused", reason="the source item is not on the board")
+            except Exception:
+                waiting += 1
+                print(f"Review follow-up {key[:16]} waits: the board or the ledger "
+                      "could not be read.", file=sys.stderr)
+                continue
+            print(f"Review follow-up {key[:16]} pending. Check the private ledger "
+                  "before any manual action.", file=sys.stderr)
+    outcome = dict(state="filed", requested=len(requests), filed=filed)
+    if waiting:
+        outcome.update(state="pending", reason="a read failed; the next pass reads again")
+    elif filed < len(requests):
+        outcome.update(state="unproved", reason="see the private ledger before any manual action")
+    return outcome
+
+
 def consume(root, rec, spec, result, tracker_of):
     """Called only for an ended or signature-confirmed review. Never raises.
 
@@ -159,56 +207,52 @@ def consume(root, rec, spec, result, tracker_of):
         if not requests:
             return dict(state="refused",
                         reason="the report does not match the review bound at launch")
-        filed = 0
-        path = Path(root) / "review-followups.sqlite3"
-        path.touch(mode=0o600, exist_ok=True)
-        with closing(sqlite3.connect(path, timeout=2)) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS filings (key TEXT PRIMARY KEY, "
-                       "fields TEXT NOT NULL, item TEXT, state TEXT NOT NULL)")
-            for key, fields in requests.items():
-                try:
-                    if _deliver(db, key, fields, tracker_of, rec["item"]):
-                        filed += 1
-                        continue
-                except Exception:
-                    pass
-                print(f"Review follow-up {key[:16]} pending. Check the private ledger "
-                      "before any manual action.", file=sys.stderr)
-        outcome = dict(state="filed", requested=len(requests), filed=filed)
-        if filed < len(requests):
-            outcome.update(state="unproved", reason="see the private ledger before any manual action")
-        return outcome
     except Exception as error:
         print("Review follow-up intake unknown. Reconcile the private review report.",
               file=sys.stderr)
         return dict(state="unproved", reason=f"intake failed ({type(error).__name__})")
+    try:
+        tracker = tracker_of()
+        if not isinstance(tracker, SdTracker):
+            return dict(state="refused", reason="only the Seeds tracker can file follow-ups")
+        return _file(root, requests, tracker, rec["item"])
+    except Exception as error:
+        # Nothing was sent, or the ledger says what was. Both are safe to repeat.
+        return dict(state="pending", requested=len(requests), filed=0,
+                    reason=f"board or ledger unavailable ({type(error).__name__})")
 
 
-def _pending(rec):
-    return (rec.get("job") == "review" and not rec.get("uid_binding")
-            and (rec.get("followup_filing") or {}).get("state") == "pending"
-            and (rec.get("result") or {}).get("cause") == "report")
+def awaits_filing(rec):
+    """Whether a later pass files this record. The archive keeps it hot until then."""
+    filing, result = rec.get("followup_filing"), rec.get("result")
+    return (rec.get("job") == "review" and isinstance(filing, dict) and isinstance(result, dict)
+            and filing.get("state") == "pending" and result.get("cause") == "report"
+            # An isolated review has a protected launch spec. Only consume compares
+            # the record with it, and only consume writes this count.
+            and (not rec.get("uid_binding") or "requested" in filing))
 
 
 def _settle(root, name, outcome):
     """Two passes can overlap. The one that only read back must not hide a filing."""
     with ephemeral.lock(root):
         current = ephemeral.read(root, name)
-        if current and (current.get("followup_filing") or {}).get("state") != "filed":
+        saved = (current or {}).get("followup_filing") or {}
+        if current and saved.get("state") != "filed" and saved != outcome:
             current["followup_filing"] = outcome
             ephemeral.write(root, current)
 
 
 def file_pending(root, tracker_of, *, clock=time.monotonic):
-    """File what ended attended reviews asked for. Returns lines for the pass.
+    """File what ended reviews still ask for. Returns lines for the pass.
 
-    Such a job has no protected launch spec. Its launch request is its ledger
+    An attended job has no protected launch spec. Its launch request is its ledger
     record, which also authorizes its landing. _requests still compares the
-    reported head, and the separately bound target where the forge has one."""
-    rows = ephemeral.records(root, only=_pending)
+    reported head, and the separately bound target where the forge has one. An
+    isolated job is here only after consume compared its record with its spec."""
+    rows = ephemeral.records(root, only=awaits_filing)
     if not rows:
         return []
-    # Before any ledger row exists, an unavailable board costs only a delay.
+    # One answer for every record: a store that is not proved costs only a delay.
     try:
         tracker = tracker_of()
         if isinstance(tracker, SdTracker):
@@ -222,9 +266,7 @@ def file_pending(root, tracker_of, *, clock=time.monotonic):
         name, result = rec["name"], rec["result"]
         outcome = (consume(root, rec, dict(principal=name, request=rec, review=rec),
                            dict(verdict=result["verdict"], summary=result["summary"],
-                                review=dict(head=rec.get("reviewed_head"))), lambda: tracker)
-                   if isinstance(tracker, SdTracker)
-                   else dict(state="refused", reason="only the Seeds tracker can file follow-ups"))
+                                review=dict(head=rec.get("reviewed_head"))), lambda: tracker))
         outcome = outcome or dict(state="unproved", reason="no tagged follow-up in the recorded report")
         try:
             _settle(root, name, outcome)

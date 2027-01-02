@@ -213,6 +213,11 @@ def keep_reason(root, rec: dict, now: float, *, over=frozenset()) -> str | None:
     if comment.get("state") in ("queued", "posting"):
         # The controller posts queued verdict comments from hot records only.
         return VERDICT_COMMENT_PENDING
+    from .review_followups import awaits_filing
+    if awaits_filing(rec):
+        # The reap pass files from hot records only. A board that was down for
+        # longer than the archive window lost every filing that waited for it.
+        return "review follow-up filing pending"
     # The replacement ticket owns delivery. No result event is emitted
     # for the abandoned launch whose record proved worktree ownership.
     handoff = rec.get("requeued_as") and eph.launch_requeued(rec["result"])

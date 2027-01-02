@@ -1,10 +1,13 @@
+import hashlib
 import json
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from shantytown import cli, ephemeral as eph, review_followups as follow, review_scope as scope
+from shantytown import (cli, ephemeral as eph, ephemeral_archive as archive,
+                        publication_providers as providers, review_followups as follow,
+                        review_scope as scope)
 from shantytown.sd import SdTracker
 from tests.test_ephemeral import _rec, _st, store  # noqa: F401
 
@@ -14,6 +17,14 @@ class Board(SdTracker):
         self.fault = fault
         self.creates, self.moves, self.items = [], [], {}
         self.lookups = 0
+        self.sources = {"task-1", "it-1"}
+        self.reads_left = None  # None: the board answers. A number: it fails after so many reads.
+
+    def _answers(self):
+        if self.reads_left is None:
+            return True
+        self.reads_left -= 1
+        return self.reads_left >= 0
 
     def prove_store(self):
         if self.fault == "authority":
@@ -21,7 +32,9 @@ class Board(SdTracker):
         return True
 
     def get(self, ident):
-        if ident in ("task-1", "it-1"):
+        if not self._answers():
+            raise LookupError("private diagnostic")
+        if ident in self.sources:
             return SimpleNamespace(id=ident)
         return self.items[ident]
 
@@ -29,6 +42,8 @@ class Board(SdTracker):
         self.creates.append(fields)
         if self.fault == "delivery":
             raise TimeoutError
+        if self.fault == "outage":
+            self.reads_left = 0
         ident = f"new-{len(self.creates)}"
         self.items[ident] = SimpleNamespace(id=ident, title=fields["title"],
             status=fields.get("status", "open"),
@@ -36,7 +51,7 @@ class Board(SdTracker):
             lane=None, revision=4, assignee=None)
         if self.fault == "crash":
             raise SystemExit
-        if self.fault == "create":
+        if self.fault in ("create", "outage"):
             raise TimeoutError
         return self.items[ident]
 
@@ -45,10 +60,17 @@ class Board(SdTracker):
         if self.fault == "denied":
             raise PermissionError
         self.items[ident].status, self.items[ident].lane = fields["status"], fields["lane"]
-        if self.fault == "update":
+        if self.fault == "update outage":
+            self.reads_left = 0
+        if self.fault in ("update", "update outage"):
             raise TimeoutError
 
     def _bd(self, *args):
+        # sd's exit codes: 7 when it cannot reach the board, 3 for an absent item.
+        if not self._answers():
+            return SimpleNamespace(returncode=7, stdout="")
+        if args[0] == "show":
+            return SimpleNamespace(returncode=0 if args[1] in self.sources else 3, stdout="")
         assert args[0] == "list"
         self.lookups += 1
         return SimpleNamespace(returncode=0, stdout=json.dumps(dict(
@@ -144,7 +166,6 @@ def test_no_authority_from_report(tmp_path, changes):
 
 
 @pytest.mark.parametrize("fault,creates,moves,item,state", [
-    ("authority", 0, 0, None, "pending"),
     ("delivery", 1, 0, None, "pending"),
     ("create", 1, 0, "new-1", "pending"),
     ("denied", 1, 1, "new-1", "pending"),
@@ -241,7 +262,7 @@ def review(store, monkeypatch):  # noqa: F811
         assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
                    "--repo", "o/n", "--pr", str(pr), "--head", head) == cli.OK
         rec, = [r for r in eph.records(root) if r["name"] not in known]
-        if forge != "github":
+        if providers.provider_for(forge).bound_review:
             rec["forge"] = forge
             eph.write(root, rec)
             eph.bind_review_target(root, rec)
@@ -394,3 +415,148 @@ def test_a_pass_starts_no_filing_after_its_budget(tmp_path):
     assert len(board.creates) == 1
     follow.file_pending(tmp_path, lambda: board, clock=lambda: next(ticks))
     assert len(board.creates) == 2
+
+
+# --- a board that is down loses no filing -------------------------------------
+
+def test_a_failed_read_writes_no_row_and_the_replay_files_once(tmp_path):
+    for board in (Board("authority"), Board()):
+        if not board.fault:
+            board.reads_left = 0
+        route(tmp_path, board)
+        assert ledger(tmp_path) == [] and not board.creates
+    board.reads_left = None
+    for _ in range(2):
+        route(tmp_path, board)
+        assert ledger(tmp_path) == [("new-1", "filed")] and len(board.creates) == 1
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("summary", [SUMMARY, CHANGES])
+def test_a_board_that_is_down_once_delays_the_filing(review, capsys, forge, summary):
+    board = Board()
+    board.reads_left = 0
+    name = review.report(summary, forge=forge)
+    result = eph.read(review.root, name)["result"]
+    review.reap(board)
+    waits = review.state(name)
+    assert waits["state"] == "pending" and (waits["requested"], waits["filed"]) == (1, 0)
+    err = capsys.readouterr().err
+    assert f"{name}: review follow-ups pending" in err and "private diagnostic" not in err
+    assert not board.creates
+    board.reads_left = None
+    for _ in range(2):
+        review.reap(board)
+        assert review.state(name) == {"state": "filed", "requested": 1, "filed": 1}
+        assert len(board.creates) == len(board.moves) == 1
+    assert eph.read(review.root, name)["result"] == result
+
+
+@pytest.mark.real_store  # The `sd` here is a script in the test's own folder.
+def test_a_configured_but_unreachable_store_is_not_proved(tmp_path, monkeypatch):
+    """`sd where` names the configured store without asking it."""
+    url, calls = "http://127.0.0.1:9", tmp_path / "calls"
+    sd = tmp_path / "sd"
+    sd.write_text(f"""#!/bin/sh
+echo "$*" >> {calls}
+case "$*" in
+  *where*) echo '{{"location_source": "--quipu", "quipu_url": "{url}", "prefix": "it"}}' ;;
+  *) echo "cannot reach quipu" >&2; exit 7 ;;
+esac
+""")
+    sd.chmod(0o755)
+    monkeypatch.setenv("SHANTY_SD_BIN", str(sd))
+    rec = _ended(tmp_path, "eph-review-down", item="it-1", followup_filing={"state": "pending"})
+    tracker = SdTracker(quipu=url, prefix="it")
+    assert tracker.prove_store()
+    line, = follow.file_pending(tmp_path, lambda: tracker)
+    assert "pending" in line and "show it-1" in calls.read_text()
+    assert "create" not in calls.read_text() and ledger(tmp_path) == []
+    assert eph.read(tmp_path, rec["name"])["followup_filing"]["state"] == "pending"
+
+
+def _archive(root, name):
+    """The archive pass over a record that only its filing can keep hot."""
+    events = root / "events"
+    events.mkdir(exist_ok=True)
+    key = hashlib.sha256(f"ephemeral:{name}:result".encode()).hexdigest()
+    (events / f"ev-key-{key}.json").write_text(json.dumps({"delivered": True}))
+    rec = eph.read(root, name)
+    now = rec["ended_at"] + archive.ARCHIVE_AFTER_S + 3600
+    reason = archive.keep_reason(root, rec, now)
+    archive.archive_pass(root, now)
+    assert (archive.archived_path(root, name) is None) == (reason is not None)
+    return reason
+
+
+def test_an_outage_longer_than_the_archive_window_loses_nothing(tmp_path):
+    board = Board()
+    name = _ended(tmp_path, "eph-review-long", item="it-1", followup_filing={"state": "pending"})["name"]
+    assert _archive(tmp_path, name) == "review follow-up filing pending"
+    board.reads_left = 0
+    follow.file_pending(tmp_path, lambda: board)
+    assert _archive(tmp_path, name) == "review follow-up filing pending"
+    board.reads_left = None
+    follow.file_pending(tmp_path, lambda: board)
+    assert len(board.creates) == 1
+    assert _archive(tmp_path, name) is None
+    follow.file_pending(tmp_path, lambda: board)
+    assert len(board.creates) == 1
+
+
+@pytest.mark.parametrize("filing", [None, "pending", {"state": "filed"}, {"state": "refused"},
+                                    {"state": "unproved"}])
+def test_a_settled_or_malformed_filing_does_not_keep_a_record_hot(tmp_path, filing):
+    name = _ended(tmp_path, "eph-review-over", followup_filing=filing)["name"]
+    assert _archive(tmp_path, name) is None
+
+
+def test_a_crash_before_the_item_is_noted_creates_no_second_one(review):
+    board = Board("crash")
+    name = review.report()
+    with pytest.raises(SystemExit):
+        review.reap(board)
+    assert ledger(review.root) == [(None, "pending")] and len(board.items) == 1
+    assert review.state(name) == {"state": "pending"}
+    board.fault = None
+    for _ in range(2):
+        review.reap(board)
+        assert len(board.creates) == 1 and ledger(review.root) == [("new-1", "pending")]
+        assert review.state(name)["state"] == "unproved"
+
+
+@pytest.mark.parametrize("fault,settled", [("outage", "unproved"), ("update outage", "filed")])
+def test_a_failed_read_back_waits_and_sends_nothing_again(review, fault, settled):
+    board = Board(fault)
+    name = review.report()
+    review.reap(board)
+    assert review.state(name)["state"] == "pending"
+    review.reap(board)
+    assert review.state(name)["state"] == "pending"
+    board.fault, board.reads_left = None, None
+    review.reap(board)
+    assert review.state(name)["state"] == settled
+    assert len(board.creates) == 1 and len(board.moves) == (settled == "filed")
+
+
+def test_an_outage_between_two_findings_keeps_the_second(tmp_path):
+    board = Board()
+    # The source, then the new item before and after it is opened.
+    board.reads_left = 3
+    summary = SUMMARY + "\n2. [P2 low-risk] Fix typo | Cosmetic. Check text."
+    route(tmp_path, board, summary)
+    assert ledger(tmp_path) == [("new-1", "filed")]
+    board.reads_left = None
+    for _ in range(2):
+        route(tmp_path, board, summary)
+        assert ledger(tmp_path) == [("new-1", "filed"), ("new-2", "filed")]
+        assert [fields["priority"] for fields in board.creates] == [3, 2]
+
+
+def test_an_absent_source_item_is_refused_and_not_waited_for(review):
+    board = Board()
+    board.sources.clear()
+    name = review.report()
+    review.reap(board)
+    assert review.state(name) == {"state": "refused", "reason": "the source item is not on the board"}
+    assert not board.creates and ledger(review.root) == []

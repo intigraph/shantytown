@@ -1450,9 +1450,9 @@ The job record is the source of truth. It starts at
 `<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours
 ago, has a recorded result and its keyed result event was delivered. The
 worktree must be gone and any mini retired. Pending final verification, item
-status writes and queued or posting verdict comments keep records hot. So does a
-rejection that is not on the tracker, while it can still hold a landing (see
-**Recorded reviews**).
+status writes, queued or posting verdict comments and pending review follow-up
+filings keep records hot. So does a rejection that is not on the tracker, while
+it can still hold a landing (see **Recorded reviews**).
 Pending or unknown terminal reconciliation holds a record only while the
 consumer is enabled. Otherwise the archive preserves the request as evidence.
 A job undergoing settings retirement waits until a later pass.
@@ -6724,16 +6724,17 @@ review of the same finding on that PR reuses the original filing even if
 the head or line number changed. Filing has no effect on the verdict or on
 landing.
 
-An isolated review files when the controller reads its signed result. An
-attended review ends in its own report command, which files nothing: it leaves
-a request on the job's record, and the next reap pass files it. The record's
+An isolated review files when the controller reads its signed result, and
+waits for the reap pass if the board cannot be read then. An attended review
+ends in its own report command, which files nothing: it leaves a request on the
+job's record, and the next reap pass files it. The record's
 `followup_filing.state` says what happened:
 
 | State | Meaning |
 |---|---|
-| `pending` | Requested. The next reap pass files it. It stays here while the board is unavailable. |
+| `pending` | Requested. The next reap pass files it. It stays here, and its record out of the archive, while the board cannot be read. |
 | `filed` | Every distinct tagged finding has its task in Later. |
-| `refused` | Nothing was sent: the report does not match the review bound at launch, or the tracker is not Seeds. |
+| `refused` | Nothing was sent: the report does not match the review bound at launch, the board has no such source item, or the tracker is not Seeds. |
 | `unproved` | At least one filing is uncertain. A person reconciles it; st does not try again. |
 
 A review that ended before st recorded such requests has no state and is never
@@ -6747,6 +6748,8 @@ search Seeds for the title marker and compare the full description before
 acting. The controller creates a blocked task because `sd create` cannot set
 a lane. After verifying the task, it opens it in Later with one update guarded
 by the observed revision. A crash or refusal can leave a blocked task pending.
-Replay only reads back the result. During manual reconciliation, verify the
-task and set both status and lane in one revision-guarded update. Never open
-the task separately.
+st reads the source item before it saves a row, so a board that is down at that
+point delays the filing. A board that fails during the creation can leave a row
+without an item. Replay only reads back the result. During manual
+reconciliation, verify the task and set both status and lane in one
+revision-guarded update. Never open the task separately.
