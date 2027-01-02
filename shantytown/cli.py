@@ -8679,12 +8679,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 a.hold = True
                 print("  hold: the work item or the brief says \"opens with hold\"")
             if (req.job == "task" and getattr(snapshot, "issue_type", None) != "haul"
-                    and getattr(snapshot, "status", None) == "deferred"):
+                    and getattr(snapshot, "status", None) == "deferred"
+                    and not (getattr(a, "despite_blocker", None) or "").strip()):
+                # The override starts the job beside the deferral, which then stays.
                 from . import job_deferral
                 shown = getattr(a, "_spawn_item_shown", None)
                 a._deferral = job_deferral.release(
-                    snapshot, shown[1] if shown else {}, _spawn_reader(a),
-                    dry_run=a.dry_run, read_only=read_only)
+                    snapshot, shown[1] if shown else None, _spawn_reader(a),
+                    dry_run=a.dry_run, read_only=read_only, queued=ticket is not None)
                 if not a.dry_run:
                     # PR adoption and the job claim must use the reopened revision.
                     context = _spawn_item_context(a, req.item)
@@ -8692,7 +8694,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     if (getattr(current, "status", None) != "open" or current.defer_until
                             or getattr(current, "blocker_kind", None)
                             or current.revision != snapshot.revision + 1):
-                        raise eph.Refused(f"{req.item}: {a._deferral}, reopen not confirmed")
+                        raise (eph.Passing if ticket else eph.Refused)(
+                            f"{req.item}: {a._deferral}, reopen not confirmed")
                     snapshot = current
             return context
 
@@ -10036,7 +10039,8 @@ def _spawn_item_state(a, item) -> str:
     from .work_item import exact
     try:
         at = time.time()
-        found = exact(_tracker(a), item)
+        tracker = _tracker(a)
+        found = exact(tracker, item)
     except ItemNotFound:
         return "missing"
     except LookupError as e:
@@ -10052,6 +10056,12 @@ def _spawn_item_state(a, item) -> str:
     if (getattr(found, "status", None) or "").lower() in CLOSED_STATUSES:
         return "closed"
     why = start_condition(vars(found), time.time())
+    if why and getattr(found, "status", None) == "deferred":
+        from .job_deferral import holding
+        if not (held := holding(found, tracker)):
+            return "open"           # the launch reopens it, or keeps the ticket
+        if not held.startswith("waiting until"):
+            why += "; " + held
     return WAITS + why if why else "open"
 
 

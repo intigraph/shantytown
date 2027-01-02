@@ -1803,6 +1803,15 @@ alert's ticket stays as its signed intent froze it. A job that runs is never sto
   the item itself is read, at most every five minutes. Reviews and applies are not held,
   because the item often waits for them, and a job queued with `--despite-blocker` is not
   held either.
+- **A deferral that has ended** holds nothing. When a task job is started, queued, retried or
+  drained, a `deferred` item whose date has passed is set to open and loses its date, in one
+  write that only succeeds on the revision that was read. The job record says
+  `deferral ended at T`. A plain date counts from 00:00 UTC of that day; a time without a time
+  zone is unreadable. A dependency, gate, hold, open question or unmet `resume_when` still
+  holds the item, and so does one that could not be read: a start by hand is refused with the
+  reason and the time, and a queued ticket keeps waiting and shows both. An item whose status
+  is open is never changed or refused here, whatever its date. `--dry-run` writes nothing, and
+  with `--despite-blocker` the job starts beside the deferral, which stays.
 - A ticket that becomes P0, or whose item stops waiting, starts a drain when a
   slot is free for it.
 

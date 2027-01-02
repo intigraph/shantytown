@@ -138,7 +138,8 @@ def follow(root, rows: dict, at: float, now: float, *, wanted=()) -> list[dict]:
         if (row := rows.get(t["item"])) is not None and eph.holds_back(t):
             held = t.get("waits_on") or {}
             if why := start_condition(row, now):
-                if why != held.get("why"):
+                # The drain may add what else holds a deferred item after "; ".
+                if why != held.get("why") and not (held.get("why") or "").startswith(why + "; "):
                     new = dict(new, waits_on={"why": why, "until": now + HOLD_S})
             elif held and not held["why"].startswith(BLOCKER):
                 new = {k: v for k, v in new.items() if k != "waits_on"}

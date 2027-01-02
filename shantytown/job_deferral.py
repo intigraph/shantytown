@@ -6,11 +6,11 @@ from . import seeds_gates
 from .ask_visibility import is_ask, label_names
 from .deferral_notes import MARKER_PREFIX, parse_provenance
 from .deferrals import _CONDITION, parse_condition
-from .ephemeral import Refused
+from .ephemeral import Passing, Refused
 from .protocols import BLOCKER_KIND_LABELS
 from .recruit import _HOLD
 from .unblocked_events import HOLDING_LABEL, TOPIC_LABELS
-from .work_item import exact, refuse_open_admission
+from .work_item import exact, refuse_open_admission, show_with_comments
 
 
 def _instant(value):
@@ -81,16 +81,44 @@ def _clear(item, raw, tracker, now):
     return {"remove_labels": [parked]} if timed_park else {}
 
 
-def release(item, raw, tracker, *, dry_run, read_only):
+def _ended(item, raw, tracker):
+    """The fields that reopening changes besides status and date. ValueError says what holds."""
+    until = getattr(item, "defer_until", None)
+    if not until:
+        raise ValueError("no time given")
+    now = datetime.now(timezone.utc)
+    _elapsed(until, now)
+    if raw is None:
+        if callable(getattr(tracker, "show_with_comments", None)):
+            # A plain read came back instead. It cannot show a gate.
+            raise ValueError("holds unknown")
+        raw = {}
+    return _clear(item, raw, tracker, now)
+
+
+def holding(item, tracker):
+    """What still holds a deferred item for a queued job, or "". Reads only.
+
+    The drain passed over every deferred item, so a queued job waited past the
+    end of the deferral until the queue age limit dropped it."""
+    try:
+        raw = None
+        if getattr(item, "defer_until", None):
+            _elapsed(item.defer_until, datetime.now(timezone.utc))
+            if callable(getattr(tracker, "show_with_comments", None)):
+                item, raw = show_with_comments(tracker, item.id)
+        _ended(item, raw, tracker)
+    except Exception as error:  # noqa: BLE001 -- an unread hold keeps the ticket waiting
+        return str(error) or type(error).__name__
+    return ""
+
+
+def release(item, raw, tracker, *, dry_run, read_only, queued=False):
     """Return the launch note. The caller refreshes its cached snapshot after a write."""
     until = getattr(item, "defer_until", None)
     prefix = f"{item.id} deferred until {until or '(no time)'}"
     try:
-        if not until:
-            raise ValueError("no time given")
-        now = datetime.now(timezone.utc)
-        _elapsed(until, now)
-        fields = _clear(item, raw, tracker, now)
+        fields = _ended(item, raw, tracker)
         if read_only:
             raise ValueError("read-only job cannot reopen item")
         revision = getattr(item, "revision", None)
@@ -99,6 +127,7 @@ def release(item, raw, tracker, *, dry_run, read_only):
         if not dry_run:
             tracker.update(item.id, status="open", defer_until="", if_revision=revision, **fields)
     except Exception as error:
-        # A timeout may have committed. Never retry against a newer revision.
-        raise Refused(f"{prefix}: {error}") from error
+        # A timeout may have committed. Never retry against a newer revision. A queued
+        # ticket keeps its place: its next check reads the item afresh.
+        raise (Passing if queued else Refused)(f"{prefix}: {error}") from error
     return f"deferral ended at {until}"
