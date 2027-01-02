@@ -46,12 +46,13 @@ from .query_identity import declared_command
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from .tmux import shell_foreground
+from .tmux import SHELL_COMMANDS, shell_foreground
 from . import triage
 from . import workflow
 from .answer import CouldNotLook, PartialAnswer
@@ -1561,7 +1562,8 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
                                   [e for e in got if not is_governance(e.reason)], me,
                                   stood_down=stood_down, stopped=stopped, now=now,
                                   verdicts=verdicts, pool=declared,
-                                  jobs_available=bool(snapshot), leave_on_lane=leave)
+                                  jobs_available=bool(snapshot), leave_on_lane=leave,
+                                  root=root)
         if extra:
             reason = reason + "\n\n" + extra
     payload = json.dumps({"decision": "block", "reason": reason})
@@ -1590,18 +1592,113 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     return 0
 
 
+# Any of these on the visible screen means the program's model calls fail. The
+# runtime's own banner checks read the last rows only and know fewer wordings: a
+# codex pane that said "You've hit your usage limit" read as idle. As a proof of
+# life that is not enough, so the whole screen counts here. A healed banner or a
+# quoted one costs a line the administrator also got before, never a lost worker.
+_CALLS_FAIL = re.compile(
+    r"login expired|/login\b|limit reached|hit your .{0,40}limit|api error", re.I)
+
+
+def _proven_able(root, panes, card, states) -> bool:
+    """Does the PROGRAM in this card's pane answer as able to work, in one of
+    `states`? A pane that exists proves nothing: a worker was once hidden from
+    the administrator while its lead's pane held a bare shell, a login that had
+    expired or a spent usage budget. Everything unread or unclear is False."""
+    from . import feed_check, stop_failure
+    try:
+        if root is None or card.retired or not card.pane or not panes.exists(card.pane):
+            return False
+        # shell_foreground reads "could not ask" as "no shell"; a proof cannot.
+        foreground = panes.foreground(card.pane)
+        if not foreground or foreground in SHELL_COMMANDS:
+            return False
+        if (stop_failure.state(root, card.name) not in ("", stop_failure.RECOVERED)
+                or feed_check.haul_hold_reason(root, card.name)):
+            return False
+        screen = panes.capture(card.pane, attrs=True)
+        plain = triage.strip_attrs(screen)
+        if _CALLS_FAIL.search(" ".join(plain.split())):
+            return False
+        runtime = ClaudeRuntime(panes, lambda _card: None, root=root)
+        return triage.work_state(
+            screen, runtime.shows_ready_ui(plain),
+            awaiting=runtime.awaiting_answer(plain), auth_dead=runtime.auth_dead(plain),
+            limited=runtime.limit_reached(plain)) in states
+    except Exception as exc:  # noqa: BLE001 — an unread pane is no proof
+        print(f"stop_event: {card.name} not proven able to work ({type(exc).__name__})",
+              file=sys.stderr)
+        return False
+
+
+def _idle_unheard(root, panes, card, candidate, senders) -> bool:
+    """Is this an idle worker that no event of this batch speaks about? A stop
+    that was routed here is never taken off the list, whoever leads its sender."""
+    return (candidate.state == workflow.AgentState.IDLE and not candidate.rose
+            and candidate.agent not in senders
+            and _proven_able(root, panes, card, (triage.IDLE,)))
+
+
+def _fed_by_own_lead(root, reg, panes, agents, candidates, events, me) -> dict[str, str]:
+    """Idle worker -> its lead, only where that lead is PROVEN alive: its program
+    is able to work and its running hooks will drain (_lead_is_up)."""
+    cards = {a.name: a for a in agents}
+    senders = {e.frm for e in events}
+    drains, alive, fed = _lead_is_up(reg, panes), {}, {}
+    for c in candidates:
+        card = cards.get(c.agent)
+        lead = cards.get(getattr(card, "reports_to", None))
+        if lead is None or lead.name == me or c.state != workflow.AgentState.IDLE:
+            continue
+        if lead.name not in alive:
+            try:
+                alive[lead.name] = (_proven_able(root, panes, lead, (triage.IDLE, triage.BUSY))
+                                    and bool(drains(lead.name)))
+            except Exception as exc:  # noqa: BLE001 — must never cost the stops
+                print(f"stop_event: wiring of {lead.name} UNKNOWN ({type(exc).__name__})",
+                      file=sys.stderr)
+                alive[lead.name] = False
+        if alive[lead.name] and _idle_unheard(root, panes, card, c, senders):
+            fed[c.agent] = lead.name
+    return fed
+
+
+def _own_idle_workers(root, reg, panes, plate, events, me, *, stood_down, stopped,
+                      now, pool, jobs_available) -> str:
+    """A lead's half of _fed_by_own_lead: its own idle workers, which the
+    administrator's list leaves to it. '' when there are none or on any failure,
+    so a lead's drain is then what it always was."""
+    try:
+        mine = {a.name: a for a in reg.all().at_least()
+                if a.name != me and a.reports_to == me}
+        if stood_down or not mine:
+            return ""
+        senders = {e.frm for e in events}
+        idle = [c for c in workflow.classify(list(mine.values()), panes, plate,
+                                             stopped=stopped, now=now)
+                if _idle_unheard(root, panes, mine[c.agent], c, senders)]
+        return workflow.prioritize(idle, pool=pool, jobs_available=jobs_available).render()
+    except Exception as exc:  # noqa: BLE001 — the stops themselves must still arrive
+        print(f"stop_event: own idle workers UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+        return ""
+
+
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       stood_down: bool = False, stopped=None,
                       now: float | None = None, verdicts: dict | None = None,
                       pool: bool = False, jobs_available=True,
-                      leave_on_lane=frozenset()) -> str:
+                      leave_on_lane=frozenset(), root=None) -> str:
     """Admin-only: a prioritized workflow over fleet state, appended to the drained
-    stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
+    stop events. A lead gets only its own idle workers (_own_idle_workers). Returns
+    '' for a card with no reports, or when nothing is actionable. NEVER
     raises — a down ranker degrades to the rule-based order; the hook must idle or
     deliver, never wedge on a backend."""
     try:
         if reg.get(me).role != "administrator":
-            return ""
+            return _own_idle_workers(root, reg, panes, plate, events, me,
+                                     stood_down=stood_down, stopped=stopped, now=now,
+                                     pool=pool, jobs_available=jobs_available)
     except LookupError:
         return ""                                 # unknown identity -> no enrichment
     # A short roster is still worth prioritizing, but it must SAY it is short: the
@@ -1624,6 +1721,13 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
     candidates = workflow.fold_events(
         candidates, events, ready={name for name, state in (verdicts or {}).items()
                                    if state == triage.IDLE})
+    # A stood-down fleet is fed by nobody, so there is nothing to hand to a lead.
+    fed = {} if stood_down else _fed_by_own_lead(root, reg, panes, agents,
+                                                 candidates, events, me)
+    if fed:
+        candidates = [c for c in candidates if c.agent not in fed]
+        print("  note: idle worker(s) left to their own lead: " + ", ".join(
+            f"{name} ({lead})" for name, lead in sorted(fed.items())), file=sys.stderr)
     try:
         # `at_least()`, not `exact()`: a partial weighting is USABLE here — the
         # rule-based order still stands underneath it and an unweighed candidate
@@ -1773,6 +1877,15 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         owners = {me, *(event.frm for event in batch)}
         if role == "administrator":
             owners.update(agent.name for agent in reg.all().exact())
+        else:
+            # A lead is also shown its own idle workers. An unread roster leaves
+            # them out; it must not cost the lead the plates of its stop events.
+            try:
+                owners.update(agent.name for agent in reg.all().exact()
+                              if agent.reports_to == me)
+            except Exception as error:  # noqa: BLE001
+                print(f"roster of own reports unreadable: {type(error).__name__}",
+                      file=sys.stderr)
         plate = _plate_reader(root, require_complete=True, owners=sorted(owners))
     except (LookupError, OSError, PartialAnswer) as error:
         if event_ids is None:
