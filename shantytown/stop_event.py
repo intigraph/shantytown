@@ -50,6 +50,7 @@ import re
 import subprocess
 import sys
 import time
+from functools import cache
 from pathlib import Path
 
 from .tmux import SHELL_COMMANDS, shell_foreground
@@ -1473,7 +1474,8 @@ def _leave_on_lane(root, reg, me, holder, ident):
 
 def _drain(events: FilesEvents, me: str, reg=None, panes=None,
            shows_ready_ui=None, awaiting_answer=None, *, plate=None, rank=None,
-           stood_down: bool = False, stopped=None, event_ids=None, root=None) -> int:
+           stood_down: bool = False, stopped=None, event_ids=None, root=None,
+           told: list | None = None) -> int:
     """Deliver MY events — minus the ones whose sender is still working. For an
     administrator, also append a prioritized workflow over fleet state.
 
@@ -1490,6 +1492,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     whether to block, it only stops the enrichment demanding dispatch the operator
     has already declined (#29). The events themselves are delivered either way.
     `stopped` is the same shape, per agent — a `st agent stop` record reader (stopped.py).
+    `told` collects the stops this block reports as an idle agent with no open item.
     """
     now = time.time()
     verdicts: dict[str, str] = {}
@@ -1575,6 +1578,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     claimed = events.drain(me, lambda e: e.id in prepared_ids)
     if not claimed:
         return 0
+    idle = _reported_idle(claimed, verdicts, current_items)
     if {e.id for e in claimed} != prepared_ids:
         try:
             reason = _compose_reason(claimed, verdicts, now,
@@ -1586,9 +1590,12 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
             reason = "\n".join(
                 f"{e.id} {e.frm} {e.reason or 'stop'} {e.item or '?'} {e.detail or ''}"
                 for e in claimed)
+            idle = []                            # this text names no pane verdict
         payload = json.dumps({"decision": "block", "reason": reason})
     # Deliver to the MODEL via the block protocol. reason, never systemMessage.
     print(payload, flush=True)
+    if told is not None:
+        told.extend(idle)
     return 0
 
 
@@ -1621,6 +1628,10 @@ def _proven_able(root, panes, card, states) -> bool:
         plain = triage.strip_attrs(screen)
         if _CALLS_FAIL.search(" ".join(plain.split())):
             return False
+        # work_state reads "no input box on screen" as idle, so a startup banner or
+        # the last footer row alone passed for a lead that could take work.
+        if triage.input_state(screen) not in (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER):
+            return False
         runtime = ClaudeRuntime(panes, lambda _card: None, root=root)
         return triage.work_state(
             screen, runtime.shows_ready_ui(plain),
@@ -1632,56 +1643,79 @@ def _proven_able(root, panes, card, states) -> bool:
         return False
 
 
-def _idle_unheard(root, panes, card, candidate, senders) -> bool:
-    """Is this an idle worker that no event of this batch speaks about? A stop
-    that was routed here is never taken off the list, whoever leads its sender."""
-    return (candidate.state == workflow.AgentState.IDLE and not candidate.rose
-            and candidate.agent not in senders
-            and _proven_able(root, panes, card, (triage.IDLE,)))
+#: How long a told lead keeps its idle worker off the administrator's list. A lead
+#: that did nothing with it, or lost the text to a cleared context, must not hide
+#: the worker for good.
+TOLD_FOR = 30 * 60
 
 
-def _fed_by_own_lead(root, reg, panes, agents, candidates, events, me) -> dict[str, str]:
-    """Idle worker -> its lead, only where that lead is PROVEN alive: its program
-    is able to work and its running hooks will drain (_lead_is_up)."""
-    cards = {a.name: a for a in agents}
-    senders = {e.frm for e in events}
-    drains, alive, fed = _lead_is_up(reg, panes), {}, {}
-    for c in candidates:
-        card = cards.get(c.agent)
-        lead = cards.get(getattr(card, "reports_to", None))
-        if lead is None or lead.name == me or c.state != workflow.AgentState.IDLE:
-            continue
-        if lead.name not in alive:
-            try:
-                alive[lead.name] = (_proven_able(root, panes, lead, (triage.IDLE, triage.BUSY))
-                                    and bool(drains(lead.name)))
-            except Exception as exc:  # noqa: BLE001 — must never cost the stops
-                print(f"stop_event: wiring of {lead.name} UNKNOWN ({type(exc).__name__})",
-                      file=sys.stderr)
-                alive[lead.name] = False
-        if alive[lead.name] and _idle_unheard(root, panes, card, c, senders):
-            fed[c.agent] = lead.name
-    return fed
+def _reported_idle(events, verdicts, items) -> list[tuple[str, float]]:
+    """(agent, stop time) of each plain stop that the block renders as `now: idle`
+    with no open item. Only the newest stop of an agent is rendered."""
+    latest = {e.frm: e for e in sorted(events, key=lambda e: (e.ts, e.id))
+              if not is_governance(e.reason)}
+    return [(e.frm, e.ts) for e in latest.values()
+            if e.ts and not e.reason and not e.rose
+            and verdicts.get(e.frm) == triage.IDLE and items.get(e.frm) == (None, None)]
 
 
-def _own_idle_workers(root, reg, panes, plate, events, me, *, stood_down, stopped,
-                      now, pool, jobs_available) -> str:
-    """A lead's half of _fed_by_own_lead: its own idle workers, which the
-    administrator's list leaves to it. '' when there are none or on any failure,
-    so a lead's drain is then what it always was."""
+def _told_path(root, worker) -> Path:
+    return Path(root) / "idle-told" / (hashlib.sha256(worker.encode()).hexdigest() + ".json")
+
+
+def _record_told(root, me, told) -> None:
+    """Keep that `me` was told of these idle agents. Called only after the block
+    left this process: the delivered mark of an event is set BEFORE its text is
+    printed, so a hook killed in between looks delivered and told nobody."""
+    from .files import write_json_atomic
+    from .stop_failure import _launch
     try:
-        mine = {a.name: a for a in reg.all().at_least()
-                if a.name != me and a.reports_to == me}
-        if stood_down or not mine:
-            return ""
-        senders = {e.frm for e in events}
-        idle = [c for c in workflow.classify(list(mine.values()), panes, plate,
-                                             stopped=stopped, now=now)
-                if _idle_unheard(root, panes, mine[c.agent], c, senders)]
-        return workflow.prioritize(idle, pool=pool, jobs_available=jobs_available).render()
-    except Exception as exc:  # noqa: BLE001 — the stops themselves must still arrive
-        print(f"stop_event: own idle workers UNKNOWN ({type(exc).__name__})", file=sys.stderr)
-        return ""
+        for worker, stop in told:
+            path = _told_path(root, worker)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(path, {"lead": me, "stop": stop, "at": time.time(),
+                                     "launch": _launch(root, me)})
+    except OSError as exc:                       # the administrator keeps the worker
+        print(f"stop_event: told record not written ({type(exc).__name__})", file=sys.stderr)
+
+
+def _was_told(root, lead: str, worker: str, newest_stops) -> bool:
+    """Was THIS session of `lead` told of the worker's newest stop, recently? A
+    later stop of the worker is a new idle time that nobody has reported yet."""
+    from .stop_failure import _launch
+    try:
+        saved = json.loads(_told_path(root, worker).read_text())
+        return (saved["lead"] == lead and 0 <= time.time() - saved["at"] < TOLD_FOR
+                and saved["launch"] == _launch(root, lead) != "UNKNOWN"
+                and saved["stop"] == newest_stops()[worker])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _held_by_told_lead(root, reg, panes, agents, candidates, events) -> dict[str, str]:
+    """Idle worker -> its lead, only where that lead WAS told of it and is PROVEN
+    alive: its program is able to work and its running hooks will drain. A stop
+    that was routed here is never taken off the list, whoever leads its sender."""
+    if root is None:
+        return {}
+    cards, senders = {a.name: a for a in agents}, {e.frm for e in events}
+    newest_stops = cache(FilesEvents(Path(root) / "events").latest_by_sender)
+    drains = _lead_is_up(reg, panes)
+    alive = cache(lambda name: _proven_able(root, panes, cards[name], (triage.IDLE, triage.BUSY))
+                  and bool(drains(name)))
+    held = {}
+    for c in candidates:
+        lead = getattr(cards.get(c.agent), "reports_to", None)
+        if (lead not in cards or c.state != workflow.AgentState.IDLE or c.rose
+                or c.agent in senders):
+            continue
+        try:
+            if (_was_told(root, lead, c.agent, newest_stops) and alive(lead)
+                    and _proven_able(root, panes, cards[c.agent], (triage.IDLE,))):
+                held[c.agent] = lead
+        except Exception as exc:  # noqa: BLE001 — must never cost the stops
+            print(f"stop_event: lead {lead} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    return held
 
 
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
@@ -1690,15 +1724,12 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       pool: bool = False, jobs_available=True,
                       leave_on_lane=frozenset(), root=None) -> str:
     """Admin-only: a prioritized workflow over fleet state, appended to the drained
-    stop events. A lead gets only its own idle workers (_own_idle_workers). Returns
-    '' for a card with no reports, or when nothing is actionable. NEVER
+    stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
     raises — a down ranker degrades to the rule-based order; the hook must idle or
     deliver, never wedge on a backend."""
     try:
         if reg.get(me).role != "administrator":
-            return _own_idle_workers(root, reg, panes, plate, events, me,
-                                     stood_down=stood_down, stopped=stopped, now=now,
-                                     pool=pool, jobs_available=jobs_available)
+            return ""
     except LookupError:
         return ""                                 # unknown identity -> no enrichment
     # A short roster is still worth prioritizing, but it must SAY it is short: the
@@ -1721,13 +1752,13 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
     candidates = workflow.fold_events(
         candidates, events, ready={name for name, state in (verdicts or {}).items()
                                    if state == triage.IDLE})
-    # A stood-down fleet is fed by nobody, so there is nothing to hand to a lead.
-    fed = {} if stood_down else _fed_by_own_lead(root, reg, panes, agents,
-                                                 candidates, events, me)
-    if fed:
-        candidates = [c for c in candidates if c.agent not in fed]
-        print("  note: idle worker(s) left to their own lead: " + ", ".join(
-            f"{name} ({lead})" for name, lead in sorted(fed.items())), file=sys.stderr)
+    # A stood-down fleet is fed by nobody, so there is nothing to leave to a lead.
+    held = {} if stood_down else _held_by_told_lead(root, reg, panes, agents,
+                                                    candidates, events)
+    if held:
+        candidates = [c for c in candidates if c.agent not in held]
+        print("  note: idle worker(s) their own lead was told of: " + ", ".join(
+            f"{name} ({lead})" for name, lead in sorted(held.items())), file=sys.stderr)
     try:
         # `at_least()`, not `exact()`: a partial weighting is USABLE here — the
         # rule-based order still stands underneath it and an unweighed candidate
@@ -1815,12 +1846,19 @@ def _main(argv: list[str] | None = None) -> int:
     from .owner_display_cache import hook_reads
     with hook_reads():
         from . import notice_bundle
+        told = []
         if mode in ("drain", "haul") and notice_bundle.database(root).exists():
-            return notice_bundle.stop_turn(root, me, lambda: _dispatch(mode, reg, events, panes, me, root))
-        return _dispatch(mode, reg, events, panes, me, root)
+            status = notice_bundle.stop_turn(
+                root, me, lambda: _dispatch(mode, reg, events, panes, me, root, told))
+        else:
+            status = _dispatch(mode, reg, events, panes, me, root, told)
+        if told:
+            # Here, not in _drain: stop_turn holds the block back until it returns.
+            _record_told(root, me, told)
+        return status
 
 
-def _dispatch(mode, reg, events, panes, me, root) -> int:
+def _dispatch(mode, reg, events, panes, me, root, told=None) -> int:
     if mode == "send":
         result = _send(reg, events, panes, me, root)
         from . import agent_hold
@@ -1877,15 +1915,6 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         owners = {me, *(event.frm for event in batch)}
         if role == "administrator":
             owners.update(agent.name for agent in reg.all().exact())
-        else:
-            # A lead is also shown its own idle workers. An unread roster leaves
-            # them out; it must not cost the lead the plates of its stop events.
-            try:
-                owners.update(agent.name for agent in reg.all().exact()
-                              if agent.reports_to == me)
-            except Exception as error:  # noqa: BLE001
-                print(f"roster of own reports unreadable: {type(error).__name__}",
-                      file=sys.stderr)
         plate = _plate_reader(root, require_complete=True, owners=sorted(owners))
     except (LookupError, OSError, PartialAnswer) as error:
         if event_ids is None:
@@ -1899,7 +1928,8 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
     return _drain(events, me, reg, panes, runtime.shows_ready_ui,
                   runtime.awaiting_answer, plate=plate, rank=rank,
                   stood_down=_stood_down(root),
-                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids, root=root)
+                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids, root=root,
+                  told=told)
 
 
 def _stop_identity(reg, panes, me_env: str) -> str | None:

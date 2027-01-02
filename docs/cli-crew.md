@@ -542,17 +542,22 @@ items stay off the job list. A paused, draining or disabled pool, or zero
 capacity across all task harnesses, also suppresses job advice. The stop
 itself still arrives once.
 
-An idle worker with an empty plate is listed for its own lead instead of the
-administrator, but only while that lead is proven alive. The lead's pane must
-run a program other than a shell, show it idle or busy with no expired login,
-usage limit or API error anywhere on the screen, and carry the `drain` hook.
-The lead must have no failed stop on record and no hold, pending cycle or quiet
-time. Anything else, or anything that cannot be read, leaves the worker on the
-administrator's list, and so does a worker that is not itself proven idle. The
-administrator's hook names the workers it left to a lead on stderr. The lead
-sees them in the next block its own stop events cause. This changes the list
-only: every stop is delivered as before, and a worker whose stop reached the
-administrator stays on that list.
+An idle worker with an empty plate leaves the administrator's list only when its
+own lead was told of it and is proven alive. Told means that the lead's stop
+hook printed a block that says the worker stopped, is idle and has no open item.
+An event that still waits for the lead, or a hook that died before it printed,
+does not count. The record holds for the worker's newest stop, for the same
+launch of the lead and for 30 minutes; then the worker is listed again.
+
+Proven alive means that the lead's pane runs a program other than a shell, shows
+an empty input box, reads idle or busy with no expired login, usage limit or API
+error anywhere on the screen, and carries the `drain` hook. The lead must have
+no failed stop on record and no hold, pending cycle or quiet time. Anything
+else, or anything that cannot be read, leaves the worker on the list, and so
+does a worker that is not itself proven idle. The administrator's hook names the
+workers it left out on stderr. This changes the administrator's list only: every
+stop is delivered as before, a lead's own block is unchanged, and a worker whose
+stop reached the administrator stays on that list.
 
 An administrator can run
 `python -m shantytown.stop_event leave-on-lane HOLDER ITEM` from their pane
