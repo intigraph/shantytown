@@ -196,7 +196,8 @@ ITEM_UNKNOWN = "work item UNKNOWN: "
 SHARED_CONFLICT = ITEM_UNKNOWN + "the shared records name different items for this pull request"
 SHARED_UNREAD = ITEM_UNKNOWN + "the shared records of this pull request could not be read"
 
-_WAITING = re.compile(r"Waiting for merge: (\S+)\n(?:Evidence: \S+\n)?"
+_WAITING = re.compile(r"Waiting for merge: (\S+)\n"
+                      r"(?:Evidence: \S+\n|Result text: only in the job ledger of \S+\.\n)?"
                       r"Written by st when task job (\S+) ended \([a-z-]+\)\.")
 
 

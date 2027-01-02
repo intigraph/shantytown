@@ -17,9 +17,11 @@ from forge_fixtures import FORGEJO
 from test_ephemeral import NOW, _Card, _rec, _route, store  # noqa: F401
 from test_pr_auto_merge import HEAD
 from test_review_changes_binding import OLD, ReviewForge, a_for
+from tests.test_review_followups import CHANGES, Board
 
-from shantytown import cli, ephemeral as eph, forgejo_auth, notice_bundle
+from shantytown import cli, ephemeral as eph, forgejo_auth, notice_bundle, result_delivery
 from shantytown.events import FilesEvents
+from shantytown.job_evidence import NotWritten
 from shantytown.recruit import REQUESTER
 from shantytown.review_handoff import RECRUIT
 from shantytown.stop_event import pending_for_stop
@@ -41,17 +43,19 @@ class Delivery:
         self.root, self.answer = root, answer
         self.events, self.woke, self.evidence = FilesEvents(root / "events"), [], []
         self.cards, self.up = _route(CARDS, set(up))
-        self.assignee = None
+        self.assignee, self.away = None, False
 
     def wake(self, name, text):
         self.woke.append((name, text))
         return self.answer
 
-    def end(self, rec, verdict="request-changes"):
+    def end(self, rec, verdict="request-changes", summary="1. a bug"):
         def evidence(job, body):
+            if self.away:
+                raise NotWritten(ConnectionError("board away"))
             self.evidence.append(body)
             return "child-1"
-        return eph.finish(self.root, rec["name"], verdict, "1. a bug", "report", now=NOW,
+        return eph.finish(self.root, rec["name"], verdict, summary, "report", now=NOW,
                           persist_event=self.events.persist, comment=lambda *a: None,
                           create_evidence=evidence, schedule_teardown=lambda name: None,
                           card_of=self.cards, is_up=self.up, wake=self.wake,
@@ -406,13 +410,14 @@ def queued(tmp_path, monkeypatch):
     row = dict(number=7, state="open", draft=True, labels=[{"name": "hold"}], head={"sha": HEAD})
     monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: pytest.fail("job reached the forge"))
 
-    def start(up=("lead", "boss"), **fields):
+    def start(up=("lead", "boss"), summary="1. a bug", away=False, **fields):
         rec = _rec(tmp_path, job="review", repo="o/n", pr=7, head=HEAD, forge=FORGEJO,
                    **{"spawned_by": "lead", **fields})
         assert cli._spawn_request_changes(rec, HEAD, "1. a bug", root=tmp_path,
                                           controller_reads=True) == ([], "")
         d = Delivery(tmp_path, up=up)
-        d.end(rec)
+        d.away = away
+        d.end(rec, summary=summary)
         eph.write(tmp_path, {**eph.read(tmp_path, rec["name"]), "state": eph.DONE})
         monkeypatch.setattr(cli, "_spawn_result_route", lambda a, panes: (d.cards, d.up, d.wake))
         return rec, d
@@ -668,3 +673,87 @@ def test_a_queued_reading_keeps_the_record_hot(tmp_path, queued):
     queued.sweep()
     assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), later) != \
         "held draft notice pending"
+
+
+def test_one_review_can_owe_a_notice_and_a_filing(tmp_path, queued, monkeypatch):
+    """The reap pass owes this record two things, and either one keeps it hot. With
+    the board down the notice still goes out, and the later filing repeats none."""
+    from shantytown import ephemeral_archive as archive
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nreview_handoff = true\n")
+    rec, d = queued.start(summary=CHANGES, review_scope="Save safely", tagged_followups=True,
+                          reviewed_head=HEAD)
+    eph.bind_review_target(tmp_path, rec)
+    board = Board()
+    monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: True))
+    monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg: lambda path: queued.row)
+    monkeypatch.setattr(cli, "_tracker", lambda *a, **k: board)
+    monkeypatch.setattr(eph, "kick_drain", lambda *a, **k: pytest.fail("a job was asked for"))
+
+    def state():
+        now = eph.read(tmp_path, rec["name"])
+        return (now["held_changes"], now["followup_filing"]["state"],
+                archive.keep_reason(tmp_path, now, NOW + 10 * archive.ARCHIVE_AFTER_S))
+
+    assert state() == (eph.HELD_QUEUED, "pending", "held draft notice pending")
+    board.reads_left = 0
+    cli._spawn_reap(a_for(tmp_path), quiet=True)
+    assert state() == (eph.HELD_DRAFT, "pending", "review follow-up filing pending")
+    assert len(d.saved("lead")) == len(d.woke) == 1 and not board.creates
+    board.reads_left = None
+    for _ in range(2):
+        cli._spawn_reap(a_for(tmp_path), quiet=True)
+        assert state() == (eph.HELD_DRAFT, "filed", None)
+        assert len(d.saved()) == len(d.woke) == len(board.creates) == 1
+    assert [r["name"] for r in eph.records(tmp_path)] == [rec["name"]] and eph.tickets(tmp_path) == []
+    assert queued.row["draft"] is True and queued.row["labels"] == [{"name": "hold"}]
+
+
+class LateBoard:
+    """A board that answers again and holds nothing of this job yet."""
+
+    def __init__(self):
+        self.children, self.links = [], []
+
+    def look(self, rec, rows=None):
+        return result_delivery.Seen("open", (), ())
+
+    def __call__(self, rec, body):
+        self.children.append(rec["name"])
+        return "child-1"
+
+    def deliver(self, root):
+        return result_delivery.retry(root, self, lambda name: lambda item, body: self.links.append(item))
+
+
+def test_a_result_that_reaches_its_item_late_keeps_the_notice(tmp_path):
+    """The late delivery makes the evidence `posted`. That is what lets a lead's
+    stop retire a routine result, and this one is not routine."""
+    d, board = Delivery(tmp_path, answer=False), LateBoard()
+    d.away = True
+    rec = review(tmp_path, forge())
+    d.end(rec)
+    (event,) = d.saved()
+    assert event["to"] == "lead" and "held draft" in event["detail"]
+    for _ in range(2):
+        assert board.deliver(tmp_path) == ([], [])
+    assert eph.read(tmp_path, rec["name"])["report_evidence"]["state"] == "posted"
+    assert board.children == [rec["name"]] and board.links == ["it-1"]
+    (shown,) = stop(tmp_path, d)
+    assert shown.frm == rec["name"] and stop(tmp_path, d) == []
+    assert len(d.saved()) == len(d.woke) == 1
+
+
+@pytest.mark.parametrize("late_first", [True, False])
+def test_a_queued_reading_and_a_late_result_make_one_event(tmp_path, queued, late_first):
+    """With no item record the administrator hears of the job at its ending. That
+    is its one event, whichever of the two later steps comes first."""
+    rec, d = queued.start(away=True)
+    board = LateBoard()
+    steps = [lambda: board.deliver(tmp_path), queued.sweep]
+    for step in (steps if late_first else steps[::-1]) * 2:
+        step()
+    (event,) = d.saved()
+    assert event["to"] == "boss" and not event["delivered"] and d.woke == []
+    now = eph.read(tmp_path, rec["name"])
+    assert now["held_changes"] == eph.HELD_DRAFT and now["report_evidence"]["state"] == "posted"
+    assert board.children == [rec["name"]] and len(stop(tmp_path, d, "boss")) == 1

@@ -295,6 +295,22 @@ def _no_translation_lookup():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _nested_pytest_keeps_its_own_temp_root(tmp_path_factory):
+    """A pytest that a test starts must not clean up after other runs.
+
+    On exit pytest deletes all but the last three runs of its user. In the second of
+    two suite runs, a small nested pytest was the fourth run, so the test that started
+    it waited while it deleted the files of the whole first run. On a slow disk that
+    took longer than the limit of one test, which ends the xdist worker with no more
+    than "node down". Below this run's own folder there are no other runs to find."""
+    patch = pytest.MonkeyPatch()
+    # mktemp first: it settles this run's own folder before the variable changes.
+    patch.setenv("PYTEST_DEBUG_TEMPROOT", str(tmp_path_factory.mktemp("nested-pytest")))
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _interpreter_asked_once():
     """Rendering one settings file starts this interpreter about eight times to ask
     whether it can import the package. The answer is the same for the whole run, so

@@ -393,6 +393,7 @@ COMMANDS = [
     ["agent", "spawn", "--stop", OTHER], ["agent", "spawn", "--retry", OTHER],
     ["agent", "spawn", "--pool", "pause"], ["agent", "spawn", "--drain-events", "x.jsonl"],
     ["agent", "spawn", "--release-slot", OTHER], ["agent", "spawn", "--clear-apply", OTHER],
+    ["agent", "spawn", "--deliver-result", OTHER],
     ["agent", "spawn", "--ephemeral", "--job", "task", "--item", "it-1"],
     ["agent", "stop", "crewone"], ["agent", "cycle", "crewone", "-r", "x"],
     ["agent", "harness", "crewone", "codex", "--now"], ["agent", "account", "crewone", "main", "--now"],

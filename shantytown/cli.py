@@ -2498,6 +2498,12 @@ def build_parser() -> argparse.ArgumentParser:
                          help="administrator or lead: allow new apply jobs on the group that job NAME left "
                               "with an unknown apply outcome. Check the forge run and the target first. "
                               "Needs --reason")
+    sp_mode.add_argument("--undelivered-results", action="store_true",
+                         help="read only: ended jobs whose result is not proven on their item, and "
+                              "what the item shows of it")
+    sp_mode.add_argument("--deliver-result", metavar="NAME",
+                         help="administrator or lead: put the recorded result of one ended job on its "
+                              "open item, after a fresh read. --dry-run only reads")
     sp_mode.add_argument("--retry", metavar="NAME", help="end it if live, spawn the same job again")
     sp_mode.add_argument("--report", action="store_true",
                          help="run BY the ephemeral agent: post its verdict and end")
@@ -6098,6 +6104,7 @@ def _spawn_asks_hold(a, group) -> bool:
 def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
+    import subprocess
     from . import ephemeral as eph
     from .task_publication import linked_pr, merged_link_context, pr_exclusion, pr_links, pr_owned
     from .work_item import _comments, _comment_body
@@ -6113,7 +6120,13 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
         shown = getattr(a, "_spawn_item_shown", None)
         rows = complete_comments(shown[1]) if shown else None
         if rows is None:
-            rows = _comments(_spawn_reader(a), req.item)
+            try:
+                rows = _comments(_spawn_reader(a), req.item)
+            except (RuntimeError, LookupError, OSError, subprocess.SubprocessError) as error:
+                if getattr(a, "_ticket", None) is not None:
+                    # Only a comment may name the pull request this job must work on.
+                    raise eph.Passing(f"comments of {req.item} UNKNOWN at launch; kept queued") from error
+                raise
         bodies = [_comment_body(row) for row in rows]
         if any(body is None for body in bodies):
             raise ValueError("malformed comment")
@@ -6125,6 +6138,8 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
                  if not body.lstrip().startswith(CHECKPOINT_MARKER)]
         texts.extend(body for _, body in bound)
         labelled.extend((f"comment {i}", body) for i, body in bound)
+    except eph.Passing:
+        raise
     except Exception:
         # An advisory store failure does not stop ordinary source work. Do not
         # promote a partial snapshot to an implicit publication capability.
@@ -6891,10 +6906,18 @@ def _forge_full_name(slug: str) -> str | None:
 
 
 def _post_item_comment(tracker, item_id, body, actor):
+    from .br import NothingWritten
+    from .job_evidence import NotWritten
     from .work_item import _comments, exact, comment_verified
-    exact(tracker, item_id)
-    with _declared_actor(tracker, actor):
-        receipt = _comments(tracker, item_id, body)
+    try:
+        exact(tracker, item_id)
+    except Exception as error:
+        raise NotWritten(error) from error
+    try:
+        with _declared_actor(tracker, actor):
+            receipt = _comments(tracker, item_id, body)
+    except NothingWritten as error:
+        raise NotWritten(error) from error
     if not comment_verified(tracker, item_id, body, receipt):
         raise RuntimeError("item comment readback unproven")
 
@@ -6903,7 +6926,12 @@ def _spawn_item_comment(a, actor=None):
     def comment(item_id, body):
         # Built HERE, not before: a tracker that cannot be reached must cost
         # only the comment leg, never the event or the teardown (notify()).
-        _post_item_comment(_tracker(a), item_id, body, actor)
+        from .job_evidence import NotWritten
+        try:
+            tracker = _tracker(a)
+        except Exception as error:
+            raise NotWritten(error) from error
+        _post_item_comment(tracker, item_id, body, actor)
     return comment
 
 
@@ -6929,13 +6957,17 @@ def _spawn_result_evidence(a):
     from .work_item import exact
 
     def create(rec, body, tracker=None):
-        from .job_evidence import EVIDENCE_WRITE_TIMEOUT_S
-        if tracker is None:
-            tracker = _tracker(a)
-        # Some adapters silently ignore status on create, leaving work in triage.
-        if not getattr(tracker, '_supports_closed_children', False):
-            raise RuntimeError('tracker cannot create closed evidence children')
-        exact(tracker, rec['item'])
+        from .job_evidence import EVIDENCE_WRITE_TIMEOUT_S, NotWritten, title
+        from .sd import CreateRefused
+        try:
+            if tracker is None:
+                tracker = _tracker(a)
+            # Some adapters silently ignore status on create, leaving work in triage.
+            if not getattr(tracker, '_supports_closed_children', False):
+                raise RuntimeError('tracker cannot create closed evidence children')
+            exact(tracker, rec['item'])
+        except Exception as error:
+            raise NotWritten(error) from error
         # The files adapter has no command-line actor flag.
         fields = {}
         if (rec.get('board_binding') or rec.get('binding_member')) and isinstance(tracker, FilesTracker):
@@ -6947,9 +6979,11 @@ def _spawn_result_evidence(a):
             tracker.timeout = max(bound, EVIDENCE_WRITE_TIMEOUT_S)
         try:
             with _declared_actor(tracker, rec['name']):
-                child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                child = tracker.create(title(rec),
                                        parent=rec['item'], description=body, status='closed',
                                        close_reason='Completed run evidence', **fields)
+        except CreateRefused as error:
+            raise NotWritten(error) from error
         finally:
             if isinstance(bound, (int, float)):
                 tracker.timeout = bound
@@ -6982,6 +7016,12 @@ def _spawn_result_evidence(a):
 
         def post_summary(self, rec, body):
             _post_item_comment(self.board(rec), rec['item'], body, rec['name'])
+
+        def look(self, rec, rows=None):
+            from .result_delivery import observe
+            # Kept for the next look: a list makes very many.
+            self.reader = getattr(self, "reader", None) or _tracker(a)
+            return observe(self.reader, rec, rows)
 
         def verify(self, rec, item, body, tracker=None):
             from .work_item import evidence_parent_verified
@@ -7292,6 +7332,32 @@ def _spawn_release_slot(a, policy, actor, role_of):
     # Repeated on a replay: a crash after the write may have lost the first kick.
     eph.account_slot_released(a.root)
     return OK
+
+
+def _spawn_undelivered(a) -> int:
+    from . import result_delivery
+    unknown, rows = False, []
+    for row in result_delivery.listing(a.root, _spawn_result_evidence(a).look):
+        unknown |= row["answer"] == result_delivery.UNKNOWN
+        rows.append(row)
+        if not a.json:
+            # One line at a time: each needs a board read, and there can be many.
+            print("  " + result_delivery.line(row), flush=True)
+    if a.json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        print("  every ended job's result is proven on its item")
+    return CANNOT_TELL if unknown else OK
+
+
+def _spawn_deliver_result(a) -> int:
+    from . import result_delivery
+    name = a.deliver_result
+    state, why = result_delivery.settle(
+        a.root, name, writer=_spawn_result_evidence(a), comment=_spawn_item_comment(a, actor=name),
+        by_hand=True, dry_run=a.dry_run)
+    print(f"  {name}: {state}: {why}", file=sys.stdout if state in result_delivery.GOOD else sys.stderr)
+    return OK if state in result_delivery.GOOD else CANNOT_TELL if state == result_delivery.UNKNOWN else REFUSED
 
 
 def _spawn_summary(a) -> str:
@@ -7785,6 +7851,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             else:
                 print("\n".join("  " + line for line in stranded_starts.render(found)))
             return CANNOT_TELL if stranded_starts.cannot_tell(found) else OK
+        if getattr(a, "undelivered_results", False):
+            return _spawn_undelivered(a)
         if a.list:
             recs = eph.listing(a.root, eph.records(a.root))
             queued = eph.tickets(a.root)
@@ -8272,6 +8340,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_reap(a, dry_run=a.dry_run)
         if getattr(a, "release_slot", None):
             return _spawn_release_slot(a, policy, inside or actor, role_of)
+        if getattr(a, "deliver_result", None):
+            return _spawn_deliver_result(a)
         if getattr(a, "clear_apply", None):
             from . import job_apply_attended
             hold = job_apply_attended.clear(a.root, a.clear_apply, actor=inside or actor,
@@ -8734,6 +8804,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     # Keep the reservation until a later drain can check the haul afresh.
                     raise eph.Passing("queued bound haul snapshot UNKNOWN")
                 raise eph.Refused("queued bound haul identity unproved")
+            elif req.job == "task" and ticket and snapshot is None:
+                # It used to launch all the same, and a hold or a pull request
+                # that only the item names was lost for the whole job.
+                raise eph.Passing(f"work item {req.item} UNKNOWN at launch; kept queued")
             elif (req.job == "task" and policy.ready_hauls and ticket
                   and ticket.get("requester") == pool_requester):
                 # Alert triage shares this requester. Its item need not be
@@ -12666,7 +12740,7 @@ def _spawn_recover_launches(a) -> list[str]:
                              f"is back in the queue as {ticket['id']}")
         except (eph.Refused, OSError, ValueError) as error:
             # Another pass owns it, or its end is unproved: the record stays.
-            lines.append(f"{name}: launcher died; not settled yet ({str(error)[:160]})")
+            lines.append(f"{name}: launcher died; not settled yet ({str(error)[:400]})")
     return lines
 
 
@@ -13144,7 +13218,8 @@ def _spawn_claimed(root, recs, busy, problems):
         except eph.TeardownBusy as error:
             busy.append(f"{rec['name']}: {error}; left to a later pass")
         except (eph.Refused, OSError) as error:
-            problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
+            problems.append(f"{rec['name']}: mailbox/lifecycle unproved "
+                            f"(UNKNOWN, {type(error).__name__}: {error})")
 
 
 def _spawn_reap_say(lines) -> None:
@@ -13262,7 +13337,11 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
                             _spawn_record_landing(a.root, rec["name"], landing)
                             summary += "\n\n" + landing["notes"]
                         if verified and rec.get("review_scope"):
-                            review_followups.consume(a.root, rec, spec, result, lambda: _tracker(a))
+                            filing = review_followups.consume(
+                                a.root, rec, spec, result, lambda: _tracker(a))
+                            if filing:
+                                _spawn_record_landing(a.root, rec["name"], filing,
+                                                      field="followup_filing")
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
@@ -13292,9 +13371,11 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
         try:
             _spawn_end(a, name, verdict, f"ended by st ({cause})" if cause else "", cause,
                        detached=False)
-        except eph.Refused as error:
-            why = str(error) if isinstance(error, eph.UntrustedRecord) else type(error).__name__
-            problems.append(f'{name}: termination unproven; lane retained ({why})')
+        except (eph.Refused, OSError) as error:
+            # OSError too: one teardown lock that cannot be opened ended the whole
+            # pass here. The record stays, so the next pass tries this job again.
+            problems.append(f'{name}: termination unproven; lane retained '
+                            f'(UNKNOWN, {type(error).__name__}: {error})')
             return False
     def prompting(pane):
         try:
@@ -13310,7 +13391,8 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
     lines = busy + recovered + eph.reap(
                      a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
-                     orphan_budget_s=orphan_budget_s, rejection_over=_rejection_over(a))
+                     orphan_budget_s=orphan_budget_s, rejection_over=_rejection_over(a),
+                     problems=problems)
     if not dry_run:
         from .terminal_reconciliation import enabled, recover
         try:
@@ -13322,9 +13404,23 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
     if not dry_run:
         from . import job_item_status
         try:
+            # Before the item status: a closing comment then links the evidence.
+            from . import result_delivery
+            planned, unproven = result_delivery.retry(
+                a.root, _spawn_result_evidence(a), lambda name: _spawn_item_comment(a, actor=name))
+            lines += planned
+            problems += unproven
+        except Exception as error:  # noqa: BLE001 — a late result must never stop the reap
+            problems.append(f"result delivery unproved ({type(error).__name__})")
+        try:
             problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
         except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
             problems.append(f"item status retry unproved ({type(error).__name__})")
+        try:
+            from . import review_followups
+            lines += review_followups.file_pending(a.root, lambda: _tracker(a))
+        except Exception as error:  # noqa: BLE001 — optional filing must never stop the reap
+            lines.append(f"review follow-up filing unproved ({type(error).__name__})")
         try:
             from . import hold_comment
             problems += hold_comment.retry(a.root, lambda rec: eph.publication_request(a.root, rec, reap_cfg))
@@ -13362,6 +13458,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             with eph.lock(a.root):
                 lines += eph.report_overdue(
                     a.root, admin, ttl, time.time(),
+                    age_limit_hours=cfg.ephemeral.queue_age_limit_hours,
                     persist_event=FilesEvents(Path(a.root) / "events").persist,
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap

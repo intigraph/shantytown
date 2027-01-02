@@ -372,7 +372,7 @@ the reaper pushed one tree's commits to a public repository.
 
 | Command | Refused inside a job |
 |---|---|
-| `st agent spawn` | `--ephemeral`, `--retry`, `--stop`, `--drain`, `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply`, a `--pool` change |
+| `st agent spawn` | `--ephemeral`, `--retry`, `--stop`, `--drain`, `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply`, `--deliver-result`, a `--pool` change |
 | `st agent stop`, `cycle`, `answer` | for another agent, also one that only `SHANTY_AGENT` names |
 | `st agent input` | `--clear` and `--dismiss` for another agent |
 | `st agent harness`, `account` | with `--now`, which restarts the agent |
@@ -737,10 +737,11 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. Task jobs may request a [per-job context budget](#per-job-context-budget). These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, the fix round was refused, or the change request is on a [held draft](#change-requests-on-a-held-draft). A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Unpaused live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, the fix round was refused, or the change request is on a [held draft](#change-requests-on-a-held-draft). A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Unpaused live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; a write that was not sent, or whose outcome is uncertain, is settled later by [late delivery](#a-result-that-met-an-unreachable-board). Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`, whole, cut by the row wrap, or as the label's tail opening a row; a head left with no tail, such as `[Pasted text #5 +11`, counts only once the box has stood still through the whole stall wait; any other text beside it still refuses), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | One slow teardown           | One process at a time tears a job down. A reap pass (`st fleet tend`, `st agent spawn --reap`) and the recovery of a dead launch never wait for that process. They leave the job as it was, still counted against the cap, print `another teardown of <job> is running; left to a later pass` and go on with the other jobs. The lock ends with its owner, also after a crash, so a later pass finishes what is left. A `--stop`, a detached teardown and a slot release still wait, because they report on the finished job. |
+| One unusable teardown lock  | When the lock path of one job is a link, a directory, another special file or not writable, its teardown is refused. The path is never followed, changed or removed. The reap pass prints the job as `termination unproven; lane retained (UNKNOWN, ...)` with the reason and the full path, goes on with the other jobs and ends with "cannot tell". The job keeps its slot, and each later pass tries again. An administrator looks at the path and clears it; the next pass then finishes the teardown. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
 | Merging around the lane     | A merge job holds its repo's serialized merge lane for its whole life: one merge job per repo at a time, with `merge_spacing_minutes` between them. It merges only through `st agent spawn --merge --head SHA`. That command checks in code, against fresh forge reads, that the caller is a live merge job (review, triage and task jobs are refused) and that the PR is its own. It also checks that the head equals the verified SHA and the head the item pins, the PR is not a draft, the author is crew or an admitted release bot (never a real outside contribution), there is a non-author approval on that head (a GitHub APPROVE, or a signed Quipu verdict record from an agent other than the author agent; see [Signed verdicts](#signed-verdicts-one-github-account)) unless the exact head qualifies for the documentation-only exemption or Quipu's stored query `repo_review_mode` says that repo's review mode is `none` (a missing fact, an unknown value or an unreadable query is `non-author`: fail closed; a policy change is a graph write, never a deploy), and no outstanding change request, and every check run is green. Only then does it call `gh pr merge --match-head-commit`. The agent's own gh credentials remain the residual gap. |
 
@@ -1300,6 +1301,73 @@ A protected job sends its statement through the job mailbox. Install the mailbox
 helper of this version before such a job uses `--item-outcome`; an older helper
 refuses the extra field, and the job can then report without it.
 
+### A result that met an unreachable board
+
+A job reports once. Its result is in the job ledger before the first board call.
+The evidence receipt `report_evidence` in that ledger says what the board has:
+
+| State | Meaning |
+|---|---|
+| `posted` | the evidence item and the comment that links it are proven |
+| `not-written` | a read before the create failed, or the board refused the create: nothing was sent |
+| `created` | the evidence item is proven; its link was not sent |
+| `creating`, `posting`, `unknown` | a write was sent, or may have been, and was not answered |
+
+The reap that `st fleet tend` runs settles every state except `posted`, at most ten
+jobs and about 60 seconds in one pass, the longest waiting first. After 60 seconds no
+further write starts, also not inside one job; a step that is running ends. The next
+pass goes on with that job. Only the first job of a pass may still make one write
+after its read, so that a very slow board gets its results too. The reap reads the
+item first. It takes over a closed child item titled `Ephemeral run result: <job>`,
+and creates one only when a complete read shows none. It adds the comment only when
+no comment names that child. An unanswered write can still land, so its absence counts
+only five minutes after the write itself ended without an answer. When the process died
+in the write, only the earlier time of its claim is known, and the wait is seven minutes.
+
+The receipt holds the time of each write as wall clock, boot id and uptime. The wait
+counts the smaller elapsed time, and after a restart of the host at most the new
+uptime. So a wall clock that steps forward never ends the wait early. One that was set
+back behind the write measures nothing, and the uptime alone counts. A receipt of an
+older version lacks the uptime: its whole wait starts at the first look.
+
+`st agent spawn --reap` ends with 2 ("cannot tell") when a pass could not prove a result
+on its item, for example because the board did not answer. A planned delay is printed but
+does not change the exit code: an unanswered write that can still land, or a pass that
+used up its time. `st fleet tend` prints the same lines and does not use this exit code.
+
+When the item shows something that st cannot judge, or after seven days, the reap leaves
+the job to a person. Like the report itself, it also writes to an item that is closed
+by then. Alert jobs are excluded: their evidence is never written a second time.
+
+Until then the comment that settles the item says `Result text: only in the job
+ledger of <job>.`, and the notice to the recipient names the ledger too.
+
+Only a job that ends under a version with this feature is delivered by itself. For
+older jobs there are two commands:
+
+```console
+st agent spawn --undelivered-results [--json]
+st agent spawn --deliver-result eph-task-1a2b3c [--dry-run]
+```
+
+The first only reads. It lists every ended job whose receipt is not `posted`,
+archived jobs too, with its item, whether that item is open or closed, the verdict
+and one answer: `child` (the evidence item is there), `comment` (a comment has the
+text, or its start), `missing` (a complete read shows neither) or `UNKNOWN`. A failed or
+incomplete read is always `UNKNOWN`. Exit 2 means that at least one answer is `UNKNOWN`.
+
+The second is for the administrator or a lead and takes one job. It reads again and
+makes only the writes that are missing. It writes nothing to a closed item, nothing when a
+comment already has the text, and nothing when the answer is `UNKNOWN`; it says why.
+The first call for an older job with an unanswered write only starts the wait, unless
+the evidence item is there. It says after how many seconds to repeat the command.
+Repeating it changes nothing. There is no option for all jobs, because a result that
+somebody posted in other words cannot be recognized.
+
+A queued task whose item or comments cannot be read at its launch stays in the
+queue. Only the item may say that its pull request opens with hold, or which pull
+request the job must work on.
+
 ## Lifecycle
 
 ### Review report to enqueue Action (default OFF)
@@ -1450,9 +1518,9 @@ The job record is the source of truth. It starts at
 `<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours
 ago, has a recorded result and its keyed result event was delivered. The
 worktree must be gone and any mini retired. Pending final verification, item
-status writes and queued or posting verdict comments keep records hot. So does a
-rejection that is not on the tracker, while it can still hold a landing (see
-**Recorded reviews**).
+status writes, queued or posting verdict comments, queued held draft notices and
+pending review follow-up filings keep records hot. So does a rejection that is
+not on the tracker, while it can still hold a landing (see **Recorded reviews**).
 Pending or unknown terminal reconciliation holds a record only while the
 consumer is enabled. Otherwise the archive preserves the request as evidence.
 A job undergoing settings retirement waits until a later pass.
@@ -1482,10 +1550,10 @@ Later workspace cleanup receipts go to that child as well.
 The files and Seeds trackers support this operation. Seeds requires atomic
 `sd create --status closed --reason ...`. Unsupported trackers leave
 delivery UNKNOWN without creating open work.
-The ledger records the write before sending it; repeated endings reuse its
-receipt, and uncertain writes remain UNKNOWN without automatic resend.
-Teardown still runs;
-an operator must inspect the recorded write before recovery.
+The ledger records the write before sending it, and repeated endings reuse its
+receipt. An uncertain write is never sent again blindly: see
+[late delivery](#a-result-that-met-an-unreachable-board). For an alert job an
+operator must inspect the recorded write before recovery. Teardown still runs.
 Legacy guarded merge attempts append `merge_gate_decisions` to that record,
 with the allowed/refused decision, exact refusal reason, repository, PR, head
 and timestamp. These observations use the atomic ledger writer; a recording
@@ -1749,7 +1817,8 @@ the job record without waking the requester. Dropped tickets still send a
 notice. The controller saves the result event before sending a live pointer.
 Only confirmed delivery marks that recipient's event delivered. Failed or
 uncertain sends leave it pending for the next stop, including across restarts.
-The live pointer names the evidence item when available. The stop hook
+The live pointer names the evidence item when available, and the job ledger
+when the result is not proven on the item. The stop hook
 handles unlocked events first and waits up to 0.8 seconds total for live
 sends. It delivers any still unconfirmed results itself, so a late send
 can duplicate a result.
@@ -3240,7 +3309,8 @@ sweep: a stop event to the administrator (`ephemeral-queue-ttl`) and a comment
 on its item. It is marked `OVERDUE` on `--list` and **stays queued**, because a
 TTL makes a stuck queue visible and never throws work away. If neither report
 leg lands, the ticket stays unmarked and the next sweep tries again, so a
-breach is never silent.
+breach is never silent. The report also names the configured queue age limit
+below, the one that does drop a ticket, or says that none is set.
 
 **Queue age limit.** `[ephemeral] queue_age_limit_hours` (default 168, 7 days;
 `0` = never). A ticket that waited that long is dropped at the next drain. Time
@@ -5611,6 +5681,23 @@ the shared controller ledger lock. At report handling or the next tend pass, the
 supervisor checks the job, repository, PR, branch, local HEAD and fresh remote
 head against its ledger before recording the publication under the ledger lock.
 A mismatched receipt is retained for inspection without changing the ledger.
+
+A damaged receipt holds only its own job. Damaged means that the file is empty,
+cut off, too large, of the wrong types, not a regular file, or names another job,
+repository or pull request. The reap pass then prints
+`<job>: publication UNKNOWN: <reason>; receipt file and slot retained`, goes on
+with the other jobs, and `st agent spawn --reap` exits with "cannot tell". It does
+not count the job as published, does not change or remove the file, and looks again
+in the next pass. The reap pass does not end such a job, also when its pane is gone
+or its deadline has passed. The job's own report, its Stop hook and
+`st agent spawn --stop <job>` still end it. An administrator therefore reads the
+file, then repairs it or stops the job. A sound receipt that the forge does not
+confirm holds nothing: the pass prints `publication receipt retained` and the job
+ends by the normal rules.
+
+Any other error while the pass handles one job is contained in the same way. The
+pass prints `<job>: state UNKNOWN (<error>); left to a later pass` and goes on.
+
 The supervisor binds the remote head it re-reads, not the job's cached receipt
 head. A job may push again after its tested head, for example a docs commit
 after the fix. When the remote head fast-forwards from the receipt head and is
@@ -6811,14 +6898,34 @@ They stay in the report and are never filed. Only blockers go into the repair
 prompt. Reviewers open no items. A format refusal saves nothing. Correct the
 errors and send the report again. Older jobs retain their original report format.
 
-Only the two explicit low-risk tags opt in to filing. Direct reviews keep
-follow-ups in the private report for manual handling.
+Only the two explicit low-risk tags opt in to filing. The source item of the
+review must exist on the board. Otherwise nothing is filed and the follow-ups
+stay in the private report for manual handling.
 
-After a verified isolated review, the controller files each distinct tagged
+After a review has ended, the controller files each distinct tagged
 finding as an independent, unassigned Seeds task in Later. It records the
 source item, repository, PR and reviewed head in the description. Another
 review of the same finding on that PR reuses the original filing even if
-the head or line number changed. Filing has no effect on landing.
+the head or line number changed. Filing has no effect on the verdict or on
+landing.
+
+An isolated review files when the controller reads its signed result, and
+waits for the reap pass if the board cannot be read then. An attended review
+ends in its own report command, which files nothing: it leaves a request on the
+job's record, and the next reap pass files it. The record's
+`followup_filing.state` says what happened:
+
+| State | Meaning |
+|---|---|
+| `pending` | Requested. The next reap pass files it. It stays here, and its record out of the archive, while the board cannot be read. |
+| `filed` | Every distinct tagged finding has its task in Later. |
+| `refused` | Nothing was sent: the report does not match the review bound at launch, the board has no such source item, or the tracker is not Seeds. |
+| `unproved` | At least one filing is uncertain. A person reconciles it; st does not try again. |
+
+A review that ended before st recorded such requests has no state and is never
+filed. To list every review with tagged follow-ups and no proved filing, run
+`python -m shantytown.review_followups STATE_ROOT`. It only reads. Its output
+holds private review text.
 
 If a write or its readback is uncertain, inspect pending rows in the private
 `review-followups.sqlite3` under the state root. Check the saved item ID or
@@ -6826,6 +6933,8 @@ search Seeds for the title marker and compare the full description before
 acting. The controller creates a blocked task because `sd create` cannot set
 a lane. After verifying the task, it opens it in Later with one update guarded
 by the observed revision. A crash or refusal can leave a blocked task pending.
-Replay only reads back the result. During manual reconciliation, verify the
-task and set both status and lane in one revision-guarded update. Never open
-the task separately.
+st reads the source item before it saves a row, so a board that is down at that
+point delays the filing. A board that fails during the creation can leave a row
+without an item. Replay only reads back the result. During manual
+reconciliation, verify the task and set both status and lane in one
+revision-guarded update. Never open the task separately.

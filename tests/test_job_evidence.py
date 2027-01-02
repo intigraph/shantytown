@@ -350,6 +350,8 @@ def test_timed_out_evidence_write_names_its_cause_without_the_command(tmp_path):
         assert any('report evidence UNKNOWN (TimeoutExpired after 60 s)' in p for p in problems)
     assert len(calls) == 1
     receipt = eph.read(tmp_path, rec['name'])['report_evidence']
+    assert receipt.pop('at') > 0 and receipt.pop('up') > 0
+    receipt.pop('boot')
     assert receipt == {'kind': 'child', 'state': 'unknown', 'error': 'TimeoutExpired after 60 s'}
     assert 'secret-ish' not in json.dumps(receipt) and not any('secret-ish' in p for p in problems)
 

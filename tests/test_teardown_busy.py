@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import os
 import subprocess
 import sys
 import threading
@@ -16,10 +17,14 @@ import pytest
 
 from shantytown import cli, config
 from shantytown import ephemeral as eph
+from shantytown.files import FilesTracker
 from shantytown.tmux import NullPanes
+
+from test_result_delivery import board  # noqa: F401
 
 NOW = 1_800_000_000.0
 BUSY, OTHER = "eph-task-00000a", "eph-task-00000b"
+BEFORE = "eph-task-000009"      # listed ahead of BUSY, as OTHER is behind it
 HOLD = ("import fcntl, sys\n"
         "f = open(sys.argv[1], 'w')\n"
         "fcntl.flock(f, fcntl.LOCK_EX)\n"
@@ -76,7 +81,7 @@ def quiet(monkeypatch):
 
 
 def _job(root, name, state=eph.ENDING, **fields):
-    req = eph.Request(job="task", item="it-1" if name == BUSY else "it-2", repo=None, pr=None)
+    req = eph.Request(job="task", item=f"it-{name[-1]}", repo=None, pr=None)
     rec = eph.plan(req, root=root, policy=config.Ephemeral(max_agents=10), actor="boss",
                    administrator="boss", host=None, now=NOW, name=name,
                    role_of=lambda n: "administrator" if n == "boss" else None)
@@ -311,23 +316,191 @@ def test_a_teardown_outside_the_pass_still_waits_for_the_owner(tmp_path, owner, 
     assert [r["state"] for r in done] == [eph.DONE]
 
 
-@pytest.mark.parametrize("bound", [False, True])
+def _unsafe_lock(root, kind):
+    """BUSY's lock path as no teardown may use it, and what must still be there after."""
+    lock, target = eph.ledger_dir(root) / f".teardown-{BUSY}.lock", root / "target"
+    target.write_text("not a lock")
+    if kind == "hard link":
+        lock.hardlink_to(target)
+    elif kind == "symlink":
+        lock.symlink_to(target)
+    elif kind == "dangling symlink":
+        lock.symlink_to(root / "missing")
+    elif kind == "directory":
+        lock.mkdir()
+    elif kind == "pipe":
+        os.mkfifo(lock)
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root may write a read-only file")
+        lock.write_text("")
+        lock.chmod(0o400)
+
+    def state():
+        meta = lock.lstat()
+        return (meta.st_ino, meta.st_mode, meta.st_nlink, target.read_text(),
+                (root / "missing").exists(), lock.is_symlink() and os.readlink(lock))
+    return lock, state
+
+
+UNSAFE = ["hard link", "symlink", "dangling symlink", "directory", "pipe", "not writable"]
+
+
+@pytest.fixture
+def finished(monkeypatch):
+    """The name of each job whose teardown went through, once per teardown."""
+    real, names = eph.teardown, []
+
+    def teardown(root, name, **kw):
+        rec = real(root, name, **kw)
+        names.append(name)
+        return rec
+    monkeypatch.setattr(eph, "teardown", teardown)
+    return names
+
+
+@pytest.fixture
+def items(tmp_path):
+    """The items of these jobs, on the board of this root. A job's result goes to its item,
+    and a pass that cannot read the item says so."""
+    tracker = FilesTracker(tmp_path / "items")
+    for name in (BEFORE, BUSY, OTHER):
+        tracker.update(f"it-{name[-1]}", title="work", status="open")
+
+
+@pytest.mark.parametrize("kind", UNSAFE)
+@pytest.mark.parametrize("state", [eph.ENDING, eph.LIVE])
 def test_an_unsafe_lock_file_fails_its_own_job_and_not_the_pass(
-        tmp_path, quiet, monkeypatch, capsys, bound):
+        tmp_path, quiet, finished, items, capsys, state, kind):
     """It is no busy teardown: that would be deferred for ever and reported as fine."""
-    from shantytown import job_launch
-    binding = {"uid_binding": {"uid": 51001, "sha256": "a" * 64}} if bound else {}
-    _job(tmp_path, BUSY, state=eph.LIVE if bound else eph.ENDING, **binding)
+    _job(tmp_path, BEFORE, state=eph.LIVE)
+    _job(tmp_path, BUSY, state=state)
     _job(tmp_path, OTHER, state=eph.LIVE)
-    monkeypatch.setattr(job_launch, "poll", lambda *_: pytest.fail("read an unclaimed mailbox"))
-    lock = eph.ledger_dir(tmp_path) / f".teardown-{BUSY}.lock"
-    lock.write_text("")
-    (tmp_path / "second-link").hardlink_to(lock)
+    lock, now = _unsafe_lock(tmp_path, kind)
+    before = now()
+    for _pass in range(2):          # the second one tries it again, and only it
+        assert cli._spawn_reap(_args(tmp_path), quiet=True) == cli.CANNOT_TELL
+        err = capsys.readouterr().err
+        (why,) = [line for line in err.splitlines() if "lane retained" in line]
+        assert BUSY in why and "UNKNOWN" in why and str(lock) in why
+        assert f"{BUSY}: termination unproven; retained" in err
+        assert "left to a later pass" not in err
+        assert finished == [BEFORE, OTHER]
+        assert now() == before, "the unsafe lock path was followed or changed"
+        assert eph.read(tmp_path, BUSY)["state"] == eph.ENDING
+        assert BUSY in {r["name"] for r in eph.live(tmp_path)}      # the slot still counts
+    # Only a person clears the path. The next pass then finishes the job, once.
+    lock.rmdir() if kind == "directory" else lock.unlink()
+    for _pass in range(2):
+        assert cli._spawn_reap(_args(tmp_path), quiet=True) == cli.OK
+    assert finished == [BEFORE, OTHER, BUSY]
+    assert eph.read(tmp_path, BUSY)["state"] == eph.DONE
+
+
+@pytest.mark.parametrize("cleared_first", ["lock", "board"])
+@pytest.mark.parametrize("away", ["one item", "whole board"])
+@pytest.mark.parametrize("state", [eph.ENDING, eph.LIVE])
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_an_unsafe_lock_and_an_unproven_result_are_each_named_in_one_pass(
+        tmp_path, quiet, finished, board, capsys, kind, state, away, cleared_first):  # noqa: F811
+    """One is about the cleanup and one about the board. Repairing either must leave the other visible."""
+    jobs = [_job(tmp_path, BEFORE, state=eph.LIVE), _job(tmp_path, BUSY, state=state),
+            _job(tmp_path, OTHER, state=eph.LIVE)]
+    for rec in jobs:
+        board.put(rec["item"])
+    lock, now = _unsafe_lock(tmp_path, kind)
+    before = now()
+    hidden = board.rows.pop("it-b") if away == "one item" else None
+    board.away = away == "whole board"
+    # A job listed here as ENDING ended under a version that asked for no delivery.
+    asked = [BEFORE, OTHER] + [BUSY] * (state == eph.LIVE)
+
+    def reap():
+        code = cli._spawn_reap(_args(tmp_path), quiet=True)
+        lines = capsys.readouterr().err.splitlines()
+        named = {what: sorted(name for line in lines if what in line for name in (BEFORE, BUSY, OTHER)
+                              if name in line) for what in ("lane retained", "result not proven")}
+        assert not any("lane retained" in line and "result not proven" in line for line in lines)
+        return code, named["lane retained"], named["result not proven"]
+
+    unproven = sorted(asked) if board.away else [OTHER]
+    for _pass in range(2):
+        assert reap() == (cli.CANNOT_TELL, [BUSY], unproven)
+        assert finished == [BEFORE, OTHER] and now() == before
+        assert eph.read(tmp_path, BUSY)["state"] == eph.ENDING
+
+    def clear_lock():
+        lock.rmdir() if kind == "directory" else lock.unlink()
+
+    def answer():
+        board.away = False
+        board.rows.update({"it-b": hidden} if hidden else {})
+    first, second = (clear_lock, answer) if cleared_first == "lock" else (answer, clear_lock)
+    first()
+    assert reap() == (cli.CANNOT_TELL, *(([], unproven) if cleared_first == "lock" else ([BUSY], [])))
+    second()
+    for _pass in range(2):
+        assert reap() == (cli.OK, [], [])
+    assert finished == [BEFORE, OTHER, BUSY]
+    assert sorted(child["parent"] for child in board.evidence()) == sorted(f"it-{name[-1]}" for name in asked)
+    for name in asked:
+        assert len(board.told(f"it-{name[-1]}")) == 1
+        assert eph.read(tmp_path, name)["report_evidence"]["state"] == "posted"
+
+
+@pytest.mark.parametrize("kind", UNSAFE)
+def test_an_unsafe_lock_file_leaves_its_mailbox_unread_and_the_next_one_is_drained(
+        tmp_path, quiet, monkeypatch, capsys, kind):
+    from shantytown import job_launch
+    bound = {"uid": 51001, "sha256": "a" * 64}
+    for name in (BEFORE, BUSY, OTHER):
+        _job(tmp_path, name, state=eph.LIVE, uid_binding=bound)
+    monkeypatch.setattr(cli, "_panes", lambda _a: types.SimpleNamespace(exists=lambda _s: True))
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    monkeypatch.setattr(cli, "_spawn_end", lambda _a, name, *_r, **_k: ended.append(name))
+    polled, ended = [], []
+
+    def poll(_root, rec):
+        polled.append(rec["name"])
+        return {"version": 1, **bound, "turns": {},
+                "result": {"kind": "report", "verdict": "done", "summary": "own result"}}
+    monkeypatch.setattr(job_launch, "poll", poll)
+    lock, now = _unsafe_lock(tmp_path, kind)
+    before = now()
     assert cli._spawn_reap(_args(tmp_path), quiet=True) == cli.CANNOT_TELL
+    (why,) = [line for line in capsys.readouterr().err.splitlines() if "mailbox" in line]
+    assert BUSY in why and "UNKNOWN" in why and str(lock) in why
+    assert polled == ended == [BEFORE, OTHER] and now() == before
+
+
+@pytest.mark.parametrize("kind", UNSAFE)
+def test_a_dead_launch_with_an_unsafe_lock_file_is_named_and_the_next_one_is_queued(
+        tmp_path, quiet, monkeypatch, kind):
+    for name in (BEFORE, BUSY, OTHER):
+        _job(tmp_path, name, state=eph.LAUNCHING, launcher="0" * 32)
+    monkeypatch.setattr(eph, "abandoned_ticket", lambda _root, r: dict(
+        eph.ticket_for(eph.Request(job="task", item=r["item"]), harness=r["harness"], priority=1,
+                       requester="boss", now=NOW), last_reason="launcher died"))
+    kept = eph.read(tmp_path, BUSY)
+    lock, now = _unsafe_lock(tmp_path, kind)
+    before = now()
+    lines = cli._spawn_recover_launches(_args(tmp_path))
+    (why,) = [line for line in lines if "not settled yet" in line]
+    assert BUSY in why and str(lock) in why
+    assert sorted(t["item"] for t in eph.tickets(tmp_path)) == ["it-9", "it-b"]
+    assert eph.read(tmp_path, BUSY) == kept and now() == before
+
+
+def test_tend_reaches_the_steps_after_the_reap_with_an_unsafe_lock_file(
+        tmp_path, quiet, monkeypatch, capsys):
+    from tests.test_tend import _Args
+    _job(tmp_path, BUSY)
+    (tmp_path / "crew").mkdir(exist_ok=True)
+    lock, _now = _unsafe_lock(tmp_path, "symlink")
+    monkeypatch.setattr(cli, "_window_launch_gate", lambda _a: cli.REFUSED)
+    assert cli._tend_once(_Args(tmp_path, backend="files")) == cli.REFUSED
     err = capsys.readouterr().err
-    assert BUSY in err and "left to a later pass" not in err
-    assert eph.read(tmp_path, BUSY)["state"] != eph.DONE
-    assert eph.read(tmp_path, OTHER)["state"] == eph.DONE
+    assert str(lock) in err and "reap failed" not in err
 
 
 def test_a_claim_covers_one_job_and_ends_with_its_block(tmp_path, owner, quiet):
