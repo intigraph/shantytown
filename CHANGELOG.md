@@ -52,6 +52,29 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.76.1](https://github.com/intigraph/shantytown/compare/v0.76.0...v0.76.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **agy:** check weekly quota before launch and add offline isolated launch candidates ([#1856](https://github.com/intigraph/shantytown/issues/1856)) ([03b6f1d](https://github.com/intigraph/shantytown/commit/03b6f1d67ad7589f41513c3d43f65b72bb642143))
+* **ask:** check record type, exact options and strict JSON in signed answers ([#1942](https://github.com/intigraph/shantytown/issues/1942)) ([2bc85dc](https://github.com/intigraph/shantytown/commit/2bc85dca2e589f2dc5fbebd01e7d3521cef7b7e5))
+* **cycle:** drop refusal notices from before the agent's launch ([#1933](https://github.com/intigraph/shantytown/issues/1933)) ([f6aaa9a](https://github.com/intigraph/shantytown/commit/f6aaa9afef2219ae991e7d02c97298f54760e3a3))
+* **ephemeral:** keep one damaged publication receipt from ending the reap pass ([#1953](https://github.com/intigraph/shantytown/issues/1953)) ([75e5f08](https://github.com/intigraph/shantytown/commit/75e5f086ddb5c0be587c6c2f2db6fc0e50113fd2))
+* **ephemeral:** keep the reap pass moving past an unusable teardown lock ([#1947](https://github.com/intigraph/shantytown/issues/1947)) ([c809d19](https://github.com/intigraph/shantytown/commit/c809d1943870da804fbfa59043491a3a3897df62))
+* **items:** stop counting a deleted blocker as open ([#1935](https://github.com/intigraph/shantytown/issues/1935)) ([2ec67ec](https://github.com/intigraph/shantytown/commit/2ec67ec024cec9434e84339295e445f627b5017c))
+* **jobs:** deliver a job result after the board was unreachable ([#1940](https://github.com/intigraph/shantytown/issues/1940)) ([8091d60](https://github.com/intigraph/shantytown/commit/8091d607f8f2c86f1d710ab77e8ccea0413d3cb5))
+* **publication:** prove a changed fixture checksum from its own tree ([#1943](https://github.com/intigraph/shantytown/issues/1943)) ([e6e1e50](https://github.com/intigraph/shantytown/commit/e6e1e509ef26a136e79bc5c90187e6471d1d7267))
+* **review:** file the tagged follow-ups of attended reviews ([#1944](https://github.com/intigraph/shantytown/issues/1944)) ([8c3acf2](https://github.com/intigraph/shantytown/commit/8c3acf20c5a8a0418220da90218bed4263a83546))
+* **stop-event:** leave an idle worker to its lead only when the lead is proven alive ([#1941](https://github.com/intigraph/shantytown/issues/1941)) ([b60bb23](https://github.com/intigraph/shantytown/commit/b60bb2308128b54a46ee9b9d141625a1d206c6d4))
+* **tests:** keep a nested pytest from deleting earlier runs' files ([#1950](https://github.com/intigraph/shantytown/issues/1950)) ([1c0fe67](https://github.com/intigraph/shantytown/commit/1c0fe67f11576ae8e050dcbf56d53edd19ea2049))
+
+
+### Tests
+
+* **discard:** fail when a teardown deletes files under its lock ([#1932](https://github.com/intigraph/shantytown/issues/1932)) ([0994ec4](https://github.com/intigraph/shantytown/commit/0994ec47b07133eae4603eb2ef805d4baae0397e))
+* notice five faults that no test caught ([#1934](https://github.com/intigraph/shantytown/issues/1934)) ([b282c94](https://github.com/intigraph/shantytown/commit/b282c9443f89e42e12fd20665acd03fbecd340ee))
+
 ## [0.76.0](https://github.com/intigraph/shantytown/compare/v0.75.0...v0.76.0) (2027-01-02)
 
 
