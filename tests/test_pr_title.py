@@ -1,6 +1,7 @@
 """A parseable PR title and visible sections are separate release-note gates."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -38,6 +39,42 @@ def test_refuses_unparseable_titles(title):
 ])
 def test_tracker_titles_are_refused_without_rewrite(title):
     assert not policy.valid(title)
+
+
+SETTING = 'SHANTY_TRACKER_ID_PREFIXES'
+
+
+def run_title(tmp_path, title, value):
+    event = tmp_path / 'event.json'
+    event.write_text(json.dumps({'pull_request': {'title': title}}))
+    env = {k: v for k, v in os.environ.items() if k != SETTING}
+    env.update(GITHUB_EVENT_NAME='pull_request', GITHUB_EVENT_PATH=str(event))
+    if value is not None:
+        env[SETTING] = value
+    return subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize('value', ['task,ops', 'task ops', ' ops,\n task ', 'my-team task'])
+def test_configured_prefixes_replace_the_built_in_list(tmp_path, value):
+    refused = run_title(tmp_path, 'fix: a change [task-abc123]', value)
+    assert refused.returncode == 1 and 'without tracker IDs' in refused.stderr
+    former = 'hq' + '-abc123'  # joined at run time: no literal tracker ID here
+    accepted = run_title(tmp_path, f'fix: a change [{former}]', value)
+    assert accepted.returncode == 0
+    assert 'built-in' not in refused.stdout + accepted.stdout
+
+
+@pytest.mark.parametrize('value,problem', [
+    (None, 'is not set'), ('', 'is not set'), (' , ', 'is not set'),
+    ('task,Bad!', 'is not a list'), ('.*', 'is not a list'), ('task|', 'is not a list'),
+])
+def test_without_a_usable_list_the_built_in_one_stays_and_says_so(tmp_path, value, problem):
+    for prefix in ('aegis', 'hq', 'gassy', 'qp'):
+        refused = run_title(tmp_path, f'fix: a change [{prefix}-abc123]', value)
+        assert refused.returncode == 1
+        assert f'{SETTING} {problem}' in refused.stdout
+        assert 'built-in tracker prefix list is in force' in refused.stdout
+    assert run_title(tmp_path, 'fix: a change', value).returncode == 0
 
 
 def test_public_refs_and_near_matches_are_preserved():
@@ -97,3 +134,4 @@ def test_edits_and_ready_for_review_only_trigger_the_standalone_title_check():
     assert 'if' not in step and not step.get('continue-on-error')
     assert step['run'] == 'python scripts/check-pr-title.py'
     assert step['env']['GROUP_HEAD'] == '${{ github.event.merge_group.head_sha }}'
+    assert step['env'][SETTING] == '${{ vars.SHANTY_TRACKER_ID_PREFIXES }}'

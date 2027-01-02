@@ -1,7 +1,12 @@
-# Paths whose pull requests wait for a person.
+# Paths whose pull requests wait for an independent review.
 #
 # A task job's pull request that changes one of these files opens as a draft
 # with the `hold` label, so nothing can merge it before somebody has read it.
+#
+# The next line is read by st. It says that one independent review is all these
+# paths wait for: an approve at the current head then marks the draft ready,
+# removes the hold st set and arms the merge. Without the line a person does it.
+# release: independent-review
 #
 # One pattern per line, with the rules of .gitignore. `#` starts a comment.
 # Keep it tight: a list that matches everything makes the hold worthless.

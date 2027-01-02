@@ -7,6 +7,7 @@ import time
 
 import pytest
 from shantytown import seeds_plate as plate, seeds_read_cache as cache
+from test_seeds_read_singleflight import hold_request_until_joined
 from test_seeds_plate_projection import PROOF, fields, answer, change_answer
 from shantytown.owner_display_cache import display_reads
 
@@ -31,15 +32,17 @@ def owner_wire(tmp_path, monkeypatch):
             return response
         with mutex:
             state['queries'] += 1
-        time.sleep(.05)
         if state['fail']:
             raise ValueError('fixture refusal')
+        time.sleep(.05)
         return Response()
     monkeypatch.setattr(plate, 'urlopen', send)
     return state
 
 
-def test_eight_display_owner_reads_share_one_complete_projection(owner_wire):
+def test_eight_display_owner_reads_share_one_complete_projection(owner_wire, monkeypatch):
+    from shantytown import owner_display_cache
+
     # Count the actual native candidate/field requests, not a stubbed owner reader.
     plate.owner_rows(PROOF, 'worker').exact()
     per_projection = owner_wire['queries']
@@ -47,10 +50,22 @@ def test_eight_display_owner_reads_share_one_complete_projection(owner_wire):
     for entry in cache._directory().glob('read-*.json'):
         entry.unlink()
     owner_wire['queries'] = 0
-    barrier = threading.Barrier(8)
+    # A timeout on the initial cache lock bypasses sharing entirely. Admit
+    # one lookup at a time, then race all eight misses for the real flight.
+    admission = threading.Semaphore(1)
+    misses = threading.Barrier(8)
+    coalesce = owner_display_cache.coalesce
+
+    def join(*args, **kwargs):
+        admission.release()
+        misses.wait(timeout=5)
+        return coalesce(*args, **kwargs)
+
+    monkeypatch.setattr(owner_display_cache, 'coalesce', join)
+
     def read():
         with display_reads():
-            barrier.wait(timeout=5)
+            assert admission.acquire(timeout=5), 'reader did not reach the owner flight'
             return plate.owner_rows(PROOF, 'worker').exact()
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: read(), range(8)))
@@ -159,12 +174,13 @@ def test_plain_stale_scope_does_not_opt_decisions_into_owner_display(owner_wire)
         assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'fresh decision'
 
 
-def test_failed_owner_cohort_is_incomplete_and_never_cached_empty(owner_wire):
+@pytest.mark.parametrize('stalled', [False, True])
+def test_failed_owner_cohort_is_incomplete_and_never_cached_empty(owner_wire, monkeypatch, stalled):
+    admit = hold_request_until_joined(monkeypatch, stalled=stalled)
     owner_wire['fail'] = True
-    barrier = threading.Barrier(8)
     def read():
         with display_reads():
-            barrier.wait(timeout=5)
+            admit()
             return plate.owner_rows(PROOF, 'worker')
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: read(), range(8)))

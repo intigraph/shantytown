@@ -331,7 +331,50 @@ def test_spawn_read_budget(store, monkeypatch, capsys, case, preview):
                   "governor": "--despite-governor", "merged": "PR head branch is unproved"}
         assert reason[case] in out.err
         assert not graphs and not queries
+    log = eph.ledger_dir(root) / "spawn-attempts.jsonl"
+    if preview:
+        assert not log.exists()
+    else:
+        start, end = map(json.loads, log.read_text().splitlines())
+        assert start["attempt_id"] == end["attempt_id"]
+        assert end["item_reads"] == (0 if case in ("live", "queued") else 1)
+        assert end["disposition"] == ("launched" if case == "launch" else "refused")
     # The claim is one write against that same read, never a second read.
     assert [call[0] for call in tracker.calls] == (
         [] if case in ("live", "queued") else
         ["show", "update"] if case == "launch" and not preview else ["show"])
+
+
+def test_retry_attempt_reads(store, monkeypatch):
+    from shantytown import cli, ephemeral as eph
+    from test_ephemeral import _st, _task, _two_slots
+
+    root, _, launched = store
+    _two_slots(root)
+    tracker = Tracker(_row([], dependencies=[]))
+    monkeypatch.setattr(cli, "_tracker", lambda a: tracker)
+    monkeypatch.setattr(context, "collect", lambda *args: {})
+    monkeypatch.setattr(seeds_plate, "_query", lambda *args, **kw: {"rows": []})
+    monkeypatch.setattr(eph, "kick_drain", lambda root: None)
+    monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a: lambda *args, **kw: "fixture-8")
+
+    def write(item, *, revision, comment, **fields):
+        tracker.calls.append(("settle" if comment else "claim", item))
+        tracker.raw.update(fields, revision=revision + 1)
+        if comment:
+            tracker.raw.update(comments=[_comment(1, "lead", comment)], comments_total=1)
+
+    monkeypatch.setattr(tracker, "job_status", write)
+    assert _task(root, ITEM, "--no-pr") == cli.OK
+    first, = eph.live(root)
+    tracker.calls.clear()
+    assert _st(root, "--retry", first["name"]) == cli.OK
+    assert len(launched) == 2
+    calls = [call[0] for call in tracker.calls]
+    assert calls == ["show", "show", "comments", "show", "settle", "show", "claim"]
+    log = (eph.ledger_dir(root) / "spawn-attempts.jsonl").read_text()
+    assert ITEM not in log and "one launch read" not in log
+    _, previous, start, end = map(json.loads, log.splitlines())
+    assert previous["attempt_id"] != start["attempt_id"] == end["attempt_id"]
+    assert end["disposition"] == "launched"
+    assert end["item_reads"] == calls.count("show")

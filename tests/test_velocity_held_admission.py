@@ -147,6 +147,7 @@ def _binding(tmp_path, monkeypatch, tracker, toml="", **kwargs):
 
     monkeypatch.setattr(cli, "_priority_snapshot", snapshot)
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 0})
+    monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
     monkeypatch.setattr(vf.Forges, "repo_events",
                         lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                                [], [], cutoff))

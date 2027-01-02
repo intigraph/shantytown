@@ -1,0 +1,136 @@
+#!/opt/shantytown-job-launcher/bin/python3 -BIS
+"""Start `st` as the protected job controller, from the immutable runtime only.
+
+The launcher beside this file is the root half of a protected job. This is the
+unprivileged half: the controller account selects, launches, polls and stops
+jobs through `st`. Started any other way, `st` would import whatever checkout
+or site-packages the caller's shell offers, so this file checks the whole
+installed runtime against one reviewed digest before it imports any of it.
+
+This source is not installable: BINDING is filled in by
+scripts/job-controller.py, and an unbound copy refuses.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+BINDING = None
+
+ROOT = Path('/opt/shantytown-job-launcher')
+# The runtime installer keeps the exact manifest bytes here.
+RECEIPT = ROOT / '.artifact.json'
+LAUNCHER = Path('/usr/local/libexec/st-job-launcher')
+OWNER = 0
+MAX_FILE = 256 * 1024 * 1024
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def need(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def protected(path):
+    path = Path(path)
+    need(path.is_absolute(), 'relative installation path')
+    for entry in [*reversed(path.parents), path]:
+        meta = entry.lstat()
+        need(meta.st_uid == OWNER and not meta.st_mode & 0o022
+             and (stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode)),
+             'mutable installation path')
+
+
+def digest(path):
+    protected(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        meta = os.fstat(stream.fileno())
+        need(stat.S_ISREG(meta.st_mode) and meta.st_size <= MAX_FILE, 'unbounded installed file')
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def check_process():
+    need(sys.platform.startswith('linux') and sys.flags.isolated and sys.flags.no_site
+         and sys.dont_write_bytecode, 'isolated Linux interpreter required')
+    # Root belongs to the launcher alone; a shared login is not a controller.
+    need(len(set(os.getresuid())) == 1 and len(set(os.getresgid())) == 1
+         and min(os.getresuid()) >= 10000, 'dedicated unprivileged controller account required')
+    need(Path(sys.prefix) == ROOT and Path(sys.base_prefix) == ROOT
+         and Path(sys.executable) == ROOT / 'bin/python3', 'private interpreter required')
+    for value in sys.path:
+        need(value, 'ambient interpreter import path')
+        path = Path(value)
+        need(path.is_relative_to(ROOT), 'import path outside the private runtime')
+        # CPython lists a standard-library zip that does not exist; its
+        # immutable parent keeps anyone from adding one after this check.
+        protected(path if path.exists() else path.parent)
+    protected(Path(__file__).absolute())
+
+
+def check_runtime():
+    need(isinstance(BINDING, dict), 'unbound controller source')
+    need(os.uname().machine == BINDING['architecture'], 'controller is for another architecture')
+    need(digest(RECEIPT) == BINDING['runtime_manifest_sha256'], 'another runtime is installed')
+    files = json.loads(RECEIPT.read_bytes())['files']
+    wanted = {name.removeprefix('runtime/'): value for name, value in files.items()
+              if name.startswith('runtime/')}
+    found = {path.relative_to(ROOT).as_posix() for path in ROOT.rglob('*')
+             if path.is_symlink() or not path.is_dir()}
+    need(found == set(wanted) | {RECEIPT.name}, 'installed runtime has missing or extra files')
+    for name, value in wanted.items():
+        need(digest(ROOT / name) == value, 'installed runtime file differs')
+    need(digest(LAUNCHER) == files['launcher'], 'installed launcher differs')
+
+
+def isolate_children():
+    """`st` starts helpers with `sys.executable -m shantytown.x`.
+
+    Without -I they would put the working directory first on the import path,
+    and a controller started in a checkout would run that checkout's code.
+    """
+    for name in [name for name in os.environ if name.startswith('PYTHON')]:
+        del os.environ[name]
+    os.environ.update(PYTHONPATH=str(ROOT / 'app'), PYTHONSAFEPATH='1',
+                      PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+
+
+def check_identity():
+    """Require what an unmigrated host may omit: policy, catalog and ownership.
+
+    `st` itself reads a missing identity policy as an unmigrated host and falls
+    back to the environment's agent name. A protected controller must not.
+    """
+    from shantytown import actor_identity, ephemeral, job_launch
+    row = actor_identity._policy(actor_identity.POLICY_PATH)
+    need(row is not None, 'protected identity policy required')
+    need(not ephemeral.is_ephemeral_name(row['principal']), 'a job cannot be the controller')
+    need(any(spec['controller_uid'] == os.geteuid() for spec, _ in job_launch.inventory()),
+         'the protected job catalog names another controller')
+
+
+def admit():
+    """Every gate in order, then `st` itself. Nothing of the application is
+    imported before the runtime that holds it is verified."""
+    check_process()
+    check_runtime()
+    isolate_children()
+    sys.path.insert(0, str(ROOT / 'app'))
+    check_identity()
+    from shantytown.cli import main
+    return main
+
+
+if __name__ == '__main__':
+    try:
+        main = admit()
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
+            ImportError) as error:
+        reason = error if isinstance(error, Refused) else type(error).__name__
+        print(f'refused: {reason}', file=sys.stderr)
+        raise SystemExit(1)
+    raise SystemExit(main())

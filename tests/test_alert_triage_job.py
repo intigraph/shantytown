@@ -30,6 +30,12 @@ def inputs():
     return identity, launch, alert
 
 
+def test_codex_alert_report_is_a_plain_file_command(inputs):
+    prompt = job.frozen_prompt(inputs[2], "codex")
+    assert "st agent spawn --report --verdict done --summary-file report.txt" in prompt
+    assert "--summary-file -" not in prompt
+
+
 def test_compiler_is_deterministic_and_does_not_mutate_or_execute(inputs, monkeypatch):
     before = deepcopy(inputs)
     def forbidden(*args, **kwargs):
@@ -190,7 +196,8 @@ def test_native_alert_never_resolves_jobs_or_inherits_forge(inputs, monkeypatch)
     assert not observed
     job_launch.execute(spec)
     drop, (argv, env) = observed
-    assert drop == 'drop' and argv == spec['argv']
+    assert drop == 'drop'
+    assert argv == [spec['argv'][0], '--settings', spec['settings'], *spec['argv'][1:]]
     assert env['HOME'] == identity['home']
     assert 'fixture-forbidden' not in repr((argv, env))
     assert not set(env) & {'GH_TOKEN', 'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}

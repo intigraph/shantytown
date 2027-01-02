@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from .beads import (BeadsTracker, _PLATE_RANK, _priority, plate_key,
+from .beads import (BeadsTracker, _PLATE_RANK, _priority, plate_key, plate_signals,
                     ready_ids_or_none, name_the_blocker)
 from .protocols import is_blocked
 from .inbox import OperationClaimRefused, is_deploy_operation, drop_parked, is_board_message, is_ops_record, is_unworkable
@@ -330,6 +330,9 @@ def _union_listing(tracker: BrTracker, *args: str, what: str) -> list[dict]:
         if r.returncode != 0:
             print(f"st: {what} SKIPPED extra store {repo}: {_failure_reason(r)}; "
                   "its work is missing from this answer", file=sys.stderr)
+            # A caller that must not count a short answer as a whole one sets this.
+            if (skipped := getattr(tracker, "skipped_stores", None)) is not None:
+                skipped.add(repo)
             continue
         out.extend(_issues(r))
     return out
@@ -532,7 +535,7 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn, *, held=None
     item = WorkItem(id=row.get("id", ""), title=row.get("title", ""),
                     status=row.get("status", "open"),
                     assignee=row.get("assignee"), priority=_priority(row),
-                    updated_at=row.get("updated_at"),
+                    updated_at=row.get("updated_at"), **plate_signals(row),
                     revision=revision if type(revision) is int and 1 <= revision < 2**64 else None,
                     tx=tx if type(tx) is int and 0 <= tx < 2**64 else None)
     # Same rule as beads.plate: a blocked plate must name its blocker. One extra

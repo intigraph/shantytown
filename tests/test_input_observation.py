@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from shantytown import input_observation as observation, tmux, triage
-from test_codex_0161_composer import frame
+from shantytown import input_box, input_observation as observation, tmux, triage
+from test_codex_0161_composer import PROMPT, frame
 
 
 @pytest.mark.parametrize("body,state,reason", [
@@ -111,3 +111,84 @@ def test_native_timeout_and_default_capture_contract(monkeypatch):
 def test_offline_panes_support_checked_capture():
     result = observation.capture(tmux.NullPanes(screen="ordinary output"), "offline-pane")
     assert (result["state"], result["reason"]) == (triage.INPUT_ABSENT, "no-composer-frame")
+
+
+RULE = "\x1b[38;5;244m" + "─" * 80 + "\x1b[0m"
+GHOST = "\x1b[2mprivate suggestion\x1b[0m"
+
+
+def history_screen(previous, body=GHOST):
+    return "\n".join([
+        previous, *(["output"] * 17), RULE, PROMPT + body, RULE,
+        "\x1b[2mGPT-6 · ~/private\x1b[0m", "⚠ 3 warnings · f2 to view", "status",
+    ])
+
+
+@pytest.mark.parametrize("screen,state,reason,verdict,detail", [
+    (history_screen(PROMPT + "private history"), triage.INPUT_UNKNOWN,
+     "ambiguous-codex-prompts", input_box.UNKNOWN, "Ambiguous Codex prompts"),
+    ("output\n" * 90 + history_screen(""), triage.INPUT_UNKNOWN,
+     "ambiguous-codex-prompts", input_box.UNKNOWN, "Ambiguous Codex prompts"),
+    ("\x1b[2moutput\x1b[0m\n" * 90 + triage.strip_attrs(history_screen("")),
+     triage.INPUT_UNKNOWN, "ambiguous-codex-prompts", input_box.UNKNOWN,
+     "Ambiguous Codex prompts"),
+    (PROMPT + "private draft\nGPT-6\n? for shortcuts\n" + frame(GHOST),
+     triage.INPUT_UNKNOWN, "ambiguous-codex-prompts", input_box.UNKNOWN,
+     "Ambiguous Codex prompts"),
+    (triage.strip_attrs(history_screen("")), triage.INPUT_UNKNOWN,
+     "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
+    (triage.strip_attrs(history_screen("")).replace("output", "\x1b[2moutput\x1b[0m", 1),
+     triage.INPUT_UNKNOWN, "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
+    (">_ OpenAI Codex\noutput\n› private draft\nGPT-6 · ~/project",
+     triage.INPUT_UNKNOWN, "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
+    (">_ OpenAI Codex\n\x1b[2moutput\x1b[0m\n› private draft\nGPT-6 · ~/project",
+     triage.INPUT_UNKNOWN, "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
+    ("\x1b[2moutput\x1b[0m\n› private draft\n>_ OpenAI Codex\nGPT-6 · ~/project",
+     triage.INPUT_UNKNOWN, "ambiguous-codex-prompts", input_box.UNKNOWN,
+     "Ambiguous Codex prompts"),
+    ("\x1b[2moutput\x1b[0m\n❯ private", triage.INPUT_UNKNOWN,
+     "stripped-attributes", input_box.UNKNOWN, "styling is missing"),
+    ("private output", triage.INPUT_ABSENT, "no-composer-frame", input_box.ABSENT,
+     "No composer frame"),
+    (history_screen("\x1b[1;2m› private history\x1b[0m"), triage.INPUT_PLACEHOLDER,
+     "ghost-composer", input_box.GHOST, ""),
+    (history_screen(""), triage.INPUT_PLACEHOLDER, "ghost-composer", input_box.GHOST, ""),
+    (history_screen("", "private draft"), triage.INPUT_QUEUED,
+     "typed-composer", input_box.TYPED, ""),
+    (frame("private wrapped\n" * 10), triage.INPUT_QUEUED,
+     "typed-composer", input_box.TYPED, ""),
+], ids=["conflict", "clipped", "clipped-plain", "forged-footer", "stripped",
+        "stripped-with-styled-output", "banner", "banner-with-styled-output",
+        "banner-after-prompt", "plain-prompt",
+        "absent", "dim-history", "no-history", "typed", "wrapped"])
+def test_diagnostics_explain_one_capture(screen, state, reason, verdict, detail):
+    assert_diagnostics(screen, state, reason, verdict, detail)
+
+
+@pytest.mark.parametrize("output", ["output", "\x1b[2moutput\x1b[0m"])
+@pytest.mark.parametrize("warning", ["", "\n⚠ 1 warning · f2 to view"])
+def test_footerless_prompt_missing_style(output, warning):
+    rule = "─" * 80
+    screen = f"{output}\n{rule}\n› private draft\n{rule}{warning}"
+    assert_diagnostics(screen, triage.INPUT_UNKNOWN, "stripped-attributes",
+                       input_box.UNKNOWN, "styling is missing")
+
+
+@pytest.mark.parametrize("prefix", ["", "› private history\n" + RULE + "\n"])
+def test_footerless_missing_upper_rule_or_conflicting_prompt(prefix):
+    screen = f"\x1b[2moutput\x1b[0m\n{prefix}› private draft\n{RULE}"
+    assert_diagnostics(screen, triage.INPUT_UNKNOWN, "ambiguous-codex-prompts",
+                       input_box.UNKNOWN, "Ambiguous Codex prompts")
+
+
+def assert_diagnostics(screen, state, reason, verdict, detail):
+    captures = iter([screen, screen])
+    panes = SimpleNamespace(capture=lambda pane, *, attrs, **kw: next(captures) if attrs else "")
+    shown = input_box.show(panes, "offline")
+    result = observation.capture(panes, "offline")
+    assert (result["state"], result["reason"]) == (state, reason)
+    assert shown.verdict == verdict
+    assert detail in shown.detail
+    assert "private" not in shown.detail + json.dumps(result)
+    if state == triage.INPUT_UNKNOWN:
+        assert triage.input_state(screen, for_submission=True) == triage.INPUT_UNKNOWN

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run a guard only in owned disposable repositories; never contact a forge."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -101,6 +102,16 @@ exec "$REAL_GIT" "$@"
                 'stdout': result.stdout, 'stderr': result.stderr}
 
 
+def probe_width():
+    """How many probes run at once. Each owns its directory and only waits for
+    child processes, but one after another they held the serial suite for two
+    minutes on a slow runner while its other cores were idle. An xdist worker has
+    no idle cores, and a host that sets its share of workers keeps it."""
+    if 'PYTEST_XDIST_WORKER' in os.environ:
+        return 1
+    return min(4, os.cpu_count() or 1, int(os.environ.get('PYTEST_XDIST_AUTO_NUM_WORKERS') or 4))
+
+
 # Each test runs several full guard --selftest probes (up to 90 s each); the
 # global 120 s pytest timeout ends the worker under load. Same as the slow
 # hook test in test_push_every_remote.py.
@@ -108,37 +119,34 @@ exec "$REAL_GIT" "$@"
 class SelftestSetupFailureTests(unittest.TestCase):
     guard = Path(__file__).resolve().parents[1] / 'scripts' / 'pre-push-scrub-guard.sh'
 
-    def assert_failure_is_contained(self, kind, number, empty=False):
-        result = probe(self.guard, kind, number, empty)
-        self.assertTrue(result['fault_seen'], result)
-        self.assertNotEqual(result['exit'], 0, result)
-        self.assertEqual(result['caller_changes'], [], result)
+    def assert_failures_are_contained(self, kind, count, empty=False):
+        numbers = range(1, count + 1)
+        with ThreadPoolExecutor(probe_width()) as pool:
+            results = list(pool.map(lambda number: probe(self.guard, kind, number, empty), numbers))
+        for number, result in zip(numbers, results, strict=True):
+            with self.subTest(kind=kind, number=number):
+                self.assertTrue(result['fault_seen'], result)
+                self.assertNotEqual(result['exit'], 0, result)
+                self.assertEqual(result['caller_changes'], [], result)
 
     # All six allocations/initializations, three clones and five fixture cd
     # boundaries are exercised. Fault markers prevent vacuous passes. One test
     # per kind: the twenty probes took 65s idle as a single test and crossed the
     # 120s per-test timeout on a loaded four-job order-independence shard.
-    def assert_kind_contained(self, kind, count):
-        for number in range(1, count + 1):
-            with self.subTest(kind=kind, number=number):
-                self.assert_failure_is_contained(kind, number)
-
     def test_alloc_setup_failures_leave_caller_untouched(self):
-        self.assert_kind_contained('alloc', 6)
+        self.assert_failures_are_contained('alloc', 6)
 
     def test_init_setup_failures_leave_caller_untouched(self):
-        self.assert_kind_contained('init', 6)
+        self.assert_failures_are_contained('init', 6)
 
     def test_clone_setup_failures_leave_caller_untouched(self):
-        self.assert_kind_contained('clone', 3)
+        self.assert_failures_are_contained('clone', 3)
 
     def test_cd_setup_failures_leave_caller_untouched(self):
-        self.assert_kind_contained('cd', 5)
+        self.assert_failures_are_contained('cd', 5)
 
     def test_empty_failed_allocations_leave_caller_untouched(self):
-        for number in range(1, 7):
-            with self.subTest(number=number):
-                self.assert_failure_is_contained('alloc', number, empty=True)
+        self.assert_failures_are_contained('alloc', 6, empty=True)
 
     def test_populated_success_control_leaves_caller_untouched(self):
         with tempfile.TemporaryDirectory(prefix='scrub-git-trace-') as directory:

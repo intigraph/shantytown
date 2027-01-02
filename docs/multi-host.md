@@ -71,6 +71,9 @@ Do these in order. Each step links to the page with the full commands.
 | `st crew --governor` | uses account observations from every host. See [Account governors across hosts](cli-supervision.md#account-governors-across-hosts). |
 | `st fleet tend` | supervises local agents only. With `[host] admission_owner` set, launches serialize on one host while it is up. |
 
+For ephemeral tasks, follow the [crew charter for cross-host task requests](roles.md#crew-charter-for-cross-host-task-requests).
+Only the target host's authorized crew may queue the task.
+
 ## Limits
 
 - A host that cannot be reached is reported as unknown. It is never treated as

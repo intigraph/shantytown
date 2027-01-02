@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from . import panemem
+from . import isolated_helper, panemem
 
 POLL = 5
 MAX_AGE = 15
@@ -75,7 +75,7 @@ def prepare(path, panes, session, *, run=subprocess.run):
          '--property=BindsTo=' + scope, '--property=After=' + scope,
          '--property=Restart=on-failure', '--property=TimeoutStartSec=10s',
          '--property=WatchdogSec=12s', '--unit=st-offload-' + scope.removesuffix('.scope'),
-         sys.executable, '-I', '-m', 'shantytown.offload', str(path), scope],
+         *isolated_helper.command('shantytown.offload'), str(path), scope],
         check=True, timeout=15)
     if busy(path):
         raise ValueError('foreground changed during admission')

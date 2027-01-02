@@ -137,19 +137,22 @@ def test_reader_undeclared(monkeypatch):
         reads.forge_log('owner/repo', '12')
 
 
-@pytest.mark.parametrize('program,expected', [
-    ("print('complete')", 'complete\n'),
-    ("import sys; print('secret', file=sys.stderr); sys.exit(1)", None),
-    ("print('x'*200)", None),
-    ("import time; time.sleep(2)", None),
+@pytest.mark.parametrize('program,expected,stalled', [
+    ("print('complete')", 'complete\n', False),
+    ("import sys; print('secret', file=sys.stderr); sys.exit(1)", None, False),
+    ("print('x'*200)", None, False),
+    ("import time; time.sleep(2)", None, True),
 ])
-def test_reader_process_bounds(tmp_path, monkeypatch, program, expected):
+def test_reader_process_bounds(tmp_path, monkeypatch, program, expected, stalled):
     reader = tmp_path / 'reader'
     reader.write_text('#!' + sys.executable + '\n' + program + '\n')
     reader.chmod(0o700)
     monkeypatch.setenv('SHANTY_FORGE_LOG_READER', str(reader))
     monkeypatch.setattr(reads, 'CI_REQUEST_BYTES', 100)
-    monkeypatch.setattr(reads, 'CI_REQUEST_SECONDS', 0.2)
+    # Only the stalled reader tests the deadline. The other readers must
+    # actually finish or a startup timeout could even pass a refusal case.
+    if stalled:
+        monkeypatch.setattr(reads, 'CI_REQUEST_SECONDS', 0.2)
     if expected:
         assert reads.forge_log('owner/repo', '12') == expected
     else:

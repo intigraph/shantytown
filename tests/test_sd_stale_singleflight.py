@@ -7,6 +7,7 @@ import time
 
 import pytest
 from shantytown import sd, seeds_read_cache, actor_identity
+from singleflight_cohort import join_flight
 
 # Same adapter-test admission as test_sd_backend: the runner is replaced by
 # the fixture below, so no executable or store is reached.
@@ -32,7 +33,10 @@ def sdk(tmp_path, monkeypatch):
         with lock:
             state['calls'] += 1
             value = state['value']
-        time.sleep(.1)
+        if 'joined' in state:
+            assert state['joined'].wait(timeout=5), 'missing flight waiters'
+        else:
+            time.sleep(.1)
         if state['mode'] == 'timeout':
             raise subprocess.TimeoutExpired(cmd, 1)
         if state['mode'] == 'failure':
@@ -52,13 +56,19 @@ def call(tracker, owner='fixture'):
     return tracker._bd('list', '--assignee', owner, '--json')
 
 
-def test_simultaneous_sdk_stale_misses_dispatch_one_runner(sdk):
+@pytest.fixture(params=[False, True], ids=['prompt', 'stalled'])
+def cohort(sdk, monkeypatch, request):
     tracker, state = sdk
-    barrier = threading.Barrier(8)
+    admit, state['joined'] = join_flight(monkeypatch, stalled=request.param)
+    return tracker, state, admit
+
+
+def test_simultaneous_sdk_stale_misses_dispatch_one_runner(cohort):
+    tracker, state, admit = cohort
 
     def read(_):
         with seeds_read_cache.stale_ok():
-            barrier.wait(timeout=5)
+            admit()
             return call(tracker).stdout
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -125,13 +135,12 @@ def test_other_owner_retains_its_own_sdk_cache_key(sdk):
     assert state['calls'] == 2
 
 
-def test_failed_sdk_cohort_dispatches_one_child_and_never_reports_success(sdk):
-    tracker, state = sdk
+def test_failed_sdk_cohort_dispatches_one_child_and_never_reports_success(cohort):
+    tracker, state, admit = cohort
     state['mode'] = 'failure'
-    barrier = threading.Barrier(8)
     def read(_):
         with seeds_read_cache.stale_ok():
-            barrier.wait(timeout=5)
+            admit()
             return call(tracker)
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(read, range(8)))
@@ -140,13 +149,12 @@ def test_failed_sdk_cohort_dispatches_one_child_and_never_reports_success(sdk):
     assert state['calls'] == 1
 
 
-def test_timed_out_sdk_cohort_dispatches_one_child(sdk):
-    tracker, state = sdk
+def test_timed_out_sdk_cohort_dispatches_one_child(cohort):
+    tracker, state, admit = cohort
     state['mode'] = 'timeout'
-    barrier = threading.Barrier(8)
     def read(_):
         with seeds_read_cache.stale_ok():
-            barrier.wait(timeout=5)
+            admit()
             try:
                 result = call(tracker)
             except subprocess.TimeoutExpired:

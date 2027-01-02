@@ -47,7 +47,7 @@ def _usage(root, card):
 def _actionable(row, cfg):
     from .ask_visibility import label_names
     from .frozen import is_frozen
-    from .inbox import _deferred_until_is_future, is_unfeedable
+    from .inbox import _deferred_until_is_future, is_unfeedable, item_type
     from .plate_capacity import real_work, waiting_label
     labels = label_names(row.get("labels"))
     return (row.get("priority") == 0 and real_work(row)
@@ -55,7 +55,7 @@ def _actionable(row, cfg):
             and not row.get("open_blockers")
             and not _deferred_until_is_future(row.get("defer_until"))
             and not waiting_label(row) and not is_frozen(row, config=cfg)
-            and not is_unfeedable(row.get("title", ""), labels)
+            and not is_unfeedable(row.get("title", ""), labels, item_type(row))
             and not any(label.startswith("waiting-unit:") and label != "waiting-unit:"
                         for label in labels))
 

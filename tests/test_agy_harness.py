@@ -35,6 +35,8 @@ def test_unproven_router_and_missing_workspace_refuse(tmp_path):
 def test_hooks_are_separate_private_idempotent_and_preserve_user(tmp_path):
     config=tmp_path/'settings.json'
     config.write_text(get('agy').render(get('agy').settings('worker',tmp_path)))
+    assert 'autoMemoryEnabled' not in config.read_text()
+    assert 'CLAUDE_CODE_DISABLE_AUTO_MEMORY' not in config.read_text()
     assert json.loads(config.read_text())['useG1Credits'] is False
     assert get('agy').read_stop_directions(config.read_text())=={'send'}
     ws=tmp_path/'workspace';ws.mkdir();(ws/'.agents').mkdir()
@@ -79,7 +81,7 @@ def test_guard_failures_are_denied_and_native_identity_is_used(tmp_path,monkeypa
 @pytest.mark.parametrize('reason,idle,continues',[('NO_TOOL_CALL',True,True),('ERROR',True,False),
                                                  ('USER_CANCELED',True,False),('NO_TOOL_CALL',False,False)])
 def test_stop_continues_only_normal_idle(tmp_path,reason,idle,continues):
-    answer=agy_hooks.dispatch('Stop',{'terminationReason':reason,'fullyIdle':idle},config(tmp_path,'Stop'),
+    answer=agy_hooks.dispatch('Stop',{'conversationId':'session','terminationReason':reason,'fullyIdle':idle},config(tmp_path,'Stop'),
                               runner=lambda *a:(0,'{"decision":"block","reason":"next work"}',''))
     assert (answer.get('decision')=='continue') is continues
 

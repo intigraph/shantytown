@@ -9,7 +9,7 @@ import re
 import stat
 import sys
 
-from . import ephemeral as eph
+from . import discard, ephemeral as eph
 
 
 def _private(info):
@@ -136,32 +136,11 @@ def _has_mount(path):
     return False
 
 
-def _empty(fd, device):
-    # Module caches contain 0555 directories. Change only an open, owned
-    # directory, never a file (possibly hard-linked) or a symlink target.
-    info = os.fstat(fd)
-    if info.st_dev != device:
-        raise ValueError("scratch device changed")
-    if info.st_uid == os.getuid() and not info.st_mode & stat.S_IWUSR:
-        os.fchmod(fd, stat.S_IMODE(info.st_mode) | stat.S_IWUSR)
-    for name in os.listdir(fd):
-        try:
-            if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
-                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                try:
-                    _empty(child, device)
-                finally:
-                    os.close(child)
-                os.rmdir(name, dir_fd=fd)
-            else:
-                os.unlink(name, dir_fd=fd)
-        except FileNotFoundError:
-            # A concurrent unlink says nothing about the remaining siblings.
-            continue
+def remove(rec, root=None):
+    """Use the recorded placement even after configuration changes.
 
-
-def remove(rec):
-    """Use the recorded placement even after configuration changes."""
+    With a state root the folder is discarded (discard.py): gone from its place
+    at once, its files deleted when the caller has the time."""
     path = Path(rec["scratch_tmpdir"])
     try:
         with _parent(path.parent) as fd:
@@ -178,7 +157,11 @@ def remove(rec):
                 _private(info)
                 if [info.st_dev, info.st_ino] != rec["scratch_identity"]:
                     raise ValueError("scratch directory replaced")
-                _empty(leaf, info.st_dev)
+                if root is None:
+                    discard.empty(leaf, info.st_dev)
+                else:
+                    discard.aside(root, path, owner=rec["name"], identity=rec["scratch_identity"])
+                    return "removed"
                 if _identity(fd, path.name) != rec["scratch_identity"]:
                     raise ValueError("scratch directory replaced")
                 os.rmdir(path.name, dir_fd=fd)

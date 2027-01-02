@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 
+from forge_fixtures import FORGEJO, GITHUB
 from shantytown import ephemeral as eph, job_reads, review_delta
 
 
@@ -10,7 +11,7 @@ from shantytown import ephemeral as eph, job_reads, review_delta
 def review(tmp_path, monkeypatch, request):
     forge = request.param
     monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
-    host = 'github.com' if forge == 'github' else 'forge.example'
+    host = 'github.com' if forge == GITHUB else 'forge.example'
 
     def git(*args, code=0):
         result = subprocess.run(['git', *args], cwd=tmp_path, capture_output=True, text=True)
@@ -70,7 +71,7 @@ def test_foreign_heads_and_unverified_reports_refused(review, monkeypatch):
     rec, _, old, new, foreign = review
     prior = dict(rec, spawned_at=1, observed_pr_head=foreign)
     rows = [dict(prior, pr=8), dict(prior, repo='other/repo'),
-            dict(prior, forge='github' if rec['forge'] == 'forgejo' else 'forgejo'),
+            dict(prior, forge='github' if rec['forge'] == FORGEJO else 'forgejo'),
             dict(prior, observed_pr_head=None, reviewed_head=foreign), dict(prior, spawned_at=4)]
     monkeypatch.setattr(eph, 'review_records', lambda *a: rows)
     with pytest.raises(eph.Refused, match='OLD'):
@@ -142,7 +143,7 @@ def test_hold_is_explained_without_hiding_failure(review, test_state):
 
     result = status()
     assert 'prevent merging' in result['hold_gate_note']
-    if rec['forge'] == 'forgejo':
+    if rec['forge'] == FORGEJO:
         actual = [(row['context'], row['status']) for row in result['statuses']]
     else:
         actual = [(row['name'], row['conclusion']) for row in result['check_runs']]
@@ -199,7 +200,7 @@ def test_missing_objects_fetch(review, tmp_path, monkeypatch, over_limit):
     rec, _, old, new, _ = review
     del rec['worktree_of']
     # Route the controller's normal remote to a real local upload-pack.
-    host = 'github.com' if rec['forge'] == 'github' else 'forge.example'
+    host = 'github.com' if rec['forge'] == GITHUB else 'forge.example'
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setenv('HOME', str(home))

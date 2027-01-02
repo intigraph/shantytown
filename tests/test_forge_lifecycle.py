@@ -1,3 +1,4 @@
+from forge_fixtures import GITHUB, FORGEJO
 import hashlib
 import json
 import subprocess
@@ -9,6 +10,12 @@ import pytest
 from shantytown import cli, ephemeral as eph, forge_lifecycle as lifecycle, job_reads, pr_events as pe
 
 SHA = 'a' * 40
+
+
+def no_objection(repo, pr, head):
+    """No recorded or running review; tests/test_review_gate.py covers the rest."""
+    return '', False
+
 
 @pytest.fixture(autouse=True)
 def holds(tmp_path, monkeypatch):
@@ -43,7 +50,7 @@ def paged(fake):
 
 
 def event(forge='forgejo', job='merge'):
-    prefix = 'forgejo:' if forge == 'forgejo' else ''
+    prefix = 'forgejo:' if forge == FORGEJO else ''
     wire = f'{prefix}owner/repo|7|{SHA}|{job}'
     return dict(forge=forge, repo='owner/repo', pr=7, head=SHA, job=job, item='item-1',
                 reason='green-and-approved' if job == 'merge' else 'new-head-unreviewed',
@@ -83,7 +90,7 @@ def test_forge_identity_and_replay(tmp_path):
     assert github['event_id'] != forgejo['event_id']
     assert pe.scope(github) != pe.scope(forgejo)
     pe.settle(tmp_path, forgejo, 'admitted', 1)
-    assert pe.settled(tmp_path)[forgejo['event_id']]['forge'] == 'forgejo'
+    assert pe.settled(tmp_path)[forgejo['event_id']]['forge'] == FORGEJO
     assert pe.current_heads([github, forgejo])[pe.scope(forgejo)] == SHA
     with pytest.raises(ValueError, match='forge'):
         pe.parse(json.dumps(event('untrusted')))
@@ -238,7 +245,7 @@ def test_lifecycle_uses_neutral_url_and_refuses_missing_configuration(monkeypatc
 
 def test_request_forge_retains_configured_kind_without_checkout(monkeypatch):
     monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
-    assert cli._request_forge(eph.Request('task', 'item-1', forge='forgejo')) == 'forgejo'
+    assert cli._request_forge(eph.Request('task', 'item-1', forge='forgejo')) == FORGEJO
 
 
 @pytest.mark.parametrize('setting', ['SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL'])
@@ -247,7 +254,7 @@ def test_request_forge_discovers_repository_without_checkout(monkeypatch, settin
     monkeypatch.setenv(setting, 'https://forge.example')
     calls = []
     def api(rec):
-        assert rec['forge'] == 'forgejo'
+        assert rec['forge'] == FORGEJO
         def request(path):
             calls.append(path)
             if path == 'repos/owner/repo':
@@ -257,7 +264,7 @@ def test_request_forge_discovers_repository_without_checkout(monkeypatch, settin
         return request
     monkeypatch.setattr(cli, '_lifecycle_api', api)
     forge = cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7))
-    assert forge == 'forgejo'
+    assert forge == FORGEJO
     binding = cli._spawn_task_publication_binding(dict(forge=forge, repo='owner/repo', pr=7))
     assert binding == dict(repo='owner/repo', pr=7, branch='fix', head=SHA)
     assert calls == ['repos/owner/repo', 'repos/owner/repo/pulls/7']
@@ -273,7 +280,7 @@ def test_request_forge_only_missing_repository_falls_back(monkeypatch, status):
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
     req = eph.Request('task', 'item-1', repo='owner/repo', pr=7)
     if status == 404:
-        assert cli._request_forge(req) == 'github'
+        assert cli._request_forge(req) == GITHUB
     else:
         with pytest.raises(eph.Refused, match=f'HTTP {status}') as error:
             cli._request_forge(req)
@@ -295,7 +302,7 @@ def test_request_forge_checkout_origin_precedes_configured_probe(monkeypatch, tm
     monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: tmp_path)
     monkeypatch.setattr(workspace, 'git_origin', lambda path: 'https://github.com/owner/repo.git')
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: pytest.fail('unexpected probe'))
-    assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7)) == 'github'
+    assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7)) == GITHUB
 
 
 def test_request_forge_transport_error_is_sanitized(monkeypatch):
@@ -312,7 +319,7 @@ def test_request_forge_transport_error_is_sanitized(monkeypatch):
 def test_request_forge_without_configuration_retains_github(monkeypatch):
     monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: pytest.fail('unexpected probe'))
-    assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7)) == 'github'
+    assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7)) == GITHUB
 
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
@@ -323,16 +330,16 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     root, _, launched = store
     with (root / 'shantytown.toml').open('a') as stream:
         stream.write(f'\n[ephemeral.forge_by_repo]\n"owner/repo" = "{forge}"\n')
-    host = 'github.com' if forge == 'github' else 'forge.example'
+    host = 'github.com' if forge == GITHUB else 'forge.example'
     monkeypatch.setattr(workspace, 'git_origin', lambda path: f'https://{host}/owner/repo.git')
     monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
     info = dict(pull(), author_association='MEMBER',
                 head=dict(sha=SHA, ref='repair', repo={'full_name': 'owner/repo'}),
                 base=dict(ref='main', repo={'full_name': 'owner/repo'}))
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         info.pop('author_association')
     calls = []
-    page = 'limit=50' if forge == 'forgejo' else 'per_page=100'
+    page = 'limit=50' if forge == FORGEJO else 'per_page=100'
     evidence = [f'repos/owner/repo/issues/7/comments?{page}', f'repos/owner/repo/pulls/7/reviews?{page}']
     def request(path):
         calls.append(path)
@@ -343,7 +350,7 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
                         permissions={'push': True})
         assert path == 'repos/owner/repo/pulls/7'
         return info
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host, **kwargs: request)
         monkeypatch.setattr(cli, '_gh_json', lambda *a: pytest.fail('GitHub API called'))
     else:
@@ -353,7 +360,7 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     monkeypatch.setattr(cli, '_spawn_item_context', lambda *a: '')
     assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',
                '--item', 'item-1', '--head', SHA, '--harness', 'claude', '-n') == cli.OK
-    assert bool(calls) == (job != "review" or forge == "forgejo")
+    assert bool(calls) == (job != "review" or forge == FORGEJO)
     assert [path for path in calls if path in evidence] == (evidence if job == 'task' else [])
     assert not launched
 
@@ -581,7 +588,8 @@ class Lane:
     def land(self, **kw):
         return lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=self.checkout,
                                        records=self.records, request=paged(self.request), run=self.run,
-                                       environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'}, **kw)
+                                       environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
+                                       **dict(dict(reviews=no_objection), **kw))
 
     def helper_calls(self):
         return [c[2:] for c in self.calls if c[0] != 'git']
@@ -668,7 +676,7 @@ def test_ci_green_lane_refuses_a_foreign_checkout_before_classify(tmp_path, orig
 
 def test_ci_green_lane_missing_checkout_stays_pending(tmp_path):
     with pytest.raises(eph.Refused, match='local checkout') as error:
-        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path,
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path, reviews=no_objection,
                                 request=paged(Lane(tmp_path).request), environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
                                 run=lambda *a, **k: pytest.fail('helper ran'))
     assert not isinstance(error.value, lifecycle.LandingSettled)
@@ -708,7 +716,7 @@ def test_drain_settles_ci_green_landing_once(store, monkeypatch, tmp_path, outco
 def test_ci_green_lane_refuses_an_unconfigured_author_before_any_read(tmp_path, author):
     environ = {} if author is None else {'SHANTY_LANDING_AUTHOR': author}
     with pytest.raises(eph.Refused, match='SHANTY_LANDING_AUTHOR') as error:
-        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
                                 request=lambda path: pytest.fail('forge read'),
                                 run=lambda *a, **k: pytest.fail('helper ran'), environ=environ)
     assert not isinstance(error.value, lifecycle.LandingSettled)  # pending until configured
@@ -843,7 +851,7 @@ def test_hold_stops_both_landings_before_any_read(holds, tmp_path, lane, kind, d
         if lane == 'native':
             lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=no_run, dry_run=dry_run)
         else:
-            lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+            lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
                                     request=paged(request), run=no_run, dry_run=dry_run,
                                     environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'})
     assert not isinstance(error.value, lifecycle.LandingSettled) and not error.value.unreadable
@@ -974,7 +982,22 @@ def test_drain_reports_held_and_lands_after_the_lift(store, monkeypatch, tmp_pat
     assert _st(root, *args) == cli.CANNOT_TELL
     assert fake.calls == [] and eid not in pe.settled(root)
     green[0] = True
+    metric = 'st_forge_landing_paused_since_seconds{reason="classifier-currency"} '
+    assert metric + '0\n' in lifecycle.landing_metrics(root)
+    if lane == 'ci-green':
+        monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN'))
+        since = int(clock[0])
+        for _ in range(2):
+            assert _st(root, *args) == cli.CANNOT_TELL
+            assert 'classifier-currency: UNKNOWN' in capsys.readouterr().out
+            assert metric + str(since) + '\n' in lifecycle.landing_metrics(root)
+            assert eid not in pe.first_refused(root) and eid not in pe.settled(root)
+            clock[0] += 7201
+        monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
+        assert _st(root, *args, '--dry-run') == cli.OK
+        assert metric + str(since) + '\n' in lifecycle.landing_metrics(root)
     assert _st(root, *args) == cli.OK
+    assert metric + '0\n' in lifecycle.landing_metrics(root)
     assert pe.settled(root)[eid]['outcome'] == 'admitted'
     assert sum('--execute' in c for c in fake.calls) == 1 and not launched
 
@@ -1124,3 +1147,23 @@ def test_job_status_reads_cover_every_check(forge_server, kind):
     forge_server.rows = check_rows(39, bad=1)
     result = json.loads(job_reads.read(rec, kind, SHA if kind == 'ci-runs' else None))
     assert result['state'] == 'failure' and result['total_count'] == len(result['statuses']) == 39
+
+
+def test_classifier_pause_clears_even_after_event_disappears(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, _, _ = store
+    records = pe.ledger_path(root).parent / 'pr-risk-records'
+    records.mkdir(parents=True, exist_ok=True)
+    marker = records / 'classifier-paused-since'
+    marker.write_text('broken')
+    assert 'UNKNOWN' in lifecycle.landing_metrics(root)
+    marker.write_text('123')
+    stream = tmp_path / 'empty.jsonl'
+    stream.touch()
+    args = ('--drain-events', str(stream))
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN'))
+    assert _st(root, *args) == cli.OK
+    assert marker.read_text() == '123'
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
+    assert _st(root, *args) == cli.OK
+    assert not marker.exists()

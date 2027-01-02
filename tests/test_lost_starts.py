@@ -109,6 +109,32 @@ def test_each_refusal_has_its_class(root, reason, expected):
     assert f'st_eph_lost_starts{{priority="0",reason="{expected}"}} 1\n' in ls.metrics(root, now=NOW)
 
 
+@pytest.mark.parametrize("refusal", [
+    "queued bound haul membership changed; launcher log: /example/drain.log",
+    "queued bound haul identity unproved",
+])
+def test_lost_haul_points_to_inspection_until_resolved(root, refusal):
+    board(root, {"id": "it-1"})
+    ticket = drop(root, reason=f"launch refused: {refusal}", task_brief="work",
+                  despite_blocker="old exception")
+    for now in (NOW, NOW + 60):
+        line = ls.render(ls.evaluate(root, now=now))[0]
+        assert "it-1  LOST START" in line and "startup failed" in line
+        assert refusal not in line and "drain.log" not in line and "old exception" not in line
+        assert line.endswith(f"inspect Haul it-1 and queue ticket {ticket['id']} to verify membership")
+        assert "start again" not in line and "st agent spawn" not in line
+        assert "--despite" not in line and "--summary" not in line
+    job(root, spawned=NOW + 90)
+    assert lost(root, now=NOW + 120) == []
+
+
+def test_unrelated_queue_refusal_still_offers_restart(root):
+    drop(root, reason="launch refused: queued task missing its checkout")
+    line = ls.render(ls.evaluate(root, now=NOW))[0]
+    assert line.endswith("start again: st agent spawn --ephemeral --job task --item it-1 "
+                         "--repo o/n --pr 7")
+
+
 def test_a_limit_never_teaches_the_override(root):
     drop(root, reason="launch refused: governor: tier is engaged; pass --despite-governor REASON")
     assert "--despite" not in ls.evaluate(root, now=NOW)["lost"][0]["start"]
@@ -904,7 +930,7 @@ def test_equal_read_times_favor_the_oldest_start_before_item_name(root, exact_re
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
 def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
         root, monkeypatch, order):
-    from threading import Event
+    import threading
     tickets = [drop(root, f"it-{n}", n=n) for n in order]
     # Directory iteration need not follow creation order. Exercise both orders everywhere.
     kept = eph.kept_tickets
@@ -912,19 +938,45 @@ def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
         rows = kept(*args, **kwargs)
         return {t["id"]: rows[t["id"]] for t in tickets}
     monkeypatch.setattr(eph, "kept_tickets", ordered)
-    calls, release = [], Event()
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+    began = None
 
     def exact(tracker, item):
+        nonlocal began
         calls.append(item)
+        began = time.monotonic()
+        entered.set()
         release.wait(20)
         raise TimeoutError
-    monkeypatch.setattr(work_item, "exact", exact)
-    monkeypatch.setattr(ls, "ITEM_READS_SECONDS", 0.2)
-    began = time.monotonic()
-    result = ls.evaluate(root, now=NOW, reads=20)
-    took = time.monotonic() - began
-    release.set()
-    assert took < 5 and calls == ["it-0"]
+
+    # Tracker setup can take the entire budget. Start both the deadline
+    # clock and the real timed join only once the first read is in flight.
+    readers = []
+
+    class Reader(threading.Thread):
+        def start(self):
+            super().start()
+            readers.append(self)
+            assert entered.wait(10)
+
+    def elapsed():
+        return 0.0 if began is None else time.monotonic() - began
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work_item, "exact", exact)
+        patch.setattr(ls, "ITEM_READS_SECONDS", 0.2)
+        patch.setattr(ls, "time", SimpleNamespace(monotonic=elapsed, time=time.time))
+        patch.setattr(threading, "Thread", Reader)
+        try:
+            result = ls.evaluate(root, now=NOW, reads=20)
+            took = elapsed()
+        finally:
+            release.set()
+            for reader in readers:
+                reader.join(5)
+                assert not reader.is_alive()
+        assert 0.2 <= took < 5 and calls == ["it-0"]
     assert [row["state"] for row in result["lost"]] == ["unknown"] * 3
     assert result["items_unread"] == 2                     # the slow one had its turn
     monkeypatch.setattr(work_item, "exact", lambda _t, item: calls.append(item) or 1 / 0)
@@ -962,12 +1014,12 @@ def test_a_saved_state_is_not_used_for_ever(root, exact_reads):
 def test_a_newer_refusal_invalidates_an_unexpired_closure(root, exact_reads):
     exact_reads.answers["it-1"] = "closed"
     drop(root)
-    for later in (0, 60, 6 * HOUR - 1):
+    for later in (0, 60, 5 * HOUR):
         assert tend(root, NOW + later)["lost"] == 0
     assert exact_reads.calls == ["it-1"]
     exact_reads.answers["it-1"] = "in_progress"            # reopened, and refused again
-    drop(root, at=NOW + 6 * HOUR - 1, n=2)
-    assert tend(root, NOW + 6 * HOUR - 1)["lost"] == 1
+    drop(root, at=NOW + 5 * HOUR, n=2)
+    assert tend(root, NOW + 5 * HOUR)["lost"] == 1
     assert exact_reads.calls == ["it-1", "it-1"]
 
 
@@ -1030,6 +1082,151 @@ def test_two_hundred_closures_refresh_in_bounded_hourly_batches(root, exact_read
     assert exact_reads.calls[:200] == exact_reads.calls[200:]
 
 
+# --- a closure is read again before it expires --------------------------------------------------
+
+TTL, AHEAD = 6 * HOUR, 15 * 60
+
+
+def pushed(root, monkeypatch, now):
+    """The real governor push at `now`: (lost P0 starts, unread items, the whole body)."""
+    bodies = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(governor_metrics, "_push",
+                      lambda url, name, instance, body, **k: bodies.update({name: body}))
+        assert governor_metrics.publish(root, [], url="http://gateway", instance="h",
+                                        now=now, env={}) == governor_metrics.OK
+    body = bodies[governor_metrics.JOB]
+    count = sum(int(n) for n in re.findall(
+        r'st_eph_lost_starts\{priority="0",reason="[^"]+"\} (\d+)', body))
+    return count, int(re.search(r"st_eph_lost_start_unread_items (\d+)", body)[1]), body
+
+
+def test_a_closure_that_would_expire_between_the_reap_and_the_push_is_never_urgent(
+        root, exact_reads, monkeypatch):
+    """The reap reads, the push of the same pass comes later, and the closure ran out in
+    between: finished work was published as an urgent lost start until the next pass."""
+    items = [f"it-{n}" for n in range(15)]
+    for n, item in enumerate(items):
+        drop(root, item, n=n, reason="no room")
+    exact_reads.answers.update(dict.fromkeys(items, "closed"))
+    # Passes every 5 minutes, each with its push 40 seconds after its reap. The phase puts
+    # one reap 20 seconds before the expiry and its push 20 seconds after.
+    tend(root)
+    for reap in range(int(NOW) + TTL - 20 - 5 * 300, int(NOW) + 2 * TTL + 600, 300):
+        tend(root, reap)
+        assert pushed(root, monkeypatch, reap + 40)[:2] == (0, 0)
+        # Between two passes the Stop hooks and the list use the same evidence.
+        assert ls.evaluate(root, now=reap + 299)["lost"] == []
+    assert {item: exact_reads.calls.count(item) for item in items} == dict.fromkeys(items, 3)
+
+
+def test_a_closure_is_read_once_when_due_and_not_before(root, exact_reads):
+    exact_reads.answers["it-1"] = "closed"
+    drop(root)
+    tend(root)
+    tend(root, NOW + TTL - AHEAD - 1)
+    assert exact_reads.calls == ["it-1"]
+    for later in (0, 60, 300):
+        assert tend(root, NOW + TTL - AHEAD + later)["lost"] == 0
+    assert exact_reads.calls == ["it-1", "it-1"]
+
+
+def test_an_unreachable_tracker_keeps_a_closure_until_it_expires_and_no_longer(
+        root, exact_reads, monkeypatch):
+    exact_reads.answers["it-1"] = "closed"
+    drop(root)
+    tend(root)
+    with monkeypatch.context() as down:
+        down.setattr(work_item, "exact", lambda *_: 1 / 0)
+        for later in (TTL - AHEAD, TTL - 1):
+            assert tend(root, NOW + later)["lost"] == 0
+            assert pushed(root, monkeypatch, NOW + later)[0] == 0
+        # The failed reads did not extend it: from here on nobody knows, and it says so.
+        assert pushed(root, monkeypatch, NOW + TTL)[:2] == (1, 1)
+        assert tend(root, NOW + TTL)["lost"] == 1
+        (row,) = ls.evaluate(root, now=NOW + TTL)["lost"]
+        assert (row["state"], row["priority"]) == ("unknown", 0)
+        assert pushed(root, monkeypatch, NOW + TTL + 40)[:2] == (1, 0)     # read, and failed
+    tend(root, NOW + TTL + 300)
+    assert pushed(root, monkeypatch, NOW + TTL + 340)[:2] == (0, 0)
+
+
+def test_an_item_reopened_since_is_found_by_the_early_read(root, exact_reads, monkeypatch):
+    monkeypatch.setattr(work_item, "exact", lambda _t, item: SimpleNamespace(
+        id=item, status=exact_reads.answers[item], priority=0))
+    exact_reads.answers["it-1"] = "closed"
+    drop(root)
+    tend(root)
+    exact_reads.answers["it-1"] = "open"
+    tend(root, NOW + TTL - AHEAD)
+    (row,) = ls.evaluate(root, now=NOW + TTL - AHEAD + 40)["lost"]
+    assert (row["state"], row["priority"]) == ("open", 0)
+    assert pushed(root, monkeypatch, NOW + TTL - AHEAD + 40)[0] == 1
+    job(root, spawned=NOW + TTL)                                # started again: back to zero
+    assert pushed(root, monkeypatch, NOW + TTL + 1)[:2] == (0, 0)
+
+
+def test_a_real_urgent_start_shows_beside_closures_that_are_due(root, exact_reads, monkeypatch):
+    for n in range(20):
+        drop(root, f"it-{n}", n=n, reason="no room")
+        exact_reads.answers[f"it-{n}"] = "closed"
+    tend(root)
+    due = NOW + TTL - AHEAD
+    drop(root, "it-90", n=90, at=due - 60, reason="no room")          # no listing shows it
+    drop(root, "it-91", n=91, at=due - 60, reason="no room")
+    board(root, {"id": "it-91"}, at=due - 30)
+    before = len(exact_reads.calls)
+    tend(root, due)
+    # The limit of a pass holds, and the item never read before has the first turn.
+    assert len(exact_reads.calls) - before == ls.ITEM_READS_PER_PASS
+    assert exact_reads.calls[before] == "it-90"
+    assert sorted(lost(root, due + 40)) == ["it-90", "it-91"]
+    assert pushed(root, monkeypatch, due + 40)[1] == 0
+
+
+def test_closures_whose_early_read_fails_take_turns(root, exact_reads, monkeypatch):
+    for n in range(30):
+        drop(root, f"it-{n}", n=n, reason="no room")
+        exact_reads.answers[f"it-{n}"] = "closed"
+    tend(root)
+    tend(root, NOW + 1)
+    tried = []
+    monkeypatch.setattr(work_item, "exact", lambda _t, item: tried.append(item) or 1 / 0)
+    for later in (1, 301):
+        assert tend(root, NOW + TTL - AHEAD + later)["lost"] == 0
+    assert len(tried) == 40 and len(set(tried)) == 30
+
+
+def test_a_failed_early_read_does_not_restore_a_closure_a_listing_removed(
+        root, exact_reads, monkeypatch):
+    exact_reads.answers["it-1"] = "closed"
+    drop(root, reason="no room")
+    tend(root)
+    due = NOW + TTL - AHEAD
+
+    def reopened_meanwhile(root, items):
+        assert items == ["it-1"]
+        board(root, {"id": "it-1"}, at=due + 5)
+        return {"it-1": {}}
+    monkeypatch.setattr(ls, "_read_items", reopened_meanwhile)
+    tend(root, due)
+    assert lost(root, due + 40) == ["it-1"]
+    assert lost(root, due + 6 + ls.BOARD_STALE_S) == ["it-1"]
+
+
+def test_a_newer_refusal_makes_a_failed_read_unknown_although_the_closure_is_due(
+        root, exact_reads, monkeypatch):
+    exact_reads.answers["it-1"] = "closed"
+    drop(root, reason="no room")
+    tend(root)
+    due = NOW + TTL - AHEAD
+    drop(root, n=2, at=due - 60, reason="no room")
+    monkeypatch.setattr(work_item, "exact", lambda *_: 1 / 0)
+    result = tend(root, due)
+    assert (result["lost"], result["items_unread"]) == (1, 0)
+    assert ls.evaluate(root, now=due)["lost"][0]["state"] == "unknown"
+
+
 def test_a_newer_listing_that_shows_a_closed_item_reopens_it(root, exact_reads):
     exact_reads.answers["it-1"] = "closed"
     drop(root)
@@ -1061,11 +1258,35 @@ def test_a_failed_job_that_is_over_is_not_carried_for_ever(root, exact_reads, ho
     assert exact_reads.calls == (["it-1"] if how == "closed" else [])
 
 
-def test_a_torn_record_of_the_reads_is_named_and_repaired(root, exact_reads):
+@pytest.mark.parametrize("text", [
+    "{torn", '{"it-1": {"at": 1, "tried": "soon", "facts": {"status": "closed"}}}'])
+def test_a_torn_record_of_the_reads_is_named_and_repaired(root, exact_reads, text):
     drop(root)
     tend(root)
-    (ls.directory(root) / "item-reads.json").write_text("{torn")
+    (ls.directory(root) / "item-reads.json").write_text(text)
     result = ls.evaluate(root, now=NOW)
     assert result["unknown"] == ["item-reads"] and result["lost"][0]["state"] == "unknown"
     tend(root, NOW + 60)
     assert ls.evaluate(root, now=NOW + 60)["unknown"] == []
+
+
+def test_startup_incident_survives_recovery_but_no_longer_counts_as_lost(root):
+    from shantytown import startup_alert
+    from shantytown.events import FilesEvents
+
+    board(root, {"id": "it-1", "priority": None})
+    rec = job(root, spawned=NOW - 2 * HOUR, startup_incident=True, **ended("launcher died"))
+    assert startup_alert.stage(root, rec, "launcher died", NOW - HOUR, crashed=True)
+    assert lost(root) == ["it-1"]
+    job(root, name="eph-task-def456", spawned=NOW - 60)
+    startup_alert.flush(root, None)
+    assert lost(root) == []
+    incident, = FilesEvents(root / "events").pending("boss")
+    assert incident.frm == rec["name"] and "recovery" in incident.detail
+
+
+def test_crash_quoting_a_holder_refusal_still_counts_as_lost(root):
+    board(root, {"id": "it-1"})
+    drop(root, startup_incident=True, lost=True,
+         reason="launch crashed: PRIVATE 'already has a task job'")
+    assert lost(root) == ["it-1"]

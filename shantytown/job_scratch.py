@@ -30,6 +30,7 @@ RETRY_S = 3600
 BATCH = 8
 BUDGET_S = 60
 GIT_S = 60
+USAGE_TIMEOUT_S = 2
 _SESSION = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -61,6 +62,65 @@ def folders(rec: dict, home: Path, root: Path) -> list[Path]:
             if folder.is_dir() and not folder.is_symlink():
                 found.append(folder)
     return found
+
+
+def _usage(folder: Path, timeout: float) -> dict:
+    row = dict(path=str(folder), bytes="unknown")
+    try:
+        # A partial total from an unreadable subtree can hide a large leftover.
+        result = subprocess.run(["du", "-skx", str(folder)], check=True,
+                                capture_output=True, timeout=timeout)
+        size = int(result.stdout.split()[0]) * 1024
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        return row
+    return dict(path=str(folder), bytes=size, over_500_mib=size > 500 * 1024**2)
+
+
+def observe(root, *, home=None, scratch=None) -> None:
+    """Snapshot leftovers once after delivery, independently of cleanup policy."""
+    from . import ephemeral as eph, ephemeral_archive
+
+    home = Path.home() / ".claude" if home is None else Path(home)
+    scratch = base() if scratch is None else Path(scratch)
+    deadline = time.monotonic() + 5
+    for rec in eph.records(root, ended=True):
+        if time.monotonic() >= deadline:
+            break
+        if (rec.get("state") != eph.DONE or not rec.get("result") or "scratch_usage" in rec
+                or not ephemeral_archive.result_event_delivered(root, rec["name"])):
+            continue
+        paths = folders(rec, home, scratch)
+        # The launcher's separate TMPDIR can also survive a refused teardown.
+        tmp = eph.job_tmpdir(rec)
+        if tmp and not tmp.is_symlink() and tmp.is_dir():
+            paths.append(tmp)
+        previous = rec.get("scratch_usage_progress", [])
+        rows = previous.copy()
+        measured = {row["path"] for row in rows}
+        complete = True
+        for path in paths:
+            if str(path) in measured:
+                continue
+            # A short pass budget says nothing about the folder's readability.
+            if deadline - time.monotonic() < USAGE_TIMEOUT_S:
+                complete = False
+                break
+            rows.append(_usage(path, USAGE_TIMEOUT_S))
+        if not complete and rows == previous:
+            break
+        with eph.lock(root):
+            current = eph.read(root, rec["name"])
+            if (not current or current.get("state") != eph.DONE or "scratch_usage" in current
+                    or current.get("scratch_usage_progress", []) != previous):
+                continue
+            if complete:
+                current.pop("scratch_usage_progress", None)
+                current["scratch_usage"] = dict(at=time.time(), folders=rows)
+            else:
+                current["scratch_usage_progress"] = rows
+            eph.write(root, current)
+        if not complete:
+            break
 
 
 def live_folders(home: Path) -> set[str]:
@@ -148,14 +208,30 @@ def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list
     scratch = base() if scratch is None else Path(scratch)
     deadline = time.monotonic() + BUDGET_S
     key = "scratch_reap" if mode == "remove" else "scratch_list"
-    ready = [r for r in eph.records(root, ended=True)
-             if r.get("state") == eph.DONE and not (r.get(key) or {}).get("settled")
-             and now >= due_at(r) and now - ((r.get(key) or {}).get("at") or 0) >= RETRY_S]
+
+    def due(rec):
+        last = rec.get(key) or {}
+        return (rec.get("state") == eph.DONE and not last.get("settled")
+                and now >= due_at(rec) and now - (last.get("at") or 0) >= RETRY_S)
+    ready = [r for r in eph.records(root, ended=True) if due(r)]
     ready.sort(key=lambda r: ((r.get(key) or {}).get("at") or 0, r.get("torn_down_at") or 0))
     out = []
     for rec in ready:
         if len(out) >= BATCH or time.monotonic() >= deadline:
             break
+        if not folders(rec, home, scratch):
+            continue  # nothing on this host, or already gone: no ledger write
+        # The receipt below was the first step that checked the record's file, and
+        # by then the folder was gone. Check first, and act on that reading.
+        path = eph._path(root, rec["name"])
+        try:
+            with eph.lock(root):
+                rec = eph._read_ended(root, path, repair=True)
+        except eph._RECORD_ERRORS as error:
+            eph._skip_record(path, error)
+            continue
+        if not due(rec):
+            continue
         rows = []
         for folder in folders(rec, home, scratch):
             row = dict(path=str(folder), bytes=0)
@@ -171,7 +247,7 @@ def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list
                             line=f"{rec['name']}: scratch {folder.name} {row['result']} "
                                  f"({row['bytes'] / 2**20:.0f} MiB)"))
         if not rows:
-            continue  # nothing on this host, or already gone: no ledger write
+            continue
         settled = not any(row["result"].startswith("kept") for row in rows)
         with eph.lock(root):
             current = eph.read(root, rec["name"])

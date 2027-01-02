@@ -1,5 +1,6 @@
 """Early publication feedback for source jobs. Publication rechecks the actual commits."""
 
+import json
 import os
 from pathlib import Path
 import shlex
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import publication_text
+from . import isolated_helper, publication_text
 
 _MARKER = "st-publication-lint"
 
@@ -17,7 +18,7 @@ def _git(workspace, *args):
                           text=True, capture_output=True).stdout
 
 
-def install(workspace, *, public):
+def install(workspace, *, public, repo=None, forge="github"):
     """Git shares hooks, so only the linked job gitdir opts into the check."""
     try:
         paths = _git(workspace, "rev-parse", "--path-format=absolute", "--git-dir",
@@ -29,7 +30,7 @@ def install(workspace, *, public):
         body = f"""#!/bin/sh
 dir=$(git rev-parse --absolute-git-dir) || exit 1
 [ -f "$dir/{_MARKER}" ] || exit 0
-exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" "$1"
+exec {shlex.join(isolated_helper.command('shantytown.job_commit'))} "$dir/{_MARKER}" "$1"
 """
         hook.parent.mkdir(exist_ok=True)
         # Another job may be installing at the same time. Expose only complete
@@ -47,6 +48,8 @@ exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" 
             return "existing commit-msg hook preserved"
         marker = gitdir / _MARKER
         mode = "public" if public else "internal"
+        if public and repo:
+            mode = json.dumps([forge, repo])
         if marker.is_symlink():
             return "unexpected marker"
         if not marker.exists():
@@ -61,8 +64,10 @@ exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" 
 
 def main(marker, message):
     try:
-        public = Path(marker).read_text() != "internal"
-        publication_text.staged(lambda *args: _git(".", *args), Path(message).read_text(), public=public)
+        mode = Path(marker).read_text()
+        forge, repo = (None, None) if mode in {"internal", "public"} else json.loads(mode)
+        publication_text.staged(lambda *args: _git(".", *args), Path(message).read_text(),
+                                public=mode != "internal", repo=repo, forge=forge)
     except publication_text.Refused as exc:
         print(exc, file=sys.stderr)
         return 1

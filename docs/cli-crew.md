@@ -374,8 +374,38 @@ it later. A positively observed resolution re-arms a genuine later recurrence.
 
 ## Pair an existing Codex crew server
 
-`st agent remote list [--json]` discovers per-card Codex control sockets and
-reports identity, host and observed availability. `st agent remote pair NAME
+`st agent remote list [--json]` lists standing agents and excludes jobs.
+Claude’s `remote_configured` reflects `SHANTY_REMOTE_CONTROL` (default on).
+AGY’s `remote_requested` reflects the same setting (default off).
+For AGY, `remote_configured` is false when off, true when the interactive
+launcher honors the request, and null when the setting is invalid or the
+build cannot apply the request.
+On Linux, `launch_flag` reports whether
+the matching pane process has the remote-control flag. Discovery requires
+an exact session name with one pane or an explicit pane ID such as `%3`
+before reading any process arguments. It checks
+the pane executable or a shell’s sole child without reading process
+environments. A flag name used as a model or settings value does not count
+as a switch. Missing or ambiguous evidence leaves the flag null. Even a
+present flag leaves `connection` unknown.
+The legacy `availability` value stays `unavailable` for these two harnesses.
+
+Local-only OpenCode builds report `availability: unsupported` and
+`remote_configured: false`. On builds that read the deployment file’s
+`[env] SHANTY_REMOTE_CONTROL` setting, `remote_configured` records the request
+(default off). Even when requested, policy refuses remote launch because
+same-session attach requires a trusted executable and credentials isolated
+from hooks and tools. The listing explains the refusal in `detail` and keeps
+`availability` at `unavailable`.
+
+Independently, OpenCode’s `launch_flag` is true for the selected
+process’s loopback launch with an explicit port, mDNS disabled and a session,
+false for a local launch, and null for ambiguous or unreadable arguments.
+Discovery leaves `connection` unknown. It reads no private binding or credentials,
+prints no arguments and never probes the listener or tunnel.
+
+For Codex, discovery checks the per-card control socket and reports identity,
+host and observed availability. `st agent remote pair NAME
 [--json]` requests a short-lived manual code from that explicitly selected
 existing server. `--timeout` bounds each card request (default three seconds).
 Neither command launches, stops, restarts or enables a daemon. A stopped card
@@ -504,8 +534,25 @@ should share the canonical ST observation and avoid retaining it under another
 independent 15-second output TTL. Check age at final rendering.
 
 At an administrator stop, a routed turn-ended agent whose pane is now at its
-prompt appears in `PRIORITIZE`: `continue <item>` when it holds work, or
-`assign work` when its plate is empty. Background shells are reported as custody
+prompt normally appears in `PRIORITIZE` with `continue <item>` for held work
+or `assign work` for an empty plate. With a declared job pool, only suggest a
+task job for work with a single repository and no explicit wait. Standing roles
+(marked `standing-role` or type `role`), `no-repo`, holds, blocked and parked
+items stay off the job list. A paused, draining or disabled pool, or zero
+capacity across all task harnesses, also suppresses job advice. The stop
+itself still arrives once.
+
+An administrator can run
+`python -m shantytown.stop_event leave-on-lane HOLDER ITEM` from their pane
+to silence the current suggestion on this host. The decision applies to the
+holder and item for up to 24 hours while the status, labels, assignee,
+priority and blockers match the saved values. If a field changes and then
+changes back within those 24 hours, the decision applies again for the
+rest of the original period. Pool changes,
+including a pause and resume, leave the decision in effect. Tracker
+ownership and escalations stay intact.
+
+Background shells are reported as custody
 facts; they never suppress this step, ranked haul pickup, or idle continuation
 nudges. The same holds when Claude Code's footer counts the work as `N shells` or
 `N background tasks` in place of the `shift+tab` hint: without `esc to interrupt`

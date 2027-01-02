@@ -72,7 +72,7 @@ def test_the_yupana_20_FAIL_OPEN_CONTRACT_survives_the_env_prefix():
     a non-zero exit refused every Write/Edit by every worker on the fleet.
     """
     cmd = runtime.pre_edit_guard_command()
-    assert cmd.startswith("out=$("), "stdout must still be CAPTURED, not streamed"
+    assert cmd.startswith(runtime.YUPANA_PRESENT + "out=$("), "stdout must still be CAPTURED, not streamed"
     assert "|| exit 0" in cmd, "any failure must still become allow"
     assert 'printf %s "$out"' in cmd, "output is echoed only after a zero exit"
 

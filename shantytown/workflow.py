@@ -38,6 +38,7 @@ from typing import Callable
 
 from .ephemeral import is_ephemeral_name
 from .job_first import command
+from .recruit import repo_of, wait_reason
 from .tmux import shell_foreground
 from .protocols import Agent, Panes, WorkItem
 
@@ -115,6 +116,9 @@ class PrioritizedWorkflow:
                          f"{_describe(s.candidate)}")
         if self.pool and any(s.action.startswith(("start a job", "assign lane work"))
                              for s in self.steps):
+            if any(s.action.startswith("start a job") for s in self.steps):
+                lines.append("    Leave on lane: `python -m shantytown.stop_event "
+                             "leave-on-lane HOLDER ITEM`.")
             lines.append(f"    Start ready work as ephemeral jobs, independent items at the "
                          f"same time: {command()}.")
         return "\n".join(lines + notes)
@@ -243,8 +247,21 @@ def fold_events(candidates: list[Candidate], events, *,
     return out
 
 
+def job_item(item: WorkItem) -> bool:
+    labels = {v.lower() for v in item.labels if isinstance(v, str)}
+    title = (item.title or "").lower().replace("-", " ")
+    if (title.startswith(("standing role:", "standing role —"))
+            or item.status not in ("open", "in_progress", "hooked") or item.defer_until
+            or item.issue_type in ("role", "standing-role", "ask")
+            or labels.intersection({"no-repo", "role", "standing-role", "standing:role"})
+            or any(v.startswith("role:") for v in labels)):
+        return False
+    return bool(repo_of(vars(item))) and not wait_reason(vars(item))
+
+
 def prioritize(candidates: list[Candidate], *,
-               stood_down: bool = False, pool: bool = False) -> PrioritizedWorkflow:
+               stood_down: bool = False, pool: bool = False,
+               jobs_available: bool = True, leave_on_lane=frozenset()) -> PrioritizedWorkflow:
     """Order the actionable candidates. Rule-based baseline (deterministic):
     risen escalations first, then STOPPED, then IDLE; ties by weight desc then
     name. WORKING / NO_PANE / RETIRED / STOPPED_BY_OPERATOR are not actionable right
@@ -257,10 +274,18 @@ def prioritize(candidates: list[Candidate], *,
     to hand out work, it does not decline to ANSWER. What was withheld is reported
     (render), never silently dropped.
 
-    `pool` changes the verb, not the order: with an ephemeral pool a held item is
-    started as a job, and an idle crew agent is offered lane work only.
+    With a declared pool, omit unavailable jobs before assigning ranks.
+    Idle crew agents are offered lane work only.
     """
-    actionable = [c for c in candidates if _tier(c) < _OMIT]
+    actionable = []
+    for c in candidates:
+        if _tier(c) >= _OMIT:
+            continue
+        if pool and not c.rose and c.state == AgentState.TURN_ENDED and c.item:
+            if (not jobs_available or not job_item(c.item)
+                    or (c.agent, c.item.id) in leave_on_lane):
+                continue
+        actionable.append(c)
     # Reported, not ranked: a deliberate stop is a fact about the fleet, and a fact
     # does not belong on a list of things to do. `rose` still wins — see _tier.
     deliberate = sorted((c for c in candidates
@@ -273,7 +298,7 @@ def prioritize(candidates: list[Candidate], *,
     actionable.sort(key=lambda c: (_tier(c), -c.weight, c.agent))
     steps = [WorkflowStep(rank=i + 1, candidate=c, action=_action(c, pool))
              for i, c in enumerate(actionable)]
-    return PrioritizedWorkflow(steps, held=held, stood_down=stood_down, pool=pool,
+    return PrioritizedWorkflow(steps, held=held, stood_down=stood_down, pool=pool and jobs_available,
                                unknown=[c for c in candidates if c.plate_unknown],
                                deliberate=deliberate)
 

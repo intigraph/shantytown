@@ -1,4 +1,5 @@
 """Publication guards fail before external writes and do not echo private tokens."""
+from forge_fixtures import GITHUB, FORGEJO
 import hashlib
 import subprocess
 from pathlib import Path
@@ -545,20 +546,20 @@ def test_internal_forgejo_commit_with_tracker_id_publishes_but_public_github_ref
     assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m',
                'fix: close example-ticket123').returncode == 0
     head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
-    origin = 'https://git.example.test/o/n.git\n' if forge == 'forgejo' else 'https://github.com/o/n.git\n'
+    origin = 'https://git.example.test/o/n.git\n' if forge == FORGEJO else 'https://github.com/o/n.git\n'
     def run(*args):
         calls.append(args)
         if args[2:4] == ('remote', 'get-url'):
             return subprocess.CompletedProcess(args, 0, origin, '')
         return git(*args)
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         rec['forge'] = 'forgejo'
         visibility = dict(full_name='o/n', private=False, internal=False)
     else:
         visibility = dict(full_name='o/n', visibility='public')
     def api(path):
         return visibility if path == 'repos/o/n' else info
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         assert pub.publish(rec, head, gh=api, git=run)['verified']
     else:
         with pytest.raises(eph.Refused, match='configured-item-id'):
@@ -1335,6 +1336,781 @@ def test_forge_mismatch_refuses_before_repository_read(monkeypatch, forge):
 
     monkeypatch.setattr(p, "github", unexpected)
     monkeypatch.setattr(p.ForgejoAPI, "__call__", unexpected)
-    api = p.ForgejoAPI("forge.example.test", environ={}) if forge == "github" else p.github
+    api = p.ForgejoAPI("forge.example.test", environ={}) if forge == GITHUB else p.github
     with pytest.raises(guard.Refused, match="target forge mismatch"):
         guard.public_target(api, "owner/hidden", forge=forge)
+
+
+_SCRIPT_LOCK = """version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[manifest]
+requirements = [{ name = "demo" }]
+
+[[package]]
+name = "demo"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/demo-1.0.tar.gz", hash = "sha256:SUM", size = 1 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/demo-1.0-py3-none-any.whl", hash = "sha256:SUM", size = 2, upload-time = "2024-01-01T00:00:00Z" },
+]
+""".replace("SUM", LOCK_SUM)
+
+
+@pytest.fixture
+def script_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(guard, "item_checker", lambda: lambda _: False)
+    def read(*args):
+        return p.git(tmp_path, *args)
+
+    read("init", "-q")
+    read("config", "user.name", "Author")
+    read("config", "user.email", "author@example.org")
+    read("commit", "--allow-empty", "-qm", "base")
+    folder = tmp_path / "tools"
+    folder.mkdir()
+    script = folder / "demo.py"
+    lock = folder / "demo.py.lock"
+    script.touch()
+    lock.write_text(_SCRIPT_LOCK)
+
+    def check(stage):
+        if stage:
+            guard.staged(read, "lock", public=True)
+        else:
+            base = read("rev-parse", "HEAD")
+            read("commit", "-qm", "lock")
+            guard.commits(read, base, read("rev-parse", "HEAD"))
+
+    return read, script, lock, check
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("name,version,size,duplicate", [
+    ("demo", "1.0", 1, True),
+    ("demo", "1.0", 7, True),
+    ("demo", "0!01.0.0", 1, True),
+    ("other", "1.0", 1, False),
+    ("demo", "1.1", 1, False),
+    ("demo", "1!1.0", 1, False),
+    ("demo", "1.0rc1", 1, False),
+])
+def test_script_lock_package_identity(script_repo, stage, name, version, size, duplicate):
+    read, _, lock, check = script_repo
+    package = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):]
+    second = package.replace("demo", name).replace("1.0", version)
+    lock.write_text(_SCRIPT_LOCK + second.replace("size = 1", f"size = {size}"))
+    read("add", ".")
+    if duplicate:
+        with pytest.raises(guard.Refused):
+            check(stage)
+    else:
+        check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("field", ["dependencies", "optional-dependencies.html"])
+@pytest.mark.parametrize("targets", [0, 1, 2])
+def test_script_lock_dependency_resolution(script_repo, stage, field, targets):
+    read, _, lock, check = script_repo
+    package = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):]
+    target = package.replace("demo", "other")
+    content = _SCRIPT_LOCK + f'{field} = [{{ name = "other" }}]\n'
+    if targets:
+        content += target
+    if targets == 2:
+        content += target.replace("1.0", "1.1")
+    lock.write_text(content)
+    read("add", ".")
+    if targets == 1:
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("change", ["identical", "size", "hash", "time", "distinct"])
+def test_script_lock_wheel_urls(script_repo, stage, change):
+    read, _, lock, check = script_repo
+    wheel = next(line for line in _SCRIPT_LOCK.splitlines() if ".whl" in line)
+    second = {
+        "identical": wheel,
+        "size": wheel.replace("size = 2", "size = 7"),
+        "hash": wheel.replace(LOCK_SUM, "b" * 64),
+        "time": wheel.replace("2024-", "2025-"),
+        "distinct": wheel.replace("py3-none", "py2.py3-none"),
+    }[change]
+    lock.write_text(_SCRIPT_LOCK.replace(wheel, wheel + "\n" + second))
+    read("add", ".")
+    if change == "distinct":
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("field", ["dependencies", "optional-dependencies.html"])
+@pytest.mark.parametrize("case", ["duplicate", "different-extra", "self", "undeclared-extra"])
+def test_script_lock_edge_forms(script_repo, stage, field, case):
+    read, _, lock, check = script_repo
+    other = _SCRIPT_LOCK[_SCRIPT_LOCK.index("[[package]]"):].replace("demo", "other")
+    edge = '{ name = "other" }'
+    extra = '{ name = "other", extra = ["html"] }'
+    entries = {
+        "duplicate": f"{edge}, {edge}",
+        "different-extra": f"{edge}, {extra}",
+        "self": '{ name = "demo" }',
+        "undeclared-extra": extra,
+    }[case]
+    lock.write_text(_SCRIPT_LOCK + f"{field} = [{entries}]\n" + other)
+    read("add", ".")
+    if case in ("self", "undeclared-extra"):
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_manifest_is_unresolved(script_repo, stage):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(
+        '{ name = "demo" }', """{ name = "other", marker = "python_version < '3.10'" }"""
+    ))
+    read("add", ".")
+    check(stage)
+
+
+def test_script_lock_equivalent_version_suffixes():
+    version = guard._script_version_key
+    assert version("1!2.0rc01.post02.dev03") == version("01!2rc1.post2.dev3")
+    assert version("1.0.post0") != version("1.0.dev0")
+
+
+@pytest.mark.parametrize("requires,version", [
+    (">=3.12", "1.0"),
+    ("~=3.11, !=3.12.*, <4", "1!2.0rc1.post2.dev3"),
+])
+def test_script_lock_public_artifacts(script_repo, requires, version):
+    read, script, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(">=3.12", requires).replace("1.0", version))
+    read("add", ".")
+    check(True)
+    check(False)
+    script.unlink()
+    lock.write_text("unrelated working tree")
+    guard.commits(read, read("rev-parse", "HEAD^"), read("rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("timestamp", ["2024-02-29T23:59:59.123Z", "2024-02-29T23:59:59.999Z"])
+def test_script_lock_normalized_artifacts(script_repo, timestamp):
+    read, _, lock, check = script_repo
+    content = _SCRIPT_LOCK.replace('"demo"', '"demo-lib"').replace("demo-1.0", "demo_lib-1.0")
+    content = content.replace("py3-none-any", "cp310-abi3-manylinux1_i686.manylinux2014_i686")
+    content = content.replace("size = 1", "size = 0").replace("size = 2", "size = 9223372036854775807")
+    lock.write_text(content.replace("2024-01-01T00:00:00Z", timestamp))
+    read("add", ".")
+    check(True)
+    check(False)
+
+
+@pytest.mark.parametrize("location", ["manifest", "dependencies", "optional"])
+@pytest.mark.parametrize("entry,valid", [
+    ('name = "demo", specifier = ">>>"', False),
+    ('name = "demo", marker = "!"', False),
+    ('name = "!"', False),
+    ('name = "demo", extra = ["html", "!"]', False),
+    ('name = "demo", extra = []', False),
+    ('name = "demo", extra = ["html"]', True),
+    ('name = "demo", marker = "python_full_version >= \'3.12\'"', True),
+    ('name = "demo", marker = "python_full_version >= \'3..2\'"', False),
+    ('name = "demo", marker = "unknown == \'3.12\'"', False),
+])
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_requirements(script_repo, location, entry, valid, stage):
+    read, _, lock, check = script_repo
+    requirement = "{ " + entry + " }"
+    if location == "manifest":
+        content = _SCRIPT_LOCK.replace('{ name = "demo" }', requirement)
+    elif location == "dependencies":
+        content = _SCRIPT_LOCK + f"dependencies = [{requirement}]\n"
+    else:
+        content = _SCRIPT_LOCK + f"[package.optional-dependencies]\nhtml = [{requirement}]\n"
+    lock.write_text(content)
+    read("add", ".")
+    if valid:
+        check(stage)
+    else:
+        with pytest.raises(guard.Refused):
+            check(stage)
+
+
+@pytest.mark.parametrize("specifier", ["==0.30.1", ">=1.0, !=1.1.*, <2"])
+def test_script_lock_manifest_specifier(script_repo, specifier):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace('{ name = "demo" }',
+                                         f'{{ name = "demo", specifier = "{specifier}" }}'))
+    read("add", ".")
+    check(True)
+    check(False)
+
+
+@pytest.mark.parametrize("old,new", [
+    ('[[package]]\nname = "demo"', '[[package]]\nname = "!"'),
+    ('[[package]]', '[[package]]\noptional-dependencies = { "!" = [] }'),
+    ('{ name = "demo" }', '{ name = "demo", specifier = "==1.0,>>>" }'),
+    (">=3.12", ">>>"),
+    (">=3.12", ">=3.12,"),
+    (">=3.12", "~=3"),
+    (">=3.12", ">=3.*"),
+    ('version = "1.0"', 'version = "1..0"'),
+    ("pypi.org", "private.invalid"),
+    ('registry = "https://pypi.org/simple"', 'git = "https://code.invalid/demo"'),
+    ('registry = "https://pypi.org/simple"', 'path = "."'),
+    ("files.pythonhosted.org", "user:pass@files.pythonhosted.org"),
+    ("files.pythonhosted.org", "files.pythonhosted.org@other.invalid"),
+    ("files.pythonhosted.org", "files.pythonhosted.org.invalid"),
+] + [
+    ("demo-1.0-py3-none-any.whl", bad) for bad in (
+        "", "aa/bb/", "demo.whl", "demo-1.0.tar.gz", "other-1.0-py3-none-any.whl",
+        "demo-2.0-py3-none-any.whl", "demo-1.0-py3--any.whl",
+        "demo-1.0-py3-none.whl", "demo-1.0-py3-none-any..win32.whl",
+        "/demo-1.0-py3-none-any.whl", "../demo-1.0-py3-none-any.whl",
+        "a/./demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl/",
+    )
+] + [
+    ("demo-1.0.tar.gz", "demo-1.0-py3-none-any.whl"),
+    ("demo-1.0.tar.gz", "demo.tar.gz"),
+    ("demo-1.0.tar.gz", "other-1.0.tar.gz"),
+    ("demo-1.0.tar.gz", "demo-1.1.tar.gz"),
+    ("version = 1", "version = true"),
+    ("revision = 3", "revision = true"),
+    ("revision = 3", "revision = 0"),
+    ("revision = 3", "revision = 4"),
+    ("revision = 3", "revision = 4294967296"),
+    ("size = 1", "size = true"),
+    ("size = 1", "size = -1"),
+    ("size = 2", "size = 1.5"),
+    ("size = 2", "size = 9223372036854775808"),
+    ("size = 1", "size = 18446744073709551616"),
+    ("size = 1", 'size = 1, upload-time = "!"'),
+    ('"2024-01-01T00:00:00Z"', "true"),
+    ("2024-01-01T00:00:00Z", "!"),
+    ("2024-01-01T00:00:00Z", "2023-02-29T00:00:00Z"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T24:00:00Z"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00.1234Z"),
+    ("demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl?query"),
+    ("demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl#fragment"),
+    ("demo-1.0-py3-none-any.whl", LOCK_SUM + ".whl"),
+    ("size = 1", "extra = 1, size = 1"),
+    ("revision = 3", "revision = 3 # node.example.test"),
+    ("revision = 3", "revision = 3 # comment"),
+    ("revision = 3", "revision = 3\nunknown = 1"),
+    ("[[package]]", "[[package]"),
+    ("sha256:", "sha512:"),
+    (LOCK_SUM, LOCK_SUM[:-1]),
+    ('name = "demo"', f'name = "{LOCK_SUM}"'),
+])
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_refuses_unproved_content(script_repo, old, new, stage):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(old, new, 1))
+    read("add", ".")
+    with pytest.raises(guard.Refused):
+        check(stage)
+
+
+@pytest.mark.parametrize("case", ["intent", "deleted", "empty", "nonempty"])
+def test_script_lock_staged_script_membership(script_repo, case):
+    read, script, lock, check = script_repo
+    if case == "intent":
+        read("add", "-N", str(script))
+    elif case == "deleted":
+        read("add", str(script))
+        read("commit", "-qm", "script")
+        read("rm", "--cached", str(script))
+    else:
+        if case == "nonempty":
+            script.write_text("pass\n")
+        read("add", str(script))
+        script.unlink()  # The index still contains the script.
+    read("add", str(lock))
+    if case in ("intent", "deleted"):
+        with pytest.raises(guard.Refused):
+            check(True)
+        with pytest.raises(guard.Refused):
+            check(False)
+    else:
+        check(True)
+        check(False)
+
+
+@pytest.mark.parametrize("case", ["missing", "untracked", "other", "partial", "symlink"])
+def test_script_lock_requires_complete_tracked_pair(script_repo, case):
+    read, script, lock, check = script_repo
+    if case in ("missing", "symlink"):
+        script.unlink()
+    if case == "symlink":
+        script.symlink_to(lock.name)
+    if case == "other":
+        lock.rename(lock.with_suffix(".other.lock"))
+    read("add", str(lock) if case == "untracked" else ".")
+    if case == "partial":
+        lock.write_text(_SCRIPT_LOCK.replace("size = 1", "size = 7"))
+    with pytest.raises(guard.Refused):
+        check(True)
+
+
+@pytest.mark.parametrize("word,kind", [
+    ("node.example.test", "configured-internal-host"),
+    ("example-private123", "configured-item-id"),
+])
+def test_script_lock_scans_unchanged_artifact(script_repo, word, kind):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace("demo-1.0-py3-none-any.whl", word + "/demo-1.0-py3-none-any.whl"))
+    read("add", ".")
+    read("commit", "-qm", "existing")
+    lock.write_text(lock.read_text().replace("size = 1", "size = 7"))
+    read("add", ".")
+    with pytest.raises(guard.Refused, match=kind):
+        check(True)
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("present", [False, True])
+def test_script_lock_checks_tracker_on_unchanged_artifact(script_repo, monkeypatch, stage, present):
+    read, _, lock, check = script_repo
+    seen = []
+
+    def exists(candidate):
+        seen.append(candidate)
+        return present and candidate == "r1ab"
+
+    monkeypatch.setattr(guard, "item_checker", lambda: exists)
+    lock.write_text(_SCRIPT_LOCK.replace("demo-1.0-py3-none-any.whl", "r1ab/demo-1.0-py3-none-any.whl"))
+    read("add", ".")
+    read("commit", "-qm", "existing")
+    lock.write_text(lock.read_text().replace("size = 1", "size = 7"))
+    read("add", ".")
+
+    if present:
+        with pytest.raises(guard.Refused, match="script lock: item-id"):
+            check(stage)
+    else:
+        check(stage)
+    assert "r1ab" in seen
+
+
+@pytest.mark.parametrize("content", ["", "broken", "binary\0data"])
+def test_script_lock_no_valid_post_image(script_repo, content):
+    read, _, lock, check = script_repo
+    lock.write_text(content)
+    read("add", ".")
+    with pytest.raises(guard.Refused):
+        check(True)
+
+
+def test_script_lock_configured_digest_still_refuses(script_repo, publication_policy):
+    read, _, _, check = script_repo
+    with (publication_policy / "shantytown.toml").open("a") as config:
+        config.write("digest = '[a-f0-9]{64}'\n")
+    read("add", ".")
+    with pytest.raises(guard.Refused, match="configured-digest"):
+        check(False)
+
+
+def test_script_lock_patch_must_match_post_image(script_repo):
+    read, _, _, _ = script_repo
+    read("add", ".")
+
+    def mismatch(*args):
+        value = read(*args)
+        return value.replace("size = 1", "size = 9") if args[0] == "diff" else value
+
+    with pytest.raises(guard.Refused, match="patch mismatch"):
+        guard.staged(mismatch, "lock", public=True)
+
+
+_TARGET = "example/project"
+_PINS = "fixtures/artifacts.toml"
+_SOURCE = "sample/installer.rs"
+_SUM = hashlib.sha256(b"archive").hexdigest()
+_OTHER = hashlib.sha256(b"wheel").hexdigest()
+_TABLE = f'[checksums]\nlinux = "{_SUM}"\nmac = "{_OTHER}"\n'
+_CODE = f'''const WHEEL_SHA256: &str =
+    "{_OTHER}";
+
+fn install() {{
+    let wheel = download();
+    verify(wheel, WHEEL_SHA256);
+}}
+'''
+
+
+def _proof(path, text, checksums):
+    import json
+    return f"""
+[[publication.release_pins]]
+forge = "github"
+repo = "{_TARGET}"
+path = "{path}"
+file_sha256 = "{hashlib.sha256(text.encode()).hexdigest()}"
+checksums = {json.dumps(checksums)}
+"""
+
+
+@pytest.fixture
+def pins_repo(script_repo, tmp_path, tmp_path_factory, publication_policy, monkeypatch):
+    read, *_ = script_repo
+    root = tmp_path_factory.mktemp("policy")
+    config = root / "shantytown.toml"
+    config.write_text((publication_policy / config.name).read_text()
+                      + _proof(_PINS, _TABLE, [_SUM, _OTHER])
+                      + _proof(_SOURCE, _CODE, [_OTHER]))
+    monkeypatch.setenv("SHANTY_ROOT", str(root))
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
+
+    def stage(path, text):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        read("add", path)
+        return file
+
+    return read, stage, config
+
+
+def _check_both(read, error=None, repo=_TARGET, forge="github"):
+    from contextlib import nullcontext
+
+    def check():
+        return pytest.raises(guard.Refused, match=error) if error else nullcontext()
+
+    base = read("rev-parse", "HEAD")
+    with check():
+        guard.staged(read, "pin", public=True, repo=repo, forge=forge)
+    read("commit", "-qm", "pin")
+    with check():
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=repo, forge=forge)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_reviewed_release_uses_index_and_each_commit(pins_repo, path, text):
+    read, stage, _ = pins_repo
+    bad = text.replace(_OTHER, "ab" * 32)
+    stage(path, text.replace(_OTHER, "old"))
+    read("commit", "-qm", "baseline")
+    stage(path, text).write_text(bad)
+    _check_both(read)
+    base = read("rev-parse", "HEAD")
+    stage(path, bad).write_text(text)
+    _check_both(read, "digest")
+    stage(path, text)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("repo,forge,prefix", [
+    (None, "github", ""),
+    ("other/project", "github", ""),
+    (_TARGET, "forgejo", ""),
+    (_TARGET, None, ""),
+    (_TARGET, "github", "other/"),
+])
+def test_reviewed_release_scope(pins_repo, path, text, repo, forge, prefix):
+    read, stage, _ = pins_repo
+    stage(prefix + path, text)
+    _check_both(read, "digest", repo, forge)
+
+
+@pytest.mark.parametrize("text", [
+    f'version = "1"\nsha256 = "{_SUM}"\n',
+    'assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "' + _SUM + '"\n);\n',
+])
+@pytest.mark.parametrize("repo", ["other/project", _TARGET])
+def test_generic_proofs_only_excluded_for_bound_target(pins_repo, text, repo):
+    read, stage, _ = pins_repo
+    stage(_PINS, text)
+    _check_both(read, "digest" if repo == _TARGET else None, repo)
+
+
+@pytest.mark.parametrize("path,text", [
+    (_SOURCE, _CODE.replace("    let wheel", '    let decoy = r##"\n    let wheel')
+     .replace("\n}", '\n"##;\n}')),
+    (_SOURCE, _CODE.replace("verify(", "skip(")),
+    (_SOURCE, _CODE.replace("download()", "different()")),
+    (_SOURCE, _CODE.replace("const WHEEL", "// const WHEEL")),
+    (_PINS, _TABLE.replace("linux", "other")),
+    (_PINS, _TABLE.replace("[checksums]", "[other]")),
+    (_PINS, _TABLE + f'# {_OTHER}\n'),
+    (_PINS, _TABLE.replace(_SUM, _OTHER)),
+    (_PINS, _TABLE.replace(_SUM, "short")),
+    (_PINS, _TABLE + 'other_sha256 = "' + "aa" * 32 + '"\n'),
+])
+def test_unreviewed_post_image_refused(pins_repo, path, text):
+    read, stage, _ = pins_repo
+    stage(path, text)
+    _check_both(read, "digest provenance")
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("failure", ["missing", "shift", "size", "configured", "configured-binary", "unlisted"])
+def test_proof_fails_closed(pins_repo, path, text, failure):
+    read, stage, config = pins_repo
+    stage(path, text)
+    if failure == "configured-binary":
+        stage(".gitattributes", f"{path} binary\n")
+    if failure.startswith("configured"):
+        config.write_text(config.read_text().replace(
+            "[publication.denylist]", "[publication.denylist]\ndigest = '[a-f0-9]{64}'"))
+    if failure == "unlisted":
+        config.write_text(config.read_text().replace(_OTHER, "ac" * 32))
+
+    def inconsistent(*args):
+        if args[0] == "show":
+            if failure == "missing":
+                raise OSError
+            if failure == "shift":
+                return "\n" + read(*args)
+        if args[0] == "ls-tree" and failure == "size":
+            return read(*args).replace(f"{len(text)}\t", "0\t")
+        return read(*args)
+
+    _check_both(inconsistent, "configured-digest" if failure.startswith("configured") else "digest")
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_candidate_cannot_supply_policy(pins_repo, publication_policy, monkeypatch, explicit):
+    read, stage, config = pins_repo
+    (publication_policy / config.name).write_text(config.read_text())
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: publication_policy)
+    if explicit:
+        monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    else:
+        monkeypatch.delenv("SHANTY_ROOT")
+    stage(_SOURCE, _CODE)
+    _check_both(read, "origin unproved" if explicit else "digest")
+
+
+@pytest.mark.parametrize("extra,kind", [
+    ("# " + _SUM, "digest"),
+    ('token = "' + "z" * 30 + '"', "token"),
+    ("# node.example.test", "configured-internal-host"),
+    ("# " + _OTHER, "ambiguous"),
+])
+def test_reviewed_file_other_hits_refuse(pins_repo, extra, kind):
+    read, stage, config = pins_repo
+    text = _CODE + extra + "\n"
+    config.write_text(config.read_text().replace(
+        _proof(_SOURCE, _CODE, [_OTHER]), _proof(_SOURCE, text, [_OTHER])))
+    stage(_SOURCE, text)
+    _check_both(read, kind)
+
+
+@pytest.mark.parametrize("repo,allowed", [(_TARGET, True), ("other/project", False)])
+def test_release_pin_commit_hook_uses_job_binding(pins_repo, tmp_path, repo, allowed):
+    from shantytown import job_commit
+
+    read, *_ = pins_repo
+    job = tmp_path / "job"
+    read("worktree", "add", "-b", "pins", str(job))
+    assert job_commit.install(job, public=True, repo=repo) == "installed"
+    pins = job / _PINS
+    pins.parent.mkdir()
+    pins.write_text(_TABLE)
+    read("-C", str(job), "add", _PINS)
+    result = git("-C", job, "commit", "-m", "pin")
+    if allowed:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode and "digest" in result.stderr
+
+
+def test_release_proof_requires_regular_file(pins_repo, tmp_path):
+    read, stage, _ = pins_repo
+    source = stage(_SOURCE, _CODE)
+    source.unlink()
+    source.symlink_to(_CODE)
+    read("add", _SOURCE)
+    _check_both(read, "digest provenance")
+
+
+@pytest.mark.parametrize("change", ["path", "digest", "duplicate", "forge", "empty", "extra"])
+def test_release_proof_configuration_refuses_invalid_entries(pins_repo, change):
+    _, _, config = pins_repo
+    original = _proof(_SOURCE, _CODE, [_OTHER])
+    invalid = {
+        "path": original.replace(_SOURCE, "../file"),
+        "digest": original.replace(_OTHER, "short"),
+        "duplicate": original + original,
+        "forge": original.replace("github", "unknown"),
+        "empty": _proof(_SOURCE, _CODE, []),
+        "extra": original + "unverified = true\n",
+    }
+    config.write_text(config.read_text().replace(original, invalid[change]))
+    with pytest.raises(guard.Refused, match="configuration unreadable"):
+        guard.policy()
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_default_push_reader_preserves_reviewed_file(pins_repo, tmp_path, monkeypatch, path, text):
+    from shantytown import workspace
+
+    read, stage, _ = pins_repo
+    base = read("rev-parse", "HEAD")
+    read("remote", "add", "origin", f"https://github.com/{_TARGET}.git")
+    monkeypatch.setattr(p, "github", lambda url: {"visibility": "public"}
+                        if url == f"repos/{_TARGET}" else {"sha": base})
+    run = workspace.run_with_group_timeout
+
+    def local_fetch(command, *args, **kwargs):
+        if command[3] == "fetch":
+            command = [*command[:-2], str(tmp_path), base]
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "run_with_group_timeout", local_fetch)
+    pushes = []
+
+    def push(*args):
+        pushes.append(args)
+        return 0, "", ""
+
+    stage(path, text)
+    read("commit", "-qm", "pin")
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert result.ok, result.reason
+    base = read("rev-parse", "HEAD")
+    stage(path, text.rstrip())
+    read("commit", "-qm", "remove final newline")
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert not result.ok and "digest provenance" in result.reason
+    assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("staged", [True, False])
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+def test_binary_change_to_reviewed_file_refused(pins_repo, staged, path, text):
+    read, stage, _ = pins_repo
+    stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "reviewed baseline")
+    base = read("rev-parse", "HEAD")
+    stage(path, text + "changed\n")
+    assert "Binary files" in read("diff", "--cached")
+    if not staged:
+        read("commit", "-qm", "change binary")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        if staged:
+            guard.staged(read, "pin", public=True, repo=_TARGET)
+        else:
+            guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("binary", [False, True])
+def test_merge_only_release_change(pins_repo, path, text, binary):
+    read, stage, _ = pins_repo
+    if binary:
+        stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "baseline")
+    base = read("rev-parse", "HEAD")
+    tree = read("write-tree").strip()
+    other = read("commit-tree", tree, "-p", base, "-m", "other").strip()
+    read("commit", "--allow-empty", "-qm", "topic")
+    read("merge", "--no-commit", other)
+    stage(path, text + "changed\n")
+    _check_both(read, "digest provenance")
+    stage(path, text)
+    read("commit", "-qm", "restore")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, read("rev-parse", "HEAD"), repo=_TARGET)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_binary_merge_differs_only_from_second_parent(pins_repo, allowed):
+    read, stage, _ = pins_repo
+    stage(".gitattributes", f"{_SOURCE} binary\n")
+    stage(_SOURCE, _CODE if allowed else _CODE + "changed\n")
+    read("commit", "-qm", "baseline")
+    stage(_SOURCE, "other\n")
+    other = read("commit-tree", read("write-tree").strip(), "-p", "HEAD", "-m", "other").strip()
+    read("restore", "--staged", "--worktree", "--", _SOURCE)
+    read("merge", "--no-commit", "--no-ff", "-s", "ours", other)
+    if not allowed:
+        _check_both(read, "digest provenance")
+        return
+    base = read("rev-parse", "HEAD")
+    guard.staged(read, "merge", public=True, repo=_TARGET)
+    read("commit", "-qm", "merge")
+    head = read("rev-parse", "HEAD")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, head, repo=_TARGET)
+    guard.commits(read, base, head, repo=_TARGET, public_base=lambda: other)
+
+
+@pytest.mark.parametrize("path,text", [(_PINS, _TABLE), (_SOURCE, _CODE)])
+@pytest.mark.parametrize("binary", [False, True])
+def test_restored_side_history(pins_repo, path, text, binary, tmp_path, monkeypatch):
+    from shantytown import workspace
+
+    read, stage, _ = pins_repo
+    if binary:
+        stage(".gitattributes", f"{path} binary\n")
+    stage(path, text)
+    read("commit", "-qm", "baseline")
+    base = read("rev-parse", "HEAD")
+    tree = read("write-tree")
+    stage(path, text + "unreviewed\n")
+    bad = read("commit-tree", read("write-tree"), "-p", base, "-m", "change")
+    restored = read("commit-tree", tree, "-p", bad, "-m", "restore")
+    read("restore", "--staged", "--worktree", "--", path)
+    read("commit", "--allow-empty", "-qm", "topic")
+    read("merge", "--no-edit", restored)
+    head = read("rev-parse", "HEAD")
+    guard.commits(read, restored, head, repo=_TARGET)
+    guard.commits(read, base, head, repo="other/project")
+    with pytest.raises(guard.Refused, match="digest provenance"):
+        guard.commits(read, base, head, repo=_TARGET)
+
+    # A tracking ref alone must not exempt a side branch from the push check.
+    read("update-ref", "refs/remotes/origin/main", restored)
+    read("remote", "add", "origin", f"https://github.com/{_TARGET}.git")
+    main = base
+
+    def github(url):
+        return {
+            f"repos/{_TARGET}": {"visibility": "public", "default_branch": "main"},
+            f"repos/{_TARGET}/commits/topic": {"sha": base},
+            f"repos/{_TARGET}/git/ref/heads/main": {"object": {"sha": main}},
+        }[url]
+
+    run = workspace.run_with_group_timeout
+
+    def local_fetch(command, *args, **kwargs):
+        if command[3] == "fetch":
+            command = [*command[:-2], str(tmp_path), command[-1]]
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(p, "github", github)
+    monkeypatch.setattr(workspace, "run_with_group_timeout", local_fetch)
+    pushes = []
+
+    def push(*args):
+        pushes.append(args)
+        return 0, "", ""
+
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert not result.ok and "digest provenance" in result.reason
+    assert not pushes
+    main = restored
+    result, = workspace.push_every_remote(tmp_path, "HEAD", "topic", push_run=push)
+    assert result.ok, result.reason
+    assert len(pushes) == 1

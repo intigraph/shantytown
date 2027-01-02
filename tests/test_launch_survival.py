@@ -120,6 +120,7 @@ def test_a_job_that_keeps_killing_launchers_ends_with_that_reason(quiet):
     assert eph.live(root) == []
     (rec,) = eph.records(root)
     assert rec["result"]["verdict"] == "failed" and rec["result"]["cause"] == "launcher died"
+    assert rec["startup_incident"]
 
 
 def test_a_job_that_already_has_its_prompt_is_kept(quiet):

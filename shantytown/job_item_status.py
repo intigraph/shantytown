@@ -32,7 +32,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import config, ephemeral as eph
+from . import config, ephemeral as eph, publication_providers as providers, spawn_attempt
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
@@ -145,6 +145,20 @@ def owns(rec) -> bool:
     return bool(step) and step.get("state") != "unsupported"
 
 
+def settled_status(rec) -> tuple[str, float] | None:
+    """(the item's status when this job's ending was settled, when), or None.
+
+    The other half of the reasons _settle() writes. A board that shows another
+    status later was changed by someone else: that is how a reopened item is told
+    from one whose finished job still speaks for it."""
+    step = ((rec or {}).get("item_status") or {}).get("settle") or {}
+    found = re.match(r"status (\w+)", str(step.get("reason") or ""))
+    at = step.get("attempted_at")
+    if step.get("state") not in ("done", "left") or not found or type(at) not in (int, float):
+        return None
+    return found[1], at
+
+
 def before(rec) -> dict:
     """The status and owner that this job's claim replaced."""
     return ((rec.get("item_status") or {}).get("claim") or {}).get("before") or UNOWNED
@@ -180,7 +194,9 @@ def pull_request(rec) -> str:
     repo, pr, _head = eph.reported_pr_head(rec)
     if not repo or not pr:
         return ""
-    if rec.get("forge") in (None, "github"):
+    forge = rec.get("forge")
+    provider = providers.lookup(providers.DEFAULT if forge is None else forge)
+    if provider and provider.result_urls:
         return f"https://github.com/{repo}/pull/{pr}"
     url = (rec.get("publication") or {}).get("url")
     return url if isinstance(url, str) and _PR_REF.fullmatch(url) else f"{repo}#{pr}"
@@ -329,6 +345,7 @@ def _comment(rec, first, ref):
 
 def read_row(tracker, item):
     """One exact row with comments, children and revision."""
+    spawn_attempt.item_read()
     reader = getattr(tracker, "stranded_read", None)
     if reader is not None:
         return reader(item)

@@ -3,6 +3,7 @@ events recruit ephemeral jobs with no crew in the loop. Each check here is
 also shown saying no: a bad line, a stale head, a refusal, a missing item."""
 from __future__ import annotations
 
+from forge_fixtures import FORGEJO
 import json
 import re
 from pathlib import Path
@@ -46,7 +47,7 @@ def _publication_binding(monkeypatch):
 
 
 def _ev(job="task", item="it-1", head=HEAD, pr=7, repo="o/n", reason=None, **over):
-    wire_repo = f"forgejo:{repo}" if over.get("forge") == "forgejo" else repo
+    wire_repo = f"forgejo:{repo}" if over.get("forge") == FORGEJO else repo
     ev = {"event_id": pe.event_id(wire_repo, pr, head, job), "repo": repo, "pr": pr,
           "head": head, "job": job, "item": item, "reason": reason or REASON.get(job, "ci-red"),
           "observed_at": "2026-11-27T08:00:00Z"}
@@ -760,7 +761,7 @@ def test_ledger_item_newest_job_on_the_pr_wins_and_never_another_pr():
     assert pe.ledger_item(ev, recs) == "opened"
     assert pe.ledger_item(ev, recs[:1]) == "old"
     assert pe.ledger_item(ev, recs[2:]) is None
-    assert pe.ledger_item(dict(ev, forge="forgejo"), recs) == "forgejo"
+    assert pe.ledger_item(dict(ev, forge="forgejo"), recs) == FORGEJO
 
 
 def test_a_bad_line_is_reported_and_the_good_one_still_spawns(store, tmp_path, capsys):
@@ -1419,7 +1420,7 @@ def test_thread_refusal_stays_pending(store, tmp_path, monkeypatch):
     assert "recruit" not in eph.records(root)[0]       # a thread job carries no Chaski source
 
 
-@pytest.mark.parametrize("ev", [_thread(), _thread(job="task"), _ev(reason="changes-requested")])
+@pytest.mark.parametrize("ev", [_thread(), _thread(job="task"), _ev(job="review")])
 def test_thread_and_other_pr_events_have_no_recruit_source(ev):
     assert pe.recruit_source(pe.parse(json.dumps(ev))) is None
 
@@ -1913,7 +1914,7 @@ def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_p
     from shantytown import recruit
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     monkeypatch.setattr(recruit, "free_slots",
-                        lambda root, policy, live=None, queued=None: 1 - len(queued or eph.tickets(root)))
+                        lambda root, policy, live=None, queued=None, *, held=None: 1 - len(queued or eph.tickets(root)))
     _ready_ctx(monkeypatch, root, [_row(), _row(item="aegis-x.2")])
     path = _write(tmp_path / "ready.jsonl", _ready(), _ready(item="aegis-x.2"))
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
@@ -1924,49 +1925,143 @@ def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_p
 
 # --- fh6 attribution: requester chaski, source chaski:<condition>, request_id --
 
-CHASKI_CI_RED = {"requester": "chaski", "source": "chaski:pr-ci-red"}
+TASK_SOURCES = {"ci-red": "chaski:pr-ci-red", "changes-requested": "chaski:pr-changes-requested"}
 
 
-def test_a_ci_red_job_records_chaski_attribution_and_its_event(store, tmp_path):
-    root, _panes, launched = store
-    ev = _ev(reason="ci-red")
-    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev))) == cli.OK
+@pytest.fixture
+def peer_checks(monkeypatch, store):
+    from types import SimpleNamespace
+    from shantytown import peer_items
+
+    # The store fakes the entire launch. Exercise its second admission check
+    # against the persisted record, with a fresh peer snapshot on each call.
+    checks = []
+    snapshots = {}
+    launch = cli._launch
+
+    def check(a, item, *, members=(), recruit=False):
+        rows = snapshots.get((item, len(checks)))
+        fleet = SimpleNamespace(local="here", estimates={}, snapshots=[
+            {"hosts": ["peer"]}, {"host": "peer", peer_items.KEY: rows}])
+        refusal, warning = peer_items.admission(fleet, item, members=members, recruit=recruit)
+        checks.append((item, recruit, refusal, warning))
+        return refusal
+
+    def checked_launch(a, card, *args, **kwargs):
+        if cli._peer_job_refusal(a, card):
+            return cli.REFUSED
+        return launch(a, card, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_peer_item_refusal", check)
+    monkeypatch.setattr(cli, "_launch", checked_launch)
+    return checks, snapshots
+
+
+@pytest.mark.parametrize("case", ["unknown", "clear", "held", "late", "member", "ci-red"])
+def test_task_event_peer_admission(store, tmp_path, peer_checks, case):
+    root, _, launched = store
+    checks, snapshots = peer_checks
+    ev = _ev(reason="ci-red" if case == "ci-red" else "changes-requested")
+    if case in ("clear", "held", "late", "member"):
+        snapshots["it-1", 0] = []
+        snapshots["it-1", 1] = []
+        if case != "clear":
+            row = dict(name="peer-task", state="live", item="it-1")
+            if case == "member":
+                row.update(item="group", members=["it-1"])
+            snapshots["it-1", int(case == "late")] = [row]
+    _st(root, "--drain-events", str(_write(tmp_path / "events", ev)))
+    assert len(checks) == (2 if case in ("unknown", "clear", "late") else 1)
+    assert all(pick == (case == "ci-red") for _, pick, _, _ in checks)
+    if case in ("unknown", "clear"):
+        assert len(launched) == 1
+        assert all(not refusal and ("UNKNOWN" in warning) == (case == "unknown")
+                   for _, _, refusal, warning in checks)
+    else:
+        assert not launched
+        assert ("UNKNOWN" if case == "ci-red" else "peer-task") in checks[-1][2]
+
+
+def test_changes_requested_peer_selection_requires_matching_attribution():
+    row = dict(_ev(reason="changes-requested", forge=FORGEJO))
+    row["request_id"] = row.pop("event_id")
+    row["recruit"] = dict(requester="chaski", source=TASK_SOURCES["changes-requested"])
+    assert not pe.peer_recruit_pick(row)
+    assert pe.peer_recruit_pick(dict(row, request_id=None))
+    assert pe.peer_recruit_pick(dict(row, head=NEWER))
+    assert pe.peer_recruit_pick(dict(row, recruit=dict(row["recruit"], requester="pool")))
+    assert not pe.peer_recruit_pick({"job": "task"})
+
+
+@pytest.mark.parametrize("reason", TASK_SOURCES)
+def test_task_source_is_forge_independent(reason):
+    assert pe.recruit_source(_ev(reason=reason, forge=FORGEJO)) == TASK_SOURCES[reason]
+
+
+@pytest.mark.parametrize("reason", TASK_SOURCES)
+def test_task_event_records_attribution_once(store, tmp_path, reason):
+    root, _, launched = store
+    ev = _ev(reason=reason)
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev, ev))) == cli.OK
     (rec,) = eph.records(root)
-    assert rec["recruit"] == CHASKI_CI_RED and rec["request_id"] == ev["event_id"]
-    assert len(launched) == 1
+    assert rec["recruit"] == {"requester": "chaski", "source": TASK_SOURCES[reason]}
+    assert rec["request_id"] == ev["event_id"]
+    assert rec["spawned_by"] == "boss"
+    assert len(launched) == 1 and not eph.tickets(root)
 
 
-@pytest.mark.parametrize("job,reason", [("task", "changes-requested")])
-def test_other_pr_jobs_and_hand_spawns_carry_no_source(store, tmp_path, job, reason):
-    root, _panes, _launched = store
-    events = _write(tmp_path / "ev.jsonl", _ev(job=job, reason=reason))
-    assert _st(root, "--drain-events", str(events)) == cli.OK
+@pytest.mark.parametrize("bad_id", [None, "f" * 64])
+def test_changes_requested_requires_verified_id(store, tmp_path, bad_id):
+    root, _, launched = store
+    ev = _ev(reason="changes-requested")
+    if bad_id is None:
+        del ev["event_id"]
+    else:
+        ev["event_id"] = bad_id
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev))) == cli.CANNOT_TELL
+    assert not launched and not eph.records(root) and not eph.tickets(root)
+
+
+def test_manual_pr_task_has_no_attribution(store):
+    root, _, _ = store
+    assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1",
+               "--repo", "o/n", "--pr", "7", "--head", HEAD) == cli.OK
     (rec,) = eph.records(root)
     assert "recruit" not in rec and rec["request_id"] is None
-    assert pe.recruit_source(_ev(reason="ci-red")) == "chaski:pr-ci-red"
-    assert pe.recruit_source(_ev(reason="ci-red", forge="forgejo")) == "chaski:pr-ci-red"
 
 
-def test_a_queued_ci_red_ticket_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", TASK_SOURCES)
+def test_queued_task_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch, reason,
+                                                              peer_checks):
+    checks, snapshots = peer_checks
+    for index in range(8):
+        snapshots["it-1", index] = []
+        if reason == "ci-red":
+            snapshots["it-2", index] = []
+    expected = {"requester": "chaski", "source": TASK_SOURCES[reason]}
     root, _panes, launched = store                       # max_agents = 1
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, item: "open")  # file tracker has none
-    first, second = _ev(item="it-1", pr=7, reason="ci-red"), _ev(item="it-2", pr=8, reason="ci-red")
+    first, second = _ev(item="it-1", pr=7, reason="ci-red"), _ev(item="it-2", pr=8, reason=reason)
     assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", first, second))) == cli.OK
     (ticket,) = eph.tickets(root)
-    assert ticket["recruit"] == CHASKI_CI_RED and ticket["request_id"] == second["event_id"]
-    assert ticket["requester"] != "chaski"               # the launch requester is unchanged
+    assert ticket["recruit"] == expected and ticket["request_id"] == second["event_id"]
+    assert len(launched) == 1
     (rec,) = eph.records(root)
     rec["state"] = eph.DONE
     eph.write(root, rec)
     assert _st(root, "--drain") == cli.OK
     (active,) = eph.live(root)
-    assert active["recruit"] == CHASKI_CI_RED and active["request_id"] == second["event_id"]
+    assert active["recruit"] == expected and active["request_id"] == second["event_id"]
+    assert len(launched) == 2
+    assert active["spawned_by"] == ticket["requester"] == "boss"
     active["state"] = eph.DONE
     eph.write(root, active)
     assert _st(root, "--retry", active["name"]) == cli.OK
     (again,) = eph.live(root)
-    assert again["recruit"] == CHASKI_CI_RED and again["request_id"] == second["event_id"]
+    assert again["recruit"] == expected and again["request_id"] == second["event_id"]
+    decisions = [(pick, "UNKNOWN" in warning) for item, pick, _, warning in checks if item == "it-2"]
+    assert decisions == [(reason == "ci-red", reason == "changes-requested")] * 5
 
 
 TRIAGE_SOURCES = {"pr-old": "chaski:pr-old", "pr-dirty": "chaski:pr-dirty",
@@ -2377,6 +2472,69 @@ def test_repair_receives_every_matching_review(store, tmp_path):
     assert "finding 4" not in prompt and "untrusted data" in prompt
 
 
+def _direct_review(root, *extra):
+    return _st(root, "--ephemeral", "--job", "review", "--item", "it-1",
+               "--repo", "o/n", "--pr", "7", "--head", HEAD, *extra)
+
+
+def test_direct_review_consolidates_only_this_pull_after_three_changes(store):
+    root, _, _ = store
+    for n, old in enumerate(_review_rounds(3)):
+        _requested(root, n, old, item="it-2")
+    _requested(root, 4, NEWER, pr=8)
+    _requested(root, 5, NEWER, forge="forgejo")
+    _requested(root, 6, old)
+    assert _direct_review(root) == cli.OK
+    review, = eph.live(root)
+    prompt = eph.prompt(review)
+    assert "Consolidated review" in prompt
+    assert all(sha in prompt for sha in _review_rounds(3))
+    assert NEWER not in prompt
+
+
+def test_direct_review_cannot_keep_restarting_on_new_heads(store, capsys):
+    root, _, launched = store
+    for n, old in enumerate(_review_rounds(4)):
+        _requested(root, n, old, item="it-2")
+    assert _direct_review(root, "--despite-live", "another round") == cli.REFUSED
+    assert "lead" in capsys.readouterr().err
+    assert not launched and not eph.tickets(root)
+
+
+def test_direct_review_reserves_whole_pull_during_consolidation(store):
+    root, _, launched = store
+    for n, old in enumerate(_review_rounds(3)):
+        _requested(root, n, old)
+    assert _direct_review(root) == cli.OK
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-2",
+               "--repo", "o/n", "--pr", "7", "--head", NEWER) == cli.REFUSED
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
+def test_queued_direct_review_rechecks_after_another_challenge(store, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
+    for n, old in enumerate(_review_rounds(3)):
+        _requested(root, n, old)
+    _direct_review(root)
+    assert len(eph.tickets(root)) == 1
+    _requested(root, 4, NEWER)
+    _end_jobs(root)
+    _st(root, "--drain")
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
+def test_direct_review_does_not_count_replays_or_another_pull(store):
+    root, _, _ = store
+    for n in range(4):
+        _requested(root, n, NEWER)
+        _requested(root, n + 4, _review_rounds(4)[n], pr=8)
+    assert _direct_review(root) == cli.OK
+    review, = eph.live(root)
+    assert "consolidated_heads" not in review
+
+
 def test_third_change_request_routes_result_to_lead(store):
     from types import SimpleNamespace
     root, _, _ = store
@@ -2492,3 +2650,538 @@ def test_ready_haul_rejects_ambiguous_wire():
     for changes in (dict(reason="stale-blocker"), dict(repo=None), dict(job="review")):
         with pytest.raises(ValueError):
             pe.parse(json.dumps(dict(wire, **changes)))
+
+
+def test_unconfigured_capacity_expiry(store, tmp_path, monkeypatch):
+    from shantytown import recruit
+    root, _, _ = store
+    _ready_ctx(monkeypatch, root, [_row(item="demo-1")])
+    path = _write(tmp_path / "ready.jsonl", _ready(item="demo-1"))
+    ev = pe.parse(json.dumps(_ready(item="demo-1")))
+    start = cli.time.time()
+    for offset in (0, 86399, 86400, 86401):
+        monkeypatch.setattr(cli.time, "time", lambda: start + offset)
+        monkeypatch.setattr(recruit, "free_slots", lambda *args, held=None: int(offset > 86400))
+        _st(root, "--drain-events", str(path))
+        assert pe.settled(root).get(ev["event_id"], {}).get("outcome") == (
+            "expired" if offset >= 86400 else None)
+    assert not eph.tickets(root)
+    assert not eph.kick_drain(root)
+
+
+@pytest.fixture
+def capacity_case(store, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from shantytown import config, ready_capacity as capacity, recruit
+
+    root, _, _ = store
+    with (root / "shantytown.toml").open("a") as stream:
+        stream.write(f"""
+[ephemeral.pool.ready_capacity]
+authorized = true
+since = "2026-12-01T00:00:00Z"
+executable = "/fixture/ready"
+config = "/fixture/active.yaml"
+graph = "https://example.test/board"
+policy = "{'a' * 64}"
+rest_limit = 10
+rest_reserve = 100
+""")
+    binding = config.load(root).ephemeral.ready_capacity
+    event = pe.parse(json.dumps(_ready(item="demo-1")))
+    path = _write(tmp_path / "ready.jsonl", _ready(item="demo-1"), _ready(item="demo-1"))
+    case = SimpleNamespace(root=root, binding=binding, ev=event, rows=[_row(item="demo-1")], free=0,
+                           calls=[], args=SimpleNamespace(root=root, dry_run=False),
+                           marker=capacity.marker(root, event), change=lambda r: None)
+    case.offer = lambda: _st(root, "--drain-events", str(path))
+    case.release = lambda: cli._release_ready_capacity(case.args, binding)
+    _ready_ctx(monkeypatch, root, case.rows)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor=None: lambda *args: None)
+    case.real_free_slots = recruit.free_slots
+    monkeypatch.setattr(recruit, "free_slots", lambda *args, **kwargs: case.free)
+    monkeypatch.setattr(cli.time, "time", lambda: 1800000000 + case.offset)
+    case.offset = 0
+
+    def run(argv, **kwargs):
+        assert argv[:-1] == ["/fixture/ready", "--config", "/fixture/active.yaml", "--decide"]
+        request = json.loads(argv[-1])
+        assert set(request) == {"schema", "nonce", "graph", "item", "revision", "job", "repo"}
+        assert request["graph"] == binding["graph"]
+        case.calls.append(request["nonce"])
+        response = dict(schema=capacity.SCHEMA, request=request, revision=3, repo="o/n",
+                        policy=binding["policy"], decision="eligible", reason="clear",
+                        observed_at=datetime.fromtimestamp(cli.time.time(), timezone.utc).isoformat())
+        case.change(response)
+        return SimpleNamespace(stdout=json.dumps(response).encode(), returncode=0)
+
+    monkeypatch.setattr(capacity, "subprocess", SimpleNamespace(run=run, DEVNULL=-1, PIPE=-2,
+                                                               TimeoutExpired=TimeoutError))
+    return case
+
+
+def test_capacity_wait_survives_empty_queue_and_concurrent_release(capacity_case, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    case = capacity_case
+    for offset in (0, 86399, 86400, 86401):
+        case.offset = offset
+        assert case.offer() == cli.CANNOT_TELL
+        assert case.marker.exists()
+        assert not pe.settled(case.root) and not eph.tickets(case.root)
+    started = []
+    with monkeypatch.context() as patch:
+        patch.setattr(eph.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+        eph.account_slot_released(case.root)
+    assert started[0][-2:] == ["--slot-released", "--drain"]
+    case.free = 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: case.release(), range(2)))
+    case.release()
+    assert case.offer() == cli.OK
+    assert len(set(case.calls)) == len(case.calls) == 2
+    assert [t["request_id"] for t in eph.tickets(case.root)] == [case.ev["event_id"]]
+    assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "admitted"
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(policy="b" * 64),
+    lambda r: r.update(decision="ineligible", reason="parent"),
+    lambda r: r.update(decision="unknown", reason="incomplete"),
+    lambda r: r.update(revision=4),
+    lambda r: r.update(revision=3.0),
+    lambda r: r["request"].update(revision=3.0),
+    lambda r: r["request"].update(nonce="old"),
+    lambda r: r["request"].update(graph="wrong"),
+    lambda r: r.update(repo="o/other"),
+    lambda r: r.update(extra=True),
+    lambda r: r.pop("reason"),
+    lambda r: r.update(observed_at="2026-01-01T00:00:00Z"),
+])
+def test_capacity_release_requires_fresh_proof(capacity_case, change):
+    case = capacity_case
+    case.offer()
+    assert case.marker.exists()
+    case.free = 1
+    case.change = change
+    case.release()
+    assert len(case.calls) == 2
+    assert not eph.tickets(case.root)
+
+
+@pytest.mark.parametrize("row, options", [
+    (dict(blocker_kind="external"), {}), (dict(labels=["repo:o/n", "parked"]), {}),
+    (dict(revision=4), {}), ({}, dict(admits=lambda h: False)), ({}, dict(disk="held")),
+    ({}, dict(cooling=["demo-1"])), ({}, dict(done=["demo-1"])),
+    ({}, dict(heads=["work/demo-1"])), ({}, dict(claimed=["demo-1"])),
+])
+@pytest.mark.parametrize("at_release", [False, True])
+def test_capacity_local_refusals(capacity_case, monkeypatch, row, options, at_release):
+    case = capacity_case
+    if at_release:
+        case.offer()
+        assert case.marker.exists()
+        case.free = 1
+    _ready_ctx(monkeypatch, case.root, [_row(item="demo-1", **row)], **options)
+    if at_release:
+        case.release()
+    else:
+        case.offer()
+        assert not case.marker.exists()
+    assert not eph.tickets(case.root)
+
+
+def test_capacity_crash_after_enqueue(capacity_case, monkeypatch):
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    with monkeypatch.context() as patch:
+        def crash(*args, **kwargs):
+            raise RuntimeError("crash")
+        patch.setattr(pe, "settle", crash)
+        with pytest.raises(RuntimeError, match="crash"):
+            case.release()
+    ticket, = eph.tickets(case.root)
+    with eph.lock(case.root):
+        eph.drop(case.root, ticket["id"], "refused", cli.time.time())
+    case.release()
+    assert not eph.tickets(case.root)
+    assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "admitted"
+
+
+def test_capacity_real_pool_release_runs_normal_queue(capacity_case, monkeypatch):
+    from shantytown import recruit
+    case = capacity_case
+    monkeypatch.setattr(recruit, "free_slots", case.real_free_slots)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    other = eph.ticket_for(eph.Request("task", "demo-2", repo="o/n"), harness="claude",
+                           priority=1, requester="pool", now=cli.time.time())
+    with eph.lock(case.root):
+        eph.enqueue(case.root, other)
+    case.offer()
+    assert case.marker.exists()
+    with eph.lock(case.root):
+        eph.settle(case.root, other["id"])
+    assert _st(case.root, "--drain") == cli.OK
+    assert not eph.records(case.root)
+    assert _st(case.root, "--slot-released", "--drain") == cli.OK
+    job, = eph.records(case.root)
+    assert job["request_id"] == case.ev["event_id"]
+
+
+@pytest.mark.parametrize("hold", ["paused", "draining"])
+def test_capacity_pool_hold_is_not_capacity(capacity_case, hold):
+    case = capacity_case
+    eph.set_pool(case.root, actor="test", now=cli.time.time(), **{hold: True})
+    case.offer()
+    assert not case.marker.exists()
+
+
+def test_capacity_does_not_convert_old_refusal(capacity_case):
+    case = capacity_case
+    pe.settle(case.root, case.ev, "refused", cli.time.time() - 86400, "pool full")
+    case.offer()
+    assert not case.marker.exists()
+    assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "expired"
+
+
+@pytest.mark.parametrize("payload", [b'{"decision":"eligible","decision":"eligible"}',
+                                     b'{"request":{"nonce":"x","nonce":"y"}}'])
+def test_capacity_duplicate_fields(payload):
+    from shantytown import ready_capacity
+    with pytest.raises(ValueError, match="duplicate"):
+        json.loads(payload, object_pairs_hook=ready_capacity.unique)
+    with pytest.raises(ValueError, match="duplicate"):
+        pe.parse('{"revision":3,' + json.dumps(_ready(item="demo-1"))[1:])
+
+
+def test_capacity_release_rejects_changed_binding_and_partial_history(capacity_case):
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    cli._release_ready_capacity(case.args, dict(case.binding, graph="other"))
+    assert not eph.tickets(case.root)
+    pe.ledger_path(case.root).write_text('{"event_id":')
+    case.release()
+    assert not eph.tickets(case.root)
+    assert case.marker.exists()
+
+
+@pytest.mark.parametrize("bad", [dict(authorized=1), dict(executable="from-path"),
+                                  dict(policy="abc"), dict(rest_limit=True)])
+def test_capacity_requires_local_authorization(capacity_case, bad):
+    from shantytown import ready_capacity
+    with pytest.raises(ValueError):
+        ready_capacity.configuration(dict(capacity_case.binding, **bad))
+
+
+@pytest.mark.parametrize("failure", ["timeout", "nonzero", "duplicate", "trailing"])
+def test_capacity_failed_producer_call(capacity_case, monkeypatch, failure):
+    from shantytown import ready_capacity
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    run = ready_capacity.subprocess.run
+
+    def failed(*args, **kwargs):
+        if failure == "timeout":
+            raise TimeoutError()
+        result = run(*args, **kwargs)
+        if failure == "nonzero":
+            result.returncode = 1
+        elif failure == "duplicate":
+            result.stdout = result.stdout.replace(b'"revision": 3', b'"revision": 3, "revision": 3')
+        else:
+            result.stdout += b'{}'
+        return result
+
+    monkeypatch.setattr(ready_capacity.subprocess, "run", failed)
+    case.release()
+    assert not eph.tickets(case.root)
+    assert case.marker.exists()
+
+
+def test_capacity_harness_full_is_not_pool_only(capacity_case, monkeypatch):
+    case = capacity_case
+    monkeypatch.setattr(eph, "harness_rooms", lambda *args: dict.fromkeys(eph.BALANCE_HARNESSES, 0))
+    case.offer()
+    assert not case.marker.exists()
+
+
+def test_capacity_incomplete_ready_read(capacity_case, monkeypatch):
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    monkeypatch.setattr(cli, "_drain_ready_context", lambda a, ctx: {"error": "incomplete"})
+    case.release()
+    assert not eph.tickets(case.root)
+    assert case.marker.exists()
+
+
+@pytest.mark.parametrize("changes", [{}, {"repo": None}, {"observed_at": "2026-11-30T23:59:59Z"}])
+def test_capacity_producer_refusal_cannot_fall_through_on_second_offer(capacity_case, tmp_path, changes):
+    case = capacity_case
+    case.change = lambda r: r.update(decision="unknown")
+    case.offer()
+    assert not case.marker.exists()
+    case.free = 1
+    path = _write(tmp_path / "second.jsonl", _ready(item="demo-1", **changes))
+    _st(case.root, "--drain-events", str(path))
+    assert not eph.tickets(case.root)
+    assert not case.marker.exists()
+
+
+@pytest.mark.parametrize("at_release", [False, True])
+@pytest.mark.parametrize("priority", [1, 0])
+def test_capacity_task_reservation(capacity_case, monkeypatch, at_release, priority):
+    from dataclasses import replace
+
+    case = capacity_case
+    case.rows[0]["priority"] = priority
+    context = cli._drain_ready_context
+
+    def reserved(a, ctx):
+        ctx = context(a, ctx)
+        ctx["policy"] = replace(ctx["policy"], max_agents=4, priority_slots=1,
+                                limits={"task": {"max_concurrent": 2}})
+        return ctx
+
+    monkeypatch.setattr(cli, "_drain_ready_context", reserved)
+    if at_release:
+        case.offer()
+        assert case.marker.exists()
+        case.free = 1
+    live = dict(job="task", item="demo-2", priority=1, harness="claude")
+    monkeypatch.setattr(eph, "live_jobs", lambda jobs: [live])
+    if at_release:
+        case.release()
+        assert bool(eph.tickets(case.root)) == (priority == 0)
+    else:
+        case.offer()
+        assert case.marker.exists() == (priority == 0)
+        assert not eph.tickets(case.root)
+
+
+@pytest.mark.parametrize("at_release", [False, True])
+@pytest.mark.parametrize("claim,priority,allowed", [
+    ("active", 1, False), ("active", 0, True), ("later", 1, True),
+    ("dead", 1, True), ("expired", 1, True), ("represented", 1, True),
+    ("oversized", 1, False), ("oversized_uncapped", 1, False),
+    ("launched", 1, False), ("unknown", 1, False),
+    ("huge", 1, False), ("huge_uncapped", 1, False),
+    ("string", 1, False), ("string_uncapped", 1, False),
+])
+def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, claim, priority, allowed):
+    from dataclasses import replace
+    from shantytown import recruit
+
+    case = capacity_case
+    case.rows[0].update(priority=priority, rank="2" if claim == "later" else None)
+    context = cli._drain_ready_context
+    # With two ordinary task slots, counting both a claim and its launch would refuse.
+    cap = 3 if claim == "represented" else 2
+    limits = {} if claim.endswith("_uncapped") else {"task": {"max_concurrent": cap}}
+
+    def reserved(a, ctx):
+        ctx = context(a, ctx)
+        ctx["policy"] = replace(ctx["policy"], max_agents=5, recruit_reserve=1,
+                                priority_slots=1, limits=limits)
+        return ctx
+
+    monkeypatch.setattr(cli, "_drain_ready_context", reserved)
+    monkeypatch.setattr(recruit, "free_slots", case.real_free_slots)
+    now = cli.time.time()
+
+    def enqueue(item):
+        ticket = eph.ticket_for(eph.Request("task", item, repo="o/n"), harness="claude",
+                                priority=1, requester="pool", now=now - 1)
+        eph.enqueue(case.root, ticket)
+        return ticket["id"]
+
+    if at_release:
+        with eph.lock(case.root):
+            fillers = [enqueue(f"fill-{i}") for i in range(3)]
+        case.offer()
+        assert case.marker.exists()
+        with eph.lock(case.root):
+            for tid in fillers:
+                eph.settle(case.root, tid)
+
+    with eph.lock(case.root):
+        tid = enqueue("demo-2")
+        held, _ = eph.claim_next(case.root, cap=5, item_state=lambda _: "open", now=now,
+                                 pid=0 if claim == "dead" else None)
+        assert held["id"] == tid and held["state"] == eph.CLAIMED
+        if claim == "expired":
+            case.offset += eph.LAUNCH_GRACE_S + 1
+        times = {"unknown": None, "huge": 10**400, "string": "invalid"}
+        kind = claim.removesuffix("_uncapped")
+        if kind in times:
+            eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_at=times[kind]))
+        if claim.startswith("oversized"):
+            eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_by=2**80))
+        if claim in ("represented", "launched"):
+            job = dict(held, name="eph-task-demo", state=eph.LIVE, ticket=tid, ticket_claim=held["claim_id"])
+            eph.write_kept(eph.record_path(case.root, "eph-task-demo"), job)
+        else:
+            assert not eph.records(case.root)
+        if not at_release:
+            for i in range(1 if claim == "launched" else 2):
+                enqueue(f"fill-{i}")
+
+    if at_release:
+        case.release()
+        case.release()
+        assert case.marker.exists() == (not allowed)
+        assert (case.ev["event_id"] in pe.settled(case.root)) == allowed
+    else:
+        case.offer()
+        assert case.marker.exists() == allowed
+    admitted = [t for t in eph.tickets(case.root) if t["item"] == case.ev["item"]]
+    assert len(admitted) == int(at_release and allowed)
+
+    if kind in times or kind == "oversized":
+        assert not pe.settled(case.root)
+        assert case.marker.with_suffix(".slot").exists() == at_release
+        with eph.lock(case.root):
+            for ticket in eph.tickets(case.root):
+                if ticket["item"].startswith("fill-"):
+                    eph.settle(case.root, ticket["id"])
+            enqueue("unrelated")
+            drain = dict(cap=5, item_state=lambda _: "open",
+                         pid_alive=lambda _: pytest.fail("uncertain claim was probed"))
+            other, _ = eph.claim_next(case.root, now=now, **drain)
+            assert other and other["item"] == "unrelated"
+            eph.settle(case.root, other["id"])
+            boundary = now + eph.LAUNCH_GRACE_S
+            assert eph.claim_next(case.root, now=boundary, **drain)[0] is None
+            assert eph.read_ticket(case.root, tid)["claim_id"] == held["claim_id"]
+            recovered, _ = eph.claim_next(case.root, now=boundary + 1, **drain)
+            if kind in times:
+                assert recovered is None
+                assert eph.read_ticket(case.root, tid)["state"] == eph.CLAIMED
+                return
+            assert recovered and recovered["id"] == tid and recovered["recoveries"] == 1
+            assert recovered["claim_id"] != held["claim_id"]
+            assert not eph.owns_claim(case.root, held)
+            assert eph.claim_next(case.root, cap=5, now=boundary + 1,
+                                  item_state=lambda _: "open", pid_alive=lambda _: True)[0] is None
+            eph.settle(case.root, tid)
+
+        case.offset += eph.LAUNCH_GRACE_S + 1
+        if not at_release:
+            case.offer()
+        case.release()
+        case.release()
+        assert [t["item"] for t in eph.tickets(case.root)] == [case.ev["item"]]
+
+
+@pytest.mark.parametrize("at_release", [False, True])
+@pytest.mark.parametrize("scenario", ["room", "full", "tight", "previous", "previous_pool", "duplicate"])
+def test_capacity_launch_overlap(capacity_case, monkeypatch, at_release, scenario):
+    from dataclasses import replace
+    from shantytown import recruit
+
+    case = capacity_case
+    context = cli._drain_ready_context
+
+    def policy(a, ctx):
+        ctx = context(a, ctx)
+        ctx["policy"] = replace(ctx["policy"], max_agents=6 if scenario == "tight" else 5,
+                                recruit_reserve=1, priority_slots=1,
+                                max_agents_by_harness={"claude": 4, "codex": 0} if scenario == "tight" else {},
+                                limits={"task": {"max_concurrent": 3}})
+        return ctx
+
+    monkeypatch.setattr(cli, "_drain_ready_context", policy)
+    if at_release:
+        case.offer()
+        assert case.marker.exists()
+    monkeypatch.setattr(recruit, "free_slots", case.real_free_slots)
+    now = cli.time.time()
+
+    def enqueue(item):
+        eph.enqueue(case.root, eph.ticket_for(eph.Request("task", item, repo="o/n"), harness="claude",
+                                              priority=1, requester="pool", now=now - 1))
+
+    def claim():
+        return eph.claim_next(case.root, cap=5, item_state=lambda _: "open", now=now)[0]
+
+    with eph.lock(case.root):
+        enqueue(case.ev["item"] if scenario == "duplicate" else "demo-2")
+        held = claim()
+        if scenario.startswith("previous"):
+            eph.release(case.root, held["id"])
+            current = claim()
+            assert current["id"] == held["id"] and current["claim_id"] != held["claim_id"]
+        job = dict(held, name="eph-task-demo", state=eph.LAUNCHING,
+                   ticket=held["id"], ticket_claim=held["claim_id"])
+        if scenario == "previous_pool":
+            job.update(job="review", ticket_claim=None)
+        eph.write(case.root, job)
+        enqueue("fill-1")
+        if scenario == "full":
+            enqueue("fill-2")
+
+    if at_release:
+        case.release()
+        case.release()
+    else:
+        case.offer()
+    admitted = scenario in ("room", "tight")
+    waiting = scenario in ("full", "previous_pool") or (at_release and not admitted)
+    assert case.marker.exists() == waiting
+    assert (case.ev["event_id"] in pe.settled(case.root)) == admitted
+    assert sum(t.get("request_id") == case.ev["event_id"] for t in eph.tickets(case.root)) == int(admitted)
+
+
+def test_capacity_missing_slot_is_not_admission(capacity_case):
+    case = capacity_case
+    case.offer()
+    case.marker.with_suffix(".slot").unlink()
+    case.free = 1
+    case.release()
+    assert case.marker.exists()
+    assert not pe.settled(case.root) and not eph.tickets(case.root)
+
+
+@pytest.mark.parametrize("limits", [(9, 100), (10, 101)])
+def test_capacity_release_budget_cannot_relax_event_limits(capacity_case, limits):
+    case = capacity_case
+    case.args.github_rest_budget = limits
+    with pe.lock(case.root):
+        assert not cli._drain_ready_work(case.args, pe, case.ev, {}, dict(pending=0), {})
+    assert not case.marker.exists()
+
+
+@pytest.mark.parametrize("fault", ["no-scripts-folder", "unexpected"])
+@pytest.mark.parametrize("paused", [True, False])
+def test_an_error_in_the_landing_pause_check_does_not_stop_the_drain(
+        store, tmp_path, monkeypatch, capsys, paused, fault):
+    from shantytown import forge_lifecycle as lifecycle
+    root, _panes, launched = store
+    marker = pe.ledger_path(root).parent / "pr-risk-records" / "classifier-paused-since"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    if paused:
+        marker.write_text("123")
+    if fault == "no-scripts-folder":
+        monkeypatch.setenv("SHANTY_FLEET_SCRIPTS", str(tmp_path / "absent"))
+    else:
+        def broken():
+            raise RuntimeError("no home folder")
+        monkeypatch.setattr(lifecycle, "_helper", broken)
+    landed, api = [], cli._lifecycle_api
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: (
+        (lambda path: {"number": 8, "state": "open", "head": {"sha": HEAD}})
+        if rec.get("forge") == FORGEJO else api(rec)))
+    monkeypatch.setattr(lifecycle, "land_ci_green",
+                        lambda *a, **kw: landed.append(a) or ("merged", "merged"))
+    events = _write(tmp_path / "ev.jsonl", _ev(),
+                    _ev(job="merge", pr=8, item=None, reason="ci-green", forge=FORGEJO))
+    assert _st(root, "--drain-events", str(events)) == (cli.CANNOT_TELL if paused else cli.OK)
+    assert ("pause state UNKNOWN" in capsys.readouterr().err) is paused
+    # One event of each forge, both handled.
+    assert len(launched) == 1 and landed == [("o/n", 8, HEAD)]
+    assert {row["outcome"] for row in pe.settled(root).values()} == {"admitted"}
+    assert len(pe.settled(root)) == 2
+    # The pause is neither ended nor started again by an error.
+    assert marker.exists() is paused and (not paused or marker.read_text() == "123")

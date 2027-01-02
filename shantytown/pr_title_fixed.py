@@ -14,19 +14,57 @@ clears it.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
+import os
 import re
+import sys
 
 # Keep in step with scripts/check-pr-title.py: tests/test_pr_title_fixed.py
 # feeds both the same titles. The script runs before the package is installed
 # in CI, so it cannot import this module.
 TYPES = ('feat', 'fix', 'perf', 'refactor', 'docs', 'test', 'chore', 'ci', 'build')
 TITLE = re.compile(r'(' + '|'.join(TYPES) + r')(\([^()\s][^()\r\n]*\))?!?: [^\s].*')
-TRACKER_ID = re.compile(r'(?<![\w-])(?:aegis|hq|gassy|qp)-[a-z0-9]{3,}(?:\.[0-9]+)*(?![\w-]|\.[A-Za-z0-9])')
+TRACKER_PREFIXES_ENV = 'SHANTY_TRACKER_ID_PREFIXES'
+# In force whenever the setting gives no usable list, so that a missing or
+# mistyped setting never means "no tracker check".
+BUILTIN_TRACKER_PREFIXES = ('aegis', 'hq', 'gassy', 'qp')
+_PREFIX = re.compile(r'[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*')
+
+
+def tracker_prefixes(raw):
+    """(prefixes, problem): problem is None when `raw` was a usable list."""
+    prefixes = tuple((raw or '').replace(',', ' ').split())
+    if prefixes and all(_PREFIX.fullmatch(prefix) for prefix in prefixes):
+        return prefixes, None
+    return BUILTIN_TRACKER_PREFIXES, 'is not a list of lowercase prefixes' if prefixes else 'is not set'
+
+
+def tracker_notice(problem):
+    return f'{TRACKER_PREFIXES_ENV} {problem}; the built-in tracker prefix list is in force'
+
+
+def has_tracker_id(title, prefixes):
+    return re.search(r'(?<![\w-])(?:' + '|'.join(prefixes)
+                     + r')-[a-z0-9]{3,}(?:\.[0-9]+)*(?![\w-]|\.[A-Za-z0-9])', title) is not None
+
+
+_notice_given = False
+
+
+def _prefixes():
+    global _notice_given
+    from .deployment import deployment_default
+    prefixes, problem = tracker_prefixes(
+        deployment_default(os.environ.get('SHANTY_ROOT'), TRACKER_PREFIXES_ENV))
+    if problem and not _notice_given:
+        _notice_given = True
+        print('st: ' + tracker_notice(problem), file=sys.stderr)
+    return prefixes
 
 
 def title_ok(title) -> bool:
     return (isinstance(title, str) and '\n' not in title and '\r' not in title
-            and TITLE.fullmatch(title) is not None and not TRACKER_ID.search(title))
+            and TITLE.fullmatch(title) is not None and not has_tracker_id(title, _prefixes()))
 
 
 # Workflow steps that read only PR metadata, and the local rule each applies.
@@ -64,7 +102,7 @@ def still_title_only(ev: dict, info: dict, api) -> tuple[bool | None, str]:
 def _classify(ev: dict, info: dict, api) -> tuple[list[int], str, bool]:
     """(ids, why not, whether the runs read PROVE it is not title-only)."""
     failing = ev.get('failing') or []
-    if (ev.get('reason') != 'ci-red' or ev.get('forge', 'github') != 'github' or not failing
+    if (ev.get('reason') != 'ci-red' or not providers.for_record(ev).title_recheck or not failing
             or any(not str(name).startswith('check:') for name in failing)):
         return [], 'not a check-run failure', False
     head, repo = ev['head'], ev['repo']

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -106,7 +107,9 @@ def test_config_refuses_limits_it_cannot_honour(tmp_path, bad):
 def test_off_unless_configured(tmp_path, host):
     host.cpu(100, 100)
     (tmp_path / "shantytown.toml").write_text("")
+    before = set(tmp_path.iterdir())
     v = host_admission.read(config.load(tmp_path))
+    assert set(tmp_path.iterdir()) == before
     assert not v.active and not v.refusal and v.lines() == [] and v.wire() == {}
 
 
@@ -116,29 +119,106 @@ def _both(cpu=hostcpu.Limits(40, 30), io=hostcpu.Limits(60, 50)):
     return config.Config(hostcpu=cpu, hostio=io)
 
 
+def test_io_hold_survives_reloading_until_both_windows_clear(tmp_path, host):
+    (tmp_path / "shantytown.toml").write_text(IO_TOML)
+
+    def sample(short, long):
+        host.io(short, long)
+        return host_admission.read(config.load(tmp_path)).refusal
+
+    assert not sample(49, 49)
+    assert not sample(55, 55)
+    assert sample(70, 65)
+    assert sample(55, 55)
+    assert sample(49, 50)
+    assert sample(50, 49)
+    host.cpu(67, 65)
+    why = sample(49, 49)
+    assert "CPU high" in why and "disk IO" not in why
+    host.cpu(2, 2)
+    assert not sample(55, 55)
+
+
+def test_io_hold_survives_one_failed_state_read(tmp_path, host, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text(IO_TOML)
+    cfg = config.load(tmp_path)
+
+    def sample(short, long):
+        host.io(short, long)
+        return host_admission.pressure_refusal(cfg)
+
+    assert not sample(49, 49)
+    fdopen = os.fdopen
+
+    def fail_read(size):
+        raise OSError("transient state read failure")
+
+    def open_with_failed_read(*args, **kwargs):
+        state = fdopen(*args, **kwargs)
+        state.read = fail_read
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", open_with_failed_read)
+        assert sample(70, 65)
+    assert sample(55, 55)
+    assert sample(49, 50)
+    assert sample(50, 49)
+    assert not sample(49, 49)
+    assert not sample(55, 55)
+
+
+def test_unknown_io_state_requires_a_clear_reading(tmp_path, host):
+    (tmp_path / "shantytown.toml").write_text(IO_TOML)
+    cfg = config.load(tmp_path)
+    state = tmp_path / "hostio.state"
+    host.io(55, 55)
+    assert host_admission.pressure_refusal(cfg)
+    for damage in (lambda: state.unlink(), lambda: state.write_bytes(b"\xff")):
+        host.io(49, 49)
+        assert not host_admission.pressure_refusal(cfg)
+        damage()
+        host.io(55, 55)
+        assert host_admission.read(cfg).refusal
+
+
+@pytest.mark.parametrize("make_unusable", [os.mkdir, os.mkfifo])
+def test_unavailable_io_state_holds_unless_both_windows_clear(tmp_path, host, make_unusable):
+    (tmp_path / "shantytown.toml").write_text(IO_TOML)
+    cfg = config.load(tmp_path)
+    make_unusable(tmp_path / "hostio.state")
+    host.io(55, 55)
+    assert host_admission.read(cfg).refusal
+    host.io(49, 49)
+    assert not host_admission.read(cfg).refusal
+
+
 @pytest.mark.parametrize("cpu, io, holding", [
     ((5, 5), (70, 65), {"disk IO"}),      # the disk is the bottleneck, the CPU is calm
     ((67, 65), (5, 5), {"CPU"}),
     ((67, 65), (70, 65), {"CPU", "disk IO"}),
     ((5, 5), (5, 5), set()),
-    ((5, 5), (55, 70), {"disk IO"}),      # in the band after a hold: stays held
+    ((5, 5), (55, 70), {"disk IO"}),      # one window over the limit, both above clear
     ((5, 5), (55, 20), set()),            # in the band after calm: stays admitted
-    ((5, 5), (45, 70), set()),            # the last minute cleared
+    ((5, 5), (45, 70), set()),            # one calm window prevents a new hold
     ((5, 5), (45, 45), set()),            # its own limit, not the CPU's 40%
 ])
-def test_either_pressure_limit_holds_and_is_named(host, cpu, io, holding):
+def test_either_pressure_limit_holds_and_is_named(tmp_path, host, cpu, io, holding):
+    (tmp_path / "shantytown.toml").write_text(IO_TOML)
+    cfg = config.load(tmp_path)
+    assert not host_admission.read(cfg).refusal
     host.cpu(*cpu)
     host.io(*io)
-    why = host_admission.read(_both()).refusal
+    why = host_admission.read(cfg).refusal
     assert {n for n in ("CPU", "disk IO") if f"host {n} high" in why} == holding
-    assert host_admission.pressure_refusal(_both()) == why
+    assert host_admission.pressure_refusal(cfg) == why
 
 
 def test_an_io_refusal_names_reading_limit_and_clearing_condition(host):
     host.io(70, 65)
     why = host_admission.read(_both()).refusal
     assert "waited for the disk 70% of the last 60s and 65% of the last 300s, limit 60%" in why
-    assert "clears when either falls below 50%" in why
+    assert "clears when both fall below 50%" in why
 
 
 def test_io_pressure_changes_nothing_until_it_is_configured(host):
@@ -203,7 +283,11 @@ def test_disk_io_queues_a_spawn_leaves_running_jobs_and_drains_once_clear(pool, 
     out = capsys.readouterr().out
     assert "cpu ok pressure 2% 60s/2% 300s, holds at 40%" in out
     assert "disk-io high pressure 70% 60s/65% 300s, holds at 60%, clears below 50%" in out
-    pool.host.io(5, 60)
+    for sample in ((55, 55), (5, 60)):
+        pool.host.io(*sample)
+        assert _st(pool.root, "--drain") == cli.OK
+        assert len(eph.live(pool.root)) == 1 and len(eph.tickets(pool.root)) == 1
+    pool.host.io(49, 49)
     assert _st(pool.root, "--drain") == cli.OK
     assert len(eph.live(pool.root)) == 2 and eph.tickets(pool.root) == []
 

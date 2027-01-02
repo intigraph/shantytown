@@ -19,7 +19,10 @@ def tracker(monkeypatch):
     return t
 
 
-def test_over_budget_lab_counts_lists_and_drains_oldest_batch(wire, monkeypatch, capsys):
+# Keep the full dataset for each operation. Running all the graph scans
+# under one test watchdog can kill the worker before the final count.
+@pytest.fixture
+def large_inbox(wire, monkeypatch):
     data, queries = wire
     count = 1700
     origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -28,8 +31,6 @@ def test_over_budget_lab_counts_lists_and_drains_oldest_batch(wire, monkeypatch,
         graph, subject = add(data, identifier, title=f'inbox: payload-{i}')
         graph.add((subject, URIRef(window.sp.SCHEMA+'dateCreated'),
                    Literal((origin + timedelta(seconds=i)).isoformat())))
-    # This is beyond the old expanded-field budget, not an empty mock queue.
-    assert not seeds_inbox.read(PROOF, 'worker').complete
     t = tracker(monkeypatch)
     box = TrackerInbox(t, lambda: pytest.fail('whole inbox listing'), items_for=t.inbox_items)
     monkeypatch.setattr(box, 'unread', lambda *a: pytest.fail('full metadata read'))
@@ -42,7 +43,19 @@ def test_over_budget_lab_counts_lists_and_drains_oldest_batch(wire, monkeypatch,
         data.graph(URIRef(G)).set((subject, URIRef(window.sp.SEEDS+'ontology/status'), Literal('closed')))
     monkeypatch.setattr(t, 'update', close)
 
-    queries.clear()
+    yield identifiers, box, writes
+    assert all('LIMIT 10000' in q or 'COUNT(DISTINCT ?s)' in q
+               or 'LIMIT 100' in q or 'LIMIT 15' in q for q in queries)
+
+
+def test_over_budget_lab_rejects_expanded_read(large_inbox):
+    assert not seeds_inbox.read(PROOF, 'worker').complete
+
+
+def test_over_budget_lab_count_and_list_are_read_only(large_inbox, wire, capsys):
+    identifiers, _, writes = large_inbox
+    count = len(identifiers)
+    _, queries = wire
     command = args(); command.count = True
     assert cli._inbox_read(command, 'worker') == cli.OK
     assert capsys.readouterr().out.strip() == str(count)
@@ -57,12 +70,14 @@ def test_over_budget_lab_counts_lists_and_drains_oldest_batch(wire, monkeypatch,
     assert 'payload-1699' in output and 'payload-0\n' not in output
     assert not writes
 
+
+def test_over_budget_lab_counts_lists_and_drains_oldest_batch(large_inbox, capsys):
+    identifiers, box, writes = large_inbox
+    count = len(identifiers)
     assert cli._inbox_read(args(), 'worker') == cli.OK
     assert writes == identifiers[:15]
     assert f'{count-15} snapshot message(s) not attempted' in capsys.readouterr().out
     assert box.unread_count('worker') == count-15
-    assert all('LIMIT 10000' in q or 'COUNT(DISTINCT ?s)' in q
-               or 'LIMIT 100' in q or 'LIMIT 15' in q for q in queries)
 
 
 def test_count_checks_all_owned_statuses_but_not_message_fields(wire):

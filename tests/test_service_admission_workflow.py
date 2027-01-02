@@ -7,14 +7,16 @@ import tempfile
 import textwrap
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @unittest.skipUnless(Path('/usr/bin/python3').is_file(), 'Linux controller workflow')
 class WorkflowGateTests(unittest.TestCase):
     def setUp(self):
-        workflow = (ROOT/'.github/workflows/service-admission.yml').read_text()
-        self.shell = textwrap.dedent(workflow.split('        run: |\n', 1)[1])
+        self.workflow = (ROOT/'.github/workflows/service-admission.yml').read_text()
+        self.shell = textwrap.dedent(self.workflow.split('        run: |\n', 1)[1])
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -29,6 +31,28 @@ class WorkflowGateTests(unittest.TestCase):
         env.update(overrides)
         return subprocess.run(['bash', '-c', self.shell], cwd=self.root, env=env,
                               capture_output=True, text=True, timeout=10)
+
+    def test_new_variable_wins_and_the_former_one_is_the_fallback(self):
+        steps = yaml.safe_load(self.workflow)['jobs']['service-admission']['steps']
+        notice, verify = steps
+        new, old = 'vars.SERVICE_ADMISSION_GATE', 'vars.AEGIS_SERVICE_ADMISSION_GATE'
+        self.assertEqual(verify['env']['ADMISSION_GATE'], '${{ ' + new + ' || ' + old + ' }}')
+        self.assertNotIn('if', verify)
+        self.assertEqual(notice['if'], f"{new} == '' && {old} != ''")
+        said = subprocess.run(['bash', '-c', notice['run']], capture_output=True, text=True)
+        self.assertEqual((said.returncode, said.stdout), (0,
+            '::notice::AEGIS_SERVICE_ADMISSION_GATE is deprecated; set SERVICE_ADMISSION_GATE\n'))
+
+    def test_path_checks_are_pinned(self):
+        # These lines are the custody boundary. Renaming the variable must not
+        # touch them; a deliberate change updates this text with its review.
+        self.assertTrue(self.shell.startswith("""\
+set -euo pipefail
+case "$ADMISSION_GATE" in /*) ;; *) echo 'Trusted gate path missing' >&2; exit 1 ;; esac
+test -f "$ADMISSION_GATE"
+test ! -L "$ADMISSION_GATE"
+/usr/bin/python3 -I "$ADMISSION_GATE" \\
+"""), self.shell)
 
     def test_missing_relative_and_symlink_gate_refuse(self):
         link = self.root/'linked.py'; link.symlink_to(self.gate)

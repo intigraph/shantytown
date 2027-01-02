@@ -203,12 +203,34 @@ def is_ops_label_set(labels) -> bool:
     return any(str(label or "").strip().lower() in OPS_RECORD_LABELS for label in (labels or ()))
 
 
+def item_type(item) -> str:
+    """The tracker type of a row or item, lower case; "" when it has none."""
+    get = item.get if isinstance(item, dict) else lambda key, default=None: getattr(item, key, default)
+    return str(get("issue_type") or get("type") or "").strip().lower()
+
+
+def is_receipt(kind, labels) -> bool:
+    """Is this the receipt an unattended producer wrote about its own run?
+
+    Type `ops` AND a label the deployment lists in `[haul] receipt_labels`. Both
+    are needed: a label alone must not hide a task somebody filed about the
+    producer. The producer may read a receipt back as evidence (status, revision,
+    labels), so closing, deferring or relabelling it is not a way to get it out
+    of the ready count; the reader has to know it. Measured: a lead was
+    reported as stalled on 33 "ready" items, and all 33 were receipts.
+    """
+    if kind not in OPS_RECORD_TYPES:
+        return False        # before the config read, which ordinary work never needs
+    return bool({operator_policy.normalize_label(lbl or "") for lbl in (labels or [])}
+                & operator_policy.receipt_labels())
+
+
 def is_ops_record(item) -> bool:
     """Is this tracker row an operations record rather than backlog work?"""
     if not _ops_exclusion_enabled():
         return False
     get = item.get if isinstance(item, dict) else lambda key, default=None: getattr(item, key, default)
-    kind = str(get("issue_type") or get("type") or "").strip().lower()
+    kind = item_type(item)
     labels = get("labels") or ()
     return kind in OPS_RECORD_TYPES or (isinstance(labels, (list, tuple, set, frozenset))
                                         and is_ops_label_set(labels))
@@ -240,7 +262,7 @@ _RECORD_LABELS = frozenset({"handoff"})
 _RECORD_TITLE_PREFIXES = ("ANCHOR",)
 
 
-def is_unfeedable(title, labels) -> bool:
+def is_unfeedable(title, labels, kind="") -> bool:
     """Is this bead one NO free worker can be handed, beyond message/decision?
 
     MEASURED 2026-09-12 (aegis-uejki1) against the live store: `dispatchable`
@@ -261,6 +283,9 @@ def is_unfeedable(title, labels) -> bool:
     Same single-predicate discipline as is_message and is_decision, and shared
     with them by `dispatchable` so the three cannot drift apart.
 
+    `kind` is the row's item_type(). Only is_receipt needs it; a caller that has
+    no type gets the answer from title and labels alone.
+
     NOT included, deliberately:
       * `gt:escalation` — sattler asked for it and it is a NO-OP today: measured
         0 of 93 ready beads carry it, because escalation beads do not reach the
@@ -277,7 +302,7 @@ def is_unfeedable(title, labels) -> bool:
         return True
     low = {operator_policy.normalize_label(lbl or "") for lbl in (labels or [])}
     return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | operator_policy.current().needs_labels | _RECORD_LABELS))
-            or is_ops_label_set(low))
+            or is_ops_label_set(low) or is_receipt(kind, low))
 
 
 def is_blocked(status) -> bool:
@@ -579,6 +604,8 @@ class FilesInbox:
             self._publish(msg)
             return msg
 
+    supports_keyed_delivery = True
+
     def deliver_once(self, to: str, body: str, key: str, frm: str | None = None) -> Message:
         validate_delivery_key(key)
         identity = json.dumps([frm, to, key], separators=(",", ":")).encode()
@@ -735,6 +762,10 @@ class TrackerInbox:
     def deliver(self, to: str, body: str, frm: str | None = None,
                 *, slug: str | None = None) -> Message:
         return self._deliver(to, body, frm, None, slug)
+
+    @property
+    def supports_keyed_delivery(self) -> bool:
+        return callable(getattr(self._tracker, "create_inbox_message", None))
 
     def deliver_once(self, to: str, body: str, key: str, frm: str | None = None) -> Message:
         validate_delivery_key(key)
@@ -952,6 +983,8 @@ class MessageGraphInbox:
     def deliver(self, to: str, body: str, frm: str | None = None,
                 *, slug: str | None = None) -> Message:
         return self._send(to, body, frm, uuid.uuid4().hex)
+
+    supports_keyed_delivery = True
 
     def deliver_once(self, to: str, body: str, key: str, frm: str | None = None) -> Message:
         validate_delivery_key(key)
