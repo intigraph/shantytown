@@ -121,7 +121,7 @@ def receipt_labels(root=None) -> frozenset:
     if key not in _RECEIPT_CACHE:
         cfg, error = config.load_or_default(path.parent)
         if error:
-            print(f"haul: receipt labels may be incomplete, receipts can count as work ({error})",
+            print(f"haul: receipt labels may be incomplete, receipts can go uncounted ({error})",
                   file=sys.stderr)
         _RECEIPT_CACHE.clear()
         _RECEIPT_CACHE[key] = frozenset(normalize_label(v) for v in cfg.haul_receipt_labels)

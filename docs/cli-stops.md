@@ -222,7 +222,9 @@ Operations records (type `ops`, or a producer label such as `recurring-alarm`
 or `repo-health`) get the same treatment: the haul, the coordinator's
 dispatchable feed and every plate backend skip them, and `st go` refuses one
 before changing it. The type alone is enough; a record need not also carry a
-producer label. Its producer closes it.
+producer label. The same holds for the stalled-lead notice and for a lead's
+ready work in the [velocity census](configuration.md#velocity-census-velocity).
+Its producer closes it.
 
 An unattended producer can also write receipts that it later reads back as
 evidence, so they must stay open and unchanged. List their labels in
@@ -233,12 +235,20 @@ evidence, so they must stay open and unchanged. List their labels in
 receipt_labels = ["example-receipt"]   # default: none
 ```
 
-An item of type `ops` with one of these labels is not fed at a stop and does not
-count as ready work in the stalled-lead notice. Both the type and a label are
-needed, and case is ignored. Lists and plates show the item as before. The stop
-hook and the `st fleet tend` log say how many receipts were left out. If the
-config cannot be read, no receipt is left out and stderr says so. An older `st`
-refuses the unknown key, so install this release before you add it.
+The type already keeps such an item out of ready work. The setting says which of
+these items are receipts: those of type `ops` with one of these labels, case
+ignored. The stop hook and the `st fleet tend` log then say how many receipts
+were left out, and receipts stay out even with `ST_OPS_RECORD_EXCLUSION=0`, which
+turns the rule for operations records off. Lists still show them.
+If the config cannot be read, no item is known to be a receipt and stderr says so.
+
+**Install first, then set it.** An `st` older than this setting refuses the
+unknown key, and a hook or tend pass that cannot load `shantytown.toml` then runs
+on the defaults for **every** setting in the file, not only this one. So:
+
+1. Install the new `st` on every host that reads this file.
+2. Add `receipt_labels`.
+3. Before you go back to an older `st`, remove `receipt_labels` again.
 
 When only ASKs remain, the worker is allowed to stop. The existing durable stop
 stream reports `plate blocked on human` to its lead (or normal escalation route),

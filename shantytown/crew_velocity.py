@@ -141,7 +141,7 @@ def ready_priority(rows: Iterable[dict]) -> tuple[int, int]:
 
 @dataclass(frozen=True)
 class LeadObservation:
-    ready: int                  # ready items assigned to this lead
+    ready: int                  # ready items assigned to this lead, less the unfeedable
     live_jobs: int              # live ephemeral jobs this lead dispatched
     last_dispatch: float | None  # newest spawn or crew dispatch by this lead, if any
     activity: str | None = None  # TURN or BACKGROUND, only when positively seen
@@ -253,6 +253,16 @@ def crew_dispatches(root: Path) -> list[Dispatch]:
     return out
 
 
+def _startable(row) -> bool:
+    """Whether the haul's shared rule lets a worker be handed this ready row.
+
+    A raw count of a lead's rows reported an hour of idleness beside three
+    automatic receipts. Keep the rule in inbox, never a second copy of it here.
+    """
+    from .inbox import is_unfeedable, item_type
+    return not is_unfeedable(row.get("title", ""), row.get("labels"), item_type(row))
+
+
 def lead_observations(leads: Iterable[str], ready_rows: Iterable[dict],
                       eph_records: Iterable[dict], live_names: set[str],
                       dispatches: Iterable[Dispatch],
@@ -272,7 +282,7 @@ def lead_observations(leads: Iterable[str], ready_rows: Iterable[dict],
         # A lead picking up its own item has dispatched nobody.
         stamps += [d.at for d in dispatches if d.lead == lead != d.recipient]
         out[lead] = LeadObservation(
-            ready=sum(1 for r in ready_rows if r.get("assignee") == lead),
+            ready=sum(1 for r in ready_rows if r.get("assignee") == lead and _startable(r)),
             live_jobs=sum(1 for r in mine if r.get("name") in live_names),
             last_dispatch=max(stamps) if stamps else None,
             activity=(activity or {}).get(lead))
@@ -361,6 +371,8 @@ def lead_work(root, leads, rows, live, stamp, previous):
                     raise ValueError("invalid item identity")
                 seen.add(key)
                 state = _item_state(row, running, queued, now)
+                if state == "runnable" and not _startable(row):
+                    continue  # the other states already explain the wait
                 item = {"state": state}
                 if state == "runnable":
                     since = old.get("starts", {}).get(key, stamp)

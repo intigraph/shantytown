@@ -1362,8 +1362,12 @@ PRs over 169 hours and PR comments and reviews over six hours for every listed
 repository, and the stale-ready counts. It writes them as one JSON file and
 hands that file to `writer`. A blind governor, a truncated forge page or any
 failed read writes `complete: false` instead, so the consumer drops the sample
-rather than alerting on a number nobody could read. A harness whose cap is 0
-has no capacity to govern, so it needs no governor reading. The idle clock only
+rather than alerting on a number nobody could read. A lead's idle clock leaves
+out what the stop haul's shared rule calls unfeedable: an automatic receipt, any
+other [operations record](cli-stops.md#ask-records-do-not-enter-worker-hooks),
+an `anchor` or `handoff` record and an item only a human can clear. Such an item
+is never `runnable` in `lead_work` either. A harness whose cap is 0 has no
+capacity to govern, so it needs no governor reading. The idle clock only
 advances on complete passes.
 
 Sum `live_eph` and `allowed` across `lanes` for utilization. When the host

@@ -1,6 +1,7 @@
 """Receipts of an unattended producer are not ready work: not fed, not counted."""
 import copy
 import dataclasses
+from pathlib import Path
 
 import pytest
 
@@ -71,12 +72,21 @@ def test_one_real_item_beside_receipts_raises_the_notice_with_only_that_item(tmp
     assert "holding 1 ready item(s): w-1." in message and "r-1" not in message
 
 
-def test_without_the_setting_the_notice_is_as_before(tmp_path, deployment):
-    """The names come from the deployment: none configured, none left out."""
+@pytest.mark.parametrize("labels", [[], [LABEL], ["other"], None])
+def test_without_the_setting_the_type_alone_raises_no_notice(tmp_path, deployment, labels):
+    """`st go` refuses such an item, so "wake the lead" had nothing to start."""
     deployment("")
-    raised, (message,), logged = _sweep(tmp_path, [_receipt(1)])
-    assert raised == ["lead"] and "r-1" in message
+    raised, pushed, logged = _sweep(tmp_path, [_receipt(1, labels=labels)])
+    assert raised == [] and pushed == []
+    # The names come from the deployment: none configured, none called a receipt.
     assert not any("receipt" in line for line in logged)
+
+
+def test_with_the_record_rule_rolled_back_the_setting_decides(tmp_path, deployment, monkeypatch):
+    monkeypatch.setenv("ST_OPS_RECORD_EXCLUSION", "0")
+    deployment("")
+    raised, (message,), _ = _sweep(tmp_path, [_receipt(1)])
+    assert raised == ["lead"] and "r-1" in message
 
 
 def _stop(monkeypatch, capsys, ready):
@@ -113,15 +123,44 @@ def test_every_feed_reader_gives_the_same_answer(monkeypatch, configured, rollba
     assert not workable(receipt) and workable(WORK)
 
 
-@pytest.mark.parametrize("row", [
-    _receipt(1, issue_type="task"),                 # a task about the producer
+NOT_RECEIPTS = pytest.mark.parametrize("row", [
     _receipt(1, labels=["example-receipt-fix"]),    # a longer label is another label
     _receipt(1, labels=[]),
     _receipt(1, labels=None),                       # labels that could not be read
     _receipt(1, labels=LABEL),                      # a bare string is not a label list
-], ids=["other-type", "other-label", "no-labels", "null-labels", "string-labels"])
-def test_type_and_label_are_both_needed(configured, row):
+], ids=["other-label", "no-labels", "null-labels", "string-labels"])
+
+
+@NOT_RECEIPTS
+def test_the_type_alone_keeps_an_item_out_of_every_haul(configured, row):
+    """The haul fed what hauls() skipped and `st go` refused."""
+    logged = []
+    assert _assigned_to("lead", [row, WORK], log=logged.append) == [WORK]
+    assert feed_check.hauls([row, WORK]) == {"lead": ["w-1"]}
+    assert logged == []                             # left out, but not as a receipt
+
+
+@NOT_RECEIPTS
+def test_with_the_record_rule_rolled_back_a_receipt_needs_type_and_label(
+        monkeypatch, configured, row):
+    monkeypatch.setenv("ST_OPS_RECORD_EXCLUSION", "0")
     assert _assigned_to("lead", [row]) == [row]
+
+
+def test_a_task_about_the_producer_is_still_work(configured):
+    row = _receipt(1, issue_type="task")
+    assert _assigned_to("lead", [row]) == [row]
+
+
+def test_an_operations_record_in_progress_does_not_stop_the_advance(
+        monkeypatch, capsys, configured):
+    held = _receipt(1, labels=[], status="in_progress")
+    claims = []
+    monkeypatch.setattr(stop_event, "_bd_json", lambda args, cwd, **kw: (
+        [WORK] if args[0] == "ready" else
+        claims.append(args[1]) or [] if args[0] == "update" else [held]))
+    stop_event._haul(_Reg([LEAD]), _Panes({"p-e": "❯ "}), "lead", None)
+    assert claims == ["w-1"]
 
 
 def test_a_malformed_label_still_raises_as_before(configured):
@@ -136,11 +175,27 @@ def test_ordinary_work_never_reads_the_setting(monkeypatch):
     assert not is_unfeedable("real work", [LABEL])
 
 
-def test_an_unreadable_config_keeps_the_notice_and_says_so(tmp_path, deployment, capsys):
+def test_an_unreadable_config_keeps_the_notice_and_says_so(
+        tmp_path, deployment, capsys, monkeypatch):
+    monkeypatch.setenv("ST_OPS_RECORD_EXCLUSION", "0")
     deployment(f'[haul]\nreceipt_labels = ["{LABEL}"]\n\n[hibernate]\nno_such_key = 1\n')
     raised, (message,), _ = _sweep(tmp_path, [_receipt(1)])
     assert raised == ["lead"] and "r-1" in message
     assert capsys.readouterr().err.count("receipt labels may be incomplete") == 1
+
+
+def test_the_docs_give_the_order_of_install_and_setting(tmp_path):
+    """An older st does not ignore the key. It loses the whole file."""
+    text = " ".join((Path(__file__).parents[1] / "docs" / "cli-stops.md").read_text().split())
+    first, then, back = (text.index(step) for step in (
+        "1. Install the new `st`", "2. Add `receipt_labels`",
+        "3. Before you go back to an older `st`, remove `receipt_labels`"))
+    assert first < then < back
+    # The reason the page gives, on a key that THIS release does not know.
+    (tmp_path / "shantytown.toml").write_text(
+        '[haul]\nfrozen_items = ["project-1"]\nkey_of_a_newer_release = ["x"]\n')
+    cfg, error = config.load_or_default(tmp_path)
+    assert cfg == config.Config() and "key_of_a_newer_release" in error
 
 
 def test_an_edited_config_takes_effect(deployment):
