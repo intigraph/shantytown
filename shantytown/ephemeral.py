@@ -507,11 +507,18 @@ def _lock_file(root, filename, within=None):
     if Path(filename).name != filename:
         raise Refused("invalid ledger lock name")
     with _ledger_directory(root, within or ledger_dir(root), create=True) as directory:
-        fd = _create_lock(filename, directory)
+        path = (within or ledger_dir(root)) / filename
+        try:
+            fd = _create_lock(filename, directory)
+        except OSError as error:
+            # Opened below a directory fd, so the error names only the bare file:
+            # a reader of the message could not tell which path to look at.
+            error.filename = str(path)
+            raise
         with os.fdopen(fd, "w") as stream:
             meta = os.fstat(fd)
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
-                raise Refused("unsafe ledger lock")
+                raise Refused(f"unsafe ledger lock: {path}")
             yield stream
 
 
@@ -9016,8 +9023,11 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             except TeardownBusy as busy:
                 out.append(f"{rec['name']}: {busy}; left to a later pass")
                 return None
-            except Refused:
-                pass    # an unsafe lock file: `end` meets it too and reports this one job
+            except (Refused, OSError):
+                # An unsafe lock file: `end` meets it too and reports this one job.
+                # A link, a directory or a read-only file is an OSError, and that
+                # one used to end the pass before it reached the other jobs.
+                pass
             # An owner that finished after the listing leaves the lock free.
             try:
                 current = read(root, rec["name"])
