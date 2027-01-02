@@ -53,7 +53,7 @@ def test_cross_harness_model_refusal_preserves_card_before_restart(
     ("claude", "codex", "claude-opus-5-5", "gpt-6-astra"),
 ])
 def test_explicit_target_model_is_written_with_harness(
-        tmp_path, monkeypatch, current, target, old_model, new_model):
+        tmp_path, monkeypatch, harness_home, current, target, old_model, new_model):
     root = tmp_path / ".shanty"
     crew = root / "crew"
     crew.mkdir(parents=True)

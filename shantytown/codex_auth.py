@@ -72,6 +72,50 @@ def auth_file(codex_config) -> Path | None:
     return Path(codex_config).parent / "auth.json" if codex_config else None
 
 
+def provider_key(config: Path) -> str | None:
+    """None selects normal login. An invalid provider must never inherit it."""
+    import tomllib
+
+    settings = tomllib.loads(config.read_text())
+    providers = settings.get("model_providers", {})
+    name = settings.get("model_provider", "openai")
+    if not isinstance(providers, dict) or not isinstance(name, str):
+        raise ValueError("invalid Codex provider settings")
+    # Only built-ins may be selected without a model_providers table.
+    if name not in providers and name not in {"openai", "ollama", "lmstudio"}:
+        raise ValueError("undefined Codex model_provider")
+    provider = providers.get(name, {})
+    if not isinstance(provider, dict):
+        raise ValueError("invalid Codex provider")
+    key = provider.get("env_key")
+    if key is not None and (not isinstance(key, str) or not key.strip()):
+        raise ValueError("invalid Codex provider env_key")
+    return key
+
+
+def login_available(config: Path, *, card, root, account=None) -> bool:
+    """Check local evidence only. Revocation can still surface at launch."""
+    if key := provider_key(config):
+        from .account_auth import STRIPPED_ENV
+        if account is not None and key in STRIPPED_ENV:
+            return False
+        from .credentials import provider_key_available
+        return provider_key_available(card, root, key)
+    login = auth_file(config)
+    try:
+        if not login.is_file():
+            return False
+        data = json.loads(login.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    tokens = data.get("tokens")
+    access = tokens.get("access_token") if isinstance(tokens, dict) else None
+    return any(isinstance(value, str) and value.strip()
+               for value in (data.get("OPENAI_API_KEY"), access))
+
+
 def mark(root, pane: str, auth: Path | None) -> None:
     """Record that Codex on this host is signed out. Never raises: losing the
     hold costs one more failed launch, and the launch failure is named anyway."""

@@ -22,7 +22,7 @@ def switch(root, target, *extra):
                      'harness', 'scratch', target, *extra])
 
 
-def test_chrome_and_both_models_survive_round_trip(tmp_path, monkeypatch):
+def test_chrome_and_both_models_survive_round_trip(tmp_path, monkeypatch, harness_home):
     root, reg = setup_card(tmp_path, monkeypatch, harness='claude',
                            chrome=True, model='claude-fixture')
     assert switch(root, 'codex', '--model', 'codex-fixture') == cli.OK
@@ -53,7 +53,7 @@ def test_report_lists_retained_options(tmp_path, monkeypatch, capsys):
     assert 'chrome' in output and 'claude-fixture' in output
 
 
-def test_explicit_default_model_clears_active_alias(tmp_path, monkeypatch):
+def test_explicit_default_model_clears_active_alias(tmp_path, monkeypatch, harness_home):
     root, reg = setup_card(tmp_path, monkeypatch, harness='claude', model='claude-fixture',
                           harness_options={'codex': {'model': None}})
     assert switch(root, 'codex') == cli.OK

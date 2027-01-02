@@ -239,3 +239,88 @@ def test_lead_read_route_survives_normal_provision_and_rolls_back(rig, monkeypat
         assert route["visible"] and route["always_main"] == ["semantic", "hybrid"]
         assert "unknown_staleness" in route["fallback"]
     assert "private-fixture-value" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", ["claude", "codex", "opencode", "agy"])
+def test_conversion_projects_and_verifies_canonical_kit(rig, harness_home, monkeypatch, capsys, target):
+    root, ws, data = rig
+    data["skills"] = {"sample": "canonical/sample"}
+    source = ws / "canonical/sample"
+    source.mkdir(parents=True)
+    (source / "SKILL.md").write_text("# Sample")
+    reg = FilesRegistry(root / "crew")
+    reg.set(Agent(name="sample", workspace=str(ws), chrome=True,
+                  harness="codex" if target == "claude" else "claude"))
+    monkeypatch.setattr(cli, "_harness_lane_held", lambda *args: False)
+    assert cli.main(["--root", str(root), "agent", "harness", "sample", target]) == cli.OK
+    capsys.readouterr()
+    assert run(root, "sample") == cli.OK
+    receipt = json.loads(capsys.readouterr().out)["agents"][0]
+    assert receipt["servers"] == sorted(data["mcpServers"])
+    assert ("Claude Chrome" in receipt.get("unavailable", [])) == (target != "claude")
+    assert ("named accounts" in receipt.get("unavailable", [])) == (target in ("agy", "opencode"))
+    card = reg.get("sample")
+    report, broken = provision.uniformity_report([card], root)
+    assert not broken, report
+    assert ("Claude Chrome" in report) == (target != "claude")
+    assert ("named accounts" in report) == (target in ("agy", "opencode"))
+    assert data["instructions"] in (ws / "AGENTS.md").read_text()
+    link = ws / (".claude" if target == "claude" else ".agents") / "skills/sample"
+    assert link.resolve() == source
+    link.unlink()
+    report, broken = provision.uniformity_report([card], root)
+    assert broken and "skills(sample)" in report
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("receiver", [False, True])
+def test_manifest_follows_launch_home(rig, monkeypatch, named, receiver):
+    root, ws, data = rig
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    registry = FilesRegistry(root / "crew")
+    card = Agent(name="ada", role="worker", workspace=str(ws), harness="codex")
+    registry.set(card)
+    if receiver:
+        registry.set(Agent(name="report", role="worker", reports_to="ada", host="remote"))
+        worker = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+        worker_before = worker.read_bytes()
+    role = "lead" if receiver else "worker"
+    base = cli._emit_role_settings(root, {role}, harness_name="codex")[0]
+    actual = base
+    if named:
+        with (root / "shantytown.toml").open("a") as stream:
+            stream.write("""
+[accounts.sample]
+harness = "codex"
+model = "model-codex"
+credential_ref = "secret:TEST_ACCOUNT"
+default = true
+[accounts.sample.governor]
+source = "stub"
+stub_pct = 20
+max_agents = 2
+[[accounts.sample.governor.tier]]
+at = 95
+action = "drain"
+""")
+        actual = root / "settings/accounts/sample/ada/config.toml"
+    clean = base.read_bytes()
+    assert run(root, "ada") == cli.OK
+    if receiver:
+        assert worker.read_bytes() == worker_before
+        cli._check_switch_hooks(cli.harness_mod.get("codex"), actual, "lead", root)
+    assert provision.codex_servers_in(actual) == sorted(data["mcpServers"])
+    if named:
+        assert base.read_bytes() == clean
+    cards = registry.all().exact()
+    gaps = cli._tend_kit_gaps(root, cards)
+    assert not gaps(card)
+    report, broken = provision.uniformity_report(cards, root)
+    assert not broken, report
+    if named:
+        base.write_bytes(actual.read_bytes())
+    actual.write_bytes(clean)
+    assert "codex-mcp(Quipu drift)" in gaps(card)
+    report, broken = provision.uniformity_report(cards, root)
+    assert broken and "codex-mcp(Quipu drift)" in report
+    assert actual.read_bytes() == clean

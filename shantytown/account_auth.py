@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import stat
 import subprocess
 import shutil
 import sys
@@ -48,12 +47,12 @@ def available(root, account):
             and shutil.which(command[0]) is not None)
 
 
-def _private_directory(path):
+def _check_directory(path):
     if path.is_symlink():
         raise AccountError('account profile must not be a symlink')
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path, 0o700)
-    if hasattr(os, 'getuid') and path.stat().st_uid != os.getuid():
+    if path.exists() and not path.is_dir():
+        raise AccountError('account profile must be a directory')
+    if path.exists() and hasattr(os, 'getuid') and path.stat().st_uid != os.getuid():
         raise AccountError('account profile has another owner')
     resolved = path.resolve()
     for parent in (resolved, *resolved.parents):
@@ -112,31 +111,40 @@ def resolve_reference(ref, *, run=subprocess.run, environ=None, root=None):
     return payload
 
 
+def check_profile(root, account):
+    """Share initialization policy with preflight without creating a profile."""
+    home = profile(root, account)
+    _check_directory(home)
+    destination = home / auth_name(account)
+    kind, reference = account.credential_ref.split(':', 1)
+    if destination.is_symlink():
+        if kind != 'file' or destination.resolve() != Path(reference).resolve():
+            raise AccountError('account credential projection is an unexpected symlink')
+    if destination.exists() and not destination.is_file():
+        raise AccountError('account credential projection must be a file')
+    if not destination.is_file() and kind == 'file' and not Path(reference).is_file():
+        raise AccountError('account credential file is unavailable')
+    return destination
+
+
 def initialize(root, account, *, run=subprocess.run, environ=None):
     """Resolve once, under a lock. Fail closed without printing resolver output."""
     env = os.environ if environ is None else environ
     home = profile(root, account)
-    _private_directory(home)
-    destination = home / auth_name(account)
+    _check_directory(home)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _check_directory(home)
+    os.chmod(home, 0o700)
     with _profile_lock(home):
+        destination = check_profile(root, account)
         if destination.is_file():
-            if destination.is_symlink():
-                kind, reference = account.credential_ref.split(':', 1)
-                if kind != 'file' or destination.resolve() != Path(reference).resolve():
-                    raise AccountError('account credential projection is an unexpected symlink')
             return home
         kind, reference = account.credential_ref.split(':', 1)
         if kind == 'file':
             source = Path(reference)
-            if not source.is_file():
-                raise AccountError('account credential file is unavailable')
             # Preserve the operator's refresh authority; never copy into the store.
-            if destination.is_symlink():
-                destination.unlink()
             destination.symlink_to(source.resolve())
             return home
-        if destination.is_symlink():
-            raise AccountError('account credential projection is an unexpected symlink')
         payload = resolve_reference(account.credential_ref, run=run, environ=env, root=root)
         # Native files are JSON objects, not API-key command-line arguments.
         if not payload or len(payload.encode()) > 1024 * 1024:
@@ -169,7 +177,7 @@ def settings_path(card, path, root, *, prepare=False):
     account = selected(card, load(root))
     if account is None or account.harness != 'codex':
         return path
-    from .files import write_text_atomic
+    from . import codex
     if not card.name or Path(card.name).name != card.name or card.name in {'.', '..'}:
         raise AccountError('agent name is unsafe for an account profile')
     original = Path(path).resolve()
@@ -177,11 +185,34 @@ def settings_path(card, path, root, *, prepare=False):
     dest = home / original.name
     if not prepare:
         return str(dest)
+    if dest.is_symlink() or home.resolve() != Path(root).resolve() / home.relative_to(root):
+        raise AccountError('account settings are redirected')
     home.mkdir(parents=True, exist_ok=True)
-    text = original.read_text()
-    if not dest.is_file() or dest.read_text() != text:
-        write_text_atomic(dest, text)
-        os.chmod(dest, stat.S_IMODE(original.stat().st_mode))
+
+    def project(existing):
+        # Refresh the role without discarding local project policy. An explicit
+        # denial in either home wins over an earlier grant in the other.
+        import tomllib
+        text = original.read_text()
+        local = tomllib.loads(existing).get("projects", {})
+        if not isinstance(local, dict):
+            raise AccountError("invalid account project policy")
+        if not local:
+            return text
+        data = tomllib.loads(text)
+        projects = data.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            raise AccountError("invalid role project policy")
+        for name, entry in local.items():
+            inherited = projects.setdefault(name, {})
+            if not isinstance(inherited, dict) or not isinstance(entry, dict):
+                raise AccountError("invalid project policy")
+            projects[name] = {**inherited, **entry}
+            if inherited.get("trust_level", "trusted") != "trusted":
+                projects[name]["trust_level"] = inherited["trust_level"]
+        return codex.dumps(data, existing=text)
+
+    codex.update_config(dest, project, create=True, private=True)
     # Credential links point outside the tracked deployment, while config and
     # managed packages continue to come from its selected settings artifact.
     for name in ('packages', 'plugins'):
@@ -201,6 +232,10 @@ def settings_path(card, path, root, *, prepare=False):
     return str(dest)
 
 
+STRIPPED_ENV = ('OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY',
+                'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME')
+
+
 def wrap(card, launch, root):
     if root is None:
         return launch
@@ -212,8 +247,7 @@ def wrap(card, launch, root):
                           '--root', str(Path(root).resolve()), '--account', account.name])
     # Ambient API keys or another account's config directory must never win over
     # the selected subscription. All values here are identity/path references.
-    command = [shlex.join(['unset', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY',
-                          'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'])]
+    command = [shlex.join(['unset', *STRIPPED_ENV])]
     command += [shlex.join(['export', 'SHANTY_ACCOUNT=' + account.name])]
     if account.harness == 'claude':
         command += [shlex.join(['export', 'CLAUDE_CONFIG_DIR=' + str(profile(root, account))])]

@@ -1017,3 +1017,33 @@ concurrent workers share that budget. Rotation bounds diagnostics during a
 noisy capture, rather than waiting for another stop. An oversized existing
 segment retains only its newest 2 MiB when the next diagnostic arrives.
 Transcript JSONL, manifests and `hook.log` are outside this diagnostic limit.
+
+## Concurrent harness changes
+
+A harness switch locks the agent before preparing account settings. It checks
+the original card again under that lock and keeps the lock through save and,
+for an immediate switch, delivery or rollback. A second switch for that agent
+must wait before it can regenerate the account home.
+
+After a deferred switch, the next ordinary launch prepares the account home
+once. It provisions the MCP kit into that home and sends the command composed
+for it. Rebuilding the home from role settings at send time would discard the kit.
+
+Codex configuration writers share a directory lock. A deferred switch holds it
+while rechecking hooks and saving the card. Launch holds it from provisioning
+through command delivery, including the final checks and card save for an
+immediate switch. If the save fails, rollback finishes under the same lock.
+
+When the destination was absent, publication creates it without replacing a
+file that appeared during
+rendering. If the filesystem cannot do this, publication fails. For an existing
+file, the writer checks the previous contents before replacement. An external
+writer that ignores the lock can still change an existing file between the
+check and replacement, or after validation and before launch. Keep such writers
+out of the settings directory during conversion and launch.
+
+Codex itself and text editors are such writers. So is an older `st` that is
+still running from before this lock existed. Claude, agy and OpenCode settings
+have no directory lock: `st` replaces those role files atomically, but a role
+emission can land between the last hook check and the moment the program reads
+its file.

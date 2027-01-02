@@ -62,7 +62,16 @@ def reemit_drifted(root, render, write, log=lambda text: None) -> tuple[list[Pat
                 f"DROP {len(dropped)} hook command(s) ({sorted(dropped)[:3]}); held. "
                 f"Run `st fleet roles set` to re-emit and accept the drop")
             continue
-        write(p, rendered)
+        if harness == "codex":
+            from .codex import config_lock
+            with config_lock(p):
+                if p.read_text() != existing:
+                    held.append(p)
+                    log(f"settings-drift: {p} changed while rendering, held")
+                    continue
+                write(p, rendered)
+        else:
+            write(p, rendered)
         done.append(p)
         log(f"settings-drift: re-emitted {p} (it differed from what this st renders)")
     return done, held

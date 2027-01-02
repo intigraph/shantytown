@@ -988,3 +988,37 @@ def _neutral_operator_policy(monkeypatch):
     config. A test that needs another policy sets its own."""
     from shantytown import config, operator_policy
     monkeypatch.setattr(operator_policy, '_load', lambda root=None: (config.OperatorPolicy(), None))
+
+
+@pytest.fixture
+def harness_home(tmp_path, monkeypatch):
+    """Keep settings emission away from operator logins and real CLIs."""
+    import shutil
+    home = tmp_path / "home"
+    binaries = home / "bin"
+    binaries.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    (binaries / "git").symlink_to(shutil.which("git"))
+    monkeypatch.setenv("PATH", str(binaries))
+    for name in ("claude", "codex", "opencode", "agy"):
+        path = binaries / name
+        path.write_text("#!/bin/sh\nexit 99\n")
+        path.chmod(0o700)
+    return binaries
+
+
+@pytest.fixture
+def profile_state(tmp_path, monkeypatch):
+    """Keep synthetic credentials in an isolated, non-checkout state tree."""
+    from pathlib import Path
+
+    # Some sandboxes mount empty .git directories above pytest's temp root.
+    # Keep every marker inside the fixture visible to the real profile policy.
+    ancestors = {parent / ".git" for parent in tmp_path.resolve().parents}
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: path not in ancestors and exists(path))
+    state = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    return state

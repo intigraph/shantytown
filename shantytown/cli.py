@@ -4054,7 +4054,7 @@ def _run_command(a) -> int:
     return _not_yet(a.cmd)
 
 
-def _default_settings(root: Path, agents=(), *, preview=False):
+def _default_settings(root: Path, agents=(), *, prepare_missing=False, preview=False):
     """Resolve a card -> the settings file that wires its graph role's hooks.
 
     The file is EMITTED by `role set` / #6; #5 owns the launch seam,
@@ -4080,18 +4080,22 @@ def _default_settings(root: Path, agents=(), *, preview=False):
         # config.toml — a file that does not exist, so every codex launch would
         # refuse for a reason that had nothing to do with the card.
         program = harness_mod.for_card(card, root=root)
-        profile = "lead" if card.role == "worker" and card.name in receivers else card.role
+        profile = prov_mod.hook_profile(card, receivers)
         from .config import load
         capture_stamp = Path(root) / "settings" / f".operator-capture-{card.name}"
         if (program.name in ("claude", "codex")
                 and (card.name in load(root).operator_capture_by_agent
                      or capture_stamp.is_file())):
-            p, _, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
+            p, existing, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
             if preview:
                 # A job profile needs the proposed bytes even on first launch.
                 return (str(p), rendered) if with_source else str(p)
             p.parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(p, rendered)
+            if program.name == "codex":
+                from .codex import publish_rendered
+                publish_rendered(p, existing, rendered)
+            else:
+                write_text_atomic(p, rendered)
             # Remember ownership so removing an opt-in restores the role default.
             write_text_atomic(capture_stamp, "managed\n")
             return str(p)
@@ -4100,6 +4104,12 @@ def _default_settings(root: Path, agents=(), *, preview=False):
             p = Path(root) / "settings" / name
             if p.is_file():
                 return str(p)
+            if prepare_missing and p.is_symlink():
+                raise SettingsError("target settings link is broken")
+        if prepare_missing:
+            # New harnesses may have no agents in this role yet. Never
+            # regenerate a shared role file under its live users.
+            return str(_emit_role_settings(root, {profile}, harness_name=program.name)[0])
         return None
     return resolve
 
@@ -13583,6 +13593,122 @@ def _harness_lane_held(a, cfg, target: str) -> bool:
         return False
 
 
+def _check_switch_hooks(program, selected, profile, root):
+    from .hook_bundles import _read_hooks
+    from .runtime import role_stop_hooks, session_start_hooks
+
+    if not selected:
+        raise SettingsError(f"missing {program.name} launch settings")
+    hooks = _read_hooks(program.name, Path(selected))
+    # A capture hook also fires on Stop. Its presence says nothing about
+    # delivery, or whether a receiver will drain its reports.
+    required = {
+        "SessionStart": session_start_hooks(None if program.name == "codex" else root)[0]["hooks"],
+        "Stop": role_stop_hooks(profile, root),
+    }
+    for event, expected in required.items():
+        groups = hooks.get(event) if isinstance(hooks, dict) else None
+        if isinstance(groups, list):
+            # Preserve execution order while allowing additional operator hooks.
+            commands = (hook.get("command") for group in groups
+                        if isinstance(group, dict) and "matcher" not in group
+                        and isinstance(group.get("hooks"), list)
+                        for hook in group["hooks"] if isinstance(hook, dict)
+                        and hook.get("type") == "command" and not hook.get("async"))
+            if all(hook["command"] in commands for hook in expected):
+                continue
+        raise SettingsError(f"{program.name} settings unreadable or missing lifecycle hooks ({event})")
+
+
+def _switch_codex_config(root, selected):
+    if not selected:
+        raise SettingsError("missing Codex launch settings")
+    path = Path(selected)
+    if path.resolve() != (Path(root).resolve() / path.relative_to(root)):
+        raise SettingsError("refusing to provision a redirected Codex home")
+    return path
+
+
+def _check_switch_auth(root, card, config, *, require_login):
+    from . import account_auth, accounts, codex_auth
+    from .config import load
+
+    account = accounts.selected(card, load(root))
+    if account is not None:
+        account_auth.check_profile(root, account)
+    # Deferred switches may bootstrap a normal login later. A provider key
+    # stripped by the account wrapper can never reach the selected provider.
+    key = codex_auth.provider_key(config)
+    if (key or require_login) and not codex_auth.login_available(
+            config, card=card, root=root, account=account):
+        raise SettingsError("Codex authentication unavailable in the selected home")
+
+
+def _prepare_harness_switch(a, card, agents):
+    """Resolve the same override and receiver profile as the real launch."""
+    import shutil
+    from . import codex_auth
+    root = Path(a.root)
+    harness_mod.require_role_harness(card, root=root)
+    program = harness_mod.for_card(card, root=root)
+    if not shutil.which(program.name):
+        raise SettingsError(f"{program.name} executable unavailable on PATH")
+    prov_mod.preflight_credentials(card, root, check_transport=True)
+    if program.name == "agy" and card.workspace:
+        from .agy import check_workspace_controls
+        check_workspace_controls(card.workspace)
+    resolve = _default_settings(root, agents, prepare_missing=True)
+    base = resolve(card)
+    profile = prov_mod.hook_profile(card, {agent.reports_to for agent in agents})
+    _check_switch_hooks(program, base, profile, root)
+    # Validate the provider before account preparation can link credentials.
+    if program.name == "codex":
+        _check_switch_auth(root, card, _switch_codex_config(root, base), require_login=False)
+    command, selected = ClaudeRuntime(None, lambda _: base, root=root).compose_launch(
+        card, prepare_account=True)
+    if selected != base:
+        _check_switch_hooks(program, selected, profile, root)
+    # A previously provisioned home may have an independent login. Do not
+    # replace it with the invoking operator's credentials during a switch.
+    config = None
+    provision = True
+    if program.name == "codex":
+        config = _switch_codex_config(root, selected)
+        login = codex_auth.auth_file(config)
+        key = codex_auth.provider_key(config)
+        provision = not (key or login.exists() or login.is_symlink())
+    if provision:
+        for note in program.provision(selected, root=root):
+            print(f"  ⚠ {note}", file=sys.stderr)
+    if config is not None:
+        _check_switch_auth(root, card, config, require_login=a.now)
+    return profile, command, selected
+
+
+def _save_harness_switch(a, reg, original, updated, selected=None):
+    import shutil
+    from datetime import datetime, timezone
+    if reg.get(a.agent) != original:
+        raise ValueError("card changed during conversion, retry")
+    if updated.harness == "codex":
+        from . import codex
+        # Only after admission and the job trust guard. Recheck the actual
+        # launch home after workspace provisioning, even on same-card recovery.
+        config = _switch_codex_config(a.root, selected)
+        _check_switch_auth(a.root, updated, config, require_login=a.now)
+        if a.now and updated.workspace:
+            codex.trust_switch_workspace(config, str(updated.workspace), rollback=a._switch_rollback)
+    if original == updated:
+        return
+    src = Path(getattr(reg, "root", Path(a.root) / "crew")) / f"{a.agent}.json"
+    if src.is_file():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        backup = src.with_name(f"{a.agent}.json.bak-harness-{stamp}")
+        shutil.copy2(src, backup)
+        print(f"  card backed up: {backup.name}", file=sys.stderr)
+    reg.set(updated)
+
+
 def _cmd_harness(a) -> int:
     """`st agent harness <agent> [claude|codex]` — convert one agent, in one command.
 
@@ -13653,26 +13779,43 @@ def _cmd_harness(a) -> int:
         if gaming.held:
             return _refuse_gaming(a, gaming)
 
-    # BACK UP THE CARD FIRST. The five manual conversions this replaces had no
-    # backups, and one had to be reverted from memory.
-    import shutil
-    from datetime import datetime, timezone
+    # Account projection itself replaces settings. Serialize it with the
+    # save, launch and rollback, including deferred conversions.
+    with cycle_mod.lifecycle_lock(a.root, card.name):
+        return _switch_under_lock(a, card, current, plan)
+
+
+def _switch_under_lock(a, card, current, plan):
+    from . import harness_options
+    from .actor_identity import IdentityError
     reg = _registry(a)
-    src = Path(getattr(reg, "root", Path(a.root) / "crew")) / f"{a.agent}.json"
-    if src.is_file():
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        backup = src.with_name(f"{a.agent}.json.bak-harness-{stamp}")
-        shutil.copy2(src, backup)
-        print(f"  card backed up: {backup.name}", file=sys.stderr)
-
-    updated = harness_options.converted(card, current, plan.to_harness, plan.model)
-    harness_options.warn_unsupported(updated, plan.to_harness)
-    reg.set(updated)
-    print(f"{a.agent}: {plan.from_harness} -> {plan.to_harness}"
-          + (f", model {plan.model}" if plan.model else ""))
-    print(f"  takes effect {plan.takes_effect}")
-
+    try:
+        if reg.get(a.agent) != card:
+            raise ValueError("card changed during conversion, retry")
+        updated = harness_options.converted(card, current, plan.to_harness, plan.model)
+        profile, command, selected = _prepare_harness_switch(a, updated, reg.all().exact())
+        if not plan.restart_now:
+            if updated.harness == "codex":
+                from .codex import check_switch_workspace, config_lock
+                config = _switch_codex_config(a.root, selected)
+                with config_lock(config):
+                    _check_switch_hooks(harness_mod.get("codex"), selected, profile, Path(a.root))
+                    if updated.workspace:
+                        check_switch_workspace(config.read_text(), str(updated.workspace))
+                    _save_harness_switch(a, reg, card, updated, selected)
+            else:
+                _save_harness_switch(a, reg, card, updated)
+    except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer, QuipuQueryRejected,
+            CapabilityError, SettingsError,
+            IdentityError, ProvisionError, harness_mod.Unsupported, harness_mod.UnknownHarness) as e:
+        return _launch_refused(a, e)
+    if plan.to_harness != "claude" and harness_options.chrome(updated):
+        print(f"  notice: Claude Chrome unavailable on {plan.to_harness}, "
+              "preference retained", file=sys.stderr)
     if not plan.restart_now:
+        print(f"{a.agent}: {plan.from_harness} -> {plan.to_harness}"
+              + (f", model {plan.model}" if plan.model else ""))
+        print(f"  takes effect {plan.takes_effect}")
         # THE GOVERNOR MOVES NOW, THE PROCESS MOVES LATER, and an operator who
         # does not know that will read the next lane count as wrong. Measured:
         # `_live_by_governor` buckets by `_governor_for` -> `harness.name_for`,
@@ -13685,17 +13828,29 @@ def _cmd_harness(a) -> int:
         print(f"  relaunch when ready:  st agent harness {a.agent} {plan.to_harness} --now")
         return OK
 
-    # VERIFY BY THE PANE, NOT THE CARD (sattler). The card is what we just wrote,
-    # so reading it back proves only that the write landed — it cannot show which
-    # program the agent is actually running.
+    # Use the launcher's locked admission and provisioning path. Only commit
+    # the conversion once it is ready to replace the pane.
+    from copy import copy
+    launch_args = copy(a)
+
+    def commit_switch():
+        # An agent override can appear during admission or provisioning.
+        program = harness_mod.for_card(updated, root=a.root)
+        override = Path(a.root) / "settings" / program.agent_settings_name(updated.name)
+        if override.is_file() and override != Path(selected):
+            _check_switch_hooks(program, override, profile, Path(a.root))
+        _check_switch_hooks(program, selected, profile, Path(a.root))
+        _save_harness_switch(launch_args, reg, card, updated, selected)
+
+    launch_args._commit_harness_switch = commit_switch
+    launch_args._switch_launch = command, selected
     panes = _panes(a)
-    runtime = _runtime(a, panes)
-    session = _session_for(updated)
     try:
-        panes.kill_session(session)
-    except Exception:
-        pass
-    rc = _launch(a, updated, panes, runtime)
+        rc = _launch(launch_args, updated, panes, _runtime(a, panes),
+                     reuse_session=panes.exists(_session_for(updated)))
+    except (ProvisionError, OSError, ValueError) as exc:
+        print(f"  conversion incomplete, verify controls and session: {exc}", file=sys.stderr)
+        return CANNOT_TELL
     if rc == OK:
         print(f"  relaunched {a.agent} on {plan.to_harness}")
     return rc
@@ -14169,6 +14324,7 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
             window_restore=window_restore, reuse_session=reuse_session)
     # Match cycle's lock order: lifecycle BEFORE fleet admission. Taking it
     # only inside _launch_admitted would deadlock against a concurrent cycle.
+    # A switch already owns this reentrant lock, so no second flock occurs.
     with cycle_mod.lifecycle_lock(a.root, card.name):
         return _launch_locked(a, card, panes, runtime, dry_run=False,
             window_restore=window_restore, reuse_session=reuse_session)
@@ -14226,6 +14382,17 @@ def _deliver_job_startup(a, card, panes, session) -> bool:
 def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                      window_restore: bool = False,
                      reuse_session: bool = False) -> int:
+    # Acquire home locks after admission. Rollback must finish before a
+    # waiting role publisher can replace the settings we are restoring.
+    with contextlib.ExitStack() as homes, contextlib.ExitStack() as rollback:
+        if hasattr(a, "_commit_harness_switch"):
+            a._switch_rollback = rollback
+        return _launch_with_controls(a, card, panes, runtime, homes, dry_run=dry_run,
+                                     window_restore=window_restore, reuse_session=reuse_session)
+
+
+def _launch_with_controls(a, card, panes, runtime, homes, *, dry_run, window_restore,
+                          reuse_session):
     """LAUNCH ONE AGENT. The whole seam: refuse-first, then workspace, then kit,
     then session, then verify. Returns 0 (live + hooks + startup verified) / 1 (refused) /
     2 (launched but not verified).
@@ -14291,11 +14458,23 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # (aegis-85ox). It belongs here with the others: same seam, same outcome.
     try:
         harness_mod.require_role_harness(card, root=a.root)
-        if not dry_run and hasattr(runtime, "prepare_account_settings"):
-            runtime.prepare_account_settings(card)
-        if dry_run and isinstance(runtime, ClaudeRuntime):
+        switch_launch = getattr(a, "_switch_launch", None)
+        codex = harness_mod.name_for(card, root=a.root) == "codex"
+        # Codex keeps its kit in the selected home, so the command and the home
+        # stay one pair through delivery. Other harnesses read the kit from the
+        # workspace and compose again once provisioning has written it.
+        pinned = not uid_launch and bool(switch_launch)
+        selected_settings = None
+        if switch_launch:
+            launch, selected_settings = switch_launch
+        elif dry_run and isinstance(runtime, ClaudeRuntime):
             launch = runtime.compose(card, preview=True)
+        elif codex and not dry_run and not uid_launch and hasattr(runtime, "compose_launch"):
+            launch, selected_settings = runtime.compose_launch(card, prepare_account=True)
+            pinned = True
         else:
+            if not dry_run and hasattr(runtime, "prepare_account_settings"):
+                runtime.prepare_account_settings(card)
             launch = runtime.compose(card)
     except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
             harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
@@ -14316,7 +14495,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         # current tree — launch is the other safe pull moment (nothing is running
         # in the workspace yet). ff-only + kit-preserving; a refused pull is LOUD
         # and never blocks the launch (stale-but-working beats no agent).
-        if card.workspace:
+        # A conversion still has a live process using this checkout.
+        if card.workspace and not (reuse_session and hasattr(a, "_commit_harness_switch")):
             if err := _refresh_clone(card.workspace):
                 # SECOND SITE OF aegis-ghedod, found by running `st agent new` during the
                 # forge outage right after fixing the first one. "ff-only pull
@@ -14339,8 +14519,13 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         # ops tools, and looks identical to a healthy one on every surface. Five
         # agents worked P1 beads for a night that way. Refuse instead.
         try:
-            selected_settings = (runtime.settings_path(card)
-                                 if hasattr(runtime, "settings_path") else None)
+            if switch_launch:
+                prov_mod.preserve_switch_controls(card, a._switch_rollback)
+            if not pinned and hasattr(runtime, "settings_path"):
+                selected_settings = runtime.settings_path(card)
+            if selected_settings and harness_mod.name_for(card, root=a.root) == "codex":
+                from .codex import config_lock
+                homes.enter_context(config_lock(Path(selected_settings)))
             servers = provision_ws(card, Path(a.root), settings_path=selected_settings)
             # Provisioning just rewrote the workspace consent file; a Claude
             # job's exact allowlist goes back on top (aegis-e579 finding 3).
@@ -14349,7 +14534,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 _eph.reapply_attended_settings(a.root, card.name)
         except _eph_refused() as e:
             return _launch_refused(a, e)
-        except ProvisionError as e:
+        except (ProvisionError, OSError, ValueError) as e:
             return _launch_refused(a, e)
         if not servers and _eph.is_ephemeral_name(card.name):
             # aegis-za4f D3: a task job with no MCP kit cannot query Quipu or
@@ -14384,13 +14569,13 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             linked = prov_mod.skills_linked(card.workspace)
             if linked:
                 print(f"  linked {len(linked)} skill(s): {', '.join(linked)}")
-    pin_settings = (not uid_launch and isinstance(runtime, ClaudeRuntime)
-                    and harness_mod.name_for(card, root=a.root) == "claude")
-    if pin_settings:
+    if (not uid_launch and isinstance(runtime, ClaudeRuntime)
+            and harness_mod.name_for(card, root=a.root) == "claude"):
         # A clone or refresh can introduce a tracked .mcp.json. Recompute the
         # kit flags while keeping the settings whose StopFailure hook was repaired.
         try:
             launch = runtime.compose(card, provisioned_settings=selected_settings)
+            pinned = True
         except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
                 harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
             return _launch_refused(a, e)
@@ -14430,6 +14615,12 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             bound_haul.start(a.root, bound_job, tracker)
         # Admission can expire while the tracker is answering.
         _check_admission(a)
+    if commit_switch := getattr(a, "_commit_harness_switch", None):
+        try:
+            commit_switch()
+            a._switch_rollback.pop_all()
+        except (OSError, ValueError, LookupError, SettingsError) as exc:
+            return _launch_refused(a, exc)
     try:
         if reuse_session:
             panes.respawn(session, cwd=card.workspace)
@@ -14500,10 +14691,11 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     _check_admission(a)
     from .roster_events import mutation
     with mutation(a.root, launched=card.name):
-        if pin_settings:
+        if pinned:
             runtime.start(card, session, launch=launch)
         else:
             runtime.start(card, session)
+    homes.close()
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
@@ -14511,7 +14703,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # rather than silently unapplied. Best-effort on purpose: a stamp that cannot
     # be written leaves the agent reporting `unknown`, which is the truth. It must
     # never turn a successful launch into a failure.
-    _launched_now(a, card.name, selected_settings if pin_settings else runtime.settings_path(card))
+    _launched_now(a, card.name, selected_settings if pinned else runtime.settings_path(card))
     ledger_ok = _record_launch_unretirement(a, card)
     def note(why):
         if not getattr(a, "_startup_failure", ""):
@@ -15872,11 +16064,12 @@ def _cmd_provision(a) -> int:
         if a.registry == "files" and not (a.root / "crew").exists():
             raise ValueError("no crew on this rig yet - run st fleet init / st agent new first")
         cards = _registry(a).all().exact()
+        # A remote report still routes its stop event to a local receiver.
+        settings = _default_settings(a.root, cards)
         host = local_host(a.root)
         cards = [card for card in cards if card.host in (None, host)]
         if not cards:
             raise ValueError("no crew on this rig yet - run st fleet init / st agent new first")
-        settings = _default_settings(a.root, cards)
         if a.agent:
             cards = [card for card in cards if card.name == a.agent]
             if not cards:
@@ -15937,7 +16130,11 @@ def _cmd_provision(a) -> int:
                 from . import lead_mini
                 extra["mini"] = lead_mini.manage(a.root, card, action, head)
             try:
-                servers = provision_ws(card, a.root, settings_path=settings(card),
+                selected = settings(card)
+                if harness_mod.name_for(card, a.root) == "codex":
+                    from .account_auth import settings_path
+                    selected = settings_path(card, selected, a.root, prepare=True)
+                servers = provision_ws(card, a.root, settings_path=selected,
                                        require_manifest=True)
             except (ValueError, OSError, LookupError, ProvisionError):
                 # Teardown can mark the job ENDING during its own turn, folder
@@ -15950,7 +16147,11 @@ def _cmd_provision(a) -> int:
                 skip(card, reason)
                 current = None
                 continue
-            results.append({"name": card.name, "harness": card.harness,
+            program = harness_mod.name_for(card, a.root)
+            unavailable = prov_mod.unavailable_capabilities(card, program)
+            if unavailable:
+                extra["unavailable"] = unavailable
+            results.append({"name": card.name, "harness": program,
                             "servers": servers, **extra})
             current = None
         if not results:
@@ -15974,6 +16175,8 @@ def _cmd_provision(a) -> int:
     else:
         for result in results:
             print(f"  {result['name']}: registered " + ", ".join(result["servers"]))
+            if "unavailable" in result:
+                print("    unavailable: " + ", ".join(result["unavailable"]))
             if "mini" in result:
                 print("  Lead mini", json.dumps(result["mini"]))
         print("  Existing sessions read this configuration on their next start.")
@@ -16592,7 +16795,11 @@ def _emit_role_settings(root: Path, roles: set[str],
                   "absent from regenerated settings; register intended hooks "
                   "with st ops hooks register before re-emitting", file=sys.stderr)
         p.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(p, rendered)
+        if program.name == "codex":
+            from .codex import publish_rendered
+            publish_rendered(p, existing, rendered)
+        else:
+            write_text_atomic(p, rendered)
         written.append(p)
     return written
 
@@ -16625,8 +16832,17 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
     # file format to keep the rule.
     # ATOMIC (aegis-yb8ifi): every agent on this role launches on this file,
     # and write_text truncates first, so a failure mid-write left it 0 bytes.
-    existing = _read_text(p)
-    if agent and not p.exists():
+    # Keep the destination observation separate from the inherited role.
+    # A missing file must still be absent when Codex publishes the result.
+    if program.name == "codex":
+        try:
+            original = p.read_text()
+        except FileNotFoundError:
+            original = None
+    else:
+        original = _read_text(p) if p.exists() else None
+    existing = original or ""
+    if agent and original is None:
         existing = _read_text(sdir / program.settings_name(role))
     rendered = program.render(emitted, existing, root=root)
     # Compare the actual artifacts: registry membership alone misses manual
@@ -16639,7 +16855,7 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
         removed = hb._commands_in(groups) - hb._commands_in(after.get(event))
         for matcher, command in sorted(removed, key=lambda item: (str(item[0]), item[1])):
             dropped.append((event, matcher, command))
-    return p, existing, rendered, dropped
+    return p, original if program.name == "codex" else existing, rendered, dropped
 
 
 def _read_text(path: Path) -> str:
@@ -26021,6 +26237,11 @@ def _admission_denied_duties(a, cfg, reg, panes, runtime, verdict_for):
     return CANNOT_TELL
 
 
+def _tend_kit_gaps(root, agents):
+    receivers = {agent.reports_to for agent in agents if agent.reports_to}
+    return lambda card: prov_mod.missing_kit(card, Path(root), receivers=receivers)
+
+
 def _tend_reclaims_last(tend):
     """Delete ended jobs' files after the crew restarts, also when the pass ends early.
 
@@ -26370,7 +26591,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         refresh_trees=(None if a.dry_run
                        else lambda card: _refresh_agent_worktrees(
                            a, card, deadline=refresh_deadline)),
-        gaps=lambda card: prov_mod.missing_kit(card, Path(a.root)),
+        gaps=_tend_kit_gaps(a.root, agents),
         # USAGE-LIMIT FAILOVER. Both resolvers walk the same card -> role ->
         # fleet ladder, bound HERE because this is the only layer that holds the
         # root; tend takes them as injected functions so a hermetic test can
@@ -27270,7 +27491,7 @@ def _tend_reauth(a) -> int:
         panes, runtime, _launches(a),
         spawn=_spawn,
         refresh=_refresh_clone,
-        gaps=lambda card: prov_mod.missing_kit(card, Path(a.root)),
+        gaps=_tend_kit_gaps(a.root, agents),
         # USAGE-LIMIT FAILOVER. Both resolvers walk the same card -> role ->
         # fleet ladder, bound HERE because this is the only layer that holds the
         # root; tend takes them as injected functions so a hermetic test can

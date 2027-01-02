@@ -398,12 +398,20 @@ def _codex_job_skills(card, root, manifest, *, repair=False):
         raise ProvisionError("cannot access Codex job skills") from exc
 
 
-def _codex_config(card: Agent, root) -> Path | None:
+def hook_profile(card, receivers):
+    return "lead" if card.role == "worker" and card.name in receivers else card.role
+
+
+def _codex_config(card: Agent, root, settings_path=None, *, receivers=()) -> Path | None:
+    if settings_path is not None:
+        return Path(settings_path)
     from . import codex as codex_mod
+    from .account_auth import settings_path as account_settings
     settings = Path(root) / "settings" / "codex"
     candidates = (settings / f"agent-{card.name}" / codex_mod.CONFIG_FILE,
-                  settings / card.role / codex_mod.CONFIG_FILE)
-    return next((p for p in candidates if p.is_file()), None)
+                  settings / hook_profile(card, receivers) / codex_mod.CONFIG_FILE)
+    base = next((p for p in candidates if p.is_file()), None)
+    return Path(account_settings(card, base, root)) if base else None
 
 
 def _codex_servers(servers: dict) -> dict:
@@ -477,10 +485,11 @@ def codex_servers_in(path) -> list[str]:
     return sorted((data.get("mcp_servers") or {}).keys())
 
 
-def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = None) -> None:
+def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = None,
+                       *, settings_path=None) -> None:
     if card.harness != "codex":
         return
-    config = _codex_config(card, root)
+    config = _codex_config(card, root, settings_path)
     if config is None:
         raise ProvisionError(f"cannot project MCP kit for {card.name}: no Codex "
                              "config.toml exists for the agent or its role")
@@ -497,33 +506,23 @@ def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = 
     if _job_root_denied(card, root):
         from .job_ssh import without_remote_exec
         servers = {name: without_remote_exec(server) for name, server in servers.items()}
-    existing = config.read_text()
-    if template is not None or profile is not None:
-        current = tomllib.loads(existing)
-        if profile is not None:
-            from .job_tools import restrict_servers
-            try:
-                servers = restrict_servers(servers, current.get("mcp_servers", {}), profile)
-            except ValueError as exc:
-                raise ProvisionError(str(exc)) from exc
-        current.pop("mcp_servers", None)
-        existing = codex_mod.dumps(current)
-    # THIS FILE NOW CARRIES THE BEARER (see _codex_servers), so it is written the
-    # same way .mcp.json is: created privately, then atomically published. A
-    # plain write_text() would inherit the umask on first creation and leave the
-    # secret world-readable for the life of the file. Resolve first, because a
-    # deployment points its per-card CODEX_HOME at this path through a symlink
-    # and replace() onto the link would swap the link for a regular file.
-    target = Path(os.path.realpath(config))
-    with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as tmp:
-        temporary = Path(tmp.name)
-        try:
-            tmp.write(codex_mod.render({"mcp_servers": servers}, existing, root=root))
-            tmp.close()
-            os.chmod(temporary, 0o600)
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+
+    def project(existing):
+        projected = servers
+        if template is not None or profile is not None:
+            current = tomllib.loads(existing)
+            if profile is not None:
+                from .job_tools import restrict_servers
+                try:
+                    projected = restrict_servers(servers, current.get("mcp_servers", {}), profile)
+                except ValueError as exc:
+                    raise ProvisionError(str(exc)) from exc
+            current.pop("mcp_servers", None)
+            existing = codex_mod.dumps(current)
+        return codex_mod.render({"mcp_servers": projected}, existing, root=root)
+
+    # Headers may contain credentials even if the old role file was public.
+    codex_mod.update_config(config, project, private=True)
 
 
 _UNREAD = object()
@@ -543,7 +542,42 @@ def _render_manifest(manifest: tooling.Manifest, secrets: dict) -> dict:
     return {"mcpServers": expand(manifest.mcp)}
 
 
-def preflight_credentials(card: Agent, root) -> None:
+def preserve_switch_controls(card, rollback):
+    """Keep the old session's controls until the conversion commits.
+
+    Provision can fail its read-back after writing the new kit. Hold the old
+    bytes in memory only, since MCP files can contain credentials.
+    """
+    if not card.workspace:
+        return
+    ws = Path(card.workspace).expanduser().resolve()
+    paths = [mcp_path(ws, card.name), ws / ".claude" / CONSENT_TEMPLATE]
+    if card.harness == "agy":
+        paths.extend([ws / ".agents/hooks.json", ws / ".agents/mcp_config.json"])
+    for path in paths:
+        if path.is_symlink() or path.parent.is_symlink() or (path.exists() and not path.is_file()):
+            raise ProvisionError(f"unsafe conversion control destination: {path.name}")
+        before = path.read_bytes() if path.exists() else None
+        rollback.callback(_restore_switch_control, path, before)
+
+
+def _restore_switch_control(path, before):
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ProvisionError(f"conversion control destination changed: {path.name}")
+    if before is None:
+        path.unlink(missing_ok=True)
+    elif not path.exists() or path.read_bytes() != before:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            temporary = Path(out.name)
+            try:
+                out.write(before)
+                out.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
+def preflight_credentials(card: Agent, root, *, check_transport=False) -> None:
     """Check launch credential sources before accepting a replacement request.
 
     Resolve the same sources as provision(), without projecting kit or borrowing
@@ -560,12 +594,34 @@ def preflight_credentials(card: Agent, root) -> None:
                     if cfg.source_document is not None else tooling.load(root))
         if manifest is not None:
             template = json.dumps({"mcpServers": manifest.mcp})
-            _render_manifest(manifest, load_secrets(root, template, agent=card.name))
+            data = _render_manifest(manifest, load_secrets(root, template, agent=card.name))
         else:
             path = provision_dir(root) / MCP_TEMPLATE
-            if path.is_file():
-                template = path.read_text()
-                render(template, load_secrets(root, template, agent=card.name))
+            if not path.is_file():
+                if check_transport and path.parent.is_dir() and any(path.parent.iterdir()):
+                    raise ProvisionError(f"missing {MCP_TEMPLATE} in configured kit")
+                return
+            template = path.read_text()
+            rendered = render(template, load_secrets(root, template, agent=card.name))
+            if not check_transport:
+                return
+            data = json.loads(rendered)
+        if check_transport:
+            # Reject untranslatable entries before provisioning writes workspace
+            # hooks or replaces the previous harness's MCP file.
+            servers = data.get("mcpServers", data) if isinstance(data, dict) else None
+            if not isinstance(servers, dict) or not all(isinstance(x, dict) for x in servers.values()):
+                raise ProvisionError("invalid MCP server configuration")
+            if headerless_quipu(servers):
+                raise ProvisionError("direct Quipu MCP entry requires headersHelper")
+            if card.harness == "agy":
+                from .agy import translate_servers
+                translate_servers(json.dumps({"mcpServers": servers}))
+            elif card.harness == "opencode":
+                from .opencode import translate_servers
+                translate_servers(data)
+            elif card.harness == "codex":
+                _codex_servers(servers)
     except (tooling.ToolingError, config_mod.ConfigError, OSError, ValueError) as exc:
         raise ProvisionError(str(exc)) from None
 
@@ -593,7 +649,8 @@ def _job_kit_constraints(card, root, servers, profile):
     return result
 
 
-def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) -> list[str]:
+def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None, *,
+                   settings_path=None, receivers=()) -> list[str]:
     ws = Path(card.workspace).expanduser()
     from .job_tools import selected as job_profile, filter_manifest
     try:
@@ -648,7 +705,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
     # hooks at a temporary venv. An ephemeral card reads the role file as is.
     if card.harness == "codex" and not is_ephemeral_name(card.name):
         from . import codex as codex_mod
-        config = _codex_config(card, root)
+        config = _codex_config(card, root, settings_path, receivers=receivers)
         want = _codex_servers(rendered["mcpServers"])
         # Include the deployment's existing approval projection in the expected
         # values; endpoint/auth/command drift still must compare exactly.
@@ -694,7 +751,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
     return gaps
 
 
-def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
+def missing_kit(card: Agent, root, *, manifest=_UNREAD, receivers=()) -> list[str]:
     """What this agent's workspace LACKS, by name. Empty = fully equipped.
 
     Cheap enough to run on every supervision pass, which is the point: nothing in
@@ -714,7 +771,7 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         except tooling.ToolingError:
             return ["tooling-source(UNKNOWN)"]
     if manifest is not None:
-        return _manifest_gaps(card, root, manifest)
+        return _manifest_gaps(card, root, manifest, receivers=receivers)
     gaps = []
     want = expected_servers(root)
     have = servers_in(mcp_path(ws, card.name))
@@ -737,7 +794,7 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         codex_unlinked = sorted(want - set(codex_skills_linked(ws)))
         if codex_unlinked:
             gaps.append(f"codex-skills({','.join(codex_unlinked)})")
-        config = _codex_config(card, root)
+        config = _codex_config(card, root, receivers=receivers)
         have = codex_servers_in(config) if config else []
         if expected_servers(root) and have != expected_servers(root):
             gaps.append("codex-mcp(uniformity)")
@@ -751,6 +808,16 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
     return gaps
 
 
+def unavailable_capabilities(card, program):
+    from .harness_options import chrome
+    unavailable = []
+    if program != "claude" and chrome(card):
+        unavailable.append("Claude Chrome")
+    if program in ("agy", "opencode"):
+        unavailable.append("named accounts")
+    return unavailable
+
+
 def uniformity_report(cards, root) -> tuple[str, bool]:
     """Doctor's harness-neutral realization check; manifest data is discovered."""
     rows = []
@@ -759,11 +826,17 @@ def uniformity_report(cards, root) -> tuple[str, bool]:
         manifest = tooling.load(root)
     except tooling.ToolingError as e:
         return f"  TOOLING UNIFORMITY: UNKNOWN — {e}", True
-    for card in sorted(cards, key=lambda c: c.name):
+    cards = sorted(cards, key=lambda c: c.name)
+    receivers = {card.reports_to for card in cards if card.reports_to}
+    for card in cards:
         if card.retired or not card.workspace:
             continue
-        gaps = missing_kit(card, root, manifest=manifest)
-        harness = card.harness or "claude"
+        gaps = missing_kit(card, root, manifest=manifest, receivers=receivers)
+        from .harness import name_for
+        harness = name_for(card, root)
+        unavailable = unavailable_capabilities(card, harness)
+        if unavailable:
+            rows.append(f"    {card.name} ({harness}) unavailable: {', '.join(unavailable)}")
         if gaps:
             broken = True
             rows.append(f"  ! {card.name:<12} {harness:<7} {', '.join(gaps)}")
@@ -1573,7 +1646,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         except ValueError:
             raise ProvisionError("rendered tooling MCP is not valid JSON") from None
         if card.harness == "codex":
-            config = _codex_config(card, root)
+            config = _codex_config(card, root, settings_path)
             if config is None:
                 raise ProvisionError("cannot project tooling: Codex config is missing")
             try:
@@ -1681,12 +1754,10 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
     # hooks at a temporary venv. An ephemeral card reads the role file as is.
     if card.harness == "codex" and not is_ephemeral_name(card.name):
         from . import codex as codex_mod
-        config = _codex_config(card, root)
+        config = _codex_config(card, root, settings_path)
         if config is not None:
-            before = config.read_text()
-            after = codex_mod.with_workspace_hooks(before, card.role, root, agent=card.name)
-            if after != before:
-                config.write_text(after)
+            codex_mod.update_config(config, lambda text: codex_mod.with_workspace_hooks(
+                text, card.role, root, agent=card.name))
 
     d = provision_dir(root)
     tmpl = d / MCP_TEMPLATE
@@ -1773,7 +1844,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
     _record_job_mcp(card, root, ws, rendered,
                     kit=crew_kit,
                     source=tooling.source_identity(root) if manifest is not None else None)
-    _project_codex_mcp(card, root, rendered, template)
+    _project_codex_mcp(card, root, rendered, template, settings_path=settings_path)
     if card.harness == "agy":
         from .agy import project_mcp
         # A profiled job's kit is exactly the selected servers; never merge in
@@ -1812,7 +1883,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             f"provisioned {card.name} but the written file lists {got}, not the "
             f"template's {want}. Refusing to report a kit we did not verify.")
     if manifest is not None:
-        gaps = _manifest_gaps(card, root, manifest, secrets)
+        gaps = _manifest_gaps(card, root, manifest, secrets, settings_path=settings_path)
         if gaps:
             raise ProvisionError("provisioned tooling failed verification: " + ", ".join(gaps))
     _refresh_opencode_bridge(card, root, settings_path)

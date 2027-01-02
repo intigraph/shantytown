@@ -361,7 +361,7 @@ def test_runtime_resolves_before_isolation(tmp_path, monkeypatch, host, repo, pr
     monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', 'inherited')
     monkeypatch.setattr(ephemeral, 'read', lambda *a: rec)
     monkeypatch.setattr(job_launch, 'for_card', lambda *a: None)
-    monkeypatch.setattr(account_auth, 'settings_path', lambda *a: '/example/settings')
+    monkeypatch.setattr(account_auth, 'settings_path', lambda *a, prepare=False: '/example/settings')
     monkeypatch.setattr(job_tools, 'prepare_settings', lambda *a: a[-1])
     monkeypatch.setattr(account_auth, 'wrap', lambda card, launch, root: launch)
     inner = shlex.join([sys.executable, '-c',

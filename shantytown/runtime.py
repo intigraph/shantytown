@@ -1906,6 +1906,10 @@ class ClaudeRuntime:
         return harness_mod.for_card(card, root=self._root).hooks(card)
 
     def compose(self, card: Agent, *, preview=False, provisioned_settings=None) -> str:
+        return self.compose_launch(card, preview=preview, provisioned_settings=provisioned_settings)[0]
+
+    def compose_launch(self, card: Agent, *, prepare_account=False, preview=False,
+                       provisioned_settings=None) -> tuple[str, str]:
         """Build the launch string, or RAISE. Never returns a settings-less launch.
 
         Order matters. Resolve the harness the CARD names FIRST — an unknown one
@@ -1918,7 +1922,7 @@ class ClaudeRuntime:
         from . import job_launch
         prepared = job_launch.for_card(self._root, card)
         if prepared:
-            return job_launch.command(*prepared)
+            return job_launch.command(*prepared), prepared[0]["settings"]
         # THE ARGV, THE SETTINGS FORMAT, AND THE CAPABILITY ARE ALL THE HARNESS'S
         # (harness.py). This method keeps only what is the RUNTIME's — the
         # settings-or-nothing invariant and the assert below — and asks the harness
@@ -1941,7 +1945,8 @@ class ClaudeRuntime:
             resolved = resolve(card)
             if isinstance(resolved, tuple):
                 resolved, source = resolved
-            settings_path = account_settings_path(card, resolved, self._root)
+            settings_path = account_settings_path(card, resolved, self._root,
+                                                  prepare=prepare_account)
         if not settings_path:
             # A new store may have a card whose role has never been emitted.
             # Name the generating command, rooted to THIS store, so repair does
@@ -1978,9 +1983,14 @@ class ClaudeRuntime:
         # one the moment a second harness exists.
         assert program.carries_settings(launch, settings_path), \
             "compose produced a settings-less launch"
+        if program.name == "claude":
+            # Claude reads a derived copy of the role file. Provisioning, the
+            # switch checks and the launch stamp must all look at that copy.
+            from .memory_lifecycle import launch_settings
+            settings_path = launch_settings(settings_path, prepare=False)
         from .account_auth import wrap
         from .credentials import wrap as credential_wrap
-        return credential_wrap(card, wrap(card, launch, self._root), self._root)
+        return credential_wrap(card, wrap(card, launch, self._root), self._root), settings_path
 
     def settings_path(self, card: Agent) -> str | None:
         """The graph-aware settings artifact resolved for this launch."""
@@ -2035,6 +2045,8 @@ class ClaudeRuntime:
         # purpose — that is what starting an agent IS. The send guard
         # (tmux.PaneNotAgent) refuses shells for message traffic, and this
         # is the one caller for which a shell is the correct target.
+        # A caller that provisioned the kit passes the finished command. Another
+        # account copy here would erase that kit after the old pane was gone.
         if launch is None:
             self.prepare_account_settings(card)
             launch = self.compose(card)

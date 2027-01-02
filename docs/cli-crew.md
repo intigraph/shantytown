@@ -261,6 +261,46 @@ conversion without a saved target model, use `--model <target-model>` when the
 current card has an explicit model. Unsupported options are retained with a notice
 and omitted from the target command. `--dry-run` writes nothing; a real conversion
 backs up the card and takes effect on the next relaunch unless `--now` is chosen.
+Before saving, conversion checks the executable, prepares missing role settings,
+checks the startup commands and stop routing for the selected role, and composes
+the target launch. For Codex, `--now` requires local evidence of authentication
+in the selected home or a configured provider key. Both immediate and deferred
+switches check that a provider key reaches the child after identity isolation
+and account filtering. For an isolated standing agent, declare a credential
+with the provider key name, `deliver = "env"` and `to = ["crew"]`. An ambient
+provider key alone is discarded when the launcher resets the environment.
+Named accounts reject unexpected credential links, even to valid login files.
+A link to the configured file reference is allowed. These local checks cannot
+detect a remotely revoked token. After launch admission, conversion
+records and verifies trust for the card’s workspace before replacing the pane.
+An explicit untrusted entry blocks conversion. With `--now`,
+launch admission and workspace provisioning also precede the card write and
+pane replacement. If provisioning fails, conversion restores the workspace MCP
+and consent files. For agy, this includes the native hook and MCP files.
+
+The switch uses the same settings path for validation, MCP projection and the
+command sent to the pane. A worker with reports uses the lead hook profile.
+A named Codex account gets its own projected home. Ops provision and doctor
+use that home for MCP projection and verification. A new override appearing
+during the card save cannot redirect that launch. The command pins the path,
+so later changes to the file itself can still affect what the process reads.
+
+Codex trust updates and rollback lock the home directory with advisory
+`flock`, shared with role emission, workspace provisioning and job trust
+writers. A failed backup or card save triggers removal of the new grant.
+Rollback preserves explicit distrust and unrelated project settings. A
+conflicting edit detected before replacement stops the write. Check the
+config manually if rollback fails, since a grant may remain. Writers that
+ignore the lock can still race the final check and rename. Avoid concurrent
+manual edits. Settings generation, credential links and kit updates in the
+target home may remain after refusal. Once the card is saved, a pane or
+delivery failure does not restore the previous session or undo the switch.
+
+Repeat the target with `--now` to finish a deferred or interrupted
+conversion, even when the card already names it. This restarts a live pane.
+`st ops provision` and `st ops doctor` list unavailable capabilities separately
+from kit verification, including a saved Claude Chrome preference on another
+harness and named accounts on agy or OpenCode.
 See [harness preferences](harnesses.md#and-which-model-that-program-runs) for the
 card schema and named-account behavior.
 
