@@ -1,0 +1,375 @@
+{
+  "action": "load",
+  "name": "ask_signed_answers_v1",
+  "description": "Signed decisions for 1 to 50 exact Asks: the current revision of each Ask and, per decision, its option, attestation and the evidence that binds it to one Ask revision. Every record that points at an Ask gives a row, also without its type or other details; only an ordinary Comment gives none. Evidence only: a row is not a verified answer until the reader applies the checks in docs/design/ask-signed-answers.md. An Ask without a row is UNKNOWN, never unanswered. 501 rows means incomplete.",
+  "template": "PREFIX r: <https://intigraph.github.io/rikuy/ns#> PREFIX a: <http://aegis.gastown.local/ontology/> PREFIX s: <https://schema.org/> SELECT ?ask ?ask_revision ?decision ?decision_type ?seed ?request ?request_revision ?action ?option ?attestation ?attestation_type ?signer ?actor ?attest_graph ?recorded_at ?expect ?manifest WHERE { VALUES ?ask { <{ask1}> <{ask2}> <{ask3}> <{ask4}> <{ask5}> <{ask6}> <{ask7}> <{ask8}> <{ask9}> <{ask10}> <{ask11}> <{ask12}> <{ask13}> <{ask14}> <{ask15}> <{ask16}> <{ask17}> <{ask18}> <{ask19}> <{ask20}> <{ask21}> <{ask22}> <{ask23}> <{ask24}> <{ask25}> <{ask26}> <{ask27}> <{ask28}> <{ask29}> <{ask30}> <{ask31}> <{ask32}> <{ask33}> <{ask34}> <{ask35}> <{ask36}> <{ask37}> <{ask38}> <{ask39}> <{ask40}> <{ask41}> <{ask42}> <{ask43}> <{ask44}> <{ask45}> <{ask46}> <{ask47}> <{ask48}> <{ask49}> <{ask50}> } GRAPH <{project}> { ?ask s:version ?ask_revision } OPTIONAL { VALUES ?ask { <{ask1}> <{ask2}> <{ask3}> <{ask4}> <{ask5}> <{ask6}> <{ask7}> <{ask8}> <{ask9}> <{ask10}> <{ask11}> <{ask12}> <{ask13}> <{ask14}> <{ask15}> <{ask16}> <{ask17}> <{ask18}> <{ask19}> <{ask20}> <{ask21}> <{ask22}> <{ask23}> <{ask24}> <{ask25}> <{ask26}> <{ask27}> <{ask28}> <{ask29}> <{ask30}> <{ask31}> <{ask32}> <{ask33}> <{ask34}> <{ask35}> <{ask36}> <{ask37}> <{ask38}> <{ask39}> <{ask40}> <{ask41}> <{ask42}> <{ask43}> <{ask44}> <{ask45}> <{ask46}> <{ask47}> <{ask48}> <{ask49}> <{ask50}> } GRAPH <{answers}> { ?decision r:seed ?ask } OPTIONAL { GRAPH <{answers}> { ?decision a ?decision_type } } OPTIONAL { GRAPH <{answers}> { ?decision r:action ?action } } OPTIONAL { GRAPH <{answers}> { ?decision r:optionLabel ?option } } FILTER(!BOUND(?decision_type) || !BOUND(?action) || BOUND(?option) || ?decision_type != r:Comment || STR(?action) != \"comment\") } BIND(COALESCE(?decision, s:version) AS ?node) OPTIONAL { GRAPH <{answers}> { ?node r:seed ?seed } } OPTIONAL { GRAPH <{answers}> { ?node r:request ?request } } OPTIONAL { GRAPH <{answers}> { ?node r:revision ?request_revision } } OPTIONAL { GRAPH <{answers}> { ?node a:attestedBy ?attestation } } BIND(COALESCE(?attestation, s:version) AS ?witness) OPTIONAL { GRAPH <{answers}> { ?witness a ?attestation_type } } OPTIONAL { GRAPH <{answers}> { ?witness a:attestSigner ?signer } } OPTIONAL { GRAPH <{answers}> { ?witness a:attestActor ?actor } } OPTIONAL { GRAPH <{answers}> { ?witness a:attestGraph ?attest_graph } } OPTIONAL { GRAPH <{answers}> { ?witness a:attestRecordedAt ?recorded_at } } OPTIONAL { GRAPH <{answers}> { ?witness a:attestExpect ?expect } } BIND(COALESCE(IRI(CONCAT(STR(?request), \"#revision-\", STR(?request_revision))), s:version) AS ?revision_node) OPTIONAL { GRAPH <{requests}> { ?revision_node r:requestManifest ?manifest } } } ORDER BY ?ask ?decision ?attestation LIMIT 501",
+  "params": [
+    {
+      "name": "project",
+      "type": "iri",
+      "required": true,
+      "description": "Seeds project graph that holds the Asks. Take it from trusted deployment configuration."
+    },
+    {
+      "name": "requests",
+      "type": "iri",
+      "required": true,
+      "description": "Graph of the published decision requests. Take it from trusted deployment configuration."
+    },
+    {
+      "name": "answers",
+      "type": "iri",
+      "required": true,
+      "description": "Attested-only graph of the signed decisions. Take it from trusted deployment configuration."
+    },
+    {
+      "name": "ask1",
+      "type": "iri",
+      "required": true,
+      "description": "First Ask IRI. All Asks in one call must be distinct."
+    },
+    {
+      "name": "ask2",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 2 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask3",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 3 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask4",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 4 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask5",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 5 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask6",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 6 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask7",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 7 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask8",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 8 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask9",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 9 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask10",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 10 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask11",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 11 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask12",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 12 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask13",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 13 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask14",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 14 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask15",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 15 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask16",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 16 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask17",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 17 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask18",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 18 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask19",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 19 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask20",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 20 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask21",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 21 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask22",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 22 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask23",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 23 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask24",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 24 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask25",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 25 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask26",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 26 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask27",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 27 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask28",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 28 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask29",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 29 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask30",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 30 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask31",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 31 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask32",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 32 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask33",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 33 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask34",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 34 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask35",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 35 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask36",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 36 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask37",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 37 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask38",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 38 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask39",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 39 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask40",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 40 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask41",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 41 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask42",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 42 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask43",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 43 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask44",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 44 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask45",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 45 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask46",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 46 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask47",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 47 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask48",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 48 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask49",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 49 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    },
+    {
+      "name": "ask50",
+      "type": "iri",
+      "required": false,
+      "default": "https://schema.org/version",
+      "description": "Ask IRI 50 of at most 50; the default is a term every Seeds graph holds and is never an Ask."
+    }
+  ]
+}
