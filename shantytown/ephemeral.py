@@ -5821,7 +5821,8 @@ def validation_command() -> str:
 def main_check_command() -> str:
     """Keep a worktree package from shadowing the installed main check."""
     import shlex
-    return f"{shlex.quote(sys.executable)} -I -m shantytown.main_check"
+    from . import isolated_helper
+    return shlex.join(isolated_helper.command("shantytown.main_check"))
 
 
 def main_check_guidance() -> str:
@@ -7074,19 +7075,24 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
     return _run_guarded(root, name, "end", go)
 
 
-def _destroy_run(root, name):
-    from .job_broker import BrokerSigner
+def _capability_path(root, name: str) -> Path:
+    return _path(root, name).with_name(f".{name}.cap")
 
+
+def _destroy_run(root, name):
     def go():
         with run_lock(root, name):
             rec = read(root, name)
             entry = (rec or {}).get("shuttle_run") or {}
             if not rec or entry.get("destroyed"):
                 return
-            signer = BrokerSigner(root, rec)
-            if "registration" not in entry and not signer.path.exists():
+            if "registration" not in entry and not _capability_path(root, name).exists():
                 return
-            signer.destroy()
+            # The broker needs the optional signing package. A runtime without
+            # it left every ended job in ENDING, with or without a signed run.
+            # For a signed run the failure is recorded and the capability stays.
+            from .job_broker import BrokerSigner
+            BrokerSigner(root, rec).destroy()
             entry["destroyed"] = True
             _store_run(root, name, entry)
 

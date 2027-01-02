@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import publication_text
+from . import isolated_helper, publication_text
 
 _MARKER = "st-publication-lint"
 
@@ -30,7 +30,7 @@ def install(workspace, *, public, repo=None, forge="github"):
         body = f"""#!/bin/sh
 dir=$(git rev-parse --absolute-git-dir) || exit 1
 [ -f "$dir/{_MARKER}" ] || exit 0
-exec {shlex.quote(sys.executable)} -I -m shantytown.job_commit "$dir/{_MARKER}" "$1"
+exec {shlex.join(isolated_helper.command('shantytown.job_commit'))} "$dir/{_MARKER}" "$1"
 """
         hook.parent.mkdir(exist_ok=True)
         # Another job may be installing at the same time. Expose only complete
