@@ -93,6 +93,9 @@ class Answer:
 @dataclass(frozen=True)
 class _Signed:
     choice: Choice
+    ask: str
+    request: str
+    request_revision: int
     recorded_at: int
     nonce: str
     signer: str
@@ -275,8 +278,8 @@ def _signed(cfg, ask, current, row) -> _Signed:
     if (action not in ("choose", "later") or action not in actions
             or (option not in options if action == "choose" else option is not None)):
         raise Unproven("a decision does not name an offered choice")
-    return _Signed(Choice(option, signed, row["decision"]), row["recorded_at"], receipt[1],
-                   row["signer"], row["actor"])
+    return _Signed(Choice(option, signed, row["decision"]), ask, request, revision,
+                   row["recorded_at"], receipt[1], row["signer"], row["actor"])
 
 
 def _classify(cfg, ask, seen, rows) -> tuple[Answer, _Signed | None]:
@@ -335,11 +338,18 @@ def _check_receipt(cfg, signed, http, left):
          challenge["proposal"]["graph"]) != (signed.nonce, signed.actor, signed.signer, cfg.answers)):
         raise Unproven("the receipt names another signer")
     # expect does not hold the option, so only the receipt can show which one was signed.
-    for name, value in (("action", "choose"), ("optionLabel", signed.choice.option)):
-        if [d["o"] for d in challenge["proposal"]["datums"]
-                if (d["s"], d["p"]) == (signed.choice.decision, RIKUY + name)] != [
-                    {"kind": "str", "value": value}]:
-            raise Unproven("the receipt names another choice")
+    # The others must repeat the row: a receipt that verifies but names another request or
+    # Ask does not vouch for this answer.
+    for predicate, kind, value in (
+            (TYPE, "iri", RIKUY + "Decision"), (RIKUY + "seed", "iri", signed.ask),
+            (RIKUY + "request", "iri", signed.request),
+            (RIKUY + "revision", "int", signed.request_revision),
+            (RIKUY + "action", "str", "choose"), (RIKUY + "optionLabel", "str", signed.choice.option)):
+        found = [d["o"] for d in challenge["proposal"]["datums"]
+                 if (d["s"], d["p"]) == (signed.choice.decision, predicate)]
+        # The type of the value as well: True and 1.0 equal the revision 1.
+        if found != [{"kind": kind, "value": value}] or type(found[0]["value"]) is not type(value):
+            raise Unproven("the receipt is for another answer")
 
 
 def _unknown(exc) -> Answer:
