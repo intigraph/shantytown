@@ -1393,10 +1393,13 @@ server socket path and PID in `TMUX`. Launch records all three together because
 different servers can use the same pane number. Teardown spares foreign panes.
 If the identity is missing, conflicting or ambiguous, or the start time is
 unreadable, teardown lists the PID as unknown and skips it for the rest of
-the pass. The environment of a process that is just starting a program reads
-empty for a moment, so teardown reads an empty one again. It waits at most half a
-second for this in total, however many processes read empty. A PID whose
-environment still reads empty at the end of the pass is unknown too, never foreign.
+the pass. A process that is just starting its first program shows the environment
+of its parent, and then an empty one for a moment. Teardown reads both again: an
+empty one, and one without the marks of a running process that was forked and has
+not started a program. It waits at most half a second for this in total, however
+many processes there are. A PID that is still in that state at the end of the pass
+is unknown too, never foreign. A forked process that sleeps has its parent's
+environment for good and is judged by it at once.
 Teardown pins each target with a pidfd before checking
 ancestry and checks again before signalling. If an ancestor disappears during
 either check, teardown spares the target and lists it as unknown unless the
