@@ -77,12 +77,17 @@ def test_valid_optional_role_sources_survive_peer_boundary(monkeypatch, sources)
 
 
 def setup(tmp_path, monkeypatch):
+    from shantytown import fleet_governor
     root = _roster(tmp_path, {'local': 'local-pane'})
     (root / 'shantytown.toml').write_text(
         '[host]\nname="desktop"\nadmission_owner="desktop"\n[host.peers.laptop]\nssh="user@example.com"\nroot="/tmp/root"\n')
     monkeypatch.setattr(cli, 'Tmux', lambda *a, **k: _Panes({'local-pane': IDLE_SCREEN}))
     monkeypatch.setattr(fleet, 'collect', lambda peers:
                         [dict(host='laptop', agents=[row()], error=None)])
+    # The table also asks the peer's governor. Unpatched, that was a real ssh to
+    # user@example.com, and on a runner it waited ten seconds for no answer.
+    monkeypatch.setattr(fleet_governor, 'collect', lambda peers: [(
+        None, fleet_governor.PeerUnreachable(f'{name} governor unreachable (fixture)')) for name in peers])
     return _Args(root)
 
 
