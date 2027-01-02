@@ -8,6 +8,7 @@ from rdflib import Dataset, Literal, RDF, URIRef
 from shantytown import cli, seeds_plate as sp
 from shantytown.sd import SdTracker, StoreProof
 from shantytown.tmux import NullPanes
+from sparql_once import ask
 
 G = 'https://example.test/project/roster-cost'
 NAMES = tuple(f'agent{i}' for i in range(14))
@@ -85,7 +86,7 @@ def world(tmp_path, monkeypatch, capsys):
         assert request.full_url == 'https://example.test/'+store[0]+'/query'
         text = json.loads(request.data)['query']
         calls.append(text)
-        result = data.query(text)
+        result = ask(data, text)
         if text.startswith('ASK'):
             return Response({'result':bool(result.askAnswer)})
         rows = [{str(k): v.toPython() if isinstance(v, Literal) else str(v)

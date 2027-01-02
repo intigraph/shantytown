@@ -5,6 +5,7 @@ import json
 import pytest
 from shantytown import br, seeds_plate
 from shantytown.sd import SdTracker, StoreProof
+from sparql_once import ask
 
 G = "https://example.test/project/test"
 PROOF = StoreProof("--quipu", None, "https://example.test", "test", G)
@@ -319,7 +320,7 @@ def test_external_gate_readiness_and_lapse_in_actual_rdf(monkeypatch, tmp_path, 
 
     def query(proof, query, timeout):
         return answer([{str(k): value.toPython() for k, value in row.asdict().items()}
-                       for row in data.query(query)])
+                       for row in ask(data, query)])
 
     monkeypatch.setattr(seeds_plate, "_query", query)
     assert seeds_plate.unblocked_ids(PROOF, rows) == {"free", "lapsed"}
@@ -453,7 +454,7 @@ def test_readiness_native_semantics_in_actual_rdf(monkeypatch, blocked_on):
     item("shadow", graph=G + "#seeds-ephemeral")
 
     def query(proof, query, timeout):
-        result = data.query(query)
+        result = ask(data, query)
         return answer([{str(k): value.toPython() for k, value in row.asdict().items()}
                        for row in result])
 
@@ -703,7 +704,7 @@ def test_decision_and_roster_capacity_preserve_blocked_scope_in_actual_rdf(
         return answer([
             {str(key): value.toPython() if isinstance(value, Literal) else str(value)
              for key, value in result.asdict().items()}
-            for result in data.query(text)
+            for result in ask(data, text)
         ])
 
     monkeypatch.setattr(seeds_plate, "_query", query)
@@ -831,7 +832,7 @@ def test_inbox_query_filters_both_graphs_and_owner_spellings_in_actual_rdf(monke
     def query(_proof, text, timeout):
         queries.append(text)
         return answer([{str(k): v.toPython() if isinstance(v, Literal) else str(v)
-                        for k, v in row.asdict().items()} for row in data.query(text)])
+                        for k, v in row.asdict().items()} for row in ask(data, text)])
 
     monkeypatch.setattr(seeds_plate, "_query", query)
     try:
@@ -926,7 +927,7 @@ def test_unassigned_counts_exclude_decisions_in_both_graphs(monkeypatch):
             if owner is not None:
                 graph.add((node, schema.agent, Literal(owner)))
     def query(proof, text, timeout):
-        return answer([{"n": int(row[0])} for row in data.query(text)])
+        return answer([{"n": int(row[0])} for row in ask(data, text)])
     monkeypatch.setattr(seeds_plate, "_query", query)
     assert seeds_plate.unassigned_counts(PROOF) == (4, 2)
 
@@ -956,7 +957,7 @@ def test_feed_rows_real_graph_keeps_worker_plate_and_unassigned_dream(monkeypatc
             target.add((subject, URIRef(seeds_plate.SCHEMA + "agent"), Literal(owner)))
     def query(_proof, text, timeout):
         return answer([{str(k): v.toPython() if isinstance(v, Literal) else str(v)
-                        for k, v in row.asdict().items()} for row in data.query(text)])
+                        for k, v in row.asdict().items()} for row in ask(data, text)])
     tracker = SdTracker(quipu=PROOF.quipu_url, prefix="test")
     monkeypatch.setattr(tracker, "prove_store", lambda: PROOF)
     monkeypatch.setattr(tracker, "_bd", lambda *a: pytest.fail("SDK hydration"))
@@ -1138,7 +1139,7 @@ def external_rdf(monkeypatch):
                         Literal(edge) if literal_edge else URIRef(edge)))
     def query(proof, query, timeout):
         return answer([{str(k): v.toPython() for k, v in row.asdict().items()}
-                       for row in data.query(query)])
+                       for row in ask(data, query)])
     monkeypatch.setattr(seeds_plate, '_query', query)
     def ready():
         return seeds_plate.unblocked_ids(PROOF, [{'id': identifier, 'status': 'in_progress'}])
