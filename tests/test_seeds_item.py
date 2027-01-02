@@ -63,7 +63,7 @@ def test_all_display_fields_and_dependency_classification(monkeypatch):
         "id": "test-one", "title": "positive item", "status": "open",
         "assignee": "crew/wu", "priority": 0, "notes": "resume condition",
         "defer_until": "2026-10-13T00:00:00Z", "blocker_kind": "blocked:external",
-        "open_blockers": ("test-missing", "test-open", "test-tombstone"),
+        "open_blockers": ("test-missing", "test-open"),
         "unreadable_deps": 0, "description": "body preserved",
         "updated_at": "2026-10-12T00:00:00Z", "close_reason": "retained reason",
         "rank": None, "due_at": None, "created_at": None,
@@ -426,7 +426,7 @@ def test_review_wait_status_preserved(monkeypatch, status):
     assert seeds_item.read_item(value, "test-one").status == status
 
 
-@pytest.mark.parametrize("status", ["in_progress", "open", "closed"])
+@pytest.mark.parametrize("status", ["in_progress", "open", "closed", "tombstone"])
 def test_show_uses_selected_board_blocker_vocabulary(tmp_path, monkeypatch, status):
     from rdflib import Dataset, Literal, URIRef
     from shantytown import config, operator_policy
@@ -455,6 +455,109 @@ def test_show_uses_selected_board_blocker_vocabulary(tmp_path, monkeypatch, stat
 
     monkeypatch.setattr(seeds_item, "_query", query)
     item = work_item.command(Namespace(root=tmp_path, item="test-one", item_action="show"), value)
-    assert item["open_blockers"] == (() if status == "closed" else ("test-two",))
-    assert _stall_blocked(item) is (status != "closed")
+    assert item["open_blockers"] == (() if status in ("closed", "tombstone") else ("test-two",))
+    assert _stall_blocked(item) is (status not in ("closed", "tombstone"))
     assert len(calls) == 1 and f"<{edge}>" in calls[0]
+
+
+def _blocked_by(monkeypatch, state):
+    """One item held by test-blocker, behind both the item read and the plate read.
+
+    The plate reads run as real SPARQL: canned rows could not show that the two
+    readers judge the same stored blocker differently."""
+    from rdflib import Dataset, Literal, URIRef
+    from shantytown import seeds_plate
+
+    target = seeds_item.SEEDS + "item/test-blocker"
+    source = rows(**{seeds_item.BLOCKS: target})
+    if state is not None:
+        source += rows(target, **{seeds_item.SEEDS + "ontology/status": state})
+    store = Dataset()
+    graph = store.graph(URIRef(GRAPH))
+    for row in source:
+        value = (URIRef(row["o"]) if row["kind"] == "iri"
+                 else Literal(row["o"]) if row["kind"].endswith("string")
+                 else Literal(row["o"], datatype=URIRef(row["kind"])))
+        graph.add((URIRef(row["s"]), URIRef(row["p"]), value))
+    value, _ = tracker(monkeypatch, source)
+
+    def query(proof, text, timeout):
+        return {"rows": [{str(k): v.toPython() for k, v in row.asdict().items()}
+                         for row in store.query(text)]}
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    return value
+
+
+@pytest.mark.parametrize("state,held", [("open", True), ("closed", False), ("tombstone", False)])
+def test_item_read_and_plate_agree_on_a_blocker_with_a_read_status(monkeypatch, state, held):
+    # A deleted blocker left the item ready on the plate, and the start was then
+    # refused because the item read still counted it as open.
+    from shantytown import seeds_plate
+
+    value = _blocked_by(monkeypatch, state)
+    item = seeds_item.read_item(value, "test-one")
+    assert item.open_blockers == (("test-blocker",) if held else ())
+    assert item.unreadable_deps == 0
+    ready = seeds_plate.unblocked_ids(value._proof, [{"id": "test-one", "status": "open"}])
+    assert ready == (set() if held else {"test-one"})
+    # An open blocker is ready work itself, so exactly one item counts each time.
+    assert seeds_plate.ready_count(value._proof) == 1
+
+
+def test_a_missing_blocker_still_holds_the_item_read(monkeypatch):
+    # No status is no proof of a deletion. The plate is looser here on purpose
+    # (see unblocked_ids); the strict item read decides whether work may start.
+    from shantytown import seeds_plate
+
+    value = _blocked_by(monkeypatch, None)
+    assert seeds_item.read_item(value, "test-one").open_blockers == ("test-blocker",)
+    assert seeds_plate.unblocked_ids(
+        value._proof, [{"id": "test-one", "status": "open"}]) == {"test-one"}
+
+
+def test_a_failed_read_refuses_even_when_the_blocker_was_deleted(monkeypatch):
+    from shantytown import seeds_plate
+
+    value = _blocked_by(monkeypatch, "tombstone")
+
+    def failed(*args, **kwargs):
+        raise TimeoutError("store did not answer")
+
+    monkeypatch.setattr(seeds_item, "_query", failed)
+    monkeypatch.setattr(seeds_plate, "_query", failed)
+    with pytest.raises(TimeoutError):
+        seeds_item.read_item(value, "test-one")
+    with pytest.raises(TimeoutError):
+        seeds_plate.unblocked_ids(value._proof, [{"id": "test-one", "status": "open"}])
+
+
+def test_a_blocker_read_as_both_deleted_and_open_refuses(monkeypatch):
+    target = seeds_item.SEEDS + "item/test-blocker"
+    status = seeds_item.SEEDS + "ontology/status"
+    source = rows(**{seeds_item.BLOCKS: target}) + rows(target, **{status: "tombstone"})
+    source.append({"graph": GRAPH, "s": target, "p": status, "o": "open",
+                   "kind": seeds_item.XSD + "string"})
+    value, _ = tracker(monkeypatch, source)
+    with pytest.raises(ValueError):
+        seeds_item.read_item(value, "test-one")
+
+
+@pytest.mark.parametrize("dep,blocks,stalled", [
+    ({"status": "open"}, True, True),
+    ({"status": "closed"}, False, False),
+    ({"status": "tombstone", "title": "deleted item"}, False, False),
+    ({}, True, None),
+    ({"status": None}, True, None),
+    ({"status": ""}, True, None),
+    ({"status": "Tombstone"}, True, None),
+    ({"status": "deleted"}, True, None),
+    ({"status": "tombstone", "title": "[missing issue: test-blocker]"}, False, None),
+])
+def test_only_an_exact_deleted_status_releases_a_blocker(dep, blocks, stalled):
+    from shantytown.beads import is_open_blocker
+    from shantytown.notify import _stall_blocked
+
+    edge = {"id": "test-blocker", "dependency_type": "blocks", **dep}
+    assert is_open_blocker(edge) is blocks
+    assert _stall_blocked({"dependencies": [edge]}) is stalled
