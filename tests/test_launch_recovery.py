@@ -1,12 +1,14 @@
 """Launch contention and recovery with local processes only."""
 import errno
+import gc
 import multiprocessing
 import os
 import select
 import signal
 import subprocess
 import time
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from multiprocessing import resource_tracker
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +22,47 @@ from test_recruit import policy, row
 def disable_runner_watchdog(monkeypatch):
     # A competing turn must never arm a kill deadline on the test runner.
     monkeypatch.setattr(launch_line, "_bounded_launch", nullcontext)
+
+
+@contextmanager
+def _own_tracker():
+    """End the helper that the first spawned child starts beside itself.
+
+    multiprocessing keeps it as a child of this process until the interpreter
+    exits. A later test that asserts "no child is left" then found this one.
+    """
+    tracker = resource_tracker._resource_tracker
+    started_here = tracker._pid is None
+    try:
+        yield tracker
+    finally:
+        if started_here:
+            gc.collect()        # an event freed later would start the helper again
+            tracker._stop()     # closes its pipe and waits for that one process
+
+
+@pytest.fixture(autouse=True)
+def leave_no_tracker():
+    with _own_tracker():
+        yield
+
+
+def _nothing():
+    pass
+
+
+def test_a_spawned_child_leaves_no_helper_process():
+    with _own_tracker() as tracker:
+        child = multiprocessing.get_context("spawn").Process(target=_nothing)
+        child.start()
+        child.join(timeout=10)
+        assert child.exitcode == 0
+        child.close()
+        helper = tracker._pid
+        # Still a running child here: without this the check below proves nothing.
+        assert os.waitpid(helper, os.WNOHANG) == (0, 0)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(helper, os.WNOHANG)
 
 
 def test_track_share_winner_keeps_the_last_general_slot(tmp_path):
