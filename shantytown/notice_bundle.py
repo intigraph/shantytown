@@ -567,6 +567,16 @@ def result(root, policy, routes, recipient, rec, recorded):
            line, rec["item"], record=rec, recorded=recorded)
 
 
+def has_result(root, name) -> bool:
+    """Whether any recipient's bundle holds this job's result, sent or waiting."""
+    if not database(root).exists():
+        return False
+    prefix = f"result:{name}:"
+    with closing(connect(root)) as db:
+        return db.execute("SELECT 1 FROM notices WHERE substr(id,1,?)=? LIMIT 1",
+                          (len(prefix), prefix)).fetchone() is not None
+
+
 def sweep(root, policy, routes):
     try:
         with closing(connect(root)) as db:

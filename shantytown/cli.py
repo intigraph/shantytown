@@ -5757,11 +5757,13 @@ def _spawn_same_account(repo, pr, gh):
 
 
 def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, comment_posted=False,
-                           controller_reads=False):
+                           controller_reads=False, cfg=None):
     """Make a REQUEST CHANGES binding, then record whether a held draft keeps the
     lifecycle from repairing it (eph.lifecycle_route reads that). In that order:
     the verdict's own hold can be what parks the draft. `controller_reads`: this
     process may not call the forge, so _spawn_tell_queued_held_changes does.
+    `cfg`: this process is the controller, whose environment names neither the
+    forge nor the job's credential, so the deployment's configuration must.
     Returns (notes, problem)."""
     from . import ephemeral as eph
     outcome = _spawn_bind_changes(rec, head, summary, gh=gh, run=run, root=root,
@@ -5769,7 +5771,7 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, 
     # A repeated ending keeps the reading its first notice was sent on.
     if root is not None and rec.get("result") is None:
         held = (eph.HELD_QUEUED if controller_reads else
-                _spawn_held_changes(rec, head, lambda: gh or _lifecycle_api(rec)))
+                _spawn_held_changes(rec, head, lambda: gh or _spawn_api(rec, cfg)))
         _spawn_record_landing(root, rec["name"], held, field="held_changes")
     return outcome
 
@@ -5793,10 +5795,11 @@ def _spawn_held_changes(rec, head, client):
 def _spawn_tell_queued_held_changes(a, cfg, panes):
     """The held-draft reading and notice of a job that could not call the forge.
 
-    One attempt per job: a failed read is itself the notice. The reading is saved
-    after the delivery, whose event, wake and bundle line are each keyed by the
-    job, so a stopped pass repeats nothing that was sent."""
+    One notice per job: a failed read is itself the notice. The reading is saved
+    only once somebody is recorded as told, so a lost notice is sent by a later
+    pass and a stopped pass repeats nothing that was sent."""
     from . import ephemeral as eph
+    events = FilesEvents(Path(a.root) / "events")
     problems = []
     for rec in eph.records(a.root):
         # DONE: the job's own delivery is over and its evidence receipt is final.
@@ -5806,19 +5809,22 @@ def _spawn_tell_queued_held_changes(a, cfg, panes):
         try:
             held = _spawn_held_changes(rec, rec.get("reviewed_head") or rec.get("head"),
                                        lambda: _spawn_api(rec, cfg))
-            card_of, is_up, wake = _spawn_result_route(a, panes)
-            # Only a result that reached nobody: one event for each job.
-            silent = (eph.lifecycle_route(rec) == eph.LIFECYCLE
-                      and (rec.get("report_evidence") or {}).get("state") == "posted"
-                      and not eph.queued_by_crew(rec, card_of, is_up))
-            if held and silent:
-                problems += [f"{name}: {p}" for p in eph.deliver_result(
-                    a.root, {**rec, "held_changes": held},
-                    persist_event=FilesEvents(Path(a.root) / "events").persist,
-                    comment=lambda item, body: None, card_of=card_of, is_up=is_up,
-                    wake=eph._wake_once(a.root, name, wake) if wake is not None else None,
-                    assignee_of=_spawn_item_assignee(a, rec))]
-            _spawn_record_landing(a.root, name, held, field="held_changes")
+            # Two passes can overlap. The second finds the first one's reading here.
+            with eph.run_lock(a.root, name):
+                rec = eph.read(a.root, name) or {}
+                if rec.get("held_changes") != eph.HELD_QUEUED:
+                    continue
+                told = True
+                if held:
+                    card_of, is_up, wake = _spawn_result_route(a, panes)
+                    told, unsent = eph.deliver_untold(
+                        a.root, {**rec, "held_changes": held}, events=events, card_of=card_of,
+                        is_up=is_up, wake=wake, assignee_of=_spawn_item_assignee(a, rec))
+                    problems += [f"{name}: {p}" for p in unsent]
+                if told:
+                    _spawn_record_landing(a.root, name, held, field="held_changes")
+                # Teardown removed this lock file; do not leave a new one behind.
+                (eph.ledger_dir(a.root) / f".run-{name}.lock").unlink(missing_ok=True)
         except Exception as error:  # noqa: BLE001 - one record never stops the pass
             problems.append(f"{name}: held draft notice unproved ({type(error).__name__})")
     return problems
@@ -13213,7 +13219,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
                         if verdict == 'request-changes':
                             if verified:
                                 notes, refused = _spawn_request_changes(
-                                    rec, result['review']['head'], summary, root=a.root)
+                                    rec, result['review']['head'], summary, root=a.root, cfg=reap_cfg)
                             else:
                                 notes, refused = _spawn_disarm_changes(rec, root=a.root)
                             summary = "\n".join([summary.rstrip(), "", *notes,

@@ -8588,6 +8588,36 @@ def deliver_result(root, rec: dict, *, persist_event, comment, card_of, is_up, w
         bundle=(root, cfg.notice_bundle, (card_of, is_up, wake)) if cfg.notice_bundle.agents else None)
 
 
+def deliver_untold(root, rec: dict, *, events, wake, **route) -> tuple[bool, list[str]]:
+    """Deliver a result after its job ended, unless it was told already.
+    Returns (told, problems); raises when the delivery records are unreadable.
+
+    The records answer, never the roster: a requester that was down at the
+    ending and back at this pass looked told and was not, and one that was told
+    and then left got a second notice sent to somebody else."""
+    from . import notice_bundle
+    name = rec["name"]
+    once = _wake_once(root, name, wake) if wake is not None else None
+
+    def told():
+        return events.keyed(f"ephemeral:{name}:result") or notice_bundle.has_result(root, name)
+
+    event = told()
+    if not event:
+        problems = deliver_result(root, rec, persist_event=events.persist,
+                                  comment=lambda item, body: None, wake=once, **route)
+        # Without a problem nothing was lost: a startup incident owns the
+        # administrator's copy and leaves no record here.
+        return bool(told()) or not problems, problems
+    if event is not True and once is not None and event.to != rec["administrator"]:
+        # A pass can stop between its event and its wake. The claim inside makes
+        # this a no-op for a wake that was tried.
+        from .config import load_or_default
+        if event.to not in load_or_default(root)[0].ephemeral.paused_agents:
+            events.deliver_once(event, lambda: once(event.to, wake_text(rec)))
+    return True, []
+
+
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,

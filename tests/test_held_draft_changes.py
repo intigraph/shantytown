@@ -18,13 +18,14 @@ from test_ephemeral import NOW, _Card, _rec, _route, store  # noqa: F401
 from test_pr_auto_merge import HEAD
 from test_review_changes_binding import OLD, ReviewForge, a_for
 
-from shantytown import cli, ephemeral as eph, notice_bundle
+from shantytown import cli, ephemeral as eph, forgejo_auth, notice_bundle
 from shantytown.events import FilesEvents
 from shantytown.recruit import REQUESTER
 from shantytown.review_handoff import RECRUIT
 from shantytown.stop_event import pending_for_stop
 
-CARDS = {"lead": _Card("lead", "lead"), "boss": _Card("boss", "administrator")}
+CARDS = {"lead": _Card("lead", "lead"), "boss": _Card("boss", "administrator"),
+         "hand": _Card("hand", "worker")}
 
 
 def forge(*, draft=True, labels=("hold",)):
@@ -293,6 +294,69 @@ def test_a_reaped_mailbox_report_tells_its_requester(tmp_path, monkeypatch, draf
     assert len(d.saved("lead")) == int(draft)
 
 
+@pytest.fixture
+def mailbox(tmp_path, monkeypatch):
+    """A Forgejo verdict that the reaper takes from its job's mailbox. Only the
+    deployment's configuration names the forge and the job credential: the
+    reaper's own process has neither."""
+    from shantytown import job_launch, job_review, pr_preflight
+    (tmp_path / "source").write_text("synthetic\n")
+    (tmp_path / "shantytown.toml").write_text(f"""
+[env]
+SHANTY_FORGE_URL = "https://forge.example"
+[[credentials]]
+name = "SHANTY_FORGE_TOKEN_FILE"
+source = "file:{tmp_path / 'source'}"
+deliver = "file"
+to = ["jobs"]
+""")
+    row = dict(number=7, state="open", draft=True, labels=[{"name": "hold"}], head={"sha": HEAD})
+    rec = _rec(tmp_path, job="review", repo="o/n", pr=7, head=HEAD, spawned_by="lead",
+               forge=FORGEJO, state=eph.LIVE, uid_binding={"uid": 1, "sha256": "digest"})
+    result = {"verdict": "request-changes", "summary": "1. a bug", "review": {"head": HEAD}}
+    d = Delivery(tmp_path)
+
+    def read(api, path):
+        assert (api.host, path) == ("forge.example", "repos/o/n/pulls/7")
+        assert forgejo_auth.token(api.environ) == "synthetic"
+        return row
+
+    monkeypatch.setattr(pr_preflight.ForgejoAPI, "__call__", read)
+    monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: True))
+    monkeypatch.setattr(eph, "reap", lambda *a, **kw: [])
+    monkeypatch.setattr(job_launch, "poll", lambda *a: {})
+    monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1}, "digest"))
+    monkeypatch.setattr(job_review, "confirmed", lambda *a: True)
+    monkeypatch.setattr(eph, "apply_mailbox", lambda *a: (result, None))
+    monkeypatch.setattr(cli, "_spawn_end", lambda a, name, verdict, *args, **kw: d.end(rec, verdict))
+
+    def reap():
+        cli._spawn_reap(a_for(tmp_path), quiet=True)
+        assert eph.read(tmp_path, rec["name"])["result"]["verdict"] == "request-changes"
+    return SimpleNamespace(reap=reap, row=row, d=d)
+
+
+def test_a_reaped_forgejo_verdict_on_a_held_draft_says_so_once(mailbox):
+    for _ in range(2):
+        mailbox.reap()
+    (event,) = mailbox.d.saved()
+    assert event["to"] == "lead" and "held draft" in event["detail"]
+    assert len(mailbox.d.woke) == 1
+
+
+def test_a_reaped_forgejo_verdict_on_a_ready_pr_stays_quiet(mailbox):
+    mailbox.row["draft"] = False
+    mailbox.reap()
+    assert mailbox.d.saved() == [] and mailbox.d.woke == []
+
+
+def test_a_reaped_forgejo_verdict_without_its_credential_is_unknown(mailbox, tmp_path):
+    (tmp_path / "source").unlink()
+    mailbox.reap()
+    (event,) = mailbox.d.saved()
+    assert event["to"] == "lead" and "draft state UNKNOWN" in event["detail"]
+
+
 # --- a job process that may not call the forge ----------------------------------------
 
 @pytest.fixture
@@ -301,12 +365,12 @@ def queued(tmp_path, monkeypatch):
     row = dict(number=7, state="open", draft=True, labels=[{"name": "hold"}], head={"sha": HEAD})
     monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: pytest.fail("job reached the forge"))
 
-    def start(**fields):
+    def start(up=("lead", "boss"), **fields):
         rec = _rec(tmp_path, job="review", repo="o/n", pr=7, head=HEAD, forge=FORGEJO,
                    **{"spawned_by": "lead", **fields})
         assert cli._spawn_request_changes(rec, HEAD, "1. a bug", root=tmp_path,
                                           controller_reads=True) == ([], "")
-        d = Delivery(tmp_path)
+        d = Delivery(tmp_path, up=up)
         d.end(rec)
         eph.write(tmp_path, {**eph.read(tmp_path, rec["name"]), "state": eph.DONE})
         monkeypatch.setattr(cli, "_spawn_result_route", lambda a, panes: (d.cards, d.up, d.wake))
@@ -366,6 +430,111 @@ def test_a_result_already_told_is_not_told_again(tmp_path, queued):
     assert len(d.saved()) == 1 and len(d.woke) == 1
     assert queued.sweep() == []
     assert len(d.saved()) == 1 and len(d.woke) == 1
+
+
+# The roster at the ending and at the sweep can differ. Only a recorded delivery
+# says who was told: reading the roster again lost a notice, or sent a second one.
+EVERYONE, NO_WORKER = ("lead", "boss", "hand"), ("lead", "boss")
+
+
+@pytest.mark.parametrize("agents", [(), ("lead", "boss", "hand")])
+@pytest.mark.parametrize("ending,sweep,to", [
+    (NO_WORKER, EVERYONE, "hand"),       # back before the sweep: was never told
+    (NO_WORKER, NO_WORKER, "boss"),
+    (EVERYONE, NO_WORKER, "hand"),       # told at the ending, then gone
+    (EVERYONE, EVERYONE, "hand"),
+])
+def test_a_worker_requester_is_told_once_whenever_it_is_up(tmp_path, queued, agents, ending, sweep, to):
+    if agents:
+        bundled(tmp_path, *agents)
+    _rec_, d = queued.start(up=ending, spawned_by="hand")
+    d.cards, d.up = _route(CARDS, set(sweep))
+    for _ in range(3):
+        assert queued.sweep() == []
+    told = [n["recipient"] for n in notices(tmp_path)] if agents else [e["to"] for e in d.saved()]
+    assert told == [to]
+    assert bool(d.saved()) != bool(agents)
+
+
+def test_a_lost_notice_is_sent_by_a_later_pass(tmp_path, queued, monkeypatch):
+    rec, d = queued.start()
+
+    def full(*a, **k):
+        raise OSError("disk full")
+    with monkeypatch.context() as m:
+        m.setattr(FilesEvents, "persist", full)
+        assert any("NOT written" in p for p in queued.sweep())
+    assert d.saved() == [] and eph.read(tmp_path, rec["name"])["held_changes"] == eph.HELD_QUEUED
+    for _ in range(2):
+        queued.sweep()
+    (event,) = d.saved()
+    assert event["to"] == "lead" and "held draft" in event["detail"] and len(d.woke) == 1
+
+
+def test_an_unreadable_delivery_record_is_reported_and_read_again(tmp_path, queued):
+    """Neither answer is assumed: a guess loses the notice or repeats it."""
+    _rec_, d = queued.start()
+    notice_bundle.database(tmp_path).write_text("not a database, and long enough to be read as one" * 9)
+    assert any("unproved" in p for p in queued.sweep()) and d.saved() == []
+    notice_bundle.database(tmp_path).unlink()
+    assert queued.sweep() == [] and len(d.saved()) == 1
+
+
+def test_a_pass_stopped_before_its_wake_is_finished_once(tmp_path, queued, monkeypatch):
+    """The event is out, but an idle lead reaches no stop that would read it."""
+    _rec_, d = queued.start()
+
+    class Stopped(BaseException):
+        pass
+
+    def stopped(*a):
+        raise Stopped
+    with monkeypatch.context() as m:
+        m.setattr(eph, "claim_wake", stopped)
+        with pytest.raises(Stopped):
+            queued.sweep()
+    assert len(d.saved()) == 1 and d.woke == []
+    for _ in range(2):
+        assert queued.sweep() == []
+    assert len(d.saved()) == 1 and [name for name, _ in d.woke] == ["lead"]
+
+
+@pytest.mark.parametrize("spawner", ["boss", "lead"])
+def test_a_repeated_pass_wakes_neither_the_administrator_nor_a_paused_lead(
+        tmp_path, queued, monkeypatch, spawner):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\npaused_agents = ["lead"]\n')
+    _rec_, d = queued.start(spawned_by=spawner)
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_spawn_record_landing", lambda *a, **k: None)
+        queued.sweep()
+    queued.sweep()
+    assert len(d.saved(spawner)) == len(d.saved()) == 1 and d.woke == []
+
+
+def test_a_changed_reading_after_a_stopped_pass_adds_no_second_line(tmp_path, queued, monkeypatch):
+    """A bundle line is keyed by its text, so that key alone stops no repeat."""
+    bundled(tmp_path, "lead", "boss")
+    _rec_, d = queued.start()
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_spawn_record_landing", lambda *a, **k: None)
+        queued.sweep()
+    queued.sweep(unread)
+    (row,) = notices(tmp_path)
+    assert "held draft" in row["line"] and d.saved() == []
+
+
+def test_overlapping_passes_tell_once(tmp_path, queued):
+    """Both see the record queued; the second to deliver finds it settled."""
+    bundled(tmp_path, "lead", "boss")
+    rec, _ = queued.start()
+
+    def overlapped(path):
+        queued.sweep()
+        raise TimeoutError
+    queued.sweep(overlapped)
+    (row,) = notices(tmp_path)
+    assert "held draft" in row["line"]
+    assert eph.read(tmp_path, rec["name"])["held_changes"] == eph.HELD_DRAFT
 
 
 def test_one_bad_record_does_not_stop_the_others(tmp_path, queued):

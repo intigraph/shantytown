@@ -225,13 +225,16 @@ class FilesEvents:
         import hashlib
         return "ev-key-" + hashlib.sha256(key.encode()).hexdigest()
 
-    def pending_key(self, me, key):
-        """Check one producer receipt without scanning unrelated event history."""
+    def keyed(self, key) -> StopEvent | None:
+        """One producer's event, delivered or not, without scanning the history."""
         try:
-            event = self._read(self.root / (self._key_id(key) + ".json"))
+            return self._read(self.root / (self._key_id(key) + ".json"))
         except FileNotFoundError:
-            return False
-        return event.to == me and not event.delivered
+            return None
+
+    def pending_key(self, me, key):
+        event = self.keyed(key)
+        return event is not None and event.to == me and not event.delivered
 
     def persist(self, to: str, frm: str, reason: str | None, rose: bool,
                 shells: int | None = None, item: str | None = None,

@@ -5371,7 +5371,9 @@ job and changes no hold, draft state or merge. A requester listed in
 
 With `forge_review_token_ref` set, a Forgejo review job makes no forge call of its
 own. The next reap pass after the job ended then reads the pull request and sends
-this notice.
+this notice. It sends nothing when the result event or the bundle line of the job
+is already recorded, no matter who is up at that time. A notice that could not be
+recorded is sent by a later pass.
 
 ##### An approve releases a hold that waits only for a review
 
