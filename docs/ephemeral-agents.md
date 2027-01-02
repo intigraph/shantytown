@@ -4365,9 +4365,16 @@ refusal under another name. It is never read as "nothing was refused":
 - With recognised refusals, they stay in the report. The count then reads
   `1 or more. Coverage is incomplete:`, followed by the reason.
 
-A job whose calls were all recognised and allowed has no such paragraph.
+Two other gaps are reported in the same two ways:
 
-Two things are not read, so a report without the paragraph does not cover them:
+- A line of the transcript that is not blank and not a complete record, wherever it
+  stands. A refusal that was cut off early can look like this.
+- A tool result without a decision, when other results have one.
+
+A report without the paragraph means that st found no refusal and none of these
+gaps in the transcripts it read. It does not prove that every call was allowed: a
+line that was never written leaves no trace, and the transcript format is not a
+published interface. Two things are not read at all:
 
 - Transcripts of subagents. Only the job's own sessions are read.
 - Harnesses other than Claude. Their record is `state: "unsupported"`.

@@ -193,6 +193,71 @@ def test_an_interrupted_last_result_is_not_no_denials(collect, tmp_path, cut):
         assert found["state"] == "unknown" and "unreadable" in _report(found)
 
 
+def _cut(line, word):
+    text = json.dumps(line)
+    return text[:text.index(word)]
+
+
+@pytest.mark.parametrize("bad", [
+    _cut(_line("toolu_2"), '"message"'),            # a refusal cut before every telling word
+    _cut(_line("toolu_2"), '"permissionDecision"'),  # cut after the result, then a newline
+    '{"type": "user", "uu', '"permission-rule"}', "\x00\x00", "[" * 100_000,
+    "null", "3", '"text"', "[]"])                   # JSON, but no transcript record
+@pytest.mark.parametrize("last", [True, False])
+def test_a_malformed_line_anywhere_is_a_gap_whatever_words_it_holds(collect, bad, last):
+    accepted = _line(decision="accept")
+    for first, state in ((accepted, "unknown"), (_line(), "partial")):
+        found = collect(first, bad) if last else collect(bad, first)
+        assert found["state"] == state and "unreadable" in _report(found)
+        assert found.get("count", 0) == (state == "partial")
+        assert COMMAND_TEXT not in json.dumps(found) + _report(found)
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t"])
+def test_blank_lines_and_records_that_are_no_result_are_not_gaps(collect, blank):
+    found = collect({"type": "mode"}, blank, {"type": "user", "message": {"content": "hi"}},
+                    {"type": "assistant", "message": None}, _line(decision="accept"), blank)
+    assert (found["state"], found["count"]) == ("known", 0)
+    assert _report(found) == ""
+
+
+def _undecided(call="toolu_9"):
+    return {k: v for k, v in _line(call).items()
+            if k not in ("permissionDecision", "toolDenialKind")}
+
+
+@pytest.mark.parametrize("undecided_first", [True, False])
+def test_a_result_without_a_decision_beside_decided_ones_is_a_gap(collect, undecided_first):
+    for other, state in ((_line(decision="accept"), "unknown"), (_line(), "partial")):
+        pair = [_undecided(), other] if undecided_first else [other, _undecided()]
+        found = collect(*pair)
+        assert found["state"] == state
+        assert "without a permission decision" in _report(found)
+        assert COMMAND_TEXT not in json.dumps(found) + _report(found)
+
+
+def test_a_result_without_decision_or_call_id_is_a_gap(collect):
+    bare = _undecided()
+    del bare["message"]["content"][0]["tool_use_id"]
+    assert collect(_line(decision="accept"), bare)["state"] == "unknown"
+
+
+def test_one_decision_does_not_cover_a_second_result_on_its_line(collect):
+    double = _line(decision="accept")
+    double["message"]["content"] += _undecided()["message"]["content"]
+    assert "without a permission decision" in _report(collect(double))
+
+
+def test_a_copy_of_a_decided_result_is_not_a_gap(collect):
+    """The harness repeats results in its request records, and there without decisions."""
+    copies = {"type": "api-request-blob", "message": {"role": "user", "content": [
+        *_undecided("toolu_1")["message"]["content"],
+        *_undecided("toolu_2")["message"]["content"]]}}
+    found = collect(copies, _line("toolu_1", decision="accept"), _line("toolu_2"), copies)
+    assert (found["state"], found["count"]) == ("known", 1)
+    assert collect(_undecided("toolu_1"), session="sess-2")["state"] == "known"
+
+
 def test_a_truncated_line_beside_a_readable_denial_says_the_count_may_be_low(collect):
     found = collect(_line(), json.dumps(_line("toolu_2"))[:-9])
     assert (found["state"], found["count"]) == ("partial", 1)

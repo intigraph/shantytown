@@ -36,6 +36,7 @@ _LABEL = re.compile(r"[A-Za-z][A-Za-z_-]{0,31}")
 ALLOWED, REJECTED = "accept", "reject"
 UNREADABLE = "part of the job transcript is unreadable"
 UNRECOGNISED = "the transcript holds permission decisions that st does not recognise"
+UNDECIDED = "the transcript holds tool results without a permission decision"
 
 
 def _label(*values) -> str:
@@ -46,18 +47,19 @@ def _label(*values) -> str:
     return UNKNOWN
 
 
-def _call_key(record: dict, fallback):
-    """One key per denied call: a resumed session copies the earlier lines."""
+def _result_keys(record: dict, place) -> list:
+    """One key per tool result on the line. The call's id, where there is one, is
+    the same on the copies that a resumed session or a request record holds."""
     message = record.get("message")
     content = message.get("content") if isinstance(message, dict) else None
-    for block in content if isinstance(content, list) else ():
-        if isinstance(block, dict) and isinstance(block.get("tool_use_id"), str):
-            return block["tool_use_id"]
-    return record["uuid"] if isinstance(record.get("uuid"), str) else fallback
+    return [block["tool_use_id"] if isinstance(block.get("tool_use_id"), str)
+            else (*place, index)
+            for index, block in enumerate(content if isinstance(content, list) else ())
+            if isinstance(block, dict) and block.get("type") == "tool_result"]
 
 
 def _read(paths) -> dict:
-    denied, results, decisions, gaps = {}, 0, 0, set()
+    denied, results, decided, decisions, gaps = {}, set(), set(), 0, set()
     for path in paths:
         try:
             lines = Path(path).open(encoding="utf-8", errors="replace")
@@ -66,24 +68,26 @@ def _read(paths) -> dict:
             continue
         with lines:
             for number, line in enumerate(lines):
-                results += '"tool_result"' in line
-                # A result whose write was interrupted can end before its decision,
-                # and would read as allowed: an unfinished line is parsed too.
-                unfinished = '"tool_result"' in line and not line.endswith("\n")
-                if not unfinished and ('"permissionDecision"' not in line
-                                       and '"toolDenialKind"' not in line):
+                if not line.strip():
                     continue
+                # Every line is parsed. Looking for telling words first skipped a
+                # refusal that was cut before them, and the report read as clean.
                 try:
                     record = json.loads(line)
                 except (ValueError, RecursionError):
+                    record = None
+                if not isinstance(record, dict):
                     gaps.add(UNREADABLE)
                     continue
+                keys = _result_keys(record, (str(path), number))
+                results.update(keys)
                 # Only the line's own fields count. The same words inside a
                 # command or its output are the job's text, not a decision.
-                if not isinstance(record, dict) or not (
-                        "permissionDecision" in record or "toolDenialKind" in record):
+                if "permissionDecision" not in record and "toolDenialKind" not in record:
                     continue
                 decisions += 1
+                # A decision is about one call, so it covers one result.
+                decided.update(keys[:1])
                 decision = record.get("permissionDecision")
                 decision = decision if isinstance(decision, dict) else {}
                 word = decision.get("decision")
@@ -91,9 +95,14 @@ def _read(paths) -> dict:
                     if word != ALLOWED:
                         gaps.add(UNRECOGNISED)
                     continue
-                denied[_call_key(record, (str(path), number))] = (
+                uuid = record.get("uuid")
+                key = keys[0] if keys and isinstance(keys[0], str) else (
+                    uuid if isinstance(uuid, str) else (str(path), number))
+                denied[key] = (
                     _label(record.get("toolDenialKind"), decision.get("reasonType")),
                     _label(decision.get("ruleSource"), decision.get("source")))
+    if decisions and results - decided:
+        gaps.add(UNDECIDED)     # a refusal may be among them
     reason = "; ".join(sorted(gaps))
     if not denied and gaps:
         return {"state": UNKNOWN, "reason": reason}
