@@ -15798,7 +15798,7 @@ def _job_pane(a, panes, *, text=None, sender=None):
             print(f"  would send one live line to {session} (no durable copy)")
             return OK
         _capture_operator_inbox(a, sender, name, text)
-        proof = panes.send(session, body, job_line=process)
+        proof = panes.send(session, attribute(text, sender), job_line=process)
         if not isinstance(proof, SubmissionObserved) or not proof.matches(session, body):
             raise PaneSubmissionUnverified(f"no proof that {session} took this line")
         if _looks_stranded(panes, session):
