@@ -157,6 +157,7 @@ def main(argv=None) -> int:
         # A session started outside st: not an error, and not reported — a hook
         # that complains on every non-fleet session start gets removed.
         return 0
+    payload = None
     try:
         payload = {} if sys.stdin.isatty() else json.load(sys.stdin)
         from .context_hint import session_start
@@ -168,7 +169,7 @@ def main(argv=None) -> int:
         settle_cycle_request(root, agent, payload)
     except Exception:  # noqa: BLE001 — never hide the anchor
         pass
-    text = render(root, agent)
+    text = render(root, agent, payload.get("source") if isinstance(payload, dict) else None)
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart", "additionalContext": text,
@@ -177,8 +178,16 @@ def main(argv=None) -> int:
     return 0
 
 
-def render(root: str, agent: str) -> str:
-    """The same context for hook output and verified launch-time delivery."""
+def render(root: str, agent: str, source: str | None = None) -> str:
+    """The same context for hook output and verified launch-time delivery.
+
+    `source` is what the hook was told. Only at "startup" does st type the job
+    prompt, with the job's rule set, after this anchor. After a compact or clear
+    that prompt is shortened or gone, so every other source, a missing one too,
+    gets the recorded set itself.
+    """
+    from . import job_rules
+    rule_set = job_rules.anchor_block(root, agent)
     from .prime import primer, select
     try:
         orientation = select(primer(), "Stack orientation").rstrip()
@@ -190,8 +199,15 @@ def render(root: str, agent: str) -> str:
     except Exception:  # noqa: BLE001 -- a failed lookup must not hide the launch
         rc, text = 2, ""
     if rc != 0 or not text.strip():
+        # The set comes from the job record, which an unreadable board does not touch.
+        kept = "\n\n" + rule_set if rule_set and source != "startup" else ""
         return (f"{BANNER} {agent}: could not read your plate at session start "
-                f"(anchor exit {rc}). Run `st anchor` before you pick up work." + suffix)
+                f"(anchor exit {rc}). Run `st anchor` before you pick up work." + kept + suffix)
+    # `st anchor` shows the set in place of the role duties. What it did show decides
+    # below, not a second look at the record: a job must never end up with neither.
+    shown = bool(rule_set) and rule_set in text
+    if shown:
+        text = text.replace(rule_set + "\n\n", "", 1)
     m = _ROLE_RE.search(text)
     role = m.group(1) if m else ""
     empty = "ON YOUR PLATE\n    nothing." in text or "Current work: nothing." in text
@@ -199,10 +215,11 @@ def render(root: str, agent: str) -> str:
     lines = startup_lines(role, empty, stale, pool=job_first.pool(root),
                           ephemeral=is_ephemeral_name(agent),
                           apply=job_first.apply_ready(root))
-    from . import job_rules
     from .deployment import deployment_default
-    rules = (job_rules.ANCHOR_LINE if job_rules.printed(root, agent) else
-             rules_line(deployment_default(root, "SHANTY_RULES_QUERY"), role))
+    if shown:
+        rules = job_rules.ANCHOR_LINE if source == "startup" else "\n" + rule_set
+    else:
+        rules = rules_line(deployment_default(root, "SHANTY_RULES_QUERY"), role)
     if rules:
         lines.append(rules)
     return "\n".join((BANNER, text.rstrip(), "", "\n".join(lines))) + suffix

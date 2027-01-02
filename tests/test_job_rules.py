@@ -2,6 +2,7 @@
 kind once, at the start, and prints it only when the whole set is proven. These
 tests start real jobs against a local server and count what it was asked."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import socket
 import threading
@@ -94,7 +95,7 @@ def switch(root, url, *, on=True, scopes=SCOPES):
 @pytest.fixture
 def start(live, site, monkeypatch):  # noqa: F811
     """Start one job of a kind through the command line; returns (record, typed prompt)."""
-    root, _panes, typed = live
+    root, panes, typed = live
 
     def run(kind, *more):
         # The apply fixture answers as Forgejo; the other kinds live on GitHub.
@@ -111,7 +112,7 @@ def start(live, site, monkeypatch):  # noqa: F811
         rc = _st(root, *args, *more)
         records = eph.live(root)
         return rc, (records[0] if records else None), (typed[-1] if typed else None)
-    run.root, run.typed = root, typed
+    run.root, run.typed, run.panes = root, typed, panes
     return run
 
 
@@ -130,8 +131,8 @@ def test_each_kind_gets_its_own_twelve_after_one_read_and_its_pane_reads_none(st
     assert all(f"Invented {other} " not in text for other in KINDS if other != kind)
     assert rec["process_rules"]["state"] == "printed"
     # The session-start hook and every later prompt build use the record alone.
-    anchor = session_anchor.render(str(start.root), rec["name"])
-    assert rec["name"] in anchor and job_rules.ANCHOR_LINE in anchor
+    anchor = session_anchor.render(str(start.root), rec["name"], "startup")
+    assert rec["name"] in anchor and job_rules.ANCHOR_LINE in anchor and MARK not in anchor
     assert "run stored query" not in anchor and "ROLE RESPONSIBILITIES" not in anchor
     assert job_rules.block(eph.read(start.root, rec["name"])) in cli._spawn_job_prompt(rec)
     assert graph.asked == [SCOPES[kind]]
@@ -177,7 +178,8 @@ def test_a_merge_job_gets_its_set_from_the_same_two_steps(tmp_path, graph):
     text = cli._spawn_job_prompt(eph.read(tmp_path, rec["name"]))
     assert all(row["summary"] in text for row in ruleset("merge"))
     assert text.replace(job_rules.block(rec), "", 1) == before
-    assert job_rules.printed(tmp_path, rec["name"]) and graph.asked == [SCOPES["merge"]]
+    assert all(row["summary"] in job_rules.anchor_block(tmp_path, rec["name"]) for row in ruleset("merge"))
+    assert graph.asked == [SCOPES["merge"]]
 
 
 def test_a_start_st_refuses_reads_nothing(start, graph, capsys):
@@ -376,7 +378,8 @@ FORMS = {
 def _forms(name, sentences=None):
     off = dict(REC, **FORMS[name])
     rows = [r["summary"] for r in ruleset(off["job"])] if sentences is None else sentences
-    on = dict(off, process_rules={"state": "printed", "scope": SCOPES[off["job"]], "sentences": rows})
+    on = dict(off, process_rules={"state": "printed", "kind": off["job"], "scope": SCOPES[off["job"]],
+                                   "sentences": rows})
     return off, on
 
 
@@ -440,6 +443,183 @@ def test_a_wrong_setting_is_named(tmp_path, line, message):
         config.load(tmp_path)
 
 
-def test_an_unreadable_record_keeps_the_ordinary_anchor(tmp_path):
-    assert not job_rules.printed(tmp_path, "boss") and not job_rules.printed(None, "eph-task-a1b2c3")
-    assert not job_rules.printed(tmp_path, "eph-task-a1b2c3")
+# --- the anchor of every session start ----------------------------------------------
+
+SOURCES = {"startup": {"source": "startup"}, "compact": {"source": "compact"}, "clear": {"source": "clear"},
+           "resume": {"source": "resume"}, "unknown": {"source": "other"}, "missing": {}, "null": {"source": None},
+           "not text": {"source": ["startup"]}, "not an object": [], "not JSON": "{"}
+LATER = [name for name in SOURCES if name != "startup"]
+
+
+def hook(start, agent, source, monkeypatch, capsys):
+    """What the SessionStart hook of this agent puts into the session."""
+    monkeypatch.setenv("SHANTY_AGENT", agent)
+    monkeypatch.setattr(start.panes, "verified_actor", agent)
+    sent = SOURCES[source]
+    monkeypatch.setattr("sys.stdin", io.StringIO(sent if isinstance(sent, str) else json.dumps(sent)))
+    capsys.readouterr()
+    assert session_anchor.main(["--root", str(start.root)]) == 0
+    return json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+
+
+def ordinary(text):
+    """The anchor as it is without a set: role duties and the query, no list."""
+    return (f"run stored query `{QUERY}`" in text and "ROLE RESPONSIBILITIES" in text
+            and "PROCESS RULES" not in text and job_rules.ANCHOR_LINE not in text and "Invented" not in text)
+
+
+def duties(graph):
+    """Answer the crew's own read of its role, so that the duties are real ones."""
+    graph.reply = lambda scope: answer([dict(topic="responsibilities", rule=f"{NS}duty", summary="A role duty.",
+                                             text="x", scope=scope)])
+
+
+@pytest.mark.parametrize("kind, source", [(kind, "compact") for kind in STARTED]
+                         + [("task", source) for source in LATER if source != "compact"])
+def test_a_later_session_start_prints_the_set_again_from_the_record(start, graph, kind, source, monkeypatch, capsys):
+    switch(start.root, graph.url)
+    rc, rec, _text = start(kind)
+    assert rc == cli.OK
+    duties(graph)
+    text = hook(start, rec["name"], source, monkeypatch, capsys)
+    assert text.count(f"{MARK} ({kind})") == 1
+    at = [text.index(f"\n    {i}. {row['summary']}\n") for i, row in enumerate(ruleset(kind), 1)]
+    assert at == sorted(at) and len(at) == 12
+    assert text.index(MARK) < text.index(job_rules.RANK) < at[0]
+    assert "run stored query" not in text and "ROLE RESPONSIBILITIES" not in text
+    assert job_rules.ANCHOR_LINE not in text  # the prompt it names may be gone
+    assert graph.asked == [SCOPES[kind]]
+
+
+def test_the_first_session_start_points_to_the_prompt_that_follows(start, graph, monkeypatch, capsys):
+    switch(start.root, graph.url)
+    rc, rec, typed = start("task")
+    assert rc == cli.OK and MARK in typed
+    text = hook(start, rec["name"], "startup", monkeypatch, capsys)
+    assert job_rules.ANCHOR_LINE in text and MARK not in text and "run stored query" not in text
+    assert graph.asked == [SCOPES["task"]]
+
+
+def _kept(**change):
+    def damage(rec):
+        rec["process_rules"].update(change)
+    return damage
+
+
+def _sentence(value):
+    def damage(rec):
+        rec["process_rules"]["sentences"][4] = value
+    return damage
+
+
+#: What the record holds instead of the whole set of this job and this kind.
+NOT_THE_SET = {
+    "switched off": lambda rec: rec.pop("process_rules"),
+    "unknown": lambda rec: rec.update(process_rules={"state": "unknown", "scope": SCOPES["task"], "reason": "x"}),
+    "unknown with sentences": _kept(state="unknown"),
+    "11": lambda rec: rec["process_rules"]["sentences"].pop(), "no sentences": _kept(sentences=[]),
+    "13": lambda rec: rec["process_rules"]["sentences"].append("One more."),
+    "sentences as text": _kept(sentences="x" * 12), "set of another kind": _kept(kind="review"),
+    "no kind": lambda rec: rec["process_rules"].pop("kind"), "not a table": lambda rec: rec.update(process_rules=["x"]),
+    "line break": _sentence("One.\nTwo."), "twice": _sentence("invented TASK sentence 3, with {braces}."),
+    "201 characters": _sentence(LONG), "blank": _sentence(" "), "no text": _sentence(None),
+}
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_without_the_whole_recorded_set_the_anchor_is_the_ordinary_one(start, graph, source, monkeypatch, capsys):
+    switch(start.root, graph.url)
+    rc, rec, _text = start("task")
+    assert rc == cli.OK
+    duties(graph)
+    eph.write(start.root, {k: v for k, v in rec.items() if k != "process_rules"})
+    today = hook(start, rec["name"], source, monkeypatch, capsys)
+    assert ordinary(today) and "worker: A role duty." in today
+    for case, damage in NOT_THE_SET.items():
+        damaged = json.loads(json.dumps(rec))
+        damage(damaged)
+        eph.write(start.root, damaged)
+        assert hook(start, rec["name"], source, monkeypatch, capsys) == today, case
+        # The prompt is built from the same record: it prints no part either.
+        assert "nvented" not in job_rules.block(damaged), case
+
+
+@pytest.mark.parametrize("case", ["of another job", "broken", "writable by others", "missing"])
+def test_a_foreign_or_untrusted_record_gives_the_ordinary_anchor(start, graph, case, monkeypatch, capsys):
+    switch(start.root, graph.url)
+    rc, rec, _text = start("task")
+    assert rc == cli.OK
+    duties(graph)
+    assert MARK in hook(start, rec["name"], "compact", monkeypatch, capsys)
+    path = eph.record_path(start.root, rec["name"])
+    if case == "of another job":
+        path.write_text(json.dumps(dict(rec, name="eph-task-other")))
+    elif case == "broken":
+        path.write_text(path.read_text()[:-20])
+    elif case == "writable by others":
+        path.chmod(0o666)
+    else:
+        path.unlink()
+    for source in SOURCES:
+        text = hook(start, rec["name"], source, monkeypatch, capsys)
+        with monkeypatch.context() as without:
+            without.setattr(job_rules, "anchor_block", lambda *a: "")
+            assert text == hook(start, rec["name"], source, monkeypatch, capsys), source
+        assert "PROCESS RULES" not in text and "Invented" not in text and job_rules.ANCHOR_LINE not in text
+        # Without a readable record of its own, no job can read its plate either.
+        assert ordinary(text) == (case == "writable by others"), source
+
+
+def test_an_unreadable_board_does_not_hide_the_recorded_set(start, graph, monkeypatch, capsys):
+    switch(start.root, graph.url)
+    rc, rec, _text = start("task")
+    assert rc == cli.OK
+    monkeypatch.setattr(session_anchor, "_run_anchor", lambda *a: (2, ""))
+    for source in SOURCES:
+        text = hook(start, rec["name"], source, monkeypatch, capsys)
+        assert "could not read your plate" in text
+        assert text.count(MARK) == (source != "startup"), source
+        assert all((row["summary"] in text) == (source != "startup") for row in ruleset("task"))
+
+
+def test_standing_crew_keeps_its_anchor_at_every_source(start, graph, monkeypatch, capsys):
+    switch(start.root, graph.url)
+    rc, rec, _text = start("task")
+    assert rc == cli.OK
+    duties(graph)
+    # Not even a record under its name gives a crew member the set of a job.
+    eph.record_path(start.root, rec["name"]).with_name("boss.json").write_text(json.dumps(dict(rec, name="boss")))
+    for source in SOURCES:
+        text = hook(start, "boss", source, monkeypatch, capsys)
+        assert ordinary(text) and "administrator: A role duty." in text, source
+
+
+def test_an_anchor_run_by_hand_shows_the_set_too(start, graph, capsys):
+    switch(start.root, graph.url)
+    rc, rec, _text = start("review")
+    assert rc == cli.OK
+    capsys.readouterr()
+    assert cli.main(["--root", str(start.root), "anchor", rec["name"]]) == cli.OK
+    out = capsys.readouterr().out
+    assert job_rules.anchor_block(start.root, rec["name"]) in out and "ROLE RESPONSIBILITIES" not in out
+    assert graph.asked == [SCOPES["review"]]
+
+
+def test_a_rule_sentence_is_not_mistaken_for_the_plate(start, graph, monkeypatch, capsys):
+    switch(start.root, graph.url)
+    rows = ruleset("task")
+    rows[0]["summary"] = "You are boss — administrator. Current work: nothing."
+    graph.reply = lambda scope: answer(rows)
+    rc, rec, _text = start("task")
+    assert rc == cli.OK
+    duties(graph)
+    text = hook(start, rec["name"], "compact", monkeypatch, capsys)
+    eph.write(start.root, {k: v for k, v in rec.items() if k != "process_rules"})
+    today = hook(start, rec["name"], "compact", monkeypatch, capsys)
+    assert rows[0]["summary"] in text
+    assert (session_anchor._EMPTY in text) == (session_anchor._EMPTY in today)
+
+
+def test_no_record_means_no_set(tmp_path):
+    assert job_rules.anchor_block(tmp_path, "boss") == job_rules.anchor_block(None, "eph-task-a1b2c3") == ""
+    assert job_rules.anchor_block(tmp_path, "eph-task-a1b2c3") == ""

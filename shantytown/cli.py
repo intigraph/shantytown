@@ -18059,9 +18059,9 @@ def _cmd_anchor(a) -> int:
             print(p.item.id)
         return OK
     from . import crew_rules, job_rules
-    # A job whose prompt carries its own rule set asks for no crew rules.
-    if not job_rules.printed(a.root, me):
-        p.responsibilities = crew_rules.render(crew_rules.load(a.root, [p.me.role]))
+    # A job with its own recorded rule set shows that one and asks for no crew rules.
+    p.responsibilities = (job_rules.anchor_block(a.root, me)
+                          or crew_rules.render(crew_rules.load(a.root, [p.me.role])))
     if p.me.role == "administrator":
         from . import orphan_directives
         p.orphan_directives = orphan_directives.render(orphan_directives.load(a.root))

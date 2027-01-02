@@ -9,6 +9,10 @@ Off unless the deployment names the identifiers in [ephemeral.process_rules]. A 
 is printed whole or not at all: part of a set, or one general rule among it, would
 look to the job like the complete list.
 
+The prompt is gone or shortened after a clear or a compaction, so from then on the
+session anchor prints the set again. It takes it from the job record, never from the
+server, and only if the record still holds the whole set.
+
 # arming: library; `st agent spawn` reads, the prompt builder and the anchor print.
 """
 from __future__ import annotations
@@ -64,20 +68,27 @@ def proven(rows, scope: str) -> list[str]:
         raise Unproven(f"{foreign} of {len(rows)} rows are not rules of this job kind")
     if len(rows) != COUNT:
         raise Unproven(f"{len(rows)} rows, expected {COUNT}")
-    names, sentences = [], []
-    for row in rows:
-        name, sentence = row.get("rule"), row.get("summary")
-        if not isinstance(name, str) or not name.strip():
-            raise Unproven("a rule has no name")
+    names = [row.get("rule") for row in rows]
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        raise Unproven("a rule has no name")
+    sentences = _plain([row.get("summary") for row in rows])
+    if len(set(names)) != COUNT:
+        raise Unproven("a rule is there twice")
+    return sentences
+
+
+def _plain(sentences: list) -> list[str]:
+    """Exactly COUNT different sentences, each one plain line, or Unproven."""
+    if len(sentences) != COUNT:
+        raise Unproven(f"{len(sentences)} sentences, expected {COUNT}")
+    for sentence in sentences:
         # isprintable() also refuses line separators and invisible direction marks.
         if (not isinstance(sentence, str) or not sentence.strip() or len(sentence) > MAX_CHARS
                 or not sentence.isprintable()):
             raise Unproven(f"a sentence is not one plain line of at most {MAX_CHARS} characters")
-        names.append(name)
-        sentences.append(sentence.strip())
-    if len(set(names)) != COUNT or len({" ".join(s.casefold().split()) for s in sentences}) != COUNT:
+    if len({" ".join(s.casefold().split()) for s in sentences}) != COUNT:
         raise Unproven("a rule is there twice")
-    return sentences
+    return [sentence.strip() for sentence in sentences]
 
 
 def _reason(error: Exception) -> str:
@@ -111,36 +122,64 @@ def load(root, scopes: dict, rec: dict) -> dict | None:
         query = deployment_default(root, "SHANTY_RULES_QUERY")
         if not query:
             raise Unproven("SHANTY_RULES_QUERY names no stored query")
-        return {"state": PRINTED, "scope": scope, "sentences": proven(_ask(root, query, scope), scope)}
+        return {"state": PRINTED, "kind": rec["job"], "scope": scope,
+                "sentences": proven(_ask(root, query, scope), scope)}
     except Exception as error:  # noqa: BLE001 -- a failed read never stops a start
         return {"state": UNKNOWN, "scope": scope, "reason": _reason(error)}
 
 
+def recorded(rec: dict) -> list[str]:
+    """The set in this record, or [] unless it is whole and of this job's kind.
+
+    Checked again at each use: the record is a file, and a cut or foreign list
+    would look to the job like the complete one.
+    """
+    kept = rec.get("process_rules")
+    if (not isinstance(kept, dict) or kept.get("state") != PRINTED or kept.get("kind") != rec.get("job")
+            or not isinstance(kept.get("sentences"), list)):
+        return []
+    try:
+        return _plain(kept["sentences"])
+    except Unproven:
+        return []
+
+
+#: Above every printed list, in the prompt and in the anchor.
+RANK = ("The limits, holds, permissions, read-only mode and packet of this job come first: "
+        "no rule below lifts, widens or replaces any of them.")
+
+
 def block(rec: dict) -> str:
     """The set as the job reads it, from the record alone; '' when switched off."""
-    kept = rec.get("process_rules")
-    if not kept:
+    if not rec.get("process_rules"):
         return ""
-    if kept["state"] != PRINTED:
+    sentences = recorded(rec)
+    if not sentences:
         return (f"\nPROCESS RULES for this kind of job ({rec['job']}): UNKNOWN. "
                 "That is no reason to stop; everything else in this prompt holds.\n")
     return (f"\nPROCESS RULES for this kind of job ({rec['job']}). st read them when it started this job; "
-            "do not look up process rules yourself.\n"
-            "The limits, holds, permissions, read-only mode and packet of this job come first: "
-            "no rule below lifts, widens or replaces any of them.\n"
-            + "".join(f"{n}. {sentence}\n" for n, sentence in enumerate(kept["sentences"], 1)))
+            f"do not look up process rules yourself.\n{RANK}\n"
+            + "".join(f"{n}. {sentence}\n" for n, sentence in enumerate(sentences, 1)))
 
 
-def printed(root, agent: str) -> bool:
-    """Does this agent's job prompt already carry its set? Reads the ledger only."""
+def anchor_block(root, agent: str) -> str:
+    """The set for this agent's anchor, from its job record; '' keeps the ordinary anchor."""
     from . import ephemeral as eph
     try:
         if not eph.is_ephemeral_name(agent):
-            return False
-        return (eph.read(root, agent) or {}).get("process_rules", {}).get("state") == PRINTED
+            return ""
+        # trusted: refuses a record of another job, and one that others could write.
+        rec = eph.read(root, agent, trusted=True) or {}
+        sentences = recorded(rec)
     except Exception:  # noqa: BLE001 -- an unreadable record keeps the ordinary anchor
-        return False
+        return ""
+    if not sentences:
+        return ""
+    return "\n".join((
+        f"  PROCESS RULES for this kind of job ({rec['job']})",
+        "    st read them when it started this job; do not look up process rules yourself.",
+        "    " + RANK, *(f"    {n}. {sentence}" for n, sentence in enumerate(sentences, 1))))
 
 
-#: In the anchor of such a job, instead of the instruction to query the general rules.
+#: At the first start, where the job prompt with the whole set follows the anchor.
 ANCHOR_LINE = "    Process rules: the set for this kind of job is in your job prompt; query no others."
