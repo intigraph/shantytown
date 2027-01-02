@@ -1330,6 +1330,11 @@ uptime. So a wall clock that steps forward never ends the wait early. One that w
 back behind the write measures nothing, and the uptime alone counts. A receipt of an
 older version lacks the uptime: its whole wait starts at the first look.
 
+`st agent spawn --reap` ends with 2 ("cannot tell") when a pass could not prove a result
+on its item, for example because the board did not answer. A planned delay is printed but
+does not change the exit code: an unanswered write that can still land, or a pass that
+used up its time. `st fleet tend` prints the same lines and does not use this exit code.
+
 When the item shows something that st cannot judge, or after seven days, the reap leaves
 the job to a person. Like the report itself, it also writes to an item that is closed
 by then. Alert jobs are excluded: their evidence is never written a second time.

@@ -16,6 +16,7 @@ from shantytown import cli, ephemeral as eph, ephemeral_archive as archive, file
 from shantytown import job_item_status as jis, pr_events, result_delivery as rd, seeds_plate
 from shantytown.files import FilesTracker
 from shantytown.sd import SdTracker, StoreProof
+from shantytown.tmux import NullPanes
 
 from test_ephemeral import NOW, _rec, _st, store  # noqa: F401
 
@@ -199,9 +200,11 @@ def sent(state, at=NOW, **fields):
 
 
 def tick(root, *, now=NOW + 1, clock=None):
+    """The problems of one pass. What it only put off is in `board.planned`."""
     board = at(now)
     create, comment_of = writer(root)
-    return rd.retry(root, create, comment_of, clock=clock or board.clock)
+    board.planned, problems = rd.retry(root, create, comment_of, clock=clock or board.clock)
+    return problems
 
 
 def by_hand(root, name, *, now=NOW + 1, **kw):
@@ -312,7 +315,10 @@ def test_a_receipt_without_both_clocks_waits_the_full_time_from_its_first_look(
     if hand:
         was = receipt_of(tmp_path, rec)
         assert look(first - 500, dry_run=True) == rd.WAIT and receipt_of(tmp_path, rec) == was
-    assert look(first) == rd.WAIT if hand else "can still land" in look(first)[0]
+    if hand:
+        assert look(first) == rd.WAIT
+    else:
+        assert look(first) == [] and "can still land" in board.planned[0]
     assert receipt_of(tmp_path, rec)["at"] == first and receipt_of(tmp_path, rec)["state"] == state
     assert look(first + wait - 1) == (rd.WAIT if hand else []) and not board.sent
     assert look(first + wait) == (rd.POSTED if hand else [])
@@ -426,8 +432,8 @@ def test_a_job_that_was_cut_off_goes_on_in_the_very_next_pass(tmp_path, board, g
         board.say = lambda *args: (say(*args), setattr(board, "takes", 30))
     else:
         board.takes = 20
-    problems = tick(tmp_path, now=NOW + 1)
-    assert [p for p in problems if p.startswith(cut["name"]) and "next pass" in p]
+    assert tick(tmp_path, now=NOW + 1) == []
+    assert [p for p in board.planned if p.startswith(cut["name"]) and "next pass" in p]
     assert receipt_of(tmp_path, cut)["state"] == ("not-written" if gap == "before the create" else "created")
     assert not board.told(cut["item"])
     board.say, board.takes = say, 7
@@ -435,6 +441,66 @@ def test_a_job_that_was_cut_off_goes_on_in_the_very_next_pass(tmp_path, board, g
     assert receipt_of(tmp_path, cut)["state"] == "posted" and len(board.told(cut["item"])) == 1
     run_until_posted(tmp_path, board)
     exactly_once(board, jobs)
+
+
+def reap(root):
+    return cli._spawn_reap(cli._parse_args(["--root", str(root), "agent", "spawn", "--reap"]), quiet=True)
+
+
+@pytest.fixture
+def quiet_host(tmp_path, monkeypatch):
+    """A whole reap pass that reads no pane and starts no drain."""
+    (tmp_path / "crew").mkdir()
+    monkeypatch.setattr(cli, "_panes", lambda _a: NullPanes(live=set()))
+    monkeypatch.setattr(eph, "kick_drain", lambda *a, **k: None)
+
+
+def test_a_planned_wait_is_named_by_every_pass_and_is_no_fault_of_the_cleanup(
+        tmp_path, board, quiet_host, capsys):
+    """Exit 2 is for the pass in which the write got no answer, not for the minutes after it."""
+    board.grace()
+    [rec] = queue(tmp_path, board, 1)
+    board.now, board.drop = NOW + 1, "create"
+    assert reap(tmp_path) == cli.CANNOT_TELL
+    assert "TimeoutExpired" in capsys.readouterr().err
+    board.drop, board.away = None, False
+    for _ in range(3):
+        board.spend(60)
+        assert reap(tmp_path) == cli.OK
+        [said] = [x for x in capsys.readouterr().err.splitlines() if rec["name"] in x]
+        assert "not proven on item it-1" in said and "can still land" in said and not board.evidence()
+    board.spend(300)
+    assert reap(tmp_path) == cli.OK and rec["name"] not in capsys.readouterr().err
+    assert len(board.evidence()) == len(board.told()) == 1
+
+
+def test_a_pass_that_used_up_its_time_names_what_is_left_and_is_no_fault(
+        tmp_path, board, quiet_host, monkeypatch, capsys):
+    board.grace()
+    monkeypatch.setitem(rd.retry.__kwdefaults__, "clock", board.clock)
+    jobs = queue(tmp_path, board, 4)
+    board.now, board.takes = NOW + 1, 20
+    assert reap(tmp_path) == cli.OK
+    err = capsys.readouterr().err
+    assert f"{jobs[0]['name']}: result not proven on item {jobs[0]['item']}" in err and "the next pass adds its link" in err
+    assert "results not tried in this pass: 3; the next pass goes on" in err
+
+
+def test_a_planned_wait_does_not_hide_a_result_that_could_not_be_proven(
+        tmp_path, board, quiet_host, capsys):
+    board.grace()
+    waits, fails = queue(tmp_path, board, 2)
+    eph.write(tmp_path, dict(waits, report_evidence=sent("unknown")))
+    gone = board.rows.pop(fails["item"])
+    board.now = NOW + 1
+    assert reap(tmp_path) == cli.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert f"{waits['name']}: result not proven on item {waits['item']}: an unanswered write" in err
+    assert f"{fails['name']}: result not proven on item {fails['item']}: the board could not be read" in err
+    board.rows[fails["item"]] = gone
+    board.spend(400)
+    assert reap(tmp_path) == cli.OK
+    exactly_once(board, [waits, fails])
 
 
 # --- a wall clock that steps, and a host that restarts, in the middle of the wait ---------
@@ -546,9 +612,10 @@ def test_the_real_clocks_of_this_host():
 def test_the_time_limit_alone_never_leaves_a_job_to_a_person(tmp_path, board):
     jobs = queue(tmp_path, board, 1)
     board.takes = 40
-    [problem] = tick(tmp_path, now=NOW + rd.GIVE_UP_S + 1)
-    assert "left to a person" not in problem
-    assert tick(tmp_path, now=board.now + 1) == []
+    assert tick(tmp_path, now=NOW + rd.GIVE_UP_S + 1) == []
+    [cut] = board.planned
+    assert "next pass" in cut and "left to a person" not in cut
+    assert tick(tmp_path, now=board.now + 1) == board.planned == []
     exactly_once(board, jobs)
 
 

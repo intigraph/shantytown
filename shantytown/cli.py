@@ -13326,8 +13326,10 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
         try:
             # Before the item status: a closing comment then links the evidence.
             from . import result_delivery
-            problems += result_delivery.retry(
+            planned, unproven = result_delivery.retry(
                 a.root, _spawn_result_evidence(a), lambda name: _spawn_item_comment(a, actor=name))
+            lines += planned
+            problems += unproven
         except Exception as error:  # noqa: BLE001 — a late result must never stop the reap
             problems.append(f"result delivery unproved ({type(error).__name__})")
         try:

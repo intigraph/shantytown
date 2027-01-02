@@ -42,6 +42,7 @@ CHILD, COMMENT, MISSING, UNKNOWN = "child", "comment", "missing", "UNKNOWN"
 POSTED, REFUSED, WAIT, WOULD = "posted", "nothing written", "wait", "dry run"
 CUT = "cut off"
 GOOD = (POSTED, WOULD)
+PLANNED = (WAIT, CUT)
 UNREAD = "the board could not be read ({})"
 #: st's own closing comment quotes the start of a summary. It is not the result.
 _CLOSING = re.compile(r"Written by st when task job \S+ ended \([a-z-]+\)\.\Z")
@@ -262,17 +263,32 @@ def _note(root, name, **values):
         eph.write(root, rec)
 
 
-def retry(root, writer, comment_of, *, clock=time.monotonic) -> list[str]:
-    """Try the results that are still due, the longest waiting first."""
+def _unproven(rec, why):
+    return f"{rec['name']}: result not proven on item {rec['item']}: {why}"
+
+
+def retry(root, writer, comment_of, *, clock=time.monotonic) -> tuple[list[str], list[str]]:
+    """Try the results that are still due, the longest waiting first.
+
+    Returns (planned, problems). A result that could not be proven is a problem, and
+    the pass then ends with "cannot tell". A wait, or a pass that used up its time, is
+    planned: it is named, but a slow board made every pass end as if its cleanup had
+    failed."""
     now, moment = time.time(), evidence.moment()
-    rows = [rec for rec in eph.records(root) if _due(rec, moment)]
+    rows, planned, problems = [], [], []
+    for rec in eph.records(root):
+        if _due(rec, moment):
+            rows.append(rec)
+        elif evidence.delivery_pending(rec) and (rec.get("report_evidence") or {}).get("state") == "unknown":
+            # Only this state is surely unanswered; a claim can belong to a running report.
+            planned.append(_unproven(rec, "an unanswered write can still land; a later pass looks again"))
     rows.sort(key=lambda rec: rec["evidence_delivery"].get("attempted_at") or 0)
-    begun, problems = clock(), []
+    begun, tried = clock(), 0
     for number, rec in enumerate(rows[:RETRY_LIMIT]):
         used = clock() - begun
         if number and used + used / number > RETRY_BUDGET_S:
             break       # a job like those before it would not fit
-        name = rec["name"]
+        name, tried = rec["name"], number + 1
         # Before the try: one that kills the pass must not be first again next time.
         _note(root, name, attempted_at=time.time(), attempts=rec["evidence_delivery"].get("attempts", 0) + 1)
         try:
@@ -286,8 +302,10 @@ def retry(root, writer, comment_of, *, clock=time.monotonic) -> list[str]:
             _note(root, name, state="left", reason=why)
             why += "; left to a person, see `st agent spawn --undelivered-results`"
         if state != POSTED:
-            problems.append(f"{name}: result not proven on item {rec['item']}: {why}")
-    return problems
+            (planned if state in PLANNED else problems).append(_unproven(rec, why))
+    if left := len(rows) - tried:
+        planned.append(f"results not tried in this pass: {left}; the next pass goes on")
+    return planned, problems
 
 
 # --- the old cases --------------------------------------------------------------
