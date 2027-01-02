@@ -1276,7 +1276,8 @@ def _record_task_consent(card: Agent, root, ws: Path, body: str) -> None:
         eph.write(root, rec)
 
 
-def _record_job_kit_file(card: Agent, root, ws: Path, rel: str, body: str | None) -> None:
+def _record_job_kit_file(card: Agent, root, ws: Path, rel: str, body: str | None, *,
+                         agy_settings: str | None = None) -> None:
     """Record the sha256 of a harness workspace file st just wrote into an
     ephemeral job's worktree (agy's .agents/hooks.json and mcp_config.json), so
     the trust guard admits exactly st's own bytes and nothing else at that path.
@@ -1301,6 +1302,10 @@ def _record_job_kit_file(card: Agent, root, ws: Path, rel: str, body: str | None
             return
         files = rec.get("kit_files_sha256") if isinstance(rec.get("kit_files_sha256"), dict) else {}
         rec["kit_files_sha256"] = {**files, rel: hashlib.sha256(body.encode("utf-8")).hexdigest()}
+        if agy_settings is not None:
+            # The workspace projection pins only the path. Bind the policy bytes
+            # produced alongside it before a later edit can replace the gate.
+            rec["agy_settings_sha256"] = hashlib.sha256(agy_settings.encode()).hexdigest()
         eph.write(root, rec)
 
 

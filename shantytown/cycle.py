@@ -861,11 +861,12 @@ class Requests:
         except FileNotFoundError:
             return {}
 
-    def acknowledge_refusal(self, key: str) -> None:
+    def acknowledge_refusal(self, *keys: str) -> None:
         from .files import write_json_atomic
         with self._locked():
             outbox = self.refusal_notifications()
-            outbox.pop(key, None)
+            for key in keys:
+                outbox.pop(key, None)
             write_json_atomic(self.path.with_name("cycle-refusal-outbox.json"), outbox)
 
     def withdraw_refused(self) -> dict:
