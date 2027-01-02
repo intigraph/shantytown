@@ -13231,7 +13231,8 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
     lines = busy + recovered + eph.reap(
                      a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
-                     orphan_budget_s=orphan_budget_s, rejection_over=_rejection_over(a))
+                     orphan_budget_s=orphan_budget_s, rejection_over=_rejection_over(a),
+                     problems=problems)
     if not dry_run:
         from .terminal_reconciliation import enabled, recover
         try:
