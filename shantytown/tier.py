@@ -374,6 +374,7 @@ class Reason(Enum):
     STARTUP_FAILED = "ephemeral-startup-failed"
     LAUNCH_LOST = "ephemeral-launch-lost"
     EPHEMERAL_RESULT = "ephemeral-result"   # an ephemeral job FINISHED (ephemeral.py)
+    QUEUE_WAIT = "ephemeral-queue-wait"     # queued jobs wait for the board (unread_waits.py)
     # NOTE: "i was busy" is deliberately NOT here. Capacity is a capacity problem
     # and must surface as one (absorb-rate), not be laundered as an escalation.
 
@@ -391,7 +392,8 @@ class Reason(Enum):
 # re-dispatch eph-review-* — STOPPED" to the administrator (measured 10/28).
 STARTUP_REASONS = (Reason.STARTUP_FAILED.value, Reason.LAUNCH_LOST.value)
 GOVERNANCE_REASONS = (*STARTUP_REASONS, Reason.UNTRACKED_WORK.value, Reason.JOB_FAILED.value,
-                      Reason.DELIVERY_STALLED.value, Reason.EPHEMERAL_RESULT.value)
+                      Reason.DELIVERY_STALLED.value, Reason.EPHEMERAL_RESULT.value,
+                      Reason.QUEUE_WAIT.value)
 
 
 def is_governance(reason: str | None) -> bool:

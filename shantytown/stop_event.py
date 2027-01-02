@@ -68,7 +68,7 @@ from .runtime import ClaudeRuntime, live_wiring
 from .stopped import FilesStops
 from . import handoff_text
 from . import job_first
-from .tier import STARTUP_REASONS, LeadStatus, deployment_catalog, is_governance, route_stop
+from .tier import STARTUP_REASONS, LeadStatus, Reason, deployment_catalog, is_governance, route_stop
 from .triage import running_shells, context_tokens_k, CYCLE_THRESHOLD_K
 from .tmux import Tmux, declared_socket
 
@@ -1259,7 +1259,12 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
                      "these are alerts, not agent stops:"] if failures else []
     failure_lines += [f"  - {e.frm} ({_age(e.ts, now)}): {e.detail}"
                       for e in sorted(failures, key=lambda e: (e.ts, e.id))]
-    failure_lines = startup_lines + result_lines + delivery_lines + failure_lines
+    # As a stop, the text was not shown at all and a ticket ID stood there as an agent.
+    queue_lines = [f"Spawn queue ({_age(e.ts, now)}): {e.detail}"
+                   for e in sorted(events, key=lambda e: (e.ts, e.id))
+                   if e.reason == Reason.QUEUE_WAIT.value]
+    events = [e for e in events if e.reason != Reason.QUEUE_WAIT.value]
+    failure_lines = startup_lines + result_lines + delivery_lines + failure_lines + queue_lines
     if not events:
         return "\n".join(failure_lines)
     latest: dict[str, StopEvent] = {}

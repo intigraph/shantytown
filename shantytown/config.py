@@ -266,6 +266,15 @@ class Ephemeral:
     # A ticket that waited this long, pauses and drains not counted, is dropped as
     # lost work. 0 = never.
     queue_age_limit_hours: int = 168
+    # A queued job whose work item cannot be read (shantytown/unread_waits.py): when its
+    # requester hears, when and from how many jobs on one joint notice replaces that, how
+    # long the item must answer before the closing notice, and how long before the age
+    # limit the requester is warned. 0 = that notice is off; the settle time has no "off".
+    unread_tell_minutes: int = 60
+    unread_joint_minutes: int = 30
+    unread_joint_count: int = 3
+    unread_settle_minutes: int = 10
+    queue_drop_warning_hours: int = 24
     # The last slots of the pool take only P0 jobs. Without them a P0 stood first in the
     # queue and still waited until some ordinary job ended. Inside max_agents, so the
     # host never runs more jobs for it (ephemeral.reserved_slots). 0 = off.
@@ -1984,6 +1993,8 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
+                   "unread_tell_minutes", "unread_joint_minutes", "unread_joint_count",
+                   "unread_settle_minutes", "queue_drop_warning_hours",
                    "runtime_warn_percent", "runtime_grace_minutes",
                    "disk_floor_gb", "disk_path", "cache_before_spawn", "cache_target_gb", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
@@ -2123,12 +2134,16 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     for key in ("runtime_warn_percent", "runtime_grace_minutes",
                 "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
+                "unread_tell_minutes", "unread_joint_minutes", "unread_joint_count",
+                "unread_settle_minutes", "queue_drop_warning_hours",
                 "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb",
                 "cache_target_gb", "test_workers", "cpu_weight", "cpu_quota_percent", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("runtime_grace_minutes", "max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
                              "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
+                             "unread_tell_minutes", "unread_joint_minutes", "unread_joint_count",
+                             "queue_drop_warning_hours",
                              "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight", "cpu_quota_percent",
                              "lifetime_minutes",
                              "max_turns") else 1

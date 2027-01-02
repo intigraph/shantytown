@@ -148,13 +148,14 @@ class Passing(Refused):
     in the queue and is tried again after HOLD_RETRY_S: dropping it lost hours
     of waiting over a state that was gone minutes later. `reason` is what the
     queue shows meanwhile. `red_base` is set when it holds every task job of the
-    repository, `lane` names the harness when it holds that whole lane."""
+    repository, `lane` names the harness when it holds that whole lane. `unread` is
+    what of the work item could not be read (unread_waits.ITEM or COMMENTS)."""
 
     def __init__(self, message: str, *, reason: str | None = None, red_base: bool = False,
-                 lane: str | None = None):
+                 lane: str | None = None, unread: str | None = None):
         super().__init__(message)
         self.reason = reason or str(message)
-        self.red_base, self.lane = red_base, lane
+        self.red_base, self.lane, self.unread = red_base, lane, unread
 
 
 class DuplicateText(str):
@@ -3347,6 +3348,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str | None], now: 
             lines.append(drop(root, t["id"], f"item {t['item']} is {state}", now))
             continue
         if state != "open":
+            from . import unread_waits
+            unread_waits.failed(root, t, unread_waits.ITEM, now)
             lines.append(f"{t['id']}: item {t['item']} state unknown; kept queued")
             continue
         if startup is not None and not startup.enter_context(queue_startup.reserve(root, t["harness"])):
@@ -3793,8 +3796,10 @@ def overdue(root, ttl_minutes: int, now: float) -> list[dict]:
     ticket is reported once, then marked; it stays queued, never discarded."""
     if ttl_minutes <= 0:
         return []
+    from .unread_waits import covered
+    told = covered(root)        # the administrator had one joint notice for all of them
     return [t for t in tickets(root)
-            if t.get("state") == QUEUED and not t.get("overdue_reported_at")
+            if t.get("state") == QUEUED and not t.get("overdue_reported_at") and t["id"] not in told
             and now - (t.get("enqueued_at") or now) > ttl_minutes * 60]
 
 
