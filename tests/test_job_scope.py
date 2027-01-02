@@ -907,6 +907,14 @@ def test_protection_is_checked_under_pin(monkeypatch, race):
         assert checks and receipt["count"] == 0
 
 
+def _stat(state=b"S", flags=0):
+    """/proc/PID/stat of a process whose name is as awkward as the kernel allows."""
+    return b"4242 (a) R 1 (b) %s 1 1 1 0 -1 %d 0 0" % (state, flags)
+
+
+STARTING = _stat(b"R", job_scope.FORKED_NO_EXEC)
+
+
 @pytest.mark.parametrize("foreign", ["scope", "pane", "neither"])
 def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, foreign):
     proc = tmp_path / "4242"
@@ -915,6 +923,7 @@ def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, 
     env = [marks.agent, marks.tmpdir, b"TMUX=/tmp/a,b,123,2"]
     env.append(b"TMUX_PANE=%99" if foreign == "pane" else b"TMUX_PANE=%42")
     (proc / "environ").write_bytes(b"\0".join(env))
+    (proc / "stat").write_bytes(_stat())
     monkeypatch.setattr(job_scope, "Path", lambda path: proc)
     group = _path(GOOD) if foreign == "scope" else "/user.slice"
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: group)
@@ -947,9 +956,41 @@ def test_a_live_process_with_an_empty_environment_is_unknown(monkeypatch, tmp_pa
         process.wait()
 
 
-def _environs(monkeypatch, tmp_path, read, pids=lambda: [4242]):
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires /proc")
+@pytest.mark.parametrize("child, expected", [("runs", "unknown"), ("sleeps", "nothing left")])
+def test_a_live_fork_that_may_still_start_a_program_is_unknown(
+        monkeypatch, tmp_path, child, expected):
+    """posix_spawn and vfork return before the child has its own environment. Here the
+    child stays in that state, so the kernel's own flags are read and no race is needed."""
+    parent = subprocess.Popen([sys.executable, "-c", """
+import os, signal, sys
+pid = os.fork()
+while not pid:
+    if sys.argv[1] == "sleeps":
+        signal.pause()
+print(pid, flush=True)
+signal.pause()
+""", child], env={"HOME": "/foreign"}, stdout=subprocess.PIPE, text=True)
+    pid = None
+    try:
+        pid = int(parent.stdout.readline())
+        state = "S" if child == "sleeps" else "R"
+        _until(lambda: Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] == state)
+        receipt = job_scope.stop_left_over(_unscoped(monkeypatch, tmp_path, pid))
+        assert receipt["result"] == expected, receipt
+        assert receipt.get("unknown", []) == ([pid] if child == "runs" else [])
+        assert receipt["count"] == 0 and _alive(pid)
+    finally:
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+        parent.kill()
+        parent.communicate()
+
+
+def _environs(monkeypatch, tmp_path, read, pids=lambda: [4242], stat=lambda pid: _stat()):
     """`_unscoped`, with made-up processes, a clock that only sleeping moves, and the
-    signals that were sent. `read(pid, marks)` is what the environment reads."""
+    signals that were sent. `read(pid, marks)` is what the environment reads, and
+    `stat(pid)` what the kernel says about the process."""
     rec = _unscoped(monkeypatch, tmp_path)
     marks = b"\0".join([b"SHANTY_AGENT=" + rec["name"].encode(),
                         b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
@@ -963,6 +1004,8 @@ def _environs(monkeypatch, tmp_path, read, pids=lambda: [4242]):
             return SimpleNamespace(st_uid=os.getuid())
 
         def read_bytes(self):
+            if self.name == "stat":
+                return stat(int(self.parent.name))
             assert self.name == "environ"
             value = read(int(self.parent.name), marks)
             if isinstance(value, OSError):
@@ -1002,6 +1045,46 @@ def test_an_empty_environment_is_read_again_before_it_counts(monkeypatch, tmp_pa
     assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
 
 
+@pytest.mark.parametrize("last, expected", [
+    ("marks", "stopped"),                  # a job's process, started by a foreign one
+    (b"PATH=/\0", "nothing left"),         # started without the marks: not the job's
+    (b"", "unknown"),
+])
+def test_the_environment_of_the_parent_does_not_count_during_an_exec(
+        monkeypatch, tmp_path, last, expected):
+    """The exec ends right after the second read of the environment. Whoever asks the
+    kernel only after such a read is told that a program runs, and believes that the
+    parent's environment is its own."""
+    reads = []
+
+    def read(pid, marks):
+        reads.append(pid)
+        return b"HOME=/parent\0" if len(reads) <= 2 else marks if last == "marks" else last
+
+    rec, clock = _environs(monkeypatch, tmp_path, read, pids=lambda: [] if clock.sent else [4242],
+                           stat=lambda pid: STARTING if len(reads) < 2 else _stat(b"R"))
+    receipt = job_scope.stop_left_over(rec)
+    assert len(reads) > 2 and receipt["result"] == expected, receipt
+    assert clock.sent == ([(4242, signal.SIGTERM)] if expected == "stopped" else [])
+    assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
+
+
+@pytest.mark.parametrize("stat, expected", [
+    (_stat(b"R"), "nothing left"),         # runs its own program
+    (_stat(b"S", job_scope.FORKED_NO_EXEC), "nothing left"),   # a subshell that waits
+    (STARTING, "unknown"),
+    (_stat(b"D", job_scope.FORKED_NO_EXEC), "unknown"),        # reads the program from disk
+    (b"", "unknown"), (b"4242 (a) R 1", "unknown"), (b"4242 (a) R 1 1 1 0 -1 x", "unknown"),
+])
+def test_only_a_settled_process_without_the_marks_is_foreign(monkeypatch, tmp_path, stat, expected):
+    rec, clock = _environs(monkeypatch, tmp_path, lambda pid, marks: b"HOME=/\0",
+                           stat=lambda pid: stat)
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == expected, receipt
+    assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
+    assert not clock.sent and clock.now <= job_scope.ENV_WAIT_S + job_scope.POLL_S
+
+
 def test_a_left_over_that_execs_before_its_signal_is_stopped_next_round(monkeypatch, tmp_path):
     reads = []
 
@@ -1017,10 +1100,12 @@ def test_a_left_over_that_execs_before_its_signal_is_stopped_next_round(monkeypa
     assert receipt["result"] == "stopped" and receipt["unknown_count"] == 0, receipt
 
 
+@pytest.mark.parametrize("env, stat", [(b"", _stat()), (b"HOME=/\0", STARTING)])
 @pytest.mark.parametrize("count", [1, 10, 200])
-def test_all_empty_environments_share_one_wait(monkeypatch, tmp_path, count):
+def test_all_unsettled_environments_share_one_wait(monkeypatch, tmp_path, count, env, stat):
     pids = list(range(5000, 5000 + count))
-    rec, clock = _environs(monkeypatch, tmp_path, lambda pid, marks: b"", pids=lambda: pids)
+    rec, clock = _environs(monkeypatch, tmp_path, lambda pid, marks: env, pids=lambda: pids,
+                           stat=lambda pid: stat)
     receipt = job_scope.stop_left_over(rec)
     assert receipt["result"] == "unknown" and receipt["unknown_count"] == count
     assert not clock.sent
@@ -1089,6 +1174,7 @@ def test_ambiguous_pane_is_named_and_spared(tmp_path, monkeypatch, changes, iden
     env = [b"SHANTY_AGENT=" + rec["name"].encode(), b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
            identity]
     (proc / "environ").write_bytes(b"\0".join(env))
+    (proc / "stat").write_bytes(_stat())
     monkeypatch.setattr(job_scope, "Path", lambda path: tmp_path if path == "/proc" else proc)
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
     monkeypatch.setattr(job_scope, "_pin", lambda pid: pytest.fail("selected ambiguous target"))
