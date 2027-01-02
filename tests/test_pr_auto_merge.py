@@ -45,7 +45,7 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
-        if path.startswith('repos/o/n/issues/7/events?'):
+        if path.startswith('repos/o/n/issues/') and '/events?' in path:
             return []                                         # nobody ever set the hold label
         if path.startswith('repos/o/n/issues/') and path.endswith('/comments?per_page=100'):
             return self.issue_comments
