@@ -4570,6 +4570,55 @@ session file in two folders, by the same inode or the same session id, is read
 from the first. A session found only in a later folder is recounted, not
 `no_transcript`.
 
+## Denied calls in the job report
+
+When a job's result is first written, st reads the harness's own decision records
+for the job's tool calls and stores the refused ones as `denials` on the job
+record. The full report then says how many calls were refused and, for each group,
+three facts:
+
+```text
+Denied calls recorded by the harness: 1.
+- 1x kind=permission-rule, source=localSettings, rule=unknown
+This says who decided, not whether the refusal was right.
+```
+
+- `kind`: what refused the call, such as a permission rule, a hook or the classifier.
+- `source`: where that decision came from. `localSettings` is the settings file
+  that st writes into the job's workspace.
+- `rule`: always `unknown`. The published documentation of Claude Code names no
+  field that says which rule refused a call. st does not take a value that merely
+  equals one of its deny rules for the answer, and does not compare the command
+  with its rules to find a likely one: both would be a guess reported as a fact.
+
+The record and the report never hold the command, the tool input or the message
+the job saw. A denial is not shown to be wrong because its rule is unknown: the
+refusal stands, and the job still stops and reports it.
+
+st recognises two decision words, `accept` and `reject`, and the harness's own
+denial kind. Any other decision without a denial kind, such as `deny`, could be a
+refusal under another name. It is never read as "nothing was refused":
+
+- With no recognised refusal, the report says `Denied calls: UNKNOWN` with the
+  reason. The same holds for a missing or unreadable transcript, and for a harness
+  version that records no decisions.
+- With recognised refusals, they stay in the report. The count then reads
+  `1 or more. Coverage is incomplete:`, followed by the reason.
+
+Two other gaps are reported in the same two ways:
+
+- A line of the transcript that is not blank and not a complete record, wherever it
+  stands. A refusal that was cut off early can look like this.
+- A tool result without a decision, when other results have one.
+
+A report without the paragraph means that st found no refusal and none of these
+gaps in the transcripts it read. It does not prove that every call was allowed: a
+line that was never written leaves no trace, and the transcript format is not a
+published interface. Two things are not read at all:
+
+- Transcripts of subagents. Only the job's own sessions are read.
+- Harnesses other than Claude. Their record is `state: "unsupported"`.
+
 ## Entities used in the end report
 
 Task and review jobs end their report summary with an `entities-used` fenced
