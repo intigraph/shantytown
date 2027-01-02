@@ -324,7 +324,7 @@ def test_a_teardown_from_outside_lets_the_report_finish_first(tmp_path, pane, mo
     assert len(list((tmp_path / "events").rglob("*.json"))) == 1
     assert job.alive() == [False]
     (receipt,) = done[0]["scope_stops"]
-    assert receipt["result"] == "stopped" and "reporter" not in receipt
+    assert receipt["result"] == "stopped" and "reporter" not in receipt, receipt
     assert job.children[0] in [p["pid"] for p in receipt["processes"]]
     assert not list(eph.ledger_dir(tmp_path).glob(".reporter-*"))
 
@@ -637,6 +637,36 @@ def test_scope_read_and_stat_both_fail(monkeypatch, code, expected):
     assert calls and receipt["result"] == expected
 
 
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+@pytest.mark.parametrize("exits", [True, False])
+def test_missing_stat_is_unknown_unless_the_pinned_target_exited(monkeypatch, exits):
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+        pids = [child.pid]
+        rec = _fake_scope(monkeypatch, pids, fake_pin=False)
+        monkeypatch.setattr(job_scope, "SETTLE_S", 0)
+        monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
+        sent = []
+
+        def protect(pid, protected):
+            if sent:
+                if exits:
+                    child.communicate(b"done\n", timeout=10)
+                    pids.clear()
+                raise FileNotFoundError("stat disappeared")
+            return False
+
+        monkeypatch.setattr(job_scope, "_protected", protect)
+        monkeypatch.setattr(job_scope, "_signal", lambda pid, *args: sent.append(pid) or True)
+        try:
+            receipt = job_scope.stop_left_over(rec)
+        finally:
+            if child.poll() is None:
+                child.communicate(b"done\n", timeout=10)
+        assert sent == [child.pid]
+        assert receipt["result"] == ("stopped" if exits else "unknown"), receipt
+        assert receipt["unknown_count"] == (0 if exits else 1)
+
+
 def test_unreadable_process_is_named_and_spared(monkeypatch):
     rec = _fake_scope(monkeypatch, [4242])
     monkeypatch.setattr(job_scope, "started", lambda pid: "")
@@ -661,6 +691,36 @@ def test_transient_unreadable_identity_is_never_retried(monkeypatch):
     assert receipt["unknown"] == [4242] and receipt["unknown_count"] == 1
 
 
+def _missing_marks(shell, *marks, wait_s=10):
+    """The marks the pane's environment still lacks when the wait ends.
+
+    tmux returns once it has forked the pane, not once the pane has exec'd. Until
+    then /proc shows the server's environment, and during the exec an empty one.
+    A single read there failed the order check on a loaded runner.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        env = Path(f"/proc/{shell}/environ").read_bytes().split(b"\0")
+        missing = [mark for mark in marks if mark not in env]
+        if not missing or time.monotonic() >= deadline:
+            return missing
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("wait_s, reads, missing", [
+    (10, [b"HOME=/server\0", b"", b"TMUX_PANE=%0\0TMUX=/a,1,0\0"], []),
+    (10, [b"TMUX_PANE=%0\0", b"TMUX_PANE=%0\0TMUX=/a,1,0\0"], []),
+    (0, [b""], [b"TMUX_PANE=%0", b"TMUX=/a,1,0"]),
+    (0.05, [b"TMUX_PANE=%0\0"], [b"TMUX=/a,1,0"]),
+])
+def test_pane_marks_are_awaited_and_their_absence_reported(monkeypatch, wait_s, reads, missing):
+    left = list(reads)
+    # The last read repeats, as it does for a pane that never changes again.
+    monkeypatch.setattr(Path, "read_bytes",
+                        lambda path: left.pop(0) if len(left) > 1 else left[0])
+    assert _missing_marks(4242, b"TMUX_PANE=%0", b"TMUX=/a,1,0", wait_s=wait_s) == missing
+
+
 @pytest.fixture(params=["fixture", "tmux"])
 def pane_servers(request, monkeypatch, tmp_path):
     if request.param == "fixture":
@@ -681,8 +741,7 @@ def pane_servers(request, monkeypatch, tmp_path):
         request.addfinalizer(lambda cmd=cmd: subprocess.run([*cmd, "kill-server"], timeout=5))
         shell, pane, pid, path = Tmux(socket).pane_identity("test")
         assert pane == "%0"
-        env = Path(f"/proc/{shell}/environ").read_bytes().split(b"\0")
-        assert b"TMUX_PANE=%0" in env and os.fsencode(f"TMUX={path},{pid},0") in env
+        assert not _missing_marks(shell, b"TMUX_PANE=%0", os.fsencode(f"TMUX={path},{pid},0"))
         servers.append((pid, path))
     assert servers[0][0] != servers[1][0] and servers[0][1] != servers[1][1]
     return servers
@@ -832,6 +891,9 @@ def test_protection_is_checked_under_pin(monkeypatch, race):
     monkeypatch.setattr(job_scope, "os", SimpleNamespace(
         getpid=lambda: 100, pidfd_open=lambda pid: pinned.append(pid) or 17,
         close=lambda fd: pinned.pop()))
+    # The fake descriptor represents a live target even if its parent vanished.
+    monkeypatch.setattr(job_scope, "select", SimpleNamespace(
+        POLLIN=1, poll=lambda: SimpleNamespace(register=lambda *args: None, poll=lambda ms: [])))
     monkeypatch.setattr(job_scope, "started", lambda pid: started.append(pid) or "replacement")
     monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
@@ -845,6 +907,14 @@ def test_protection_is_checked_under_pin(monkeypatch, race):
         assert checks and receipt["count"] == 0
 
 
+def _stat(state=b"S", flags=0):
+    """/proc/PID/stat of a process whose name is as awkward as the kernel allows."""
+    return b"4242 (a) R 1 (b) %s 1 1 1 0 -1 %d 0 0" % (state, flags)
+
+
+STARTING = _stat(b"R", job_scope.FORKED_NO_EXEC)
+
+
 @pytest.mark.parametrize("foreign", ["scope", "pane", "neither"])
 def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, foreign):
     proc = tmp_path / "4242"
@@ -853,10 +923,212 @@ def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, 
     env = [marks.agent, marks.tmpdir, b"TMUX=/tmp/a,b,123,2"]
     env.append(b"TMUX_PANE=%99" if foreign == "pane" else b"TMUX_PANE=%42")
     (proc / "environ").write_bytes(b"\0".join(env))
+    (proc / "stat").write_bytes(_stat())
     monkeypatch.setattr(job_scope, "Path", lambda path: proc)
     group = _path(GOOD) if foreign == "scope" else "/user.slice"
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: group)
     assert job_scope._marked(4242, marks) is (foreign == "neither")
+
+
+def _unscoped(monkeypatch, tmp_path, *pids):
+    """An ended job without a scope, on a host that runs only these processes."""
+    class Proc(type(Path())):
+        def iterdir(self):
+            assert self == Path("/proc")
+            return (self / str(pid) for pid in pids)
+
+    monkeypatch.setattr(job_scope, "Path", Proc)
+    return _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
+                process_scope={"scope": None, "pane_id": "%0", "server_pid": "123",
+                               "socket_path": "/a"}, result={"verdict": "done"})
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires /proc")
+def test_a_live_process_with_an_empty_environment_is_unknown(monkeypatch, tmp_path):
+    process = subprocess.Popen(["sleep", "60"], env={})
+    try:
+        receipt = job_scope.stop_left_over(_unscoped(monkeypatch, tmp_path, process.pid))
+        assert receipt["result"] == "unknown", receipt
+        assert receipt["unknown"] == [process.pid] and receipt["count"] == 0
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires /proc")
+@pytest.mark.parametrize("child, expected", [("runs", "unknown"), ("sleeps", "nothing left")])
+def test_a_live_fork_that_may_still_start_a_program_is_unknown(
+        monkeypatch, tmp_path, child, expected):
+    """posix_spawn and vfork return before the child has its own environment. Here the
+    child stays in that state, so the kernel's own flags are read and no race is needed."""
+    parent = subprocess.Popen([sys.executable, "-c", """
+import os, signal, sys
+pid = os.fork()
+while not pid:
+    if sys.argv[1] == "sleeps":
+        signal.pause()
+print(pid, flush=True)
+signal.pause()
+""", child], env={"HOME": "/foreign"}, stdout=subprocess.PIPE, text=True)
+    pid = None
+    try:
+        pid = int(parent.stdout.readline())
+        state = "S" if child == "sleeps" else "R"
+        _until(lambda: Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] == state)
+        receipt = job_scope.stop_left_over(_unscoped(monkeypatch, tmp_path, pid))
+        assert receipt["result"] == expected, receipt
+        assert receipt.get("unknown", []) == ([pid] if child == "runs" else [])
+        assert receipt["count"] == 0 and _alive(pid)
+    finally:
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+        parent.kill()
+        parent.communicate()
+
+
+def _environs(monkeypatch, tmp_path, read, pids=lambda: [4242], stat=lambda pid: _stat()):
+    """`_unscoped`, with made-up processes, a clock that only sleeping moves, and the
+    signals that were sent. `read(pid, marks)` is what the environment reads, and
+    `stat(pid)` what the kernel says about the process."""
+    rec = _unscoped(monkeypatch, tmp_path)
+    marks = b"\0".join([b"SHANTY_AGENT=" + rec["name"].encode(),
+                        b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
+                        b"TMUX=/a,123,0", b"TMUX_PANE=%0", b""])
+
+    class Proc(type(Path())):
+        def iterdir(self):
+            return (self / str(pid) for pid in pids())
+
+        def stat(self):
+            return SimpleNamespace(st_uid=os.getuid())
+
+        def read_bytes(self):
+            if self.name == "stat":
+                return stat(int(self.parent.name))
+            assert self.name == "environ"
+            value = read(int(self.parent.name), marks)
+            if isinstance(value, OSError):
+                raise value
+            return value
+
+    clock = SimpleNamespace(now=0.0, sent=[])
+    monkeypatch.setattr(job_scope, "Path", Proc)
+    monkeypatch.setattr(job_scope, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    monkeypatch.setattr(job_scope, "_pin", nullcontext)
+    monkeypatch.setattr(job_scope, "_protected", lambda *args: False)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
+    monkeypatch.setattr(signal, "pidfd_send_signal",
+                        lambda pid, sig: clock.sent.append((pid, sig)), raising=False)
+    return rec, clock
+
+
+@pytest.mark.parametrize("last, expected", [
+    ("marks", "stopped"),                  # caught during its exec
+    (b"HOME=/\0", "nothing left"),         # exec'd without the marks: not the job's
+    (FileNotFoundError("gone"), "nothing left"),
+    (b"", "unknown"),
+])
+def test_an_empty_environment_is_read_again_before_it_counts(monkeypatch, tmp_path, last, expected):
+    early = [b"", b""]
+    rec, clock = _environs(
+        monkeypatch, tmp_path,
+        lambda pid, marks: early.pop() if early else marks if last == "marks" else last,
+        pids=lambda: [] if clock.sent else [4242])
+    receipt = job_scope.stop_left_over(rec)
+    assert not early and receipt["result"] == expected, receipt
+    assert clock.sent == ([(4242, signal.SIGTERM)] if expected == "stopped" else [])
+    assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
+
+
+@pytest.mark.parametrize("last, expected", [
+    ("marks", "stopped"),                  # a job's process, started by a foreign one
+    (b"PATH=/\0", "nothing left"),         # started without the marks: not the job's
+    (b"", "unknown"),
+])
+def test_the_environment_of_the_parent_does_not_count_during_an_exec(
+        monkeypatch, tmp_path, last, expected):
+    """The exec ends right after the second read of the environment. Whoever asks the
+    kernel only after such a read is told that a program runs, and believes that the
+    parent's environment is its own."""
+    reads = []
+
+    def read(pid, marks):
+        reads.append(pid)
+        return b"HOME=/parent\0" if len(reads) <= 2 else marks if last == "marks" else last
+
+    rec, clock = _environs(monkeypatch, tmp_path, read, pids=lambda: [] if clock.sent else [4242],
+                           stat=lambda pid: STARTING if len(reads) < 2 else _stat(b"R"))
+    receipt = job_scope.stop_left_over(rec)
+    assert len(reads) > 2 and receipt["result"] == expected, receipt
+    assert clock.sent == ([(4242, signal.SIGTERM)] if expected == "stopped" else [])
+    assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
+
+
+@pytest.mark.parametrize("stat, expected", [
+    (_stat(b"R"), "nothing left"),         # runs its own program
+    (_stat(b"S", job_scope.FORKED_NO_EXEC), "nothing left"),   # a subshell that waits
+    (STARTING, "unknown"),
+    (_stat(b"D", job_scope.FORKED_NO_EXEC), "unknown"),        # reads the program from disk
+    (b"", "unknown"), (b"4242 (a) R 1", "unknown"), (b"4242 (a) R 1 1 1 0 -1 x", "unknown"),
+])
+def test_only_a_settled_process_without_the_marks_is_foreign(monkeypatch, tmp_path, stat, expected):
+    rec, clock = _environs(monkeypatch, tmp_path, lambda pid, marks: b"HOME=/\0",
+                           stat=lambda pid: stat)
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == expected, receipt
+    assert receipt.get("unknown", []) == ([4242] if expected == "unknown" else [])
+    assert not clock.sent and clock.now <= job_scope.ENV_WAIT_S + job_scope.POLL_S
+
+
+def test_a_left_over_that_execs_before_its_signal_is_stopped_next_round(monkeypatch, tmp_path):
+    reads = []
+
+    def read(pid, marks):
+        reads.append(pid)
+        # SETTLE_S is 0: one sweep, then a sweep and the check right before TERM.
+        return b"" if len(reads) == 3 else marks
+
+    rec, clock = _environs(monkeypatch, tmp_path, read, pids=lambda: [] if clock.sent else [4242])
+    monkeypatch.setattr(job_scope, "SETTLE_S", 0)
+    receipt = job_scope.stop_left_over(rec)
+    assert len(reads) > 3 and clock.sent == [(4242, signal.SIGTERM)]
+    assert receipt["result"] == "stopped" and receipt["unknown_count"] == 0, receipt
+
+
+@pytest.mark.parametrize("env, stat", [(b"", _stat()), (b"HOME=/\0", STARTING)])
+@pytest.mark.parametrize("count", [1, 10, 200])
+def test_all_unsettled_environments_share_one_wait(monkeypatch, tmp_path, count, env, stat):
+    pids = list(range(5000, 5000 + count))
+    rec, clock = _environs(monkeypatch, tmp_path, lambda pid, marks: env, pids=lambda: pids,
+                           stat=lambda pid: stat)
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "unknown" and receipt["unknown_count"] == count
+    assert not clock.sent
+    assert clock.now <= job_scope.ENV_WAIT_S + job_scope.POLL_S
+
+
+def test_new_empty_environments_do_not_prolong_the_teardown(monkeypatch, tmp_path):
+    """A left-over that ignores TERM and keeps starting such processes."""
+    sweeps = []
+
+    def pids():
+        sweeps.append(5000 + len(sweeps))
+        return [4242, sweeps[-1]]
+
+    rec, clock = _environs(monkeypatch, tmp_path,
+                           lambda pid, marks: marks if pid == 4242 else b"", pids=pids)
+    receipt = job_scope.stop_left_over(rec)
+    assert clock.sent == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+    # Only the last one still runs. The others were gone when they were read again.
+    assert receipt["result"] == "unknown" and receipt["unknown"] == sweeps[-1:]
+    # Each phase ends with the round that passes its deadline.
+    assert clock.now <= (job_scope.SETTLE_S + job_scope.TERM_WAIT_S + job_scope.KILL_WAIT_S
+                         + job_scope.ENV_WAIT_S + 2 * 0.5)
 
 
 @pytest.mark.parametrize("output, expected", [
@@ -902,6 +1174,7 @@ def test_ambiguous_pane_is_named_and_spared(tmp_path, monkeypatch, changes, iden
     env = [b"SHANTY_AGENT=" + rec["name"].encode(), b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
            identity]
     (proc / "environ").write_bytes(b"\0".join(env))
+    (proc / "stat").write_bytes(_stat())
     monkeypatch.setattr(job_scope, "Path", lambda path: tmp_path if path == "/proc" else proc)
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
     monkeypatch.setattr(job_scope, "_pin", lambda pid: pytest.fail("selected ambiguous target"))

@@ -330,6 +330,9 @@ def _union_listing(tracker: BrTracker, *args: str, what: str) -> list[dict]:
         if r.returncode != 0:
             print(f"st: {what} SKIPPED extra store {repo}: {_failure_reason(r)}; "
                   "its work is missing from this answer", file=sys.stderr)
+            # A caller that must not count a short answer as a whole one sets this.
+            if (skipped := getattr(tracker, "skipped_stores", None)) is not None:
+                skipped.add(repo)
             continue
         out.extend(_issues(r))
     return out

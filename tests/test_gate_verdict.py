@@ -24,6 +24,7 @@ from shantytown import ephemeral as eph  # noqa: E402
 from shantytown import gate_verdict as gv  # noqa: E402
 from shantytown import pr_preflight  # noqa: E402
 from test_pr_preflight import candidate  # noqa: E402,F401
+from sparql_once import ask  # noqa: E402
 
 HEAD = "a" * 40
 NODE = "PR_kwDOExample42"
@@ -50,7 +51,7 @@ class FakeQuipu:
 
     def query(self, sparql):
         rows = []
-        for r in self.ds.query(sparql):
+        for r in ask(self.ds, sparql):
             rows.append({k: (None if v is None else str(v)) for k, v in r.asdict().items()})
         return rows
 
@@ -875,3 +876,23 @@ def test_the_prefix_label_is_cosmetic_so_records_written_before_it_changed_read_
         assert all(str(p).startswith(gv.ontology_base()) for p in now.predicates() if str(p) != str(rdflib.RDF.type))
     # A server may hand an agent back compacted under its own label.
     assert gv._local("legacylabel:lex") == "lex" and gv._local(gv.ontology_base() + "Lex") == "lex"
+
+
+def test_replayed_scoped_approval_signs_original_comment_link(root, q, monkeypatch):
+    from shantytown import review_scope as scope
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=NODE, agent="lex")
+    rec = _rec(root, job="review", state=eph.LIVE, review_scope="save")
+    url = "https://github.com/o/n/pull/5#issuecomment-1"
+    summary = f"APPROVE\n{scope.IN}\n{scope.OUT}\nPrivate note"
+    posted = []
+    monkeypatch.setattr(cli, "_spawn_post_review_comment",
+                        lambda *args: posted.append(args[-1]) or (url, "posted"))
+    for _ in range(2):
+        evidence, _ = cli._spawn_direct_review_comment(root, rec, "approve", HEAD, summary)
+    assert len(posted) == 1 and "Private" not in posted[0]
+    assert evidence == url
+    _, problem = cli._spawn_write_verdict(
+        _args(root, "--report"), rec, "approve", HEAD, evidence,
+        gh=lambda path: _pr(), quipu=q, now=NOW)
+    assert not problem and _approval(q)["approved"]
+    assert any(url in turtle for turtle, graph in q.knots if graph == GRAPH)

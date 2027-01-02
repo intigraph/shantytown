@@ -76,11 +76,16 @@ class Provider:
     short_page_ends = False
     pulls_filter = ""
     pull_path = "pulls"
+    # (host, path prefix) of pull request API links, when they differ from web links.
+    api_link: tuple[str, str] | None = None
 
     def __init__(self, host: str, hosts: Iterable[str], get: Callable, budget: Budget):
         self.host, self.hosts = host, frozenset(h.lower() for h in hosts)
         self._get, self.budget = get, budget
         self._identity = {}
+        # repo -> head branch names of its whole open set, from work()'s own
+        # listing. No entry means this pass did not prove the set.
+        self.open_heads: dict[str, list[str]] = {}
 
     def work_timeout(self):
         # Optional reads run last and must leave time to finish the base census.
@@ -150,11 +155,17 @@ class Provider:
             link = row["pull_request_url"]
             url = urlsplit(link if isinstance(link, str) else "")
             hosts, root = self.hosts, ""
-            if self.forge == "github":
-                hosts, root = {"api.github.com"}, "/repos"
+            if self.api_link:
+                hosts, root = {self.api_link[0]}, self.api_link[1]
             expected = f"{root}/{repo}/pulls/{match[1]}"
             if url.hostname not in hosts or url.path.lower() != expected.lower():
                 raise Unknown(f"{self.host}/{repo}: pull request URL mismatch")
+
+    def _keep_heads(self, repo: str, names: Iterable) -> None:
+        names = list(names)
+        # One unreadable branch could be the one that names an item.
+        if all(isinstance(name, str) and name for name in names):
+            self.open_heads[repo] = names
 
     def identity(self, repo: str) -> None:
         """Prove the repository exists here. A quiet one has only empty lists."""
@@ -164,7 +175,7 @@ class Provider:
         self.bound(repo, info)
         self._identity[repo] = info
 
-    def work(self, repo, stamp, previous):
+    def work(self, repo, stamp, previous, *, hold_labels=()):
         raise NotImplementedError
 
     def inline_comments(self, repo: str, reviews: list, since: str) -> list[dict]:
@@ -235,7 +246,7 @@ query($owner:String!, $name:String!) {
     nameWithOwner isArchived isLocked
     pullRequests(first:50, states:[OPEN]) {
       totalCount nodes {
-        number headRefOid isDraft mergeable mergeStateStatus reviewDecision updatedAt
+        number headRefName headRefOid isDraft mergeable mergeStateStatus reviewDecision updatedAt
         baseRef {branchProtectionRule {requiredStatusChecks {context app {id}}}}
         labels(first:50) {totalCount nodes {name}}
         latestReviews(first:50) {totalCount nodes {state commit {oid}}}
@@ -394,6 +405,7 @@ def _work(stamp, frozen, pulls, previous, usual):
 
 class GitHub(Provider):
     forge = "github"
+    api_link = ("api.github.com", "/repos")
     pull_path = "pull"
     short_page_ends = True
 
@@ -430,14 +442,18 @@ class GitHub(Provider):
             durations.append(end - begin)
         return sorted(durations)[(95 * len(durations) - 1) // 100]
 
-    def work(self, repo, stamp, previous):
+    def work(self, repo, stamp, previous, *, hold_labels=()):
         if self.open_pulls is None:
             raise Unknown("no open pull request reader")
         info = self.open_pulls(repo, timeout=self.work_timeout())
         frozen = _flags(info["isArchived"], info["isLocked"])
         pulls = []
         if not frozen:
-            for row in _nodes(info["pullRequests"]):
+            rows = _nodes(info["pullRequests"])
+            # Before the states: one change with unresolved checks ends the
+            # work record, and its branch name is known all the same.
+            self._keep_heads(repo, (row.get("headRefName") for row in rows))
+            for row in rows:
                 if not 0 < _stamp(row["updatedAt"]) <= stamp:
                     raise Unknown("pull request changed after cutoff")
                 pulls.append((row["number"], row["headRefOid"], _github_state(row)))
@@ -459,16 +475,45 @@ class Forgejo(Provider):
     # listing answers the same question in a fraction of a second.
     pulls_filter = "&type=pulls"
 
+    def _open_pulls(self, repo):
+        # Merge-state computation is expensive. Allow one extra request and
+        # use the count to prove completion without an empty trailing page.
+        total = None
+        seen_ids, heads = set(), []
+        for page in (1, 2):
+            rows, count = self._get(
+                f"repos/{repo}/pulls?state=open&page={page}&limit={self.page_size}",
+                counted=True, timeout=self.work_timeout())
+            self.work_timeout()  # A late response must leave the census reserve intact.
+            if (type(count) is not int or not 0 <= count <= 2 * self.page_size
+                    or (total is not None and count != total)):
+                raise Unknown("inconsistent pull count")
+            total = count
+            remaining = total - (page - 1) * self.page_size
+            if not isinstance(rows, list) or len(rows) != min(remaining, self.page_size):
+                raise Unknown("incomplete pull inventory")
+            for row in rows:
+                # _work also checks repository-local numbers across all pages.
+                if "id" in row:
+                    key = row["id"]
+                    if type(key) is not int or key <= 0 or key in seen_ids:
+                        raise Unknown("invalid pull identity")
+                    seen_ids.add(key)
+            heads += [(row.get("head") or {}).get("ref") for row in rows]
+            # Before the last page is handed out. The reader stops at the first
+            # change it cannot judge, and then asks for no further page.
+            if remaining <= self.page_size:
+                self._keep_heads(repo, heads)
+            yield from rows
+            if remaining <= self.page_size:
+                return
+
     def work(self, repo, stamp, previous, *, hold_labels=()):
         info = self._identity[repo]
         frozen = _flags(info["archived"]) or not _flags(info["allow_pull_requests"])
         pulls = []
         if not frozen:
-            rows, total = self._get(f"repos/{repo}/pulls?state=open&page=1&limit=50",
-                                    counted=True, timeout=self.work_timeout())
-            if not isinstance(rows, list) or type(total) is not int or len(rows) != total:
-                raise Unknown("incomplete pull inventory")
-            for row in rows:
+            for row in self._open_pulls(repo):
                 self.check_pull(repo, row, row["number"])
                 if row["state"] != "open" or not 0 < _stamp(row["updated_at"]) <= stamp:
                     raise Unknown("inconsistent pull inventory")
@@ -608,10 +653,12 @@ class Forges:
 
     def repo_work(self, source: Source, cutoff: int, previous: dict, forge_hold_labels: dict):
         provider = self.provider(source.forge)
-        if source.forge == "forgejo":
-            return provider.work(source.repo, cutoff, previous,
-                                 hold_labels=forge_hold_labels.get(source.repo, ()))
-        return provider.work(source.repo, cutoff, previous)
+        return provider.work(source.repo, cutoff, previous,
+                             hold_labels=forge_hold_labels.get(source.repo, ()))
+
+    def open_heads(self, source: Source) -> list[str] | None:
+        """Open PR branches that repo_work already listed, or None. Reads nothing."""
+        return self.provider(source.forge).open_heads.get(source.repo)
 
     def _commit(self, link):
         forge, repo, number = link

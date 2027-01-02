@@ -102,7 +102,7 @@ def test_pane_rechecked_after_native_zero(monkeypatch):
     screens = iter(['idle', 'busy'])
     panes = SimpleNamespace(exists=lambda *a: True, capture=lambda *a, **k: next(screens))
     runtime = SimpleNamespace(shows_ready_ui=lambda *a: True)
-    monkeypatch.setattr(cli.harness_mod, 'name_for', lambda *a: 'codex')
+    panes.cmdline = lambda session: 'CODEX_HOME=/s/codex codex exec --full-auto'
     monkeypatch.setattr(cli.triage_mod, 'work_state', lambda screen, *a, **k: cli.triage_mod.IDLE if screen == 'idle' else 'busy')
     monkeypatch.setattr(cli, '_cycle_input_empty', lambda *a: True)
     monkeypatch.setattr(cli, 'asks_a_question', lambda *a: False)

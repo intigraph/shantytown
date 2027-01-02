@@ -177,7 +177,11 @@ def selected(root, name):
     from . import ephemeral as eph
     if not root or not isinstance(name, str) or not eph.is_ephemeral_name(name):
         return None
-    rec = eph.read(root, name)
+    return _selected(eph.read(root, name), name)
+
+
+def _selected(rec, name):
+    from . import ephemeral as eph
     if not rec or rec.get("jobspec") is None:
         return None
     bound = rec["jobspec"]
@@ -260,6 +264,58 @@ def _same_admitted_server(present, admitted):
     return headers == expected
 
 
+def profile_brief(rec):
+    """Show only the selected names. Endpoints, headers and command lines stay private."""
+    spec = (rec.get("jobspec") or {}).get("resolved")
+    if not spec or "mcp_servers" not in spec:
+        return ""
+    subsets = spec.get("mcp_tools", {})
+    names = [name + ("[" + ", ".join(subsets[name]) + "]" if name in subsets else "")
+             for name in spec["mcp_servers"]]
+    summary = ", ".join(names) or "no MCP servers"
+    if len(summary) > 512:
+        summary = ", ".join(spec["mcp_servers"])[:480] + " (profile details omitted)"
+    return ("Job MCP profile: " + summary + ". Runtime restrictions still apply. "
+            "Report a missing required tool with the exact operation.\n")
+
+
+def check_tool_selection(servers, spec):
+    """Reject a profile conflict before projecting the job's narrower tool lists."""
+    for name, server in servers.items():
+        tools = spec["mcp_tools"].get(name, [])
+        for key in ("enabled_tools", "disabled_tools"):
+            values = server.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(t, str) for t in values):
+                raise ValueError(f"Invalid {key} on MCP server: {name}")
+        if (server.get("enabled", True) is not True
+                or set(tools).intersection(server.get("disabled_tools", []))
+                or ("enabled_tools" in server and not set(tools) <= set(server["enabled_tools"]))):
+            raise ValueError(f"JobSpec conflicts with disabled MCP server or tools: {name}")
+        if "enabled_tools" in server and not (set(server["enabled_tools"]) -
+                                              set(server.get("disabled_tools", ()))):
+            raise ValueError(f"No compatible enabled MCP tools on server: {name}")
+
+
+def restrict_servers(servers, previous, spec):
+    """Keep only constraints from the prior configuration, never its endpoints or credentials."""
+    shared = previous.keys() & servers.keys()
+    check_tool_selection({name: previous[name] for name in shared}, spec)
+    check_tool_selection(servers, spec)
+    result = dict(servers)
+    for name in shared:
+        old = previous[name]
+        entry = result[name] = dict(servers[name])
+        if "enabled_tools" in old:
+            allowed = set(old["enabled_tools"])
+            entry["enabled_tools"] = [tool for tool in entry.get("enabled_tools", old["enabled_tools"])
+                                      if tool in allowed]
+        if "disabled_tools" in old:
+            entry["disabled_tools"] = sorted(set(entry.get("disabled_tools", ())) |
+                                             set(old["disabled_tools"]))
+    check_tool_selection(result, spec)
+    return result
+
+
 def filter_servers(servers, spec):
     if spec is None:
         return dict(servers)
@@ -273,7 +329,9 @@ def filter_servers(servers, spec):
     if shadowed:
         raise ValueError("job-only server names must not shadow crew servers: "
                          + ", ".join(shadowed))
-    servers = {**servers, **defs}
+    # A second filtering pass must not erase a compatible server's restrictions
+    # when it reinstates the launch-bound headers. Check both inputs first.
+    servers = {**servers, **restrict_servers(defs, servers, spec)}
     missing = set(spec["mcp_servers"]) - set(servers)
     if missing:
         raise ValueError("JobSpec MCP servers are not provisioned: " + ", ".join(sorted(missing)))
@@ -310,12 +368,14 @@ def settings_target(root, card):
     return base / f"{card.name}.job.settings.json"
 
 
-def _gate_hook(root, card):
+def _gate_hook(root, card, *, agy_task):
     import shlex
     import sys
-    command = shlex.join([sys.executable, "-m", "shantytown.job_tools", "--root", str(root),
-                          "--job", card.name])
-    return {"matcher": "mcp__.*", "hooks": [{"type": "command", "command": command, "timeout": 5}]}
+    argv = [sys.executable, "-m", "shantytown.job_tools", "--root", str(root), "--job", card.name]
+    if agy_task:
+        argv.append("--agy-task")
+    command = shlex.join(argv)
+    return {"matcher": ".*" if agy_task else "mcp__.*", "hooks": [{"type": "command", "command": command, "timeout": 5}]}
 
 
 def _ambient_opencode_mcp(card):
@@ -339,8 +399,34 @@ def _ambient_opencode_mcp(card):
     return found
 
 
-def prepare_settings(root, card, base):
-    spec = selected(root, card.name)
+def _require_agy_writable(rec):
+    if rec.get("read_only", False) is not False:
+        raise ValueError("read-only task protection is not enforceable on harness agy")
+
+
+def _require_agy_task(rec, name):
+    from . import ephemeral as eph
+    if (not eph.record_is_job(rec, "task") or rec.get("name") != name
+            or rec.get("harness") != "agy"):
+        raise ValueError("agy task identity is unproved")
+
+
+def prepare_settings(root, card, base, *, preview=False, source=None):
+    from . import ephemeral as eph
+    agy_task = False
+    if card.harness == "agy" and eph.is_ephemeral_name(card.name):
+        rec = eph.read(root, card.name) if root else None
+        if not rec:
+            raise ValueError("agy job record is missing")
+        # A plain name cannot recover a damaged job kind, and saved cards
+        # without a profile would otherwise fall through to base settings.
+        _require_agy_writable(rec)
+        agy_task = rec.get("job") == "task" or eph.is_job_name(card.name, "task")
+        if agy_task:
+            _require_agy_task(rec, card.name)
+        spec = _selected(rec, card.name)
+    else:
+        spec = selected(root, card.name)
     if spec is None:
         return base
     # agy takes the Claude-shaped canonical file: its hook adapter (agy_hooks)
@@ -352,7 +438,13 @@ def prepare_settings(root, card, base):
     if card.harness not in ("claude", "codex", "agy", "opencode"):
         raise ValueError("job tool profile is not supported by this harness")
     from . import codex
-    source = Path(base).read_text()
+    target = settings_target(root, card)
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError("job settings must not alias another settings artifact")
+    if card.harness == "agy" and not card.workspace:
+        raise ValueError("agy job tool profile requires the job workspace")
+    if source is None:
+        source = Path(base).read_text()
     if card.harness == "opencode":
         from .opencode import PLUGIN_NAME
         if (ambient := _ambient_opencode_mcp(card)):
@@ -393,20 +485,27 @@ def prepare_settings(root, card, base):
         data["permission"] = {"*": "allow"}
         options = bridges[0][1]
         options["mcp_servers"] = sorted(data["mcp"])
-        options.setdefault("hooks", {}).setdefault("PreToolUse", []).append(_gate_hook(root, card))
+        options.setdefault("hooks", {}).setdefault("PreToolUse", []).append(_gate_hook(root, card, agy_task=agy_task))
         body = json.dumps(data, indent=2) + "\n"
     elif card.harness == "codex":
         data = tomllib.loads(source)
         data["mcp_servers"] = filter_servers(data.get("mcp_servers", {}), spec)
+        check_tool_selection(data["mcp_servers"], spec)
         # Filtering reinstates the bound definitions in manifest form, undoing
         # provisioning’s headers conversion just before Codex reads the file.
         from .provision import _codex_servers
-        data["mcp_servers"].update(_codex_servers(spec.get("server_defs", {})))
+        bound = {name: data["mcp_servers"][name] for name in spec.get("server_defs", {})}
+        data["mcp_servers"].update(_codex_servers(bound))
         for name, tools in spec["mcp_tools"].items():
             data["mcp_servers"][name] = dict(data["mcp_servers"][name], enabled_tools=tools)
-        body = codex.dumps(data)
+        check_tool_selection(data["mcp_servers"], spec)
+        from .harness import merge_one_level
+        body = codex.dumps(merge_one_level(data, codex.memory_settings()))
     else:
         data = json.loads(source)
+        if card.harness == "claude":
+            from .memory_lifecycle import disable_auto_memory
+            disable_auto_memory(data)
         data["disableClaudeAiConnectors"] = not spec["claude_ai_connectors"]
         data["allowedMcpServers"] = [{"serverName": name} for name in spec["mcp_servers"]]
         # Exact allow rules are supplementary to the selected servers and their
@@ -416,9 +515,10 @@ def prepare_settings(root, card, base):
                                 if not str(rule).startswith("mcp__")] + [
             f"mcp__{server}__{tool}" for server, tools in spec["mcp_tools"].items() for tool in tools]
         hooks = data.setdefault("hooks", {})
-        hooks.setdefault("PreToolUse", []).append(_gate_hook(root, card))
+        hooks.setdefault("PreToolUse", []).append(_gate_hook(root, card, agy_task=agy_task))
         body = json.dumps(data, sort_keys=True, indent=2) + "\n"
-    target = settings_target(root, card)
+    if preview:
+        return str(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink() or target.parent.is_symlink():
         raise ValueError("job settings must not alias another settings artifact")
@@ -434,8 +534,6 @@ def prepare_settings(root, card, base):
     if card.harness == "agy":
         # Point the workspace hook projection and the native launch file at this
         # job-owned canonical file; agy's SessionStart refuses a mismatch.
-        if not card.workspace:
-            raise ValueError("agy job tool profile requires the job workspace")
         # Record the hooks bytes written here (they replace provisioning's), or
         # the trust guard refuses st's own .agents/hooks.json (eph-task-ed2827).
         from .agy import project_hooks
@@ -461,6 +559,9 @@ def prepare_settings(root, card, base):
 def selected_settings(root, card, base):
     if selected(root, card.name) is None:
         return base
+    if not card.harness:
+        from .harness import name_for
+        card = replace(card, harness=name_for(card, root))
     target = settings_target(root, card)
     return str(target) if target.is_file() else base
 
@@ -565,15 +666,33 @@ def anonymous_read_servers(servers, spec):
     return approved
 
 
-def tool_decision(root, name, payload):
-    """Claude's per-tool guard denies outside the bound subset; never grants."""
+def tool_decision(root, name, payload, *, agy_task=False):
+    """The per-tool guard denies outside the bound subset and never grants."""
     tool = payload.get("tool_name", "") if isinstance(payload, dict) else ""
-    if tool and not tool.startswith("mcp__"):
+    if agy_task:
+        from . import agy_hooks, ephemeral as eph
+        try:
+            rec = eph.read(root, name)
+            _require_agy_task(rec, name)
+            _require_agy_writable(rec)
+            spec = _selected(rec, name)
+            if (spec is None or not isinstance(payload, dict)
+                    or payload.get("hook_event_name") != "PreToolUse"
+                    or not isinstance(payload.get("tool_input"), dict)
+                    or not isinstance(tool, str)
+                    or (tool not in agy_hooks.TOOLS.values() and not tool.startswith("mcp__"))):
+                raise ValueError("unverified task action")
+        except (OSError, ValueError, TypeError, KeyError, eph.Refused):
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "AGY task mode or action is unproved."}}
+    if isinstance(tool, str) and tool and not tool.startswith("mcp__"):
         return {}
     allowed = False
     try:
-        spec = selected(root, name)
-        if spec is not None:
+        if not agy_task:
+            spec = selected(root, name)
+        if spec is not None and isinstance(tool, str):
             for server in spec["mcp_servers"]:
                 prefix = f"mcp__{server}__"
                 if tool.startswith(prefix):
@@ -590,19 +709,31 @@ def tool_decision(root, name, payload):
             "permissionDecisionReason": "MCP tool is outside this job's verified tool profile."}}
 
 
+_MCP_LIMIT = 65536
+# The adapter reads up to 1 Mi characters. JSON escaping can expand a
+# character twelvefold, and edit translation retains both copies of the text.
+# Allow headroom for the extra keys in lists of replacement chunks too.
+_AGY_LIMIT = 32 * 1024 * 1024
+
+
 def main():
     import argparse
     import sys
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
     parser.add_argument("--job", required=True)
+    parser.add_argument("--agy-task", action="store_true")
     args = parser.parse_args()
     try:
-        raw = sys.stdin.read(65537)
-        payload = json.loads(raw) if len(raw) <= 65536 else None
+        limit = _AGY_LIMIT if args.agy_task else _MCP_LIMIT
+        raw = sys.stdin.read(limit + 1)
+        payload = json.loads(raw) if len(raw) <= limit else None
+        if (len(raw) > _MCP_LIMIT and isinstance(payload, dict)
+                and str(payload.get("tool_name", "")).startswith("mcp__")):
+            payload = None
     except (ValueError, OSError):
         payload = None
-    print(json.dumps(tool_decision(args.root, args.job, payload)))
+    print(json.dumps(tool_decision(args.root, args.job, payload, agy_task=args.agy_task)))
 
 
 if __name__ == "__main__":

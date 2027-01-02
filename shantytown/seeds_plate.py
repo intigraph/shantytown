@@ -368,6 +368,64 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
     return Answer.complete_read(records, how="Seeds records of one exact pull request address")
 
 
+@declared_read_operation("review-results")
+def review_results(proof, repo: str, pr: int, *, timeout: int = 30) -> Answer[list[dict]]:
+    """Every recorded review result of one pull request, oldest first; raises
+    when unreadable. See review_gate.result for the row.
+
+    Two reads. The exact close reason of run evidence keeps the first one off a
+    text scan of the whole board (1.4 to 3 s measured). The second reads the
+    comments of exactly those parents: the receipt there names the head. Both
+    go to the primary, since a merge follows from what they do not show.
+    """
+    from . import review_gate
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or type(pr) is not int:
+        raise ValueError("invalid pull request")
+    graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
+    prefix = json.dumps(review_gate.result_prefix(repo, pr))
+
+    def read(branches, columns, limit):
+        rows = _query(proof, f"SELECT {columns} WHERE {{ " + " UNION ".join(branches)
+                      + f" }} LIMIT {limit}", timeout)["rows"]
+        if len(rows) >= limit:
+            raise ValueError("review result row budget reached")
+        return rows
+
+    with seeds_read_cache.exact_reads(), seeds_read_cache.direct_reads():
+        found = read([
+            f"{{ GRAPH {_iri(graph)} {{ ?i <{SCHEMA}result> \"Completed run evidence\" ; "
+            f"<{SCHEMA}isPartOf> ?parent ; <{SCHEMA}creator> ?a ; <{SCHEMA}dateCreated> ?at ; "
+            f"<{SCHEMA}description> ?text . FILTER(STRSTARTS(STR(?text), {prefix})) }} }}"
+            for graph in graphs],
+            "(STR(?i) AS ?item) (STR(?parent) AS ?of) (STR(?a) AS ?author) (STR(?at) AS ?created) ?text", 200)
+        for row in found:
+            if (not all(isinstance(row.get(key), str) for key in ("item", "of", "author", "created", "text"))
+                    or not row["item"].startswith(SEEDS + "item/")):
+                raise ValueError("unexpected review result")
+        comments = {}
+        parents = sorted({row["of"] for row in found})
+        for row in read([
+                f"{{ GRAPH {_iri(graph)} {{ ?c <{SCHEMA}parentItem> {_iri(parent)} ; <{SCHEMA}text> ?text . "
+                f'FILTER(STRSTARTS(STR(?text), "Ephemeral review: ")) }} BIND({json.dumps(parent)} AS ?of) }}'
+                for graph in graphs for parent in parents], "?of ?text", 1000) if parents else ():
+            if row.get("of") not in parents or not isinstance(row.get("text"), str):
+                raise ValueError("unexpected review receipt")
+            comments.setdefault(row["of"], []).append(row["text"])
+    timed = []
+    for row in found:
+        at = datetime.fromisoformat(row["created"].replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            raise ValueError("review result without a time zone")
+        timed.append((at, review_gate.result(
+            repo, pr, unquote(row["item"].removeprefix(SEEDS + "item/")),
+            unquote(row["author"].removeprefix(SEEDS + "principal/")), row["text"],
+            comments.get(row["of"], ()), at.timestamp())))
+    # Times are whole seconds: in a tie the rejection counts as the newer one.
+    timed.sort(key=lambda pair: (pair[0], pair[1]["verdict"] in review_gate.BLOCKING))
+    return Answer.complete_read([row for _, row in timed],
+                                how="Seeds review evidence of one exact pull request")
+
+
 @declared_read_operation("closed-statuses")
 def closed_statuses(proof, identifiers, *, timeout: int = 30, batch_size=25) -> dict[str, bool | None]:
     """Bounded candidate-only conditions; never a pre-mutation freshness check.
@@ -695,6 +753,9 @@ def _retry_owner_projection(function):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}
                 if isinstance(changed, FieldReadTimeout):
                     kwargs = {**kwargs, "field_batch_size": changed.batch_size}
+                if "missing_sibling" in budget and isinstance(kwargs.get("shape_reads"), RenderShapeReads):
+                    # Repeat render admission inside the fresh global fence.
+                    kwargs["shape_reads"].supported.clear()
                 if isinstance(changed, seeds_read_cache.StoreChanged):
                     budget["store_changed"] = True
                     admission = kwargs.get("shape_reads")
@@ -1398,52 +1459,6 @@ def _retry_deferred_projection(function):
     return read
 
 
-SHED_RETRIES = 2  # per read, across all candidate queries
-
-
-def _shed_retry(call, deadline, retries, server):
-    """Run call(time_left); re-send it once quipu stops shedding (aegis-zknv).
-
-    A 429, or this host's busy gate refusing a background read because of one
-    (QuipuBusy), means the query never ran, so the same query re-sent returns
-    the same candidate set; certification still fences the snapshot. The wait
-    is the longer of the response's Retry-After and the recorded busy window;
-    it and the retry come out of the caller's deadline, never extending it. When
-    the retry would not fit, the refusal stands and the read stays UNKNOWN."""
-    from urllib.error import HTTPError
-
-    from . import quipu_busy
-    while True:
-        time_left = deadline - time.monotonic()
-        if time_left <= 0:
-            raise ValueError("deferral candidate time budget reached")
-        try:
-            return call(time_left)
-        except (HTTPError, quipu_busy.QuipuBusy) as error:
-            if isinstance(error, HTTPError) and error.code != 429:
-                raise
-            if retries["left"] <= 0:
-                raise
-            # The longer of the server's Retry-After and the recorded busy
-            # window. If the busy file could not be written, remaining() is 0;
-            # the response's own Retry-After (else quipu_busy's default) still
-            # holds, so a retry never lands inside the server's cooldown.
-            advertised = 0.0
-            if isinstance(error, HTTPError):
-                header = error.headers.get("Retry-After") if error.headers is not None else None
-                try:
-                    advertised = float(header) if header is not None else quipu_busy.DEFAULT_SECONDS
-                except (TypeError, ValueError):
-                    advertised = quipu_busy.DEFAULT_SECONDS
-            wait = max(advertised, quipu_busy.remaining(server), 0.0) + 0.05
-            # Leave room for the query itself, not just the wait. A wait that
-            # does not fit leaves the refusal standing: UNKNOWN, no retry.
-            if time.monotonic() + wait + 1.0 > deadline:
-                raise
-            retries["left"] -= 1
-            time.sleep(wait)
-
-
 @declared_read_operation("deferred-rows")
 @_retry_deferred_projection
 def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=None) -> Answer[list[dict]]:
@@ -1533,15 +1548,14 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
         # refuse the whole read; never hydrate a partially collected candidate set.
         groups = [branches] if target_ids is not None else [[branch] for branch in branches]
         candidates = []
-        retries = {"left": SHED_RETRIES}
         for group in groups:
-            left("candidate")
             trace["queries"] += 1
             remaining = 10000 - len(candidates)
-            rows = _shed_retry(lambda time_left, remaining=remaining, group=group: _query(
+            # Busy ends this sweep. The background gate owns the cooldown,
+            # and only a changed snapshot warrants restarting the projection.
+            rows = _query(
                 proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
-                + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left),
-                deadline, retries, proof.quipu_url)["rows"]
+                + " UNION ".join(group) + f" }} LIMIT {remaining}", left("candidate"))["rows"]
             if time.monotonic() >= deadline:
                 raise ValueError("deferral candidate time budget reached")
             candidates.extend(rows)

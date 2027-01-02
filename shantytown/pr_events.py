@@ -16,6 +16,7 @@ on this host.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import fcntl
 import hashlib
 import json
@@ -65,6 +66,12 @@ HOLD_LABELS = frozenset({"hold", "do-not-merge"})
 # A head red only on a title the PR has since fixed: no job can clear it, the
 # next edited/synchronize event does (see pr_title_fixed).
 TITLE_FIXED = "title-fixed-awaiting-event"
+# The forge proved the PR closed and unmerged at the event's own head. It can be
+# reopened at that head, so PR_REOPENED, written when the open-PR listing shows
+# it again, offers the event once more. Both end the pending clock: the time
+# before a close or spent closed must not expire the reopened step.
+PR_CLOSED = "pr-closed"
+PR_REOPENED = "pr-reopened"
 # A hold notice the PR's lead has received. It never starts or clears anything.
 NOTIFIED = "notified"
 # Written before a hold notice is sent, naming its recipient: a retry after a
@@ -77,7 +84,7 @@ ARMED_HOLD = "PR is armed for auto-merge"
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
 SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
-            "held", TITLE_FIXED, LANDING_REFUSED, LANDING_UNKNOWN, NOTIFIED)
+            "held", TITLE_FIXED, PR_CLOSED, LANDING_REFUSED, LANDING_UNKNOWN, NOTIFIED)
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -100,9 +107,10 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
-# Without a source, automated triage looks like a manual launch in the ledger.
+# Without a source, automated work looks like a manual launch in the ledger.
 RECRUIT_SOURCES = {
     ("task", "ci-red"): "chaski:pr-ci-red",
+    ("task", "changes-requested"): "chaski:pr-changes-requested",
     # The source also selects the fixed finisher instruction at prompt time.
     ("task", "stale-draft"): "chaski:pr-stale-draft",
     **{
@@ -112,6 +120,24 @@ RECRUIT_SOURCES = {
 }
 MAIN_RED_SOURCE = "chaski:main-red"
 RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
+
+
+def peer_recruit_pick(record: dict) -> bool:
+    """A changes-requested event names an explicit PR, even on retry.
+
+    Only its verified task attribution was added to formerly explicit jobs.
+    Keep the existing admission rule for every other source or incomplete row.
+    """
+    recruit = record.get("recruit")
+    if not recruit:
+        return False
+    if (record.get("job") != "task" or not record.get("pr") or not record.get("repo")
+            or not record.get("head") or recruit != {
+                "requester": "chaski", "source": RECRUIT_SOURCES["task", "changes-requested"]}):
+        return True
+    provider = providers.lookup(record.get("forge", "github"))
+    return provider is None or record.get("request_id") != event_id(
+        provider.event_repo(record["repo"]), record["pr"], record["head"], "task")
 
 
 def recruit_source(ev: dict) -> str | None:
@@ -150,7 +176,7 @@ def ledger_item(ev: dict, records: list[dict]) -> str | None:
                     and rec.get("pr") not in (None, "None") and int(rec["pr"]) == int(ev["pr"]))
         except (TypeError, ValueError):
             same = False
-        if not same and forge == "github":
+        if not same and providers.provider_for(forge).result_urls:
             result = rec.get("result")
             same = bool(result) and bool(url.search(json.dumps(result)))
         if not same:
@@ -294,7 +320,10 @@ def is_main_red(ev: dict) -> bool:
 
 
 def scope(ev: dict) -> tuple:
-    return (ev["repo"], "branch", ev["branch"]) if is_main_red(ev) else (("forgejo", ev["repo"], ev["pr"]) if ev.get("forge") == "forgejo" else (ev["repo"], ev["pr"]))
+    if is_main_red(ev):
+        return ev["repo"], "branch", ev["branch"]
+    provider = providers.for_record(ev)
+    return (provider.name, ev["repo"], ev["pr"]) if provider.namespaced_events else (ev["repo"], ev["pr"])
 
 
 def main_red_wire(ev: dict) -> dict:
@@ -552,12 +581,12 @@ def parse(line: str) -> dict:
     if is_thread(ev):
         return _parse_thread(ev)
     if is_ready_work(ev):
-        return _parse_ready_work(ev)
+        return _parse_ready_work(json.loads(line, object_pairs_hook=_unique_haul_fields))
     if is_stale_draft(ev):
         from . import stale_draft
         return stale_draft.parse(ev)
     forge = ev.get("forge", "github")
-    if forge not in ("github", "forgejo"):
+    if forge not in providers.SUPPORTED:
         raise ValueError("unknown forge")
     repo, pr, head, job = ev.get("repo"), ev.get("pr"), ev.get("head"), ev.get("job")
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
@@ -573,7 +602,7 @@ def parse(line: str) -> dict:
         raise ValueError(f"reason {reason!r} is not one of {'|'.join(REASONS)}")
     if reason not in JOB_REASONS[job]:
         raise ValueError(f"reason {reason} never recruits a {job} job")
-    if reason == "ci-green" and forge != "forgejo":
+    if reason == "ci-green" and not providers.provider_for(forge).green_landing:
         # GitHub merges still need an approval: green alone is not admission there.
         raise ValueError("reason ci-green merges only a Forgejo PR")
     item = ev.get("item")
@@ -590,19 +619,20 @@ def parse(line: str) -> dict:
             or any(not isinstance(x, str) or not x or len(x) > 512
                    or any(ord(c) < 32 for c in x) for x in failing)):
         raise ValueError(f"{job} failing checks are invalid")
+    provider = providers.provider_for(forge)
     queue = is_queue_failure(ev)
     if queue:
-        if forge != "github" or (job, reason) != ("task", "ci-red"):
+        if not provider.queue or (job, reason) != ("task", "ci-red"):
             raise ValueError("queue_run belongs only to a GitHub ci-red task")
         queue_failure_check({"head": head, "queue_run": ev[QUEUE_RUN], "failing": failing or []},
                             repo, head)
     by_checks = failing is not None and job == "triage"
     base_id = (triage_id(repo, pr, head, failing) if by_checks
                else event_id(repo, pr, head, job))
-    prefixed = forge == "forgejo" and not by_checks
+    prefixed = provider.namespaced_events and not by_checks
     want = base_id
     if prefixed:
-        want = event_id(f"forgejo:{repo}", pr, head, job)
+        want = event_id(provider.event_repo(repo), pr, head, job)
     if eid != want:
         # A mismatched id would let one line defeat idempotency for another.
         if prefixed:
@@ -610,10 +640,10 @@ def parse(line: str) -> dict:
         raise ValueError("event_id is not sha256(repo|pr|head|job)")
     out = {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
            "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
-    if forge == "forgejo":
+    if provider.namespaced_events:
         out["forge"] = forge
         # Keep the pre-prefix ledger key so upgrades cannot repeat a settled landing.
-        out["event_id"] = hashlib.sha256(("forgejo\n" + base_id).encode()).hexdigest()
+        out["event_id"] = hashlib.sha256((provider.name + "\n" + base_id).encode()).hexdigest()
     if failing is not None:
         out["failing"] = sorted(set(failing))
     if queue:
@@ -675,7 +705,8 @@ def recent_ci_events(root):
     for line in lines[1 if start else 0:]:
         record = json.loads(line)
         if (record.get("reason") not in CI_REASONS or not record.get("item")
-                or record.get("outcome") in ("superseded", "expired", "arm-unverified")):
+                or record.get("outcome") in ("superseded", "expired", "arm-unverified",
+                                             PR_CLOSED, PR_REOPENED)):
             continue
         when = parse_stamp(record.get("observed_at"))
         if when is None:
@@ -712,7 +743,7 @@ def settled(root) -> dict[str, dict]:
     for r in _ledger(root):
         if r.get("outcome") in SETTLING:
             out[r["event_id"]] = r
-        elif r.get("outcome") == "arm-unverified":
+        elif r.get("outcome") in ("arm-unverified", PR_REOPENED):
             out.pop(r["event_id"], None)
     return out
 
@@ -870,7 +901,7 @@ def first_refused(root, after: dict[str, float] | None = None) -> dict[str, floa
     wait of the attempt before it, and expire at its first hold."""
     out: dict[str, float] = {}
     for r in _ledger(root):
-        if r.get("outcome") in (MERGE_HELD, REVIEW_AWAITED):
+        if r.get("outcome") in (MERGE_HELD, REVIEW_AWAITED, PR_CLOSED, PR_REOPENED):
             out.pop(r["event_id"], None)
         if (r.get("outcome") in {"refused", "arm-unverified"} and isinstance(r.get("at"), (int, float))
                 and r["at"] > (after or {}).get(r["event_id"], float("-inf"))):
@@ -1168,14 +1199,29 @@ def capped(ev: dict, reviewed: set[str]) -> bool:
     return ev["job"] in ("task", "triage") or (ev["job"] == "review" and ev["head"] not in reviewed)
 
 
+def closed_reopens(settled: dict, events: list[dict], listed: dict[str, list]) -> list[dict]:
+    """Events settled PR_CLOSED whose PR the forge lists as open again at the
+    same head; `listed` holds its open-PR rows by repository. Only a row proves
+    that: an absent or unreadable one keeps the settlement, and another head has
+    its own events."""
+    def reopened(ev):
+        return any(isinstance(row, dict) and row.get("number") == ev["pr"]
+                   and row.get("state") == "open" and isinstance(row.get("head"), dict)
+                   and row["head"].get("sha") == ev["head"] for row in listed.get(ev["repo"], ()))
+    return list({ev["event_id"]: ev for ev in events
+                 if settled.get(ev["event_id"], {}).get("outcome") == PR_CLOSED
+                 and reopened(ev)}.values())
+
+
 def landing_repairs(settled, heads):
     """Replay confirmed merge refusals through the normal per-head triage ledger."""
     repairs = {}
     for rec in settled.values():
-        if (rec.get("forge") != "forgejo" or rec.get("outcome") != LANDING_REFUSED
+        provider = providers.lookup(rec.get("forge"))
+        if (not provider or not provider.native_landing or rec.get("outcome") != LANDING_REFUSED
                 or not rec.get("triage") or heads.get(scope(rec)) != rec["head"]):
             continue
-        eid = event_id("forgejo:" + rec["repo"], rec["pr"], rec["head"], "triage")
+        eid = event_id(provider.event_repo(rec["repo"]), rec["pr"], rec["head"], "triage")
         repairs[scope(rec), rec["head"]] = parse(json.dumps(dict(
             rec, job="triage", reason="pr-blocked", event_id=eid)))
     return repairs
@@ -1199,6 +1245,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage
         rec["branch"] = ev["branch"]
     if is_ready_work(ev):
         rec["revision"] = ev["revision"]
+        if outcome == "refused" and ev["reason"] == READY_WORK:
+            rec["observed_at"] = ev["observed_at"]
         if ev["reason"] == "stale-blocker":
             rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):

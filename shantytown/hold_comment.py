@@ -7,7 +7,7 @@ import json
 import re
 from urllib.parse import quote
 
-from . import ephemeral as eph, publication_text
+from . import ephemeral as eph, publication_providers as providers, publication_text
 
 DEFAULT = dict(kind="review", reason="waits for an independent review", until=None)
 KINDS = {"order", "window", "review", "security", "permissions", "credentials", "workflow", "decision"}
@@ -72,7 +72,7 @@ def _trusted(api, path, row, login, forge, permissions):
     key = author.casefold()
     if key == login.casefold():
         return True
-    if forge != "forgejo":
+    if providers.provider_for(forge).associations:
         return row.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
     if key not in permissions:
         repo = path.partition("/issues/")[0]
@@ -106,12 +106,12 @@ def matches(row, login, body):
 
 def label_history(api, repo, number, forge):
     from .pr_preflight import pages
-    endpoint = "timeline" if forge == "forgejo" else "events"
+    endpoint = "timeline" if providers.provider_for(forge).timeline_labels else "events"
     changes = []
     for row in pages(api, f"repos/{repo}/issues/{number}/{endpoint}"):
         if (row.get("label") or {}).get("name", "").casefold() != "hold":
             continue
-        if forge == "forgejo":
+        if providers.provider_for(forge).timeline_labels:
             if row.get("type") != "label":
                 continue
             added = row.get("body", "1") == "1"
@@ -162,11 +162,12 @@ def explain(api, repo, number, comment, *, forge):
         return comment
     rec = {"repo": repo, "forge": forge, "end_publication": {"pr": number}}
     try:
-        result = retry_one(api, rec, comment["pending"])
+        evidence = {}
+        result = retry_one(api, rec, comment["pending"], evidence=evidence)
     except Exception:
         return comment
     if result == "verified":
-        return {}
+        return evidence
     return {"comment": result, "comment_reason": "hold-v1 comment missing, " + result}
 
 
@@ -204,7 +205,7 @@ def expired(rec, pending):
     return deadline.endswith("Z") and datetime.fromisoformat(deadline) <= now
 
 
-def retry_one(api, rec, pending):
+def retry_one(api, rec, pending, *, evidence=None):
     """Never replay a comment onto a replacement hold, even by the same login."""
     from .pr_hold import labelled
     from .review_hold import _own_login
@@ -226,7 +227,7 @@ def retry_one(api, rec, pending):
             or any(set_label and since <= when <= through for _, when, set_label, _ in changes[:-1])):
         return "superseded"
     login = _own_login(api)
-    if event["user" if forge == "forgejo" else "actor"]["login"].casefold() != login.casefold():
+    if event["user" if providers.provider_for(forge).timeline_labels else "actor"]["login"].casefold() != login.casefold():
         return "superseded"
     if datetime.now(timezone.utc) >= at + DAY:
         return "expired"
@@ -238,6 +239,8 @@ def retry_one(api, rec, pending):
             return "superseded"
     else:
         write(api, repo, number, body, forge=forge, start=at, login=login, permissions=permissions)
+    if evidence is not None and type(event["id"]) is int and event["id"] > 0:
+        evidence.update(event=event["id"], actor=login)
     return "verified"
 
 
@@ -255,17 +258,20 @@ def retry(root, request):
                 state = current["end_publication"]["hold"]
                 if state.get("pending") != pending:
                     continue
+                evidence = {}
                 if expired(current, pending):
                     result = "expired"
                 else:
                     with request(current) as api:
-                        result = retry_one(api, current, pending)
+                        result = retry_one(api, current, pending, evidence=evidence)
                 with eph.lock(root):
                     current = eph.read(root, name)
                     state = current["end_publication"]["hold"]
                     if state.get("pending") == pending:
                         del state["pending"]
                         state["comment"] = result
+                        # Without the event no approve can prove that st owns the label.
+                        state.update(evidence)
                         state.pop("comment_reason", None)
                         # Older records shared this field with label and disarm failures.
                         if state.get("reason", "").startswith("hold-v1 comment"):

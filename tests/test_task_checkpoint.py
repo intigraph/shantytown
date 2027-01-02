@@ -1,4 +1,5 @@
 """Recovery checkpoints preserve source and keep failed publication falsifiable."""
+from forge_fixtures import GITHUB, FORGEJO
 import subprocess
 
 import pytest
@@ -309,7 +310,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     calls, writes, pushes = [], [], []
     visible = fault in ('base', 'changed', 'existing')
     repo = rec['repo']
-    origin = f'https://github.com/{repo}.git' if forge == 'github' else f'git@git.example:{repo}.git'
+    origin = f'https://github.com/{repo}.git' if forge == GITHUB else f'git@git.example:{repo}.git'
     if fault == 'origin':
         origin = f'https://undeclared.example/{repo}.git'
     if fault == 'repo':
@@ -318,7 +319,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
     monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'test-token')
     info = dict(number=7, state='open', draft=True, author_association='OWNER',
-                html_url=f'https://github.com/{repo}/pull/7' if forge == 'github'
+                html_url=f'https://github.com/{repo}/pull/7' if forge == GITHUB
                 else f'http://forge.example/{repo}/pulls/7',
                 head=dict(ref=branch, sha=head, repo={'full_name': repo}),
                 base=dict(ref='main', sha=base, repo={'full_name': repo}))
@@ -347,7 +348,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         if path == f'repos/{repo}':
             return dict(id=123, full_name=repo, visibility=visibility, private=visibility == 'private', internal=visibility == 'internal')
         if tail.startswith(('git/ref/heads/', 'branches/')):
-            assert tail.startswith('git/ref/heads/' if forge == 'github' else 'branches/')
+            assert tail.startswith('git/ref/heads/' if forge == GITHUB else 'branches/')
             if fault in ('auth', 'forbidden', 'rate'):
                 raise p.GitHubError('GET', path, 1, {'auth': 401, 'forbidden': 403, 'rate': 429}[fault], 'refused')
             if fault == 'transport':
@@ -357,9 +358,9 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
             if fault == 'base' and tail.endswith('/main'):
                 raise p.GitHubError('GET', path, 1, 404, 'missing base')
             if not tail.endswith('/main') and not visible:
-                raise p.GitHubError('GET', path, 1, 422 if forge == 'github' else 404, 'missing branch')
+                raise p.GitHubError('GET', path, 1, 422 if forge == GITHUB else 404, 'missing branch')
             sha = base if tail.endswith('/main') or fault == 'changed' else head
-            return {'object': {'sha': sha}} if forge == 'github' else {'commit': {'id': sha}}
+            return {'object': {'sha': sha}} if forge == GITHUB else {'commit': {'id': sha}}
         if body is not None:
             assert tail == 'pulls' and method in (None, 'POST')
             writes.append(body)
@@ -372,7 +373,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
             return []
         raise AssertionError(path)
 
-    if forge == 'github':
+    if forge == GITHUB:
         real_run = subprocess.run
         def run(argv, **kwargs):
             if argv[:2] != ['gh', 'api']:
@@ -649,7 +650,7 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visib
     pushed = []
     monkeypatch.setattr(task_publication, 'publish', lambda record, h, **kw: pushed.append(h) or dict(
         repo=record['repo'], pr=7, branch=branch, head=h, verified=True))
-    title = (marker if forge == 'forgejo' and draft else '') + (title or checkpoint.WIP_TITLE)
+    title = (marker if forge == FORGEJO and draft else '') + (title or checkpoint.WIP_TITLE)
     pull = dict(number=7, state='open', draft=draft, node_id='PR_node7', title=title,
                 body=body, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
                 base=dict(ref='main', repo={'full_name': rec['repo']}))
@@ -669,7 +670,7 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visib
         assert method == 'PATCH'
         writes.append(('patch', body))
         pull.update(body)
-        if forge == 'forgejo':
+        if forge == FORGEJO:
             pull['draft'] = pull['title'].lower().startswith(tuple(markers))
         return dict(pull)
     return root, rec, head, api, writes, pushed
@@ -684,17 +685,18 @@ def test_done_ending_updates_existing_wip_draft(source, monkeypatch, forge):
     note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published', note
     assert pushed == [head]
+    assert writes[0][0] == 'patch'
     assert writes[0][1]['title'] == 'fix(module): finish the change'
     assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
-    if forge == 'github':
+    if forge == GITHUB:
         # The ready_for_review event is what reruns CI on the final title.
         assert writes[1][0] == 'graphql' and 'markPullRequestReadyForReview' in writes[1][1]['query']
         assert writes[1][1]['variables'] == {'id': 'PR_node7'}
-    assert len(writes) == (2 if forge == 'github' else 1)
+    assert len(writes) == (2 if forge == GITHUB else 1)
     saved = eph.read(root, rec['name'])
     assert saved['end_publication']['final'] is True
     path = eph.ledger_dir(root) / (rec['name'] + eph.BINDING_SUFFIX)
-    assert path.exists() == (forge == 'github')
+    assert path.exists() == (forge == GITHUB)
 
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
@@ -901,7 +903,7 @@ def test_metadata_update_sets_body_and_title_without_touching_draft(source, monk
     assert got['metadata'] == ['body', 'title'] and got['head'] == head
     assert [w[0] for w in writes] == ['patch']                     # no ready-for-review mutation
     # On Forgejo the WIP: prefix is the draft flag, so the retitle keeps it.
-    assert writes[0][1]['title'] == ('WIP: ' if forge == 'forgejo' else '') + 'fix(module): finish the change'
+    assert writes[0][1]['title'] == ('WIP: ' if forge == FORGEJO else '') + 'fix(module): finish the change'
     assert api(f"repos/{rec['repo']}/pulls/7")['draft'] is True
     assert writes[0][1]['body'].startswith(BODY)
 
@@ -1837,7 +1839,7 @@ def test_done_publication_never_undrafts_a_parked_draft(source, monkeypatch, for
     assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
     pull = api(f"repos/{rec['repo']}/pulls/7")
     assert pull['draft'] is True
-    assert pull['title'] == ('WIP: ' if forge == 'forgejo' else '') + FEAT
+    assert pull['title'] == ('WIP: ' if forge == FORGEJO else '') + FEAT
     assert eph.read(root, rec['name'])['end_publication']['draft_kept'] is True
 
 
@@ -1879,7 +1881,7 @@ def test_done_publication_refuses_when_a_parked_draft_is_undrafted(source, monke
                                                 readback={'draft': False})
     with pytest.raises(eph.Refused, match='read-back UNKNOWN'):
         checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
-    if forge == 'forgejo':
+    if forge == FORGEJO:
         assert api(f"repos/{rec['repo']}/pulls/7")['title'] == 'WIP: ' + FEAT
 
 
@@ -2251,6 +2253,47 @@ def test_only_an_idle_ending_without_a_pr_adds_the_kept_line(source, monkeypatch
     assert '(pushed, PR state UNKNOWN)' in eph.work_kept(lost)
 
 
+# --- DONE replaces the publication row; the job's own title outcome survives it
+
+@pytest.mark.parametrize('kept', [True, False])
+def test_done_carries_the_title_outcome_at_the_same_pr_and_head(source, monkeypatch, kept):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head,
+                              verified=True, title_kept=kept)
+    eph.write(root, rec)
+    assert checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY) == 'end publication: published'
+    row = eph.read(root, rec['name'])['publication']
+    assert row['final'] is True and row['title_kept'] is kept
+
+
+@pytest.mark.parametrize('prior', [{'head': 'b' * 40, 'title_kept': True}, {'pr': 8, 'title_kept': True},
+                                   {'repo': 'other/repo', 'title_kept': True}, {},
+                                   {'title_kept': None}, {'title_kept': 1}, {'title_kept': 'kept'}])
+def test_done_never_carries_another_or_invalid_title_outcome(source, monkeypatch, prior):
+    _, rec, head, api, _, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    rec['publication'] = {**dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head,
+                                 verified=True), **prior}
+    receipt = checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert receipt['final'] is True and 'title_kept' not in receipt
+
+
+@pytest.mark.parametrize('kept', [True, False])
+def test_done_drops_the_outcome_when_it_writes_another_title(source, monkeypatch, kept):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head,
+                              verified=True, title_kept=kept)
+    receipt = checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert 'title' in writes[0][1] and 'title_kept' not in receipt
+
+
+def test_receipt_title_outcome_configuration_defaults_off_and_rejects_non_bool(tmp_path):
+    assert config._ephemeral(tmp_path, {}).receipt_title_kept is False
+    assert config._ephemeral(tmp_path, {'receipt_title_kept': True}).receipt_title_kept is True
+    for value in ('yes', 1, 0):
+        with pytest.raises(config.ConfigError, match='receipt_title_kept must be true or false'):
+            config._ephemeral(tmp_path, {'receipt_title_kept': value})
+
+
 def _branch_push(pushed):
     def push(record, at, **kwargs):
         pushed.append(at)
@@ -2355,6 +2398,17 @@ def test_metadata_follows_verified_own_push(source, monkeypatch):
     result = checkpoint.update_metadata(rec, receipt, None, BODY, api=api)
     assert result['head'] == head
     assert writes == [('patch', {'body': BODY})]
+
+
+@pytest.mark.parametrize('title,kept', [('fix(module): a narrower title', True), (FEAT, False)])
+def test_title_outcome_follows_the_head_the_title_was_read_at(source, monkeypatch, title, kept):
+    """The job's own later push advances the receipt; the outcome belongs to that head."""
+    _, rec, head, api, _, _ = _existing_pr(source, monkeypatch, 'github', title=FEAT)
+    _pending(source[1], rec, head=head)
+    receipt = dict(rec['publication_binding'], head=rec['worktree_base_sha'], verified=True)
+    outcome = {}
+    result = checkpoint.update_metadata(rec, receipt, title, None, api=api, outcome=outcome)
+    assert result['head'] == head and outcome == {'title_kept': kept}
 
 
 def test_public_report_fields_stay_private(source, monkeypatch):

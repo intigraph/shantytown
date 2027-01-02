@@ -1,4 +1,5 @@
 """Draft publication and durable recovery for source task jobs."""
+from . import publication_providers as providers
 import re
 from contextlib import nullcontext
 from pathlib import Path
@@ -131,7 +132,7 @@ def _draft_prefix(title):
 
 def _is_draft(info, forge):
     """Whether the PR is a draft. On Forgejo the title prefix IS the draft flag."""
-    return bool(info.get('draft')) or (forge == 'forgejo' and bool(_draft_prefix(info.get('title'))))
+    return bool(info.get('draft')) or (providers.provider_for(forge).title_drafts and bool(_draft_prefix(info.get('title'))))
 
 
 def _parked(info, forge):
@@ -162,7 +163,7 @@ def _draft_title(info, forge, title):
     A Forgejo instance may configure markers other than WIP:/[WIP]. Writing the
     bare title over such a marker un-drafted the PR before any read-back could
     refuse, so a marker this code cannot reproduce keeps the existing title."""
-    if forge != 'forgejo':
+    if not providers.provider_for(forge).title_drafts:
         return title
     prefix = _draft_prefix(info.get('title'))
     return prefix + title if prefix else None
@@ -505,7 +506,7 @@ def _sanitize(api, repo, forge, fields, *, public=None):
     return values, public, sorted({kind for _, kind in removed})
 
 
-def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
+def update_metadata(rec, receipt, title, body, *, api, scope_change=False, outcome=None):
     """Set the job's own PR title and/or body after a verified publication.
 
     Task jobs may not run `gh pr edit` or `gh api` (exec policy), yet the task
@@ -518,7 +519,13 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
 
     An existing PR title is replaced only with scope_change declared and a type
     at least as significant (kept_title); otherwise the title is kept and the
-    receipt says why, while the body still updates."""
+    receipt says why, while the body still updates.
+
+    `outcome`, when given, receives title_kept: True when the PR kept its title,
+    False when it carries the requested one. It stays empty when no title was
+    asked for and when the update is refused. A title that redaction changed can
+    still be kept out (True), but it never gives False: the PR would then carry
+    a title nobody asked for."""
     from . import read_only_job, task_publication
     read_only_job.refuse_publication(rec)
     if title is None and body is None:
@@ -529,6 +536,7 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
         raise eph.Refused('PR body must be nonempty and at most 60000 bytes')
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
     fields = [(name, value) for name, value in (('PR title', title), ('PR body', body)) if value is not None]
+    requested = title
     values, public, redacted = _sanitize(api, repo, forge, fields)
     title, body = values.get('PR title'), values.get('PR body')
     patch = {}
@@ -549,6 +557,11 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
         receipt = {**receipt, 'head': current['head']}
 
     kept = None
+
+    def settle():
+        if outcome is not None and requested is not None and (kept or title == requested):
+            outcome['title_kept'] = bool(kept)
+
     was_draft = _is_draft(info, forge)
     if 'title' in patch:
         wanted = kept_title(info.get('title'), patch['title'], scope_change=scope_change)
@@ -568,6 +581,7 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
             else:
                 patch['title'] = wanted
     if not patch:
+        settle()
         return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
     api(path, patch, method='PATCH')
     info = api(path)
@@ -578,6 +592,7 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
     if was_draft and not _still_draft(info, forge):
         raise eph.Refused('PR draft state lost on metadata update; re-draft the PR by hand')
+    settle()
     marker = {}
     if 'body' in patch:
         try:
@@ -659,7 +674,7 @@ def finalize(rec, receipt, title, body, *, api, public=None):
         patch['title'] = title
     if patch:
         api(path, patch, method='PATCH')
-    if forge != 'forgejo' and info.get('draft') and not parked:
+    if not providers.provider_for(forge).title_drafts and info.get('draft') and not parked:
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
             raise eph.Refused('PR node identity missing; draft state unchanged')
@@ -670,6 +685,13 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     if (info.get('title') != title or _still_draft(info, forge) != parked
             or 'body' in patch and (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
+    # The DONE row replaces the one that recorded the job's own title request.
+    # Keep that outcome only for this PR at this head, and only when this ending
+    # did not write another title over it.
+    from .publication_receipt import same_target
+    prior = rec.get('publication') or {}
+    if 'title' not in patch and type(prior.get('title_kept')) is bool and same_target(prior, receipt):
+        receipt = {**receipt, 'title_kept': prior['title_kept']}
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
             **({'body_kept': body_kept} if body_kept else {}),
             **({'draft_kept': 'existing draft kept; a person un-drafts it'} if parked else {})}
@@ -704,7 +726,8 @@ def push_branch(rec, head, *, api, git=eph._git, ending_public=None):
         preflight.git(ws, 'fetch', '--no-tags', 'origin', 'refs/heads/main')
         fresh = preflight.git(ws, 'rev-parse', 'FETCH_HEAD^{commit}')
         publication_text.commits(lambda *args: preflight.git(ws, *args), fresh, head,
-                                 item_exists=publication_text.item_checker(), public=public)
+                                 item_exists=publication_text.item_checker(), public=public,
+                                 repo=rec['repo'], forge=rec.get('forge', 'github'))
     except (preflight.Refused, publication_text.Refused) as error:
         raise eph.Refused(str(error)) from None
     # Push exactly the scanned commit, never HEAD (aegis-b3d9 review): a commit
@@ -873,7 +896,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     reconcile_resumed_pr(rec, api)
     from . import pr_hold
     options = {'hold': True} if pr_hold.wanted(rec) else {}
-    if root and rec.get('forge') == 'forgejo':
+    if root and providers.for_record(rec).controller_hold:
         from . import config
         policy, _ = config.load_or_default(Path(root))
         if policy.ephemeral.forge_review_token_ref:
@@ -897,7 +920,12 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
-        if result.get('hold') and rec.get('forge') == 'forgejo':
+        policy = result.get('hold_policy')
+        if policy and (policy['base'] != info['base'].get('sha')
+                       or policy['base_ref'] != info['base'].get('ref')
+                       or policy['node_id'] != (info.get('node_id') or info.get('id'))):
+            raise eph.Refused('publication hold target changed during read-back')
+        if result.get('hold') and providers.for_record(rec).title_drafts:
             result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
         if (result.get('hold') or {}).get('set') is False:
@@ -909,6 +937,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
+    if result.get('hold_policy'):
+        receipt['hold_policy'] = result['hold_policy']
     if pr_hold.wanted(rec) or result.get('hold'):
         receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
@@ -1049,6 +1079,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 outcome['draft'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
+            if receipt.get('hold_policy'):
+                outcome['hold_policy'] = receipt['hold_policy']
             if receipt.get('hold'):
                 outcome['hold'] = receipt['hold']
         if receipt.get('authorship'):

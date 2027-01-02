@@ -425,6 +425,7 @@ def eph_index(st_root) -> dict[str, dict]:
 
 def inventory(mount: Path) -> list[tuple[Path, str]]:
     """(path, kind guess) for every unit the lifecycle manages."""
+    from . import discard
     units = []
     for top in sorted(mount.iterdir()):
         if top.is_symlink() or not top.is_dir() or top.name in ("lost+found",):
@@ -451,7 +452,8 @@ def inventory(mount: Path) -> list[tuple[Path, str]]:
                     units.append((c, kind))
         else:
             units.append((top, "crew-scratch"))
-    return units
+    # An ended job's discarded folder has its own receipt and its own deletion.
+    return [unit for unit in units if not unit[0].name.startswith(discard.PREFIX)]
 
 
 def inferred_owner(path: Path, crew: set[str]) -> str:

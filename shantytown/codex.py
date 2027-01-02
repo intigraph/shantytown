@@ -8,7 +8,7 @@ looks shipped and has never run"*. So every fact below was READ OUT OF CODEX'S
 SOURCE — openai/codex, branch `main`, fetched 2026-08-06 — and the file it came
 from is named beside it. There is no codex binary on the host that wrote this,
 so source is the strongest evidence available; where source could not answer, we
-DO NOT EMIT (see MATCHERS_NOT_EMITTED below) rather than guess.
+distinguish synthetic hook contracts from observed provider behaviour.
 
 The four facts this file rests on:
 
@@ -91,6 +91,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -101,39 +102,6 @@ from typing import Any
 # offers no flag (fact 1 above).
 HOME_VAR = "CODEX_HOME"
 CONFIG_FILE = "config.toml"
-
-# WHAT WE DELIBERATELY DO NOT EMIT, and why it is a constant rather than a
-# comment: a matcher is a claim about the host program's TOOL NAMES, and this
-# repo has already paid for one matcher that looked specific and fired zero
-# times (aegis-ac5x/18e0, the `Bash(pattern)` matcher that was permissions
-# syntax). A guard emitted with the wrong program's vocabulary is not a weaker
-# guard, it is a guard that never runs WHILE READING AS WIRED.
-#
-# ⚠️ THIS CONSTANT USED TO BE `("PreToolUse",)` — the whole event — and that
-# was correct on the evidence available then and EXPENSIVE once it stopped
-# being (aegis-610jv). It meant a codex agent ran with NO bd-store-guard and NO
-# crew-only-guard: nothing between it and a `bd doctor` that wedges one of the
-# 14 exposed stores (aegis-lmi — gastown is the crater), and nothing between it
-# and a `gt up` that puts a live witness on a crew-only host (aegis-bah2). Both
-# are ENFORCEMENT on claude, and every card converted to codex silently lost
-# them. It blocked the codex expansion outright, which is the cost of a
-# not-yet-measured being read as a settled no.
-#
-# What retired it was a MEASUREMENT, not an argument. scripts/probe-codex-
-# pretooluse.sh, live against codex-cli 0.146.1: tool_name is `Bash`, tool_input
-# is `{"command": …}` — byte-identical to Claude Code — and matcher "Bash" fired
-# while "shell", "exec_command", "unified_exec", "local_shell", "bash" and
-# "apply_patch" all stayed silent, so the matcher discriminates and the one
-# firing candidate is a result rather than a match-all.
-#
-# WHAT REMAINS UNMEASURED, and stays unemitted for exactly the original reason:
-# the yupana edit guard's `Edit|Write|MultiEdit` and the MCP guard's `mcp__.*`.
-# That probe only ever made codex call a SHELL tool, so it observed nothing
-# about edit or MCP vocabulary. The six silent candidates are silent about
-# shell, not about editing. Measuring those is the same script with a different
-# prompt; until somebody runs it, absence of an observation is not an
-# observation of absence.
-MATCHERS_NOT_EMITTED = ("PreToolUse:Edit|Write|MultiEdit", "PreToolUse:mcp__.*")
 
 # HOW MUCH OF THE PROJECT DOC THE AGENT ACTUALLY GETS, and why this is not a
 # tuning knob but a correctness fix (aegis-ovffp).
@@ -174,6 +142,22 @@ PROJECT_DOC_MAX_BYTES = 262144
 FALLBACK_NOT_EMITTED = ("project_doc_fallback_filenames",)
 
 
+# Pin both operations as well as the feature gate. A profile or a newer
+# default must not silently re-enable one side of the memory pipeline.
+def memory_settings():
+    return {"features": {"memories": False},
+            "memories": {"generate_memories": False, "use_memories": False}}
+
+
+def memory_args(args=()):
+    """Override stale options last, but never turn overrides into prompt text."""
+    result = list(args)
+    end = result.index("--") if "--" in result else len(result)
+    result[end:end] = [arg for section, options in memory_settings().items() for key in options
+                       for arg in ("-c", f"{section}.{key}=false")]
+    return result
+
+
 def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     """The codex config.toml a role needs, as a dict (render() turns it to TOML).
 
@@ -182,8 +166,7 @@ def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     builders in runtime.py. What differs is the container: no
     `enableAllProjectMcpServers` (a Claude Code key), no `env` block (codex has
     its own `shell_environment_policy`; the launch line already exports
-    BOBBIN_ROLE and friends into the process the hooks are re-exec'd from), and
-    no matcher-scoped guards (MATCHERS_NOT_EMITTED).
+    BOBBIN_ROLE and friends into the process the hooks are re-exec'd from).
 
     Call-time import, same one-directional reason as harness.py's: runtime
     imports harness imports codex, never back.
@@ -196,12 +179,12 @@ def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     own is overridden on `roles set`, which is the same contract the hook events
     already carry and the reason `roles set` exists.
 
-    THE BASH GUARD IS EMITTED HERE (aegis-610jv), from the SAME builder the
-    Claude emitter uses, so the two cannot drift into two different matchers for
-    one measured fact. It appears only when the deployment configures one
-    (SHANTY_BASH_GUARD) — shantytown ships no guard and hardcodes no path — and
-    the key is absent entirely rather than empty when it does not, because an
-    empty PreToolUse array is a claim of coverage this file cannot back.
+    Only workers get the patch adapter and optional deployment MCP guard.
+    An isolated Codex CLI 0.177.3 exec observed both PreToolUse matchers
+    alongside a catchall. ^apply_patch$ received apply_patch with the sole
+    input key command. Denial left probe.txt unchanged. mcp__.* received
+    mcp__fixture__ping with the sole key label and the call succeeded.
+    test_worker_policy_hooks replays these shapes with sample values.
     """
     from .runtime import bash_group, role_stop_hooks, session_start_hooks, incident_recall_hooks, operator_capture_hooks
     hooks: dict[str, Any] = {
@@ -214,7 +197,18 @@ def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     # now, because there is always something real in it — see the note on
     # `test_NO_deployment_guard_means_NO_PreToolUse_key_at_all`, whose original
     # objection was to an EMPTY array claiming coverage nobody could back.
-    hooks["PreToolUse"] = [bash_group(root)]
+    pre = hooks["PreToolUse"] = [bash_group(root)]
+    if role == "worker":
+        from . import isolated_helper
+        from .runtime import _hook_interpreter, mcp_guard_group, PRE_EDIT_PARENT_TIMEOUT_SECS
+        # A patch can touch several files. Sending the raw command to a
+        # file_path guard would leave even its first target unchecked.
+        command = shlex.join(isolated_helper.command("shantytown.codex_pre_edit", _hook_interpreter()))
+        pre.append({"matcher": "^apply_patch$", "hooks": [
+            {"type": "command", "command": command, "timeout": PRE_EDIT_PARENT_TIMEOUT_SECS}
+        ]})
+        if group := mcp_guard_group(root):
+            pre.append(group)
     return {
         # Root scalars first: TOML puts bare keys before any [table] header, and
         # dumps() emits scalars ahead of children for exactly that reason.
@@ -224,6 +218,7 @@ def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
         # Remote Control has its own updater, so harness.py also normalizes the
         # shared pointer after daemon start (aegis-z50a0z).
         "check_for_update_on_startup": False,
+        **memory_settings(),
         "hooks": hooks,
     }
 
@@ -407,7 +402,8 @@ def with_workspace_hooks(existing: str, role: str, root=None, *, agent=None) -> 
             prompt.append({**group, "hooks": commands})
     from .runtime import notice_prompt_hooks
     hooks["UserPromptSubmit"] = notice_prompt_hooks(prompt + incident_recall_hooks("codex"), agent, root)
-    return dumps(cfg, existing=existing)
+    from .harness import merge_one_level
+    return dumps(merge_one_level(cfg, memory_settings()), existing=existing)
 
 
 def trust_projects(existing: str, workspaces) -> str:

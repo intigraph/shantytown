@@ -12,19 +12,60 @@ from . import ephemeral as eph
 
 FILE = '.work/publication-receipt.json'
 KEYS = frozenset({'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only',
-                  'authorship', 'hold_missing'})
+                  'authorship', 'hold_missing', 'title_kept'})
 
 
-def receipt_of(result):
+class Damaged(eph.Refused):
+    """The receipt file itself is unusable, whatever the forge would say.
+
+    Apart from a refusal about the world around a sound receipt (a moved head, an
+    offline forge), which an ending may pass over: here it is UNKNOWN whether the
+    job published, and only its own file can say so."""
+
+
+def _title_outcome_valid(receipt):
+    """Whether the optional title_kept is absent or a real boolean.
+
+    True: the PR kept its title. False: the PR carries the requested title.
+    Absent: unknown. A null, a 0/1 or the command's reason string would each read
+    as an answer nobody gave, so none is accepted; `in (True, False)` would admit
+    0 and 1. A branch checkpoint has no PR and so no title outcome."""
+    return 'title_kept' not in receipt or (
+        type(receipt['title_kept']) is bool and receipt.get('branch_only') is not True)
+
+
+def receipt_of(result, title_kept=None):
     """The publication fields of a --publish result, without its diagnostics.
 
     The result also reports metadata outcomes (title_kept, redacted, ...). Two
     corrected --publish calls in a row were refused as an invalid receipt,
     though the push succeeded, because a kept-title note rode into the receipt."""
-    receipt = {key: value for key, value in result.items() if key in KEYS}
+    # title_kept in a result is that note, a sentence for the job to read. The
+    # receipt field of the same name is a boolean, so the note is never copied.
+    # The caller passes the boolean, and None (unknown) writes no field at all.
+    receipt = {key: value for key, value in result.items() if key in KEYS and key != 'title_kept'}
     if (result.get("hold") or {}).get("pending"):
         receipt["hold_missing"] = True
-    return receipt
+    return receipt if title_kept is None else {**receipt, 'title_kept': title_kept}
+
+
+def same_target(prior, receipt):
+    """Whether two receipts describe one PR at one head."""
+    return all(prior.get(key) == receipt.get(key) for key in ('repo', 'pr', 'head'))
+
+
+def carried_title(rec, receipt):
+    """The title outcome of this job's previous --publish, for one that asks for no title.
+
+    Every --publish replaces the receipt file, so the focused runner's automatic
+    publish erased the outcome of the correction just before it. The file always
+    holds the job's newest receipt: the ledger can lag behind it, and reading the
+    ledger could bring back an outcome that a refused title has since cleared."""
+    from .task_publication import pending_receipt
+    prior = pending_receipt(rec, rec['workspace'])
+    if prior is None or not same_target(prior, receipt) or not _title_outcome_valid(prior):
+        return None
+    return prior.get('title_kept')
 
 
 def _bound_api(rec):
@@ -105,6 +146,7 @@ def submit(root, name, receipt, workspace):
     if (not isinstance(receipt, dict)
             or set(receipt) - KEYS
             or not isinstance(receipt.get('authorship', ''), str)
+            or not _title_outcome_valid(receipt)
             or receipt.get('verified') is not True
             or not isinstance(receipt.get('head'), str)
             or not eph._SHA.fullmatch(receipt.get('head') or '')
@@ -133,33 +175,58 @@ def submit(root, name, receipt, workspace):
     return f'publication receipt pending supervisor merge: {path}'
 
 
-def merge(root, name, *, api=None):
-    """No authority comes from verified=True; read back the forge and Git."""
-    from . import pr_preflight as preflight
-    rec = eph.read(root, name)
+def _open_plain(path, flags):
+    # Without O_NONBLOCK a FIFO in its place waits for a writer, and the
+    # supervisor's pass over every job waits with it.
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def _document(path):
+    """The parsed receipt file, or Damaged. It reads and never changes the file."""
+    if path.parent.is_symlink():
+        raise Damaged('publication receipt directory is a symlink')
+    try:
+        with open(path, opener=_open_plain) as stream:
+            meta = os.fstat(stream.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size > 16384:
+                raise Damaged('invalid publication receipt file')
+            raw = stream.read(16385)
+            if len(raw.encode()) > 16384:
+                raise Damaged('publication receipt exceeds its bound')
+            return json.loads(raw)
+    except (OSError, ValueError, RecursionError) as error:
+        # RecursionError: 16 KiB of '[' is within the bound and too deep to parse.
+        raise Damaged(f'publication receipt unreadable ({type(error).__name__})') from error
+
+
+def load(rec, name):
+    """The job's receipt once its shape and identity hold, or None without one.
+
+    Reads only the record and the file, so a dry run can ask too. The result is
+    still the job's claim: merge() proves it."""
     if not rec or not rec.get('workspace') or rec.get('read_only'):
         return None  # A read-only job's ending names such a receipt; nothing adopts it.
     path = Path(rec['workspace']) / FILE
-    if not path.exists():
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError:
+        pass    # there but out of reach: the read below names it
     _bound(rec, name, rec['workspace'])
-    if path.parent.is_symlink():
-        raise eph.Refused('publication receipt directory is a symlink')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd) as stream:
-        meta = os.fstat(stream.fileno())
-        if not stat.S_ISREG(meta.st_mode) or meta.st_size > 16384:
-            raise eph.Refused('invalid publication receipt file')
-        raw = stream.read(16385)
-        if len(raw.encode()) > 16384:
-            raise eph.Refused('publication receipt exceeds its bound')
-        doc = json.loads(raw)
+    doc = _document(path)
     if (not isinstance(doc, dict) or set(doc) != {'version', 'job', 'publication'}
             or type(doc['version']) is not int or doc['version'] != 1 or doc['job'] != name):
-        raise eph.Refused('publication receipt job differs')
+        raise Damaged('publication receipt job differs')
     receipt = doc['publication']
     if isinstance(receipt, dict) and _branch_only(receipt, name):
-        return _merge_branch(root, name, rec, receipt, api=api)
+        if (set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'branch_only'}
+                or not isinstance(rec.get('repo'), str) or receipt.get('repo') != rec['repo']
+                or receipt.get('verified') is not True
+                or not isinstance(receipt.get('head'), str)
+                or not eph._SHA.fullmatch(receipt['head'])):
+            raise Damaged('branch checkpoint receipt repository or head differs')
+        return receipt
     if (not isinstance(receipt, dict)
             or set(receipt) - KEYS
             or not isinstance(receipt.get('authorship', ''), str)
@@ -169,7 +236,21 @@ def merge(root, name, *, api=None):
             or receipt.get('verified') is not True
             or not isinstance(receipt.get('head'), str)
             or not eph._SHA.fullmatch(receipt.get('head') or '')):
-        raise eph.Refused('publication receipt repository, PR or head differs')
+        raise Damaged('publication receipt repository, PR or head differs')
+    if not _title_outcome_valid(receipt):
+        raise Damaged('publication receipt title outcome is not a boolean')
+    return receipt
+
+
+def merge(root, name, *, api=None):
+    """No authority comes from verified=True; read back the forge and Git."""
+    from . import pr_preflight as preflight
+    rec = eph.read(root, name)
+    receipt = load(rec, name)
+    if receipt is None:
+        return None
+    if _branch_only(receipt, name):
+        return _merge_branch(root, name, rec, receipt, api=api)
     if rec.get('publication') == receipt:
         return None
     workspace = rec['workspace']
@@ -200,7 +281,9 @@ def merge(root, name, *, api=None):
         delta = head_delta(workspace, receipt['head'], head.get('sha'))
         if delta is None:
             raise _stale('publication receipt', receipt['head'], head.get('sha'))
-        receipt = {**receipt, 'head': delta['published_head'], 'tested_head': receipt['head'],
+        # The title was read back at the tested head, so its outcome stays there.
+        receipt = {**{k: v for k, v in receipt.items() if k != 'title_kept'},
+                   'head': delta['published_head'], 'tested_head': receipt['head'],
                    'delta': {k: delta[k] for k in ('delta_commits', 'delta_files', 'docs_only')}}
         if rec.get('publication') == receipt:
             return None
@@ -222,11 +305,6 @@ def _merge_branch(root, name, rec, receipt, *, api=None):
     The job's claim is not evidence: Git reads back the origin branch at the
     receipt head, and that head must be the checkout's HEAD or its ancestor."""
     from . import pr_preflight as preflight
-    if (set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'branch_only'}
-            or not isinstance(rec.get('repo'), str) or receipt.get('repo') != rec['repo']
-            or receipt.get('verified') is not True
-            or not isinstance(receipt.get('head'), str) or not eph._SHA.fullmatch(receipt['head'])):
-        raise eph.Refused('branch checkpoint receipt repository or head differs')
     checkpoint = {key: receipt[key] for key in ('repo', 'branch', 'head')}
     if rec.get('branch_checkpoint') == checkpoint:
         return None

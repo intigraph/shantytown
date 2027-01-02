@@ -224,6 +224,22 @@ dispatchable feed and every plate backend skip them, and `st go` refuses one
 before changing it. The type alone is enough; a record need not also carry a
 producer label. Its producer closes it.
 
+An unattended producer can also write receipts that it later reads back as
+evidence, so they must stay open and unchanged. List their labels in
+`shantytown.toml`:
+
+```toml
+[haul]
+receipt_labels = ["example-receipt"]   # default: none
+```
+
+An item of type `ops` with one of these labels is not fed at a stop and does not
+count as ready work in the stalled-lead notice. Both the type and a label are
+needed, and case is ignored. Lists and plates show the item as before. The stop
+hook and the `st fleet tend` log say how many receipts were left out. If the
+config cannot be read, no receipt is left out and stderr says so. An older `st`
+refuses the unknown key, so install this release before you add it.
+
 When only ASKs remain, the worker is allowed to stop. The existing durable stop
 stream reports `plate blocked on human` to its lead (or normal escalation route),
 once for that unchanged set of items, rather than repeatedly resuming the ASK.
@@ -348,6 +364,8 @@ For an ephemeral job, `st agent stop <job>` runs the same ending as `st agent sp
 slot is freed. It needs the same administrator or lead authority. Repeating it on an
 ended job is refused and reports nothing twice. `--after-turn`, `--resume-at` and
 `--repool-work` are refused for a job, because its card does not outlive the stop.
+A job whose ledger record is not trusted (group-writable, or naming another job) is refused
+before anything is stopped or removed; the message names the recovery step.
 
 For Codex agents, stop also terminates the card's remote-control server, updater,
 and code-mode host, even when its pane is already down. Each process must have
@@ -432,7 +450,7 @@ with a 45-second wall deadline. Its default location is
 `$XDG_DATA_HOME/camayoc-src/camayoc/scripts/jev.py` (XDG defaults to
 `~/.local/share`). Set `SHANTY_JEV_CLIENT` to an installed canonical client file
 for other layouts. `SHANTY_PANE_MASKER` selects the fleet `mask-secrets.py`
-library (default `$XDG_DATA_HOME/aegis-exec-src/scripts/mask-secrets.py`). It must
+library (default `scripts/mask-secrets.py` under `SHANTY_FLEET_SCRIPTS`). It must
 export `mask(text)`; there is no unmasked fallback. Credentials stay with that client's file-first configuration;
 Shantytown does not fetch keys or add runtime dependencies. Peer commands use
 their own installed client/configuration and a 65-second SSH deadline.

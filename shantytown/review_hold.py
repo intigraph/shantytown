@@ -12,12 +12,19 @@ id alone let a hold that another account set count as st's. A task job launched 
 such a hold over: the person who asked for it wants the PR to wait past the
 approve, so st gives up its claim on the label.
 
+A pull request st opened as a held draft is the other case (ReviewRelease). When
+the hold's record says that it waits only for an independent review, the approve
+itself marks the draft ready and removes the hold, just before the arm. Approved
+drafts otherwise waited for a person who had nothing left to decide.
+
 Every outcome is a line for the job result. A read or write that cannot be
 proved says UNKNOWN; nothing here reports "held" without the label read back.
 """
 from __future__ import annotations
 
 import calendar
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import re
@@ -32,6 +39,9 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 #: Issue events are read oldest first; past this many pages the latest
 #: labelling is unread, and an unread labelling cannot prove st's ownership.
 _EVENT_PAGES = 10
+#: The issue events API's own name. The webhook action is spelled differently
+#: (converted_to_draft), and matching that one here would never see anything.
+_REDRAFTED = "convert_to_draft"
 
 
 def _path(root, repo: str, pr: int) -> Path:
@@ -94,7 +104,8 @@ def _held_job(root, repo, pr, since) -> str:
     from .ephemeral_archive import _ended
     for job in eph.records(root):
         bound = job.get("pr") or (job.get("publication") or {}).get("pr")
-        if (job.get("hold") is True and bound == pr
+        publication = job.get("publication") or {}
+        if ((job.get("hold") is True or publication.get("hold")) and bound == pr
                 and str(job.get("repo") or "").casefold() == repo.casefold()
                 and ((ended := _ended(job)) is None or ended >= since)):
             return job["name"]
@@ -132,23 +143,42 @@ def _actor(event) -> str:
     return str((event.get("actor") or {}).get("login") or "") if isinstance(event, dict) else ""
 
 
-def _last_labelling(gh, repo, pr):
-    """The newest `labeled hold` event as (id, actor login), None if there is
-    none. Raises ValueError when the event history cannot be read completely."""
-    newest = None
+def _events(gh, repo, pr):
+    """Every issue event, oldest first. Raises ValueError when the history
+    cannot be read completely."""
     for page in range(1, _EVENT_PAGES + 1):
         events = gh(f"repos/{repo}/issues/{pr}/events?per_page=100&page={page}")
         if not isinstance(events, list):
             raise ValueError("the PR's label events are unreadable")
         for event in events:
-            if (isinstance(event, dict) and event.get("event") == "labeled"
-                    and ((event.get("label") or {}).get("name") or "").casefold() == LABEL
-                    and type(event.get("id")) is int):
-                if newest is None or event["id"] > newest[0]:
-                    newest = (event["id"], _actor(event))
+            if not isinstance(event, dict) or not event.get("event"):
+                raise ValueError("unreadable issue event")
+            yield event
         if len(events) < 100:
-            return newest
+            return
     raise ValueError("the PR's label events run past the pages st reads")
+
+
+def _last_labelling(gh, repo, pr, *, events=None):
+    """The newest `labeled hold` event as (id, actor login), None if there is
+    none. Raises ValueError when the event history cannot be read completely."""
+    newest = None
+    last_id = 0
+    for event in _events(gh, repo, pr) if events is None else events:
+        if event["event"] not in ("labeled", "unlabeled"):
+            continue
+        name = (event.get("label") or {}).get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("unreadable label event")
+        if name.casefold() != LABEL:
+            continue
+        # A removal with no visible replacement cannot prove the live
+        # label still belongs to the actor of a previous addition.
+        if type(event.get("id")) is not int or event["id"] <= last_id:
+            raise ValueError("hold event order is unproved")
+        last_id = event["id"]
+        newest = (last_id, _actor(event)) if event["event"] == "labeled" else None
+    return newest
 
 
 def _api(run, method, path, payload=None):
@@ -234,11 +264,15 @@ def release(root, rec: dict, approved: str, *, gh, run=subprocess.run) -> tuple[
         if approved != current:
             return (f"hold kept on {repo}#{pr}: the approve at {str(approved)[:12]} is not the "
                     f"current head {current[:12]}"), ""
-        if LABEL not in _labels(info):
+        labels = _labels(info)
+        if info.get("draft") is not False or "do-not-merge" in labels:
+            return f"hold kept on {repo}#{pr}: ready status or exclusive review hold unproved", ""
+        if LABEL not in labels:
             _drop_record(root, repo, pr)
             return f"hold: the {LABEL} label st set on {repo}#{pr} is already gone", ""
         newest = _last_labelling(gh, repo, pr) if record.get("event") is not None else None
-        if (newest is None or newest[0] != record["event"]
+        if (newest is None or type(record["event"]) is not int or newest[0] != record["event"]
+                or newest[1].casefold() != (record.get("actor") or "").casefold()
                 or newest[1].casefold() != _own_login(gh).casefold()):
             _drop_record(root, repo, pr)
             return (f"hold kept on {repo}#{pr}: the {LABEL} label was set again after st's, "
@@ -254,3 +288,165 @@ def release(root, rec: dict, approved: str, *, gh, run=subprocess.run) -> tuple[
     except Exception as error:  # noqa: BLE001 - the hold staying is the safe outcome
         return "", (f"hold release UNKNOWN on {repo}#{pr}: {type(error).__name__}: "
                     f"{str(error)[:200]}; the hold stays")
+
+
+def _publications(root, repo, pr):
+    """The publication receipts of every job on repo#pr, archived ones included.
+
+    Raises ValueError for the first one whose hold waits for more than a review:
+    one such claim outlasts every approve, whichever job set the label first."""
+    from . import ephemeral as eph
+    from .pr_hold import INDEPENDENT_REVIEW
+
+    def same(row):
+        return str(row.get("repo") or "").casefold() == repo.casefold() and row.get("pr") == pr
+
+    receipts = []
+    for job in eph.records(root, include_archive=True, where=same):
+        receipt = job.get("publication") or {}
+        if not (same(job) or same({"repo": job.get("repo"), "pr": receipt.get("pr")})):
+            continue
+        if job.get("hold") is True:
+            raise ValueError(f"job {job.get('name')} was launched with --hold, which only a person lifts")
+        for found in (receipt, job.get("end_publication") or {}):
+            policy = found.get("hold_policy") or {}
+            if (found.get("hold") or policy.get("sources")) and policy.get("release") != INDEPENDENT_REVIEW:
+                raise ValueError(f"the hold job {job.get('name')} recorded is not marked as waiting "
+                                 "only for an independent review")
+            receipts.append(found)
+    return receipts
+
+
+class ReviewRelease:
+    """The end of a held draft that waits for nothing but an independent review.
+
+    st marks the draft ready and removes the hold only when its own records say
+    that it opened this PR, set this very label, and that a review is all the
+    hold waits for. pr_auto_merge.arm calls it after every other gate has passed.
+    A stopped release is safe to repeat: the PR is ready first and unheld last,
+    and a repeat does only what is still missing."""
+
+    def __init__(self, root, review, head, *, gh, approved, run=subprocess.run):
+        self.root, self.review, self.head = root, review, head
+        self.repo, self.pr = review["repo"], int(review["pr"])
+        self.gh, self.run, self.approved = gh, run, approved
+
+    def _check(self, info):
+        """ValueError unless the hold on this PR is st's own and waits only for a review."""
+        from . import hold_comment
+        repo, pr = self.repo, self.pr
+        if not self.approved:
+            raise ValueError("the approve is not proved to come from an agent other than the author")
+        head, base = info.get("head") or {}, info.get("base") or {}
+        if (info.get("number") != pr or info.get("state") != "open" or info.get("merged") is True
+                or not _SHA.fullmatch(self.head or "") or head.get("sha") != self.head
+                or any((side.get("repo") or {}).get("full_name") != repo for side in (head, base))):
+            raise ValueError(f"{self.head!s:.12} is not proved to be the current head of the open PR")
+        if type(info.get("draft")) is not bool:
+            raise ValueError("the draft state is unreadable")
+        if _labels(info) & HOLD_NAMES != {LABEL}:
+            raise ValueError(f"it does not carry exactly the {LABEL} label that st sets")
+        receipts = _publications(self.root, repo, pr)
+        node = info.get("node_id")
+        opened = [r for r in receipts if isinstance(node, str) and node and r.get("verified") is True
+                  and (r.get("hold_policy") or {}).get("node_id") == node
+                  and r["hold_policy"].get("base_ref") == base.get("ref")
+                  and r.get("branch") == head.get("ref")]
+        if not opened:
+            raise ValueError("no job record proves that st opened this PR against this base")
+        if info["draft"] and not any((r.get("hold") or {}).get("draft") is True for r in opened):
+            raise ValueError("st did not open it as a draft for this hold")
+        events = list(_events(self.gh, repo, pr))
+        if any(event["event"] == _REDRAFTED for event in events):
+            raise ValueError("somebody made it a draft again after st opened it")
+        newest, own = _last_labelling(self.gh, repo, pr, events=events), _own_login(self.gh)
+        if (newest is None or newest[1].casefold() != own.casefold()
+                or str((info.get("user") or {}).get("login") or "").casefold() != own.casefold()
+                or not any((r.get("hold") or {}).get("event") == newest[0]
+                           and str(r["hold"].get("actor") or "").casefold() == own.casefold()
+                           for r in receipts)):
+            raise ValueError(f"the {LABEL} label is not proved to be the one st set")
+        # A lead can explain the same label anew without setting it again.
+        said = hold_comment.newest(self.gh, f"repos/{repo}/issues/{pr}/comments", own, "github")
+        words = json.loads(said["body"].splitlines()[0].removeprefix("hold-v1 ")) if said else {}
+        if any(words.get(key) != hold_comment.DEFAULT[key] for key in ("kind", "reason")):
+            raise ValueError("its newest hold-v1 comment gives another reason, or none can be read")
+
+    def plan(self, info):
+        """(the PR as it reads once released, "") or (None, why draft and hold stay)."""
+        try:
+            self._check(info)
+        except Exception as error:  # noqa: BLE001 - an unproved hold is never released
+            return None, ("st keeps the draft and hold for a person: "
+                          f"{str(error)[:200] or type(error).__name__}")
+        return {**info, "draft": False, "labels": [
+            row for row in info["labels"] if row["name"].casefold() != LABEL]}, ""
+
+    def _fresh(self):
+        info, head = _pr(self.gh, self.repo, self.pr)
+        if head != self.head:
+            raise ValueError(f"the head moved to {head[:12]}")
+        return info
+
+    def perform(self) -> str:
+        """Mark ready, then remove the hold, each read back. Returns the receipt."""
+        from .ephemeral import Refused
+        where = f"{self.repo}#{self.pr}"
+        with _release_lock(self.root, self.repo, self.pr):
+            try:
+                info = self._fresh()
+                self._check(info)
+                was_draft = info["draft"]
+                if was_draft:
+                    error = self._mark_ready(info["node_id"])
+                    info = self._fresh()
+                    if info.get("draft") is not False:
+                        raise ValueError(f"the PR did not read back as ready ({error or 'no error'})")
+                    # The label may have become somebody else's in the meantime.
+                    self._check(info)
+            except Exception as error:  # noqa: BLE001 - the label is still on the PR
+                raise Refused(f"review hold release stopped on {where}: {type(error).__name__}: "
+                              f"{str(error)[:200]}; the hold label was not removed") from error
+            error = _api(self.run, "DELETE", f"repos/{self.repo}/issues/{self.pr}/labels/{LABEL}")
+            try:
+                info = self._fresh()
+                if LABEL in _labels(info):
+                    raise ValueError(f"the {LABEL} label still reads back ({error or 'no error'})")
+                if info.get("draft") is not False or "do-not-merge" in _labels(info):
+                    raise ValueError("the PR became a draft or got another hold")
+            except Exception as failure:  # noqa: BLE001 - an unproved PR must not stay unheld
+                raise Refused(f"review hold release unproved on {where}: {type(failure).__name__}: "
+                              f"{str(failure)[:200]}; {self.rehold()}") from failure
+        return (("marked the draft ready and " if was_draft else "")
+                + f"removed the review hold st set on {where} after the approve at "
+                f"{self.head[:12]} (read back)")
+
+    def _mark_ready(self, node) -> str:
+        try:
+            done = self.run(["gh", "api", "graphql", "-f",
+                             "query=mutation($id:ID!){markPullRequestReadyForReview("
+                             "input:{pullRequestId:$id}){pullRequest{id isDraft}}}",
+                             "-f", f"id={node}"], capture_output=True, text=True, timeout=60)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return type(error).__name__      # a lost reply may have committed; the read decides
+        return (done.stderr or done.stdout or "").strip()[:160] if done.returncode else ""
+
+    def rehold(self) -> str:
+        """Put the label back as a review's own hold, which a later approve removes."""
+        try:
+            head = _pr(self.gh, self.repo, self.pr)[1]
+            _note, problem = place(self.root, self.review, head, gh=self.gh, run=self.run)
+        except Exception as error:  # noqa: BLE001 - reported, never assumed held
+            problem = type(error).__name__
+        return (f"the hold is NOT proved restored ({problem[:120]}), set the {LABEL} label by hand now"
+                if problem else f"the {LABEL} label is on the PR again")
+
+
+@contextmanager
+def _release_lock(root, repo, pr):
+    """Two approves at once must not remove a hold set between their reads."""
+    path = _path(root, repo, pr).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield

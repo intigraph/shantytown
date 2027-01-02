@@ -88,7 +88,18 @@ st agent                      one agent
                               and the governor, reports its verdict to the administrator and the
                               item, then is torn down. Over cap it QUEUES a ticket
                               that the job end paths drain, routed by harness cap and --track
-                              share. Tasks can request --max-context-k N in thousands of tokens
+                              share. When the last job exits with no tickets or saved capacity
+                              offers, an eligible non-recruiting pool asks its local administrator
+                              to check ready work. The durable inbox request stays unread after
+                              the live nudge. A pending or unconfirmed request suppresses repeats
+                              for that administrator in the same inbox. Files and Forgejo share
+                              one file inbox. Seeds and message windows use distinct stores.
+                              Routes without keyed delivery (beads and br) skip the
+                              request. Before delivery and again before the live nudge, the
+                              pool checks the original local administrator card, governor
+                              and holds. A failed check cancels an unsent reservation or
+                              leaves an already delivered request in the inbox without a nudge.
+                              Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
                               A queued job follows its item's priority. --priority N puts it above
                               the item, needs --priority-reason TEXT, and is refused below it.
@@ -158,6 +169,8 @@ st agent                      one agent
                               / --decision keep|cycle --by WHO posts one. --json.
   input <agent>               what's in their input box: EMPTY | TYPED | GHOST, with the
                               capture evidence. --clear (typed only) --dismiss. NEVER submits.
+                              UNKNOWN distinguishes ambiguous Codex prompts from missing
+                              prompt styling. NO-BOX means no composer frame was detected.
                               Codex multiline clear verifies the empty placeholder;
                               BUSY refuses editing, and no repaint stays UNKNOWN.
   ask <agent>                 the QUESTION they're blocked on: prompt, the command being
@@ -292,7 +305,8 @@ context_window = 258400
 
 Declare the actual deployment window; transcript model names can omit window
 variants. Role and agent overrides inherit global settings; an agent override takes
-precedence over its role. Use harness windows for mixed-harness crews and agent
+precedence over its role, and an agent override without a `context_window` keeps
+the window its role declares. Use harness windows for mixed-harness crews and agent
 declarations for exceptions. An explicit fleet window would otherwise also apply
 to harnesses whose transcripts report their own capacity. Without an explicit window, Codex uses the server-provided `model_context_window`
 from the same usage record. Claude needs a declaration; missing capacity reports
@@ -373,7 +387,7 @@ with a held-item count in the census. In `shantytown.toml`, `[haul]`
 `frozen_labels` defaults to `["hold", "ceremony", "revision-pinned"]` and
 `frozen_label_prefixes` defaults to `["hold:", "ceremony:", "revision-pinned:"]`.
 Either list can be replaced to declare deployment-specific labels or prefixes;
-matching is case-sensitive. `[haul] frozen_items = ["project-123"]` (default `[]`) also freezes exact item IDs without item writes; IDs start with an ASCII letter or digit and contain only ASCII letters, digits, `_`, `.`, or `-`, and unknown IDs are allowed. Frozen items retain their status, owner and revision.
+matching is case-sensitive. `[haul] receipt_labels` names automatic receipts that are [not ready work](cli-stops.md#ask-records-do-not-enter-worker-hooks). `[haul] frozen_items = ["project-123"]` (default `[]`) also freezes exact item IDs without item writes; IDs start with an ASCII letter or digit and contain only ASCII letters, digits, `_`, `.`, or `-`, and unknown IDs are allowed. Frozen items retain their status, owner and revision.
 
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.
@@ -478,6 +492,11 @@ the slower path. Anything missing drops to respawn, which is still seamless for
 an attached operator. `--no-in-place` forces a respawn when you want the process
 restarted as well as emptied — a wedged runtime, a settings file it must re-read,
 a new model on its card.
+
+While a harness change is pending, the waiter checks input and background
+shells using the process still running in the pane. The replacement launches
+with the harness on the card. A running shell or an unreadable process or
+shell count leaves the replacement request pending.
 
 Before a restart, cycle checks admission under the same account lock used by
 launches. A replacement reuses its own live local slot; at the cap that permits
@@ -1150,7 +1169,8 @@ The contract, because a program depends on it:
   `quipu_read_budget.open_read`, which carries reads only; writes and interactive commands
   (`st anchor`, `st work item show`, `st go`) never carry it. A shed read is UNKNOWN with its retry
   time, never an empty or green value, and further background reads skip the network until
-  Retry-After expires (`quipu_busy`). The header has no effect until the server enables
+  Retry-After expires (`quipu_busy`). A deferral sweep stops immediately on a 429 or local busy
+  refusal. It releases nothing until a later sweep completes its read. The header has no effect until the server enables
   `read_admission_wait_ms`.
 
 The same background context sets `SEEDS_PRIORITY=background` for `sd` read

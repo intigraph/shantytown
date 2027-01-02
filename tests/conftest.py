@@ -255,6 +255,94 @@ def dead_forge_transport(_no_real_fleet, monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _no_wait_for_the_disk():
+    """A test's files need not survive a power cut, and no test can see whether they
+    would. Each job record write syncs a file and its folder, so the serial suite
+    spent minutes waiting for the runner's disk, and how many depended on the disk.
+    A bad descriptor is still refused. Child processes keep the real call, and a
+    test of the call itself patches it or watches a child."""
+    import os
+    patch = pytest.MonkeyPatch()
+    patch.setattr(os, "fsync", lambda fd: os.fstat(fd) and None)
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_wait_for_a_fixture_server():
+    """`shutdown()` returns when the serving thread next looks, by default twice a
+    second. Every test with a local server waited for that look, about half a second
+    each on any runner. A caller that names its own interval keeps it."""
+    import socketserver
+    real = socketserver.BaseServer.serve_forever
+    patch = pytest.MonkeyPatch()
+    patch.setattr(socketserver.BaseServer, "serve_forever",
+                  lambda self, poll_interval=0.01: real(self, poll_interval))
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_translation_lookup():
+    """The commands have no translations, but argparse looked for a file of them for
+    every option of every parser a test built: tens of thousands of path lookups a
+    minute. C ends that search at once, and keeps the messages of git in English."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv("LANGUAGE", "C")
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _nested_pytest_keeps_its_own_temp_root(tmp_path_factory):
+    """A pytest that a test starts must not clean up after other runs.
+
+    On exit pytest deletes all but the last three runs of its user. In the second of
+    two suite runs, a small nested pytest was the fourth run, so the test that started
+    it waited while it deleted the files of the whole first run. On a slow disk that
+    took longer than the limit of one test, which ends the xdist worker with no more
+    than "node down". Below this run's own folder there are no other runs to find."""
+    patch = pytest.MonkeyPatch()
+    # mktemp first: it settles this run's own folder before the variable changes.
+    patch.setenv("PYTEST_DEBUG_TEMPROOT", str(tmp_path_factory.mktemp("nested-pytest")))
+    yield
+    patch.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _interpreter_asked_once():
+    """Rendering one settings file starts this interpreter about eight times to ask
+    whether it can import the package. The answer is the same for the whole run, so
+    it is asked once, here, before any test can patch what the question uses. Any
+    other interpreter is still asked each time. Yields the real check, for its tests."""
+    import sys
+    from shantytown import runtime
+    real, this = runtime._usable, sys.executable
+    answer = real(this)
+    patch = pytest.MonkeyPatch()
+    patch.setattr(runtime, "_usable", lambda py: answer if py == this else real(py))
+    yield real
+    patch.undo()
+
+
+@pytest.fixture(scope="session")
+def one_commit_checkout(tmp_path_factory):
+    """The checkout of `o/n` that the spawn fixtures copy: one empty commit, one
+    remote. Building it takes three git processes, and two thousand tests need one.
+    Copy it, never change it."""
+    import subprocess
+    src = tmp_path_factory.mktemp("one-commit") / "checkout"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(src), "remote", "add", "origin",
+                    "https://github.com/o/n.git"], check=True)
+    for sample in (src / ".git" / "hooks").glob("*.sample"):
+        sample.unlink()
+    return src
+
+
 @pytest.fixture(autouse=True)
 def _not_inside_a_job(monkeypatch):
     """Jobs run this suite too, and there every cleanup test would be refused.
@@ -328,11 +416,25 @@ def _no_merge_queue_failures(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_review_evidence(monkeypatch):
+    """A reap pass reads the pull request of a lost review. A test that leaves one in its
+    ledger must not ask the real forge or verdict store about it; tests of the evidence
+    install a recorded forge of their own."""
+    from shantytown import lost_review_evidence
+    def refuse(*_args):
+        raise RuntimeError("no forge in the test suite")
+    monkeypatch.setattr(lost_review_evidence, "_api_for", refuse)
+    monkeypatch.setattr(lost_review_evidence, "_signed_for", lambda _root: refuse)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_metrics_prefix_notice(monkeypatch):
     """The prefix fallback is said once per process. Without a reset, whether a
     test's stderr carries the line would depend on which test ran first."""
-    from shantytown import deployment_values
+    from shantytown import deployment_values, pr_title_fixed
     monkeypatch.setattr(deployment_values, "_prefix_notice_given", False)
+    monkeypatch.setattr(deployment_values, "_deprecated_noticed", set())
+    monkeypatch.setattr(pr_title_fixed, "_notice_given", False)
 
 
 @pytest.fixture(autouse=True)
