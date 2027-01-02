@@ -182,11 +182,26 @@ def test_github(github, monkeypatch, at_once, origin, kind, shown, host):
     assert result.armed is lands(origin, kind, shown), result.out
 
 
-def test_github_lands_an_ordinary_job_without_reading_its_history(github):
-    """The control: no hold, so nobody has to release anything."""
+def test_github_lands_an_ordinary_job_after_one_read_of_its_history(github, monkeypatch):
+    """The control: no hold, so nobody has to release anything and no comment is read for it."""
     github.put('own', complete())
-    github.fake.events = None                                 # a read of it would fail
+    github.fake.events = [dict(id=5, event='labeled', label=dict(name='keep'), created_at=iso(SET))]
+    monkeypatch.setattr(hold_comment, 'notices', lambda *a: pytest.fail('read the comments'))
+    asked, gh = [], github.fake.gh
+    github.fake.gh = lambda path: asked.append(path) or gh(path)
     assert github.go(False).armed
+    assert len([path for path in asked if '/events?' in path]) == 1
+
+
+@pytest.mark.parametrize('events,why', [
+    (None, 'the label history could not be read'),
+    ([dict(id=5, event='labeled', label=None, created_at=iso(SET))], 'the label history is ambiguous'),
+    ([dict(id=5, event='unlabeled', label=dict(name='hold'), created_at=iso(SET))], 'that was not set before')])
+def test_a_history_that_proves_nothing_holds_a_head_without_any_recorded_hold(github, events, why):
+    github.put('own', complete())
+    github.fake.events = events
+    result = github.go(False)
+    assert not result.armed and why in str(result.out)
 
 
 def test_github_holds_a_job_without_a_record_until_it_is_released(github):
@@ -227,8 +242,10 @@ DETAILS['order'] = dict(kind='order', reason='waits for another change', until='
 @pytest.mark.parametrize('origin', ['asked', 'self', None])
 def test_an_approve_without_any_hold_lands(drain, place, monkeypatch, origin):  # noqa: F811
     place('other', complete())
-    drain.fake.timeline = OSError('not needed')
     approved(drain.tracker, origin, monkeypatch)
+    drain.fake.timeline = OSError('forge')
+    unknown_hold(drain.run(), 'the label history could not be read (OSError: forge)')
+    drain.fake.timeline = [push(3, SHA, 500), label(4, True, 600, 'keep')]
     assert drain.run().merged
 
 

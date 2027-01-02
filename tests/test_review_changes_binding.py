@@ -9,6 +9,7 @@ has a control that shows the same fixture still arms or posts when it should.
 from forge_fixtures import GITHUB
 from datetime import datetime, timezone
 import json
+import time
 from subprocess import CompletedProcess
 from types import SimpleNamespace
 
@@ -54,11 +55,16 @@ class ReviewForge(Forge):
     def label_event(self, what, name):
         """Every label write leaves one with its time, a removal by st as well."""
         self.events.append({"id": 900 + len(self.events), "event": what, "label": {"name": name},
-                            "created_at": datetime.now(timezone.utc).isoformat(),
+                            "created_at": self.stamp(),
                             "actor": {"login": self.login}})
 
+    @staticmethod
+    def stamp():
+        """The forge's own clock, in whole seconds. A test moves it with time.time."""
+        return datetime.fromtimestamp(int(time.time()), timezone.utc).isoformat()
+
     def comment(self, body, at=None, **over):
-        at = at or datetime.now(timezone.utc).isoformat()
+        at = at or self.stamp()
         self.issue_comments.append({**dict(
             id=len(self.issue_comments) + 1, body=body, user={"login": self.login},
             author_association="MEMBER", created_at=at, updated_at=at), **over})

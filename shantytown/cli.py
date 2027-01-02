@@ -5912,8 +5912,9 @@ def _spawn_other_holds(a, rec, head, *, gh):
 
     The question of every landing (required_review), as a function of one PR read."""
     ev = dict(forge=providers.DEFAULT, repo=rec["repo"], pr=int(rec["pr"]), head=head, item=None)
-    state = _landing_required(a, ev, _spawn_approving(rec, head, asked=True), release_only=True, api=lambda: gh)
-    return lambda info: str(state(info, None)[1])
+    state = _landing_required(a, ev, _spawn_approving(rec, head, asked=True), release_only=True, api=lambda: gh,
+                              removing=True)
+    return lambda info: state(info, None)[1]
 
 
 def _spawn_release_own_hold(a, rec, head, *, gh=None, run=None):
@@ -6360,8 +6361,8 @@ def _spawn_veto(a, repo, pr, node_id, head, *, gh, quipu=None):
     return veto
 
 
-def _spawn_released(a, repo, pr, head, *, gh, approving=None):
-    """Raise MergeHeld while a hold in the job records of this GitHub head stands.
+def _spawn_released(a, repo, pr, head, *, gh, approving=None, removing=False):
+    """Raise MergeHeld while a hold in the job records or in the label history of this head stands.
 
     The gates above read the label, and a lost label is no release. Whether the head
     is reviewed is theirs to say; this is the other question, directly before the
@@ -6369,7 +6370,7 @@ def _spawn_released(a, repo, pr, head, *, gh, approving=None):
     from .forge_lifecycle import refuse_unreviewed
     ev = dict(forge=providers.DEFAULT, repo=repo, pr=pr, head=head, item=None)
     refuse_unreviewed(gh(f"repos/{repo}/pulls/{pr}"),
-                      _landing_required(a, ev, approving, release_only=True, api=lambda: gh))
+                      _landing_required(a, ev, approving, release_only=True, api=lambda: gh, removing=removing))
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
@@ -6447,7 +6448,7 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
         # Asked last, so that it sees what the slow gates before it left.
         if why := stands():
             return why
-        _spawn_released(a, repo, pr, head, gh=gh,
+        _spawn_released(a, repo, pr, head, gh=gh, removing=release is not None and release.planned,
                         approving=approval and _spawn_approving(approval, head, asked=True))
         return ""
 
@@ -11975,7 +11976,7 @@ def _landing_reviews(a, ev, cfg, approving=None):
     return objection
 
 
-def _landing_required(a, ev, approving=None, *, release_only=False, api=None):
+def _landing_required(a, ev, approving=None, *, release_only=False, api=None, removing=False):
     """What demands a first review of this head or still holds it, with this host's readers."""
     from . import ephemeral as eph, pr_events as pe, required_review
 
@@ -12011,7 +12012,7 @@ def _landing_required(a, ev, approving=None, *, release_only=False, api=None):
             return None if getattr(card, "retired", None) else card.role
         return required_review.state(ev, info, git=git, mode=mode, records=records,
                                      tracker=lambda: _tracker(a), approving=approving, role_of=role_of,
-                                     api=api or (lambda: _lifecycle_api(ev)), release_only=release_only)
+                                     api=api or (lambda: _lifecycle_api(ev)), release_only=release_only, removing=removing)
     return state
 
 

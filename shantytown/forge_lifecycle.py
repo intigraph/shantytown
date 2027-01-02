@@ -113,11 +113,13 @@ class MergeHeld(Vetoed):
     for now. It is never a settled outcome: the caller offers the same landing
     again once the hold is lifted."""
 
-    def __init__(self, reason, *, unreadable=False, person=False):
+    def __init__(self, reason, *, unreadable=False, person=False, waits=False, used=False):
         super().__init__(reason)
         self.unreadable = unreadable
         #: Nothing but somebody's decision moves it, so the drain files an item.
         self.person = person
+        #: As in hold_release.Open, for the caller that has just removed a label.
+        self.waits, self.used = waits, used
 
 
 def refuse_held(repo):
@@ -199,7 +201,8 @@ def refuse_unreviewed(info, required, git=None):
     if state == required_review.REQUIRED:
         raise ReviewRequired(why)
     if state:
-        raise MergeHeld(why, unreadable=state == required_review.UNKNOWN, person=getattr(why, 'person', False))
+        raise MergeHeld(why, unreadable=state == required_review.UNKNOWN, **{
+            key: getattr(why, key, False) for key in ('person', 'waits', 'used')})
 
 
 def _git(checkout, run):

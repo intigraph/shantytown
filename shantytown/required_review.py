@@ -13,10 +13,12 @@ review is read again. The label and the draft state are not among them: they are
 what got lost. A place that cannot be read is UNKNOWN, never "not required".
 
 A reviewed head is not a released one. Whether the holds in the records of this
-pull request have ended is asked separately (hold_release), review or not.
+pull request have ended is asked separately (hold_release), review or not. So is
+what the label itself says, also when no record shows a hold.
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 
@@ -36,8 +38,9 @@ class Unread(Exception):
 
 
 class Why(str):
-    """`person`: this landing goes on only after somebody acts, so a decision item names it."""
-    person = False
+    """`person`: this landing goes on only after somebody acts, so a decision item names it.
+    `waits` and `used` are those of hold_release.Open."""
+    person = waits = used = False
 
 
 def _why(error):
@@ -231,11 +234,13 @@ def _item(tracker, item):
     return ''
 
 
-def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None, release_only=False):
+def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None, release_only=False,
+          removing=False):
     """('', '') when this head may land, else (REQUIRED, HELD or UNKNOWN, why).
 
-    Two questions, for every landing on either forge: is this head reviewed, and are
-    the holds in its records released? An answer to one never answers the other.
+    Three questions, for every landing on either forge: is this head reviewed, are the
+    holds in its records released, and does the hold label itself still stand for
+    somebody? An answer to one never answers another.
 
     `info` is the forge's pull request, `git` runs git in a checkout that has
     its base and head (None leaves the protected paths out, for a preview),
@@ -244,7 +249,8 @@ def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None
     client that reads the label history, `role_of(name)` the crew role of the person
     whom a root-owned policy names as the administrator. `approving` is the APPROVE of the review job that is landing this head,
     as in review_gate.recorded. `release_only`: the forge's own gate asks for the
-    review (GitHub), and only the second question is left."""
+    review (GitHub), and only the other questions are left. `removing`: st asks for the
+    removal of its own label, which `info` still shows."""
     repo, pr, branch = ev['repo'], ev['pr'], (info.get('head') or {}).get('ref')
     writer, where = pr_events.job_of_branch(branch), f"{ev['repo']}#{ev['pr']} at {ev['head'][:12]}"
     unread, needed = [], []
@@ -262,8 +268,27 @@ def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None
         return _launch(ev, branch, records(), [] if rows is None else rows.exact())
 
     holds, items, seen = ask('launch record', launch, (None, [], []))
+    read = functools.cache(lambda: hold_release.look(api, ev))
+
+    def result(kind, text, left=None, *, person):
+        why = Why(text)
+        shown = pr_hold.labelled(info) or info.get('draft') is not False
+        why.person = person and not shown
+        if left:
+            why.waits, why.used = left.waits, left.used
+        return kind, why
+
+    def lands():
+        # Every way to a landing ends here. A hold label that somebody set again is in
+        # no record, so a head without a recorded hold landed on its removal by st.
+        left = hold_release.standing(read, info, removing=removing)
+        if not left:
+            return '', ''
+        return result(UNKNOWN if left.unknown else HELD, f'{where}: {left.holds} is not released: {left.missing}. '
+                      f'To release it, {left.action}', left, person=left.person)
+
     if release_only and not unread and not holds:
-        return '', ''
+        return lands()
     rows, note = [], ''
     try:
         rows = review_gate.recorded(tracker(), repo, pr, approving)
@@ -274,30 +299,24 @@ def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None
 
     def open_holds(asked):
         return holds and hold_release.unreleased(
-            ev, info, holds, asked=asked, api=api, role_of=role_of, tracker=tracker,
+            ev, info, holds, asked=asked, read=read, role_of=role_of, tracker=tracker,
             seen=[*seen, *(row['at'] for row in rows if row['head'] == ev['head'] and row['at'])],
             comments=lambda item: _read_item(tracker(), item)[2])
-
-    def result(kind, text, person):
-        why = Why(text)
-        shown = pr_hold.labelled(info) or info.get('draft') is not False
-        why.person = person and not shown
-        return kind, why
 
     if reviewed:
         if unread:
             return result(UNKNOWN, f'{where}: whether a hold still stands is UNKNOWN; could not read '
-                          f"{', '.join(unread)}. Repair that read", False)
+                          f"{', '.join(unread)}. Repair that read", person=False)
         left = open_holds(asked_for(rows, ev['head'], writer))
         if not left:
-            return '', ''
+            return lands()
         if proven is None:
             # An APPROVE that could not be read may be all that a review hold waits for.
             return result(UNKNOWN, f'{where}: {left.holds} is not released: {left.missing}; could not read '
-                          f'{note}. Repair that read, or {left.action}', False)
+                          f'{note}. Repair that read, or {left.action}', person=False)
         return result(UNKNOWN if left.unknown else HELD,
                       f'{where}: {left.holds} is not released: {left.missing}. To release it, {left.action}',
-                      left.person and (proven or not any(hold.coming for hold in holds)))
+                      left, person=left.person and (proven or not any(hold.coming for hold in holds)))
 
     needed.append(ask('repository review policy', mode))
     if git:
@@ -310,12 +329,12 @@ def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None
     needed = '; '.join(why for why in needed if why)
     silent = [] if needed else [f'launch record ({hold.silent})' for hold in holds or () if hold.silent]
     if not needed and not unread and not silent:
-        return '', ''
+        return lands()
     # What the review alone would leave open. The one that is asked for now counts.
     left = open_holds(True)
     after = f' The review does not release {left.holds}: {left.missing}. After it, {left.action}' if left else ''
     if needed and proven is False:
-        return result(REQUIRED, f'{where}: independent review required: {needed}; {note}.{after}', False)
+        return result(REQUIRED, f'{where}: independent review required: {needed}; {note}.{after}', person=False)
     person = proven is False and not unread and not any(hold.coming for hold in holds) and (
         not left or left.person)
     unread += silent
@@ -325,4 +344,4 @@ def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None
     return result(UNKNOWN, (f'{where}: ' + (
         f'independent review required: {needed}; ' if needed else 'whether this head needs a review is UNKNOWN; ')
         + f"could not read {', '.join(unread)}. Repair that read, "
-        'or let a review job APPROVE exactly this head.' + after), person)
+        'or let a review job APPROVE exactly this head.' + after), person=person)

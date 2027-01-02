@@ -45,6 +45,8 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
+        if path.startswith('repos/o/n/issues/7/events?'):
+            return []                                         # nobody ever set the hold label
         if path.startswith('repos/o/n/issues/') and path.endswith('/comments?per_page=100'):
             return self.issue_comments
         if path.startswith('repos/o/n/pulls/7/files?per_page=100&page='):
@@ -57,7 +59,7 @@ class Forge:
         if argv[1:3] == ['pr', 'merge']:
             self.calls.append(argv)
             assert '--admin' not in argv
-            assert argv[argv.index('--match-head-commit') + 1] == HEAD
+            assert argv[argv.index('--match-head-commit') + 1] == self.info['head']['sha']
             if self.after == 'auto': self.node['autoMergeRequest'] = {'enabledAt': 'now'}
             elif self.after == 'queue': self.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1'})
             elif self.after == 'merged': self.node.update(state='MERGED', merged=True, mergeCommit={'oid': 'b'*40})

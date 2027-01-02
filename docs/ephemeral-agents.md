@@ -5523,7 +5523,8 @@ proved, and otherwise keeps draft and hold and names the reason in the result:
 Each step is read back. If st stops before the label is gone, the pull request is
 still held, and the next approve does only what is missing. If the head moves or a
 change request arrives while the label is being removed, st sets the label again as
-a review's own hold. If the forge refuses the arm afterwards, the pull request is
+a review's own hold. It removes that one only when the ten minutes of the first
+removal are over (see [Reviewed is not released](#reviewed-is-not-released)). If the forge refuses the arm afterwards, the pull request is
 ready and unheld, and the next ordinary pass or a lead arms it.
 
 On Forgejo an approve never releases a draft or a hold: there is no queue that
@@ -5535,7 +5536,9 @@ An approve answers "was this head reviewed". It never answers by itself "was the
 released". Every landing on Forgejo, and every auto-merge, queue entry or merge job on
 GitHub, asks both questions at the head it lands, last of all before the write. The
 second one is asked whenever a record of the pull request shows a hold (its launch, its
-publication or its end publication), also when the label and the draft are gone:
+publication or its end publication), also when the label and the draft are gone. A
+third question needs no record: whether the label history shows a hold that somebody set
+again and that a removal by st may have ended. The table is about the second one:
 
 | The record shows | What releases this head |
 |---|---|
@@ -5568,26 +5571,39 @@ publication or its end publication), also when the label and the draft are gone:
   The same applies when an approve opens a draft that waited only for its review:
 
   ```text
-  hold-removal-v1 {"forge":"github","repo":"OWNER/REPO","pr":NUMBER,"head":"HEAD","event":ID,"note":"..."}
+  hold-removal-v1 {"forge":"github","repo":"OWNER/REPO","pr":NUMBER,"head":"HEAD","event":ID,"attempt":"RANDOM","note":"..."}
   ```
 
-  `event` is the label event that set the label. If the comment cannot be written, or does
-  not read back as written, the label stays and the result says so. A landing on any host
-  first reads the label history, and only then the comments. The comment is older than
-  the removal, so whoever sees the removal also finds the comment, also when st stopped
-  right after it. What such a comment does:
-  - The removal that ended the labelling with this event is no release, whatever else the
-    comment says and whoever wrote it. A head that no other hold keeps still lands, and so
-    does one whose only hold is answered by an asked-for approve.
-  - It can only hold. It never releases anything and replaces no review or disposition.
-  - One that is broken, edited or names an event that the history does not show makes the
-    release UNKNOWN, and the head stays held. So do comments that could not be read
-    completely; on GitHub their number must match the pull request's own count.
-  - Setting the label again starts a new labelling. Its removal without such a comment is a
-    release as before, and a broken comment from before it no longer counts.
+  `event` is the label event that set the label. The comment opens a window: ten minutes
+  from its own time on the forge, and five seconds before it. Each attempt writes its own
+  comment and removes the label only inside that window. st looks at a clock that also
+  counts the sleep of the host, and after eight minutes it removes nothing. The label also
+  stays if the comment does not read back, if auto-merge is on, or if the pull request is
+  in the merge queue, because then the forge would land the head without asking st.
+- **No removal inside a window is a release**, whoever did it and whichever label it ended.
+  A person who removes the label in these minutes has to set it and remove it once more
+  later. The held line says from what time on a removal counts.
+- **Nothing lands while a window is open**, because the removal may still be on its way.
+  Only the process whose own removal has returned goes on at once, after it has read the
+  history and the comments again. If st stops there, or if the reply is lost, the next pass
+  behind the window lands the head. Nobody has to act, unless another hold stands.
+- **A hold that was perhaps used up stands.** A forge cannot remove a label on a condition.
+  A person can take the label off and set it again just before the removal by st arrives,
+  and that removal then ends the new label. So each landing looks for a removal inside a
+  window that ended anything else than exactly the label event which every comment of that
+  window names. Such a head is held, also without any recorded hold, at every later head,
+  and after st has set and removed a label of its own. It ends when the label is set again
+  and removed outside every window. If st is still there, it puts the label back. That one
+  belongs to the person: st keeps no record of it, and no approve removes it.
+- **Every landing reads the label history for this**, first the history and then the
+  comments. A pull request on which nobody ever set the hold label costs that one read and
+  no read of the comments. A history or a list of comments that could not be read
+  completely, or that is ambiguous, keeps the head held, also when no job recorded a hold.
+  On GitHub the number of comments must match the pull request's own count.
+- **Such a comment can only hold.** Anybody can write one. It releases nothing and replaces
+  no review or disposition. One that is broken or edited names no label event, so a removal
+  inside its window leaves a hold that stands.
 
-  After the removal st asks once more, and a hold that came in between gets the label
-  back. That is a help for people. Nothing rests on it.
 - **Only the administrator ends a decision hold, and only with a signature.** The author
   name on a comment proves nothing, because the writer chooses it. Where all agents
   share one Unix user and one signing key, that key proves the host and not the person.
@@ -5628,20 +5644,31 @@ label once at that head and remove it again. No record becomes "no hold" by its 
   not who did it. So st does not say who.
 - The time of a signed disposition is the one that the store named in the policy
   recorded. The signature covers only the deadline before which it was recorded.
-- A forge cannot remove a label on a condition. If another hold comes between st's last
-  question and its removal, the label can be off while that hold stands, and it stays
-  off if st stops there. The head is still held, because that removal is no release.
-  Only the label does not show it.
-- A removal by an older st has no `hold-removal-v1` comment, so it still reads as a
-  release. Update st on every host that removes labels.
+- The ten minutes are a limit for st and not for the forge. If the forge carries out a
+  removal after the window, because it kept the request that long, or because the host or its
+  virtual machine was stopped between the last look at the clock and the sending, that
+  removal reads as a release by a person.
+- Whether a window is still open is asked of this host's clock, and the window has the time
+  of the forge. A host whose clock is ahead can land before the window is over. One that is
+  behind waits longer.
+- Who lands without reading these comments can land inside a window and after a hold was
+  used up: a person, another merge tool, or an older st. An older st also removes labels
+  without such a comment, and that still reads as a release. Update st on every host that
+  lands or removes labels.
 - st cannot see that somebody deleted such a comment, or edited it so that no line of it
-  starts with `hold-removal-v1`. The removal then reads as a release.
-- If a forge answers with the label history from after the removal and, a moment later,
-  with both the comments and their number from before it, st cannot tell.
-- If st stopped after the comment and before the removal, a removal of that same label by
-  hand is no release either. The held line then asks to set the label again and remove it.
-- Anybody who can comment can hold a release this way, until the label is set again or
-  the comment is deleted.
+  starts with `hold-removal-v1`. Its window is then gone.
+- If a forge shows a removal or a comment late, st judges by what it was shown. On GitHub
+  the number of comments gives away a list that is behind, but not if that number is behind
+  too. A label history that is behind gives itself away only if it ends with a label that
+  the pull request does not carry.
+- After a refusal st sets the label, and the newest label event under its own login counts
+  as its own. If a person with the same login sets the label in the same moment, the forge
+  records one event, and st takes it for its own. Nor does the forge record anything when a
+  person sets a label that is already there. To keep a head held past the approve, launch
+  with `--hold`, or remove the label and set it again.
+- A hold that is set after a landing took its last look does not stop that landing.
+- Anybody who can comment can hold a head for ten minutes, and longer if the label is
+  removed in that time.
 - The hold of a job that repaired another job's branch is seen only on the host that
   ran it.
 

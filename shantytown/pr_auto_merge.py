@@ -572,8 +572,11 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     try:
         state, line = admit()
     except Vetoed as error:
+        if getattr(error, "waits", False):
+            # Every pass asks the same question, and the answer changes by itself.
+            raise eph.Refused(f"{error}; the PR is ready and its review hold is removed") from error
         # Other passes arm a ready PR without a hold, so a veto needs its label back.
-        raise eph.Refused(f"{error}; {review_release.rehold()}") from error
+        raise eph.Refused(f"{error}; {review_release.rehold(getattr(error, 'used', False))}") from error
     except Exception as error:
         raise eph.Refused(f"{type(error).__name__}: {error}; the PR is ready and its review hold is "
                           "removed, so the next ordinary pass or a lead arms this head") from error
@@ -624,6 +627,15 @@ def _enable(repo, pr, head, *, read_back, run, dry_run, veto=None):
     if state == "unarmed":
         raise eph.Refused(line + "; exit 0 alone does not prove admission")
     return state, line
+
+
+def refuse_armed(info, repo, pr, head, *, run):
+    """Refused while the forge could land this head by itself as soon as its label goes."""
+    node = _read_node(repo, pr, head, run=run, node_id=info.get("node_id"),
+                      branch=(info.get("base") or {}).get("ref"))
+    if "autoMergeRequest" not in node or node["isInMergeQueue"] or node["autoMergeRequest"] is not None:
+        raise eph.Refused("auto-merge is on or the PR is in the merge queue, so the forge would land it "
+                          "without another question; switch that off first")
 
 
 def held_arm(repo, pr, head, *, gh, run=None):

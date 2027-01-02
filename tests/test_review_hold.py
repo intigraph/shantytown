@@ -108,7 +108,7 @@ def test_approve_at_the_current_head_removes_only_sts_own_hold(tmp_path):
 def test_approve_at_a_newer_head_removes_sts_hold(tmp_path):
     f = ReviewForge()
     refuse(f, tmp_path)
-    f.info["head"]["sha"] = NEW
+    f.info["head"]["sha"] = f.node["headRefOid"] = NEW
     _notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, NEW, gh=f.gh, run=f.run)
     assert problem == "" and labels(f) == []
 
