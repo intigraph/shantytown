@@ -41,6 +41,7 @@ class Delivery:
         self.root, self.answer = root, answer
         self.events, self.woke, self.evidence = FilesEvents(root / "events"), [], []
         self.cards, self.up = _route(CARDS, set(up))
+        self.assignee = None
 
     def wake(self, name, text):
         self.woke.append((name, text))
@@ -53,11 +54,26 @@ class Delivery:
         return eph.finish(self.root, rec["name"], verdict, "1. a bug", "report", now=NOW,
                           persist_event=self.events.persist, comment=lambda *a: None,
                           create_evidence=evidence, schedule_teardown=lambda name: None,
-                          card_of=self.cards, is_up=self.up, wake=self.wake)
+                          card_of=self.cards, is_up=self.up, wake=self.wake,
+                          assignee_of=lambda item: self.assignee)
 
     def saved(self, to=None):
         rows = [json.loads(p.read_text()) for p in self.events.root.glob("ev-*.json")]
         return [r for r in rows if to is None or r["to"] == to]
+
+
+def stop(root, d, me="lead"):
+    """What the stop hook of `me` shows: routine results retired, the rest drained."""
+    shown = pending_for_stop(root, d.events, me, d.cards(me).role)
+    return d.events.drain(me, lambda e: e.id in {x.id for x in shown})
+
+
+class Stopped(BaseException):
+    """The controller's pass is killed here."""
+
+
+def killed(*a, **k):
+    raise Stopped
 
 
 def review(root, f, *, head=HEAD, **fields):
@@ -95,14 +111,39 @@ def test_changes_on_a_held_draft_reach_the_requesting_lead(tmp_path, labels):
     assert name == "lead" and "held draft" in text and "a bug" not in text
 
 
-def test_an_undelivered_wake_leaves_the_event_for_the_next_stop(tmp_path):
-    d = Delivery(tmp_path, answer=False)
+@pytest.mark.parametrize("answer,said", [(False, "NOT delivered"), (None, "UNVERIFIED")])
+def test_an_undelivered_wake_leaves_the_event_for_the_next_stop(tmp_path, answer, said):
+    d = Delivery(tmp_path, answer=answer)
     rec = review(tmp_path, forge())
     _, problems = d.end(rec)
-    assert any("NOT delivered" in p for p in problems)
+    assert any(said in p for p in problems)
     # The stop hook retires lifecycle results; this one must survive it.
-    (event,) = pending_for_stop(tmp_path, d.events, "lead", "lead")
+    (event,) = stop(tmp_path, d)
     assert event.frm == rec["name"]
+    d.end(rec)
+    assert stop(tmp_path, d) == [] and len(d.saved()) == len(d.woke) == 1
+
+
+def test_each_review_round_of_a_held_draft_tells_its_lead(tmp_path):
+    """Two rounds at successive heads, both asked for by one lead, were both
+    filed as handled. Each is its own job, so each is one notice."""
+    f, d = forge(), Delivery(tmp_path, answer=False)
+    for head in (OLD, HEAD):
+        f.info["head"]["sha"] = head
+        rec = review(tmp_path, f, head=head)
+        for _ in range(2):
+            d.end(rec)
+        (event,) = stop(tmp_path, d)
+        assert event.frm == rec["name"] and "held draft" in event.detail and head in event.detail
+    assert [name for name, _ in d.woke] == ["lead", "lead"] and len(d.saved()) == 2
+
+
+def test_a_review_nobody_asked_for_reaches_the_lead_that_holds_the_item(tmp_path):
+    d = Delivery(tmp_path)
+    d.assignee = "lead"
+    d.end(review(tmp_path, forge(), spawned_by="operator"))
+    (event,) = d.saved()
+    assert event["to"] == "lead" and "held draft" in event["detail"] and len(d.woke) == 1
 
 
 @pytest.mark.parametrize("fields,up", [
@@ -483,20 +524,82 @@ def test_an_unreadable_delivery_record_is_reported_and_read_again(tmp_path, queu
 def test_a_pass_stopped_before_its_wake_is_finished_once(tmp_path, queued, monkeypatch):
     """The event is out, but an idle lead reaches no stop that would read it."""
     _rec_, d = queued.start()
-
-    class Stopped(BaseException):
-        pass
-
-    def stopped(*a):
-        raise Stopped
     with monkeypatch.context() as m:
-        m.setattr(eph, "claim_wake", stopped)
+        m.setattr(eph, "claim_wake", killed)
         with pytest.raises(Stopped):
             queued.sweep()
     assert len(d.saved()) == 1 and d.woke == []
     for _ in range(2):
         assert queued.sweep() == []
     assert len(d.saved()) == 1 and [name for name, _ in d.woke] == ["lead"]
+
+
+# The event is out before the ledger holds the reading it was sent on. A lead
+# that stopped in between had its notice retired as a routine result: nobody saw
+# it, and the next pass found it delivered and sent nothing.
+
+@pytest.mark.parametrize("read,note", [(None, "held draft"), (unread, "draft state UNKNOWN")])
+@pytest.mark.parametrize("where", ["claim_wake", "wake"])
+def test_a_lead_that_stops_after_a_stopped_pass_sees_the_notice_once(
+        tmp_path, queued, monkeypatch, where, read, note):
+    """Killed before the wake was claimed, and after that but before it was sent."""
+    rec, d = queued.start()
+    reading = [read] if read else []
+    with monkeypatch.context() as m:
+        m.setattr(*((eph, "claim_wake") if where == "claim_wake" else (d, "wake")), killed)
+        with pytest.raises(Stopped):
+            queued.sweep(*reading)
+    assert eph.read(tmp_path, rec["name"])["held_changes"] == eph.HELD_QUEUED
+    (event,) = stop(tmp_path, d)
+    assert event.frm == rec["name"] and note in event.detail
+    for _ in range(2):
+        assert queued.sweep(*reading) == [] and stop(tmp_path, d) == []
+    assert len(d.saved()) == 1 and d.woke == []     # seen at the stop: no wake on top
+    assert eph.read(tmp_path, rec["name"])["held_changes"] in (eph.HELD_DRAFT, eph.HELD_UNKNOWN)
+
+
+@pytest.mark.parametrize("answer", [True, False, None])
+def test_a_lead_that_stops_before_the_reading_is_saved_loses_nothing(
+        tmp_path, queued, monkeypatch, answer):
+    """No crash here: the lead's stop runs between the wake and the ledger write."""
+    rec, d = queued.start()
+    d.answer, shown, save = answer, [], cli._spawn_record_landing
+
+    def stop_then_save(*a, **k):
+        shown.extend(stop(tmp_path, d))
+        return save(*a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_spawn_record_landing", stop_then_save)
+        queued.sweep()
+    # A confirmed wake is the delivery; any other answer leaves it to the stop.
+    assert [e.frm for e in shown] == ([] if answer else [rec["name"]])
+    for _ in range(2):
+        assert queued.sweep() == [] and stop(tmp_path, d) == []
+    assert len(d.saved()) == len(d.woke) == 1
+
+
+@pytest.mark.parametrize("answer", [False, None])
+def test_an_unconfirmed_queued_notice_waits_for_a_later_stop(tmp_path, queued, answer):
+    rec, d = queued.start()
+    d.answer = answer
+    for _ in range(2):
+        queued.sweep()
+    (event,) = stop(tmp_path, d)
+    assert event.frm == rec["name"] and stop(tmp_path, d) == []
+    assert len(d.saved()) == len(d.woke) == 1
+
+
+def test_a_notice_overtaken_by_the_lifecycle_is_retired(tmp_path, queued, monkeypatch):
+    """The draft was finished before the next pass, so the fix round starts and
+    the notice asks for nothing any more."""
+    _rec_, d = queued.start()
+    with monkeypatch.context() as m:
+        m.setattr(eph, "claim_wake", killed)
+        with pytest.raises(Stopped):
+            queued.sweep()
+    queued.row["draft"] = False
+    assert queued.sweep() == []
+    assert stop(tmp_path, d) == [] and d.woke == []
 
 
 @pytest.mark.parametrize("spawner", ["boss", "lead"])

@@ -5373,7 +5373,9 @@ With `forge_review_token_ref` set, a Forgejo review job makes no forge call of i
 own. The next reap pass after the job ended then reads the pull request and sends
 this notice. It sends nothing when the result event or the bundle line of the job
 is already recorded, no matter who is up at that time. A notice that could not be
-recorded is sent by a later pass.
+recorded is sent by a later pass. Until the reading is saved in the ledger, the
+lead's stop hook does not retire the event, so a lead that stops first still sees
+it.
 
 ##### An approve releases a hold that waits only for a review
 

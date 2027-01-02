@@ -1380,6 +1380,10 @@ def pending_for_stop(root, events, me, role):
                     and rec["result"]["verdict"] in eph.VERDICTS
                     and rec["report_evidence"]["state"] == "posted"
                     and rec["report_evidence"]["item"]
+                    # The controller sends a held draft notice before it saves the
+                    # reading, so that a stopped pass loses nothing. Until then the
+                    # route says routine, and retiring here lost the only notice.
+                    and rec.get("held_changes") != eph.HELD_QUEUED
                     and eph.lifecycle_route(rec) == eph.LIFECYCLE):
                 retired.add(event.id)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, eph.Refused):
