@@ -406,6 +406,13 @@ class FilesTracker:
         write_json_atomic(p, d)
 
 
+    def label_rows(self, label) -> list[dict]:
+        """Every item with this label, whatever its status; an unreadable file raises."""
+        from .ask_visibility import label_names
+        rows = [dict(json.loads(p.read_text()), id=p.stem) for p in sorted(self.root.glob("*.json"))]
+        return [dict(row, revision=row.get("revision", 1)) for row in rows
+                if label in label_names(row.get("labels"))]
+
     def create(self, title: str, **fields) -> WorkItem:
         """New item. Returns it, because the caller needs the id it did not have.
 

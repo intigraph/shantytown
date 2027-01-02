@@ -440,7 +440,7 @@ def test_a_pushed_branch_keeps_the_label(tmp_path, labelled, said, guard):
     elif guard == "hold":
         labels = [*labels, "hold"]
         labelled.update("it-1", labels=labels)
-    assert job(tmp_path, labelled, OTHER, said=said, end_publication=BRANCH) == labels
+    assert job(tmp_path, labelled, OTHER, said=said, end_publication=BRANCH) == [*labels, "needs-pull-request"]
     assert row(labelled)["status"] == "open"
     assert last(labelled).startswith(NOT_MERGED)
     assert "its merge closes" not in last(labelled)

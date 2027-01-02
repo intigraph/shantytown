@@ -113,7 +113,8 @@ st agent                      one agent
                               ends failed, its item unfinished, the changed files named on it.
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
-                              nothing is queued or launched. --list (lost starts first) · --list --stranded [--json] · --stop NAME|TICKET · --retry NAME
+                              nothing is queued or launched. --list (lost starts first) · --list --stranded [--json]
+                              · --list --needs-pull-request [--json] (finished branches without a pull request) · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
                               · --requeue TICKET (a dropped or cancelled ticket, with its text and overrides)
