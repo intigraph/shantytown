@@ -869,6 +869,8 @@ def test_optional_filing_after_landing_is_private(tmp_path, monkeypatch, quiet_i
         reap.order.append("filing")
         raise PermissionError
     monkeypatch.setattr(cli, "_tracker", unavailable)
+    # The same pass reads the board for waiting branches; only the filing is under test.
+    monkeypatch.setattr("shantytown.unmerged_branches.sweep", lambda *a, **k: [])
     ending = reap.run()
     if verified:
         assert reap.order[-2:] == ["_spawn_land_approval", "filing"]
