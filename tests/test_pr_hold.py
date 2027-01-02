@@ -16,7 +16,7 @@ from shantytown import hold_comment, cli, ephemeral as eph, pr_auto_merge, pr_ho
 from shantytown import publication_text, review_hold, task_checkpoint, task_publication as pub
 from forge_fixtures import FORGEJO, GITHUB
 from test_ephemeral import _rec, _st, _task, _two_slots, store  # noqa: F401 - fixture
-from test_review_changes_binding import HEAD, JOB, ReviewForge
+from test_review_changes_binding import HEAD, JOB, ReviewForge, a_for
 from test_task_checkpoint import git, source  # noqa: F401 - fixture
 from test_task_publication import repair  # noqa: F401 - fixture
 
@@ -450,7 +450,7 @@ def reviewed(existing, tmp_path):
 
     def approve():
         """The two steps of an approve report: release st's hold, then arm."""
-        notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+        notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
         f.reviews.clear()                       # st's own change request, dismissed on approve
         try:
             pr_auto_merge.arm("o/n", 7, HEAD, gh=f.gh, run=f.run, verdict={"approved": True})
@@ -505,12 +505,19 @@ def test_without_the_option_the_same_approve_removes_the_review_hold_and_arms(re
     assert reviewed.names() == [] and reviewed.armed()
 
 
-def test_a_hold_job_that_ended_before_the_review_hold_does_not_claim_it(reviewed):
-    """Its hold was lifted since, or st would not have had to set the label again."""
-    eph.write(reviewed.root, {**reviewed.rec, "state": eph.DONE, "ended_at": 2})
+@pytest.mark.parametrize("kind", ["review", None])
+def test_a_hold_job_that_ended_before_the_review_hold_does_not_claim_it(reviewed, kind):
+    """The label is not its own, and a lost label does not say that its hold was lifted."""
+    details = {} if kind is None else dict(hold_details=dict(hold_comment.DEFAULT))
+    eph.write(reviewed.root, {**{k: v for k, v in reviewed.rec.items() if k != "hold_details"}, **details,
+                              "state": eph.DONE, "ended_at": 2})
     reviewed.refuse()
-    reviewed.approve()
-    assert reviewed.names() == [] and reviewed.armed()
+    said = reviewed.approve()
+    if kind == "review":
+        assert reviewed.names() == [] and reviewed.armed()
+    else:
+        assert reviewed.names() == ["hold"] and not reviewed.armed()
+        assert "its kind is not stated" in said and "took it over" not in said
 
 
 def test_an_unreadable_review_record_keeps_the_hold_and_is_reported(reviewed):

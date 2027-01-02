@@ -2840,7 +2840,8 @@ incomplete, the original stays open.
   that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
-- **Classifier currency.** Before `classify`, the drain checks that the
+- **Classifier currency.** Before `classify`, and in every Forgejo landing again
+  before the execute (see **Last look**), the landing step checks that the
   execution copy of `pr-risk.py`, the scripts it loads, `scripts/lib` and its
   configuration match `main` of `origin`, have no local changes, and that `main`
   was fetched in the last two hours. The commit and the age of `main` come from
@@ -2897,8 +2898,17 @@ incomplete, the original stays open.
     the heads whose review it had started; one without such a list holds nothing.
   - The tracker or the local job ledger cannot be read, or a rejection has no
     comment that names its head: `held` as UNKNOWN, and the drain exits 2.
-  - No result and no unfinished review for this head: nothing changes. Results for
-    other heads do not count.
+  - No result and no unfinished review for this head: no objection. Results for
+    other heads do not count. Whether the head needs a first review is the next
+    question.
+
+  The landing that follows a review job's own APPROVE asks the same question, also
+  when its comment was posted late. The job's result is not on the tracker yet when
+  it lands at once, so that APPROVE counts from the time of the landing: it lifts an
+  older rejection of the head and is the review that can be required. A later
+  rejection, one of unknown age, another unfinished review or an unreadable record
+  stops that one try. The result names the reason, and the next event for the head
+  can land it.
 
   Nothing is settled while held, and the next drain asks again. This needs the
   Seeds server or the files tracker; another tracker cannot list results, which
@@ -2912,6 +2922,62 @@ incomplete, the original stays open.
   - Remove the `[host.peers.<name>]` entry of that peer from this host's
     `shantytown.toml`. This host then ignores everything about that peer, not only
     its reviews. Add the entry again when the peer is back.
+- **Required review.** No objection is not a review. After the recorded reviews,
+  and again after the dry run, the drain asks whether this head needs an
+  independent review. An APPROVE that a review job recorded on the tracker for
+  exactly this head is the only proof. It must be the newest opinion on the head,
+  and the job that owns the branch cannot give it. An APPROVE on the pull request
+  alone, a formal forge review and a removed label prove no review here. Without that
+  proof, each of these can require the review:
+  - Quipu's `repo_review_mode` for the repository is not `none`. A complete
+    documentation-only change is exempt, as on GitHub.
+  - The head changes a file on the base branch's `.github/hold-paths.txt`. A
+    repository without that file protects no path here, whatever the path is.
+  - The job of the branch, or a job on this host that worked on the pull request,
+    was launched or published with a hold. Its record keeps that when the label or
+    the draft state was lost. The result on the tracker carries it between hosts:
+    its first line ends with `launch hold: no` or with `launch hold: yes, kind KIND`,
+    and its `Publication:` and `End publication:` lines show a hold set later. st
+    quotes (`> `) such a line in the job's own summary, so a job cannot write one.
+    Another host reads only the result of the branch's own job. The hold of a job
+    that repaired another job's branch reaches it only as the label, the draft state
+    or words on the work item. If the label is lost there, write the demand on the
+    item.
+  - The title, text, acceptance criteria or a comment of the work item asks for a
+    pull request that opens with a hold, or says "only after an independent review"
+    or "not merged before (without, until) an independent review". Automatic
+    checkpoint comments do not count.
+
+  **Required and not there:** no merge. The drain starts the review as it does for a
+  GitHub head without one, under the usual caps, and offers the landing again.
+  **UNKNOWN:** one of these could not be read, a branch named after a job has no
+  record of that job, or the recorded reviews could not be read. So is a shared
+  result whose lines are broken, doubled or contradict each other, and one from an
+  older st that does not say whether the launch had a hold. In that older form only
+  a `hold_policy` in the `End publication:` line answers it. The landing prints
+  `held` with what could not be read, settles nothing, starts no review, and the
+  drain exits 2. Repair that read, or let a review job approve the head. When
+  everything was read and nothing requires a review, the head lands as before. An
+  approve alone does not end a hold: see the next question.
+
+  A `--dry-run` drain fetches nothing, so it cannot see protected paths, and says so.
+
+  **Every Forgejo event that can land a head** asks about the recorded reviews and
+  the required review: `ci-green`, `review-satisfied`, `green-and-approved`, and a
+  `new-head-unreviewed` review event, which lands when `repo_review_mode` is `none`.
+  The last three run no `classify` and no dry run. They ask before anything else
+  and again right before the execute, and they fetch the base and head only when no
+  recorded APPROVE proves the review.
+- **Released hold.** A reviewed head is not yet a released one. Whenever a record
+  shows a hold, each landing on both forges also asks whether that hold has ended,
+  even if the label and the draft are gone. See
+  [Reviewed is not released](#reviewed-is-not-released).
+- **Last look.** Every Forgejo landing, by an event or by an APPROVE, asks all of
+  this again right before it runs the execute, in this order: classifier currency,
+  the recorded reviews, the pull request (a moved head, a draft, a hold label, or
+  an answer without draft state or labels stops it), the required review and the
+  released hold, then the pull request and the operator hold files once more. If the base moved, its new list of protected paths is fetched first.
+  The holds come last because the other reads take time in which one can be set.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,
@@ -2920,7 +2986,12 @@ incomplete, the original stays open.
   open or closed, is recorded instead of filing a second one. Each drain also
   hands off earlier refusals that have no item, if the PR is still open at that
   head. A failed board write or an unreadable PR makes the drain exit 2 and is
-  tried again; the landing never is. The item approves nothing. This needs the
+  tried again; the landing never is. The item approves nothing. A head that is held
+  only because a hold in a job's record was not released gets an item too, once,
+  on both forges, as soon as its label and draft are off. That landing stays on
+  offer and goes on when the named action is done. If such a head is later refused
+  for good, the refusal gets its own item, also when the first one is closed, and
+  says which item it replaces. This needs the
   Seeds or files tracker; `--dry-run` only prints it. `landing-unknown` heads are
   not covered.
 - **Operator merge holds** stop both Forgejo landing paths. A file named `ALL`
@@ -5304,8 +5375,10 @@ holds the pull request of a task job when one of these is true:
 
 - The job was launched with `--hold`.
 - The work item (title, text or acceptance criteria), a member of its haul or
-  the `--summary` brief says "opens with hold". st reads this at launch.
-  Comments on the item are not read for it. With `--no-pr` or a read-only job
+  the `--summary` brief says "opens with hold", or a close form such as "opens as a
+  draft with hold" or "open the pull request and add the label hold". st reads this
+  at launch. Comments on the item are not read for it, but a Forgejo landing reads
+  them (see **Required review**). With `--no-pr` or a read-only job
   it has no effect.
 - The job changes a file that the repository lists in `.github/hold-paths.txt`.
   See "The list of held paths" below.
@@ -5409,7 +5482,9 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   hold over: st drops its record of the review hold when the job ends, and an
   approve before that finds the `--hold` job in the ledger. In both cases the
   label stays after the approve and no merge is armed. If st's record is
-  unreadable, the hold also stays and the result says so. A person lifts it.
+  unreadable, the hold also stays and the result says so. A person lifts it. A
+  `--hold` job that had ended before the review keeps the label too, unless its hold
+  waits only for that review (see [Reviewed is not released](#reviewed-is-not-released)).
 - The job gets no command to set or remove a label. Its prompt says that st does
   it.
 - If `st repo pr` runs under a job name that has no ledger record, st cannot tell
@@ -5448,11 +5523,154 @@ proved, and otherwise keeps draft and hold and names the reason in the result:
 Each step is read back. If st stops before the label is gone, the pull request is
 still held, and the next approve does only what is missing. If the head moves or a
 change request arrives while the label is being removed, st sets the label again as
-a review's own hold. If the forge refuses the arm afterwards, the pull request is
+a review's own hold. It removes that one only when the ten minutes of the first
+removal are over (see [Reviewed is not released](#reviewed-is-not-released)). If the forge refuses the arm afterwards, the pull request is
 ready and unheld, and the next ordinary pass or a lead arms it.
 
 On Forgejo an approve never releases a draft or a hold: there is no queue that
 takes a pinned head before its checks are green. The result says that a person does it.
+
+##### Reviewed is not released
+
+An approve answers "was this head reviewed". It never answers by itself "was the hold
+released". Every landing on Forgejo, and every auto-merge, queue entry or merge job on
+GitHub, asks both questions at the head it lands, last of all before the write. The
+second one is asked whenever a record of the pull request shows a hold (its launch, its
+publication or its end publication), also when the label and the draft are gone. A
+third question needs no record: whether the label history shows a hold that somebody set
+again and that a removal by st may have ended. The table is about the second one:
+
+| The record shows | What releases this head |
+|---|---|
+| no hold | nothing is needed |
+| kind `review` (plain `--hold`, or words on the item such as "opens with hold"), or a list of held paths with `release: independent-review` | an approve of a review that somebody asked for, or a release event |
+| kind `decision` | a release event **and** the administrator's signed disposition |
+| every other kind, a list without that line, or a kind that is not stated | a release event |
+| it does not say whether there was a hold, or there is no record of the job | a release event |
+
+- **A release event** is in the forge's own label history: the hold was set and then
+  removed, the removal is newer than every recorded hold and every labelling, and
+  this head was the current one when the label went. That last part needs older
+  evidence: a push in the history, a recorded review of this head, or a record of its
+  publication. A head pushed later needs its own release. A label set again is a new
+  hold. st never guesses from the label being gone now: a history without a hold, with
+  events that have no usable time or order, or one that could not be read keeps the
+  head held.
+- **A review that st started by itself** counts as a review and releases nothing. The
+  first line of a shared review result says `review asked for: yes` or `no`. A result
+  that does not say it, from an older st, releases nothing either.
+- **A release replaces no review**, and no approve replaces a disposition.
+- **A removal by st is no release.** After a REQUEST CHANGES st sets its own hold label
+  on GitHub, and an asked-for approve removes it. st keeps the label while a record of
+  the pull request shows another hold which that approve does not release, or while a
+  record is unknown or unreadable. That includes a hold that was released before the
+  refusal, because a label set again is a new hold. The result names the hold that keeps
+  the label. Remove it by hand once that hold may end.
+
+  Before st removes its label it writes a comment on the pull request and reads it back.
+  The same applies when an approve opens a draft that waited only for its review:
+
+  ```text
+  hold-removal-v1 {"forge":"github","repo":"OWNER/REPO","pr":NUMBER,"head":"HEAD","event":ID,"attempt":"RANDOM","note":"..."}
+  ```
+
+  `event` is the label event that set the label. The comment opens a window: ten minutes
+  from its own time on the forge, and five seconds before it. Each attempt writes its own
+  comment and removes the label only inside that window. st looks at a clock that also
+  counts the sleep of the host, and after eight minutes it removes nothing. The label also
+  stays if the comment does not read back, if auto-merge is on, or if the pull request is
+  in the merge queue, because then the forge would land the head without asking st.
+- **No removal inside a window is a release**, whoever did it and whichever label it ended.
+  A person who removes the label in these minutes has to set it and remove it once more
+  later. The held line says from what time on a removal counts.
+- **Nothing lands while a window is open**, because the removal may still be on its way.
+  Only the process whose own removal has returned goes on at once, after it has read the
+  history and the comments again. If st stops there, or if the reply is lost, the next pass
+  behind the window lands the head. Nobody has to act, unless another hold stands.
+- **A hold that was perhaps used up stands.** A forge cannot remove a label on a condition.
+  A person can take the label off and set it again just before the removal by st arrives,
+  and that removal then ends the new label. So each landing looks for a removal inside a
+  window that ended anything else than exactly the label event which every comment of that
+  window names. Such a head is held, also without any recorded hold, at every later head,
+  and after st has set and removed a label of its own. It ends when the label is set again
+  and removed outside every window. If st is still there, it puts the label back. That one
+  belongs to the person: st keeps no record of it, and no approve removes it.
+- **Every landing reads the label history for this**, first the history and then the
+  comments. A pull request on which nobody ever set the hold label costs that one read and
+  no read of the comments. A history or a list of comments that could not be read
+  completely, or that is ambiguous, keeps the head held, also when no job recorded a hold.
+  On GitHub the number of comments must match the pull request's own count.
+- **Such a comment can only hold.** Anybody can write one. It releases nothing and replaces
+  no review or disposition. One that is broken or edited names no label event, so a removal
+  inside its window leaves a hold that stands.
+
+- **Only the administrator ends a decision hold, and only with a signature.** The author
+  name on a comment proves nothing, because the writer chooses it. Where all agents
+  share one Unix user and one signing key, that key proves the host and not the person.
+  So these never count: a comment without a signed receipt, whoever its author seems to
+  be; a lead or a job; a copied, quoted or changed text; any key but the one key that
+  the policy gives to the administrator; that key too, if it is also one of the host's
+  pinned signer keys.
+
+  The proof is a native signed receipt, checked as in
+  [Executing signed decisions](decision-execution.md). The root-owned
+  `/etc/shantytown/decision-executor.json` must be enabled and must name the crew
+  member with the role `administrator` in its field `administrator`. The administrator
+  signs this option on a decision card of the work item, and the executor writes the
+  comment that points to the receipt:
+
+  ```text
+  Landing disposition: FORGE OWNER/REPO#NUMBER@HEAD may land
+  ```
+
+  `FORGE` is `github` or `forgejo`, and `HEAD` is the full head. The signature covers
+  the work item and this whole line. The receipt must be newer than the newest hold, a
+  label set again included. A comment that starts with the same line and `withdrawn` in
+  place of `may land` takes back every older receipt. It needs no proof, because it can
+  only hold.
+
+  **Without such a policy no comment ends a decision hold.** That is the ordinary state
+  of a host. The held line then says that the author cannot be verified there. The
+  administrator decides, and uses the normal reviewed merge path directly: no gate,
+  review or check is skipped on that path. st installs no policy and no key.
+
+A held line names the pull request, the head, the job, what is missing and the one
+action that helps. For an old record that is: have the head reviewed, then set the hold
+label once at that head and remove it again. No record becomes "no hold" by its age.
+
+**What this does not prove.**
+
+- With one shared forge login the history shows *that* the label was removed,
+  not who did it. So st does not say who.
+- The time of a signed disposition is the one that the store named in the policy
+  recorded. The signature covers only the deadline before which it was recorded.
+- The ten minutes are a limit for st and not for the forge. If the forge carries out a
+  removal after the window, because it kept the request that long, or because the host or its
+  virtual machine was stopped between the last look at the clock and the sending, that
+  removal reads as a release by a person.
+- Whether a window is still open is asked of this host's clock, and the window has the time
+  of the forge. A host whose clock is ahead can land before the window is over. One that is
+  behind waits longer.
+- Who lands without reading these comments can land inside a window and after a hold was
+  used up: a person, another merge tool, or an older st. An older st also removes labels
+  without such a comment, and that still reads as a release. Update st on every host that
+  lands or removes labels.
+- st cannot see that somebody deleted such a comment, or edited it so that no line of it
+  starts with `hold-removal-v1`. Its window is then gone.
+- If a forge shows a removal or a comment late, st judges by what it was shown. On GitHub
+  the number of comments gives away a list that is behind, but not if that number is behind
+  too. A label history that is behind gives itself away only if it ends with a label that
+  the pull request does not carry.
+- After a refusal st sets the label, and the newest label event under its own login counts
+  as its own. If a person with the same login sets the label in the same moment, the forge
+  records one event, and st takes it for its own. Nor does the forge record anything when a
+  person sets a label that is already there. To keep a head held past the approve, launch
+  with `--hold`, or remove the label and set it again.
+- A hold that is set after a landing took its last look does not stop that landing.
+- Anybody who can comment can hold a head for ten minutes, and longer if the label is
+  removed in that time.
+- The hold of a job that repaired another job's branch is seen only on the host that
+  ran it.
 
 ##### A finished held draft asks for its own review
 
@@ -5506,9 +5724,13 @@ An approve from such a review changes nothing on the pull request: draft and hol
 stay, the landing state is `held`, and the result goes to a lead, who lifts them. This
 also applies where the hold says `release: independent-review`, because nobody asked
 for this review. Reviews started by a person or the lifecycle release as described
-above. Once a person has lifted draft and hold, the ordinary landing applies.
+above. Once draft and hold are off, the ordinary landing applies.
 
-Forgejo drafts are not covered.
+Forgejo drafts are not covered: no such review is queued there. The landing step keeps
+the rule for both forges all the same. On both, such an approve also does not release a
+hold that only a job's record still shows, not at that moment and not at a later event.
+It stays a review of the head: after a
+[release event](#reviewed-is-not-released) the head lands without a second one.
 
 **Going back to an older st.** A version without this feature does not know that a
 ticket or a running review came from it. It treats the approve as one somebody asked

@@ -18,6 +18,8 @@ from . import ephemeral, job_names, job_profiles
 BLOCKING = ('request-changes', 'blocked')
 # The first line of ephemeral.report_head, which st builds from its own ledger.
 _RESULT = re.compile(r'\[ephemeral review (\S+?)#(\d+)\] (\S+) \([^()\n]*\): ([A-Z-]+)')
+# The end of that line (ephemeral.review_origin). An older st did not write it.
+_ASKED = re.compile(r'; review asked for: (yes|no)')
 _SHA = re.compile(r' SHA: ([0-9a-f]{40})\.')
 
 
@@ -26,11 +28,12 @@ def result_prefix(repo, pr):
 
 
 def result(repo, pr, evidence, author, text, comments, at=None):
-    """One evidence item and its parent's comments as {job, evidence, verdict, head, at}.
+    """One evidence item and its parent's comments as {job, evidence, verdict, head, at, asked}.
 
     `head` is None when no st receipt names this evidence: the item and the
     receipt are two writes, and the second one can be lost. `author` is None on
-    a tracker that records none. `at` is when the evidence was written, or None."""
+    a tracker that records none. `at` is when the evidence was written, or None.
+    `asked` is whether somebody asked for this review, None when it does not say."""
     match = _RESULT.match(text)
     if not match or (match[1], match[2]) != (repo, str(pr)):
         raise ValueError(f'review evidence {evidence} is unreadable')
@@ -45,11 +48,18 @@ def result(repo, pr, evidence, author, text, comments, at=None):
              and (found := _SHA.search(body))}
     if len(heads) > 1:
         raise ValueError(f'review evidence {evidence} names two heads')
-    return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None), at=at)
+    origin = _ASKED.findall(text.split('\n', 1)[0])
+    return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None), at=at,
+                asked=origin[0] == 'yes' if len(origin) == 1 else None)
 
 
-def recorded(tracker, repo, pr):
-    """Every review result of this pull request, oldest first; raises when unread."""
+def recorded(tracker, repo, pr, approving=None):
+    """Every review result of this pull request, oldest first; raises when unread.
+
+    `approving` is the APPROVE of a job that is landing it now, in the same form.
+    The job's result is written after that landing, so the tracker does not have it
+    yet. It takes its place by time: a result that came later, or one of unknown
+    age, stays newer. The job's own recorded result replaces it."""
     from . import files
     if isinstance(tracker, files.FilesTracker):
         answer = files.review_results(tracker, repo, pr)
@@ -58,7 +68,11 @@ def recorded(tracker, repo, pr):
         answer = read(repo, pr) if read else None
     if answer is None:
         raise ValueError('this tracker cannot list review results')
-    return answer.exact()
+    rows = answer.exact()
+    if approving is None or any(row['job'] == approving['job'] for row in rows):
+        return rows
+    older = [row for row in rows if row['at'] and row['at'] <= approving['at']]
+    return [*older, approving, *(row for row in rows if row not in older)]
 
 
 def running(root, peers, repo, pr, forge):
@@ -106,12 +120,14 @@ def over(rec, *, api, tracker):
     return ''
 
 
-def objection(repo, pr, head, *, root, tracker, peers, forge):
-    """('', False) when nothing recorded stops this head, else (why, unknown)."""
+def objection(repo, pr, head, *, root, tracker, peers, forge, approving=None):
+    """('', False) when nothing recorded stops this head, else (why, unknown).
+
+    `approving` is as in `recorded`."""
     try:
         # Jobs first: one that ends between the two reads then shows its result.
         jobs, unknown = running(root, peers, repo, pr, forge)
-        results = recorded(tracker, repo, pr)
+        results = recorded(tracker, repo, pr, approving)
     except Exception as error:  # noqa: BLE001 - an unread record is UNKNOWN, never "no review"
         return f'review results of {repo}#{pr} UNKNOWN ({type(error).__name__}: {str(error)[:160]})', True
     newest = unbound = None

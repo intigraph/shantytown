@@ -45,6 +45,8 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
+        if path.startswith('repos/o/n/issues/') and '/events?' in path:
+            return []                                         # nobody ever set the hold label
         if path.startswith('repos/o/n/issues/') and path.endswith('/comments?per_page=100'):
             return self.issue_comments
         if path.startswith('repos/o/n/pulls/7/files?per_page=100&page='):
@@ -57,7 +59,7 @@ class Forge:
         if argv[1:3] == ['pr', 'merge']:
             self.calls.append(argv)
             assert '--admin' not in argv
-            assert argv[argv.index('--match-head-commit') + 1] == HEAD
+            assert argv[argv.index('--match-head-commit') + 1] == self.info['head']['sha']
             if self.after == 'auto': self.node['autoMergeRequest'] = {'enabledAt': 'now'}
             elif self.after == 'queue': self.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1'})
             elif self.after == 'merged': self.node.update(state='MERGED', merged=True, mergeCommit={'oid': 'b'*40})
@@ -993,6 +995,8 @@ def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
     monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: {})
     if case == 'p0':
         f.info['head']['ref'] = 'wt/eph-task-123abc'
+        eph.write(tmp_path, dict(name='eph-task-123abc', job='task', repo='o/n', pr=7, item='work-1',
+                                 state=eph.DONE, result=dict(verdict='done', at=2.0)))
         monkeypatch.setattr(eph, 'read', lambda *a: {'repo': 'o/n', 'pr': 7, 'item': 'work-1'})
         monkeypatch.setattr(cli, '_tracker', lambda a: object())
         from shantytown import work_item

@@ -116,8 +116,11 @@ def ready(repo, pr, head, *, gh, verdict):
 
 
 def approve(root, value, head, *, actor, role_of, gh, verdict,
-            run=subprocess.run, dry_run=False, identity_mode="verified"):
-    """The CLI resolves identity; this lane always requires a named manager."""
+            run=subprocess.run, dry_run=False, identity_mode="verified", released=lambda repo, pr, head: None):
+    """The CLI resolves identity; this lane always requires a named manager.
+
+    `released` raises while a hold in the records of this pull request stands. The
+    approval of a workflow change answers another question than that one."""
     if identity_mode not in {"verified", "compat-unverified"}:
         raise eph.Refused("workflow approval identity mode is unproved")
     eph.authority(actor, role_of, require_verified=True, admit=eph.JOB_MANAGERS)
@@ -148,6 +151,7 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
         if any(r['outcome'] == 'commenting' for r in prior):
             raise eph.Refused('approval armed; previous public comment delivery unproved; no retry')
         if not prior:
+            released(repo, pr, head)
             # Persist intent before the effect; an uncertain reply never grants a retry.
             record('approving')
             state, receipt = auto._enable(repo, pr, head, read_back=observe, run=run, dry_run=False)

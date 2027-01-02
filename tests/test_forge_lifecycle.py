@@ -1,6 +1,7 @@
 from forge_fixtures import GITHUB, FORGEJO
 import hashlib
 import json
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -15,6 +16,17 @@ SHA = 'a' * 40
 def no_objection(repo, pr, head):
     """No recorded or running review; tests/test_review_gate.py covers the rest."""
     return '', False
+
+
+def not_required(info, git):
+    """required_review.state when nothing demands a review of this head."""
+    return '', ''
+
+
+def native(**kw):
+    """lifecycle.land where neither question about reviews stops the head."""
+    return lifecycle.land('owner/repo', 7, SHA, **dict(dict(
+        checkout=None, records=Path.home() / 'records', reviews=no_objection, required=not_required), **kw))
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +93,7 @@ def test_github_refuses_forgejo_digest():
 
 def pull():
     repo = {'full_name': 'owner/repo'}
-    return dict(number=7, state='open', head=dict(sha=SHA, repo=repo), base=dict(repo=repo))
+    return dict(number=7, state='open', draft=False, labels=[], head=dict(sha=SHA, repo=repo), base=dict(repo=repo))
 
 
 def test_forge_identity_and_replay(tmp_path):
@@ -142,7 +154,7 @@ def test_landing_refuses_before_execute(bad):
     if bad == 'fork':
         info['head']['repo'] = {'full_name': 'fork/repo'}
     with pytest.raises(eph.Refused):
-        lifecycle.land('owner/repo', 7, SHA, request=paged(lambda path: status if path.endswith('/status')
+        native(request=paged(lambda path: status if path.endswith('/status')
                                                                else [] if history(path) else info),
                        run=lambda *a, **k: pytest.fail('executed refused landing'))
 
@@ -159,14 +171,14 @@ def test_native_landing_and_readback():
     def run(argv, **kwargs):
         calls.append(argv)
         return SimpleNamespace(returncode=0)
-    state, receipt = lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=run)
+    state, receipt = native(request=paged(request), run=run)
     assert state == 'merged'
     assert calls[0][0] == sys.executable
     assert calls[0][2:] == ['merge', '--forge', 'forgejo', '--repo', 'owner/repo', '--pr', '7',
                            '--expected-head', SHA, '--execute']
     assert not any('merge_when' in arg for arg in calls[0])
     with pytest.raises(eph.Refused, match='acknowledgement'):
-        lifecycle.land('owner/repo', 7, SHA, request=paged(lambda path: request(path) if path.endswith('/status') or history(path) else info),
+        native(request=paged(lambda path: request(path) if path.endswith('/status') or history(path) else info),
                        run=run)
 
 
@@ -201,12 +213,13 @@ def test_native_landing_runs_read_only_python_helper(tmp_path, exit_code):
 
     if exit_code:
         with pytest.raises(eph.Refused, match='native landing'):
-            lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=run)
-        assert len(reads) == 4  # PR, status, review and comment history
+            native(request=paged(request), run=run)
+        # PR, status, review and comment history, then the PR twice in the last look.
+        assert len(reads) == 6
     else:
-        state, _ = lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=run)
+        state, _ = native(request=paged(request), run=run)
         assert state == 'merged'
-        assert reads[-1] == reads[0] and len(reads) == 5
+        assert reads[-1] == reads[0] and len(reads) == 7
     assert json.loads(marker.read_text()) == [
         'merge', '--forge', 'forgejo', '--repo', 'owner/repo', '--pr', '7',
         '--expected-head', SHA, '--execute',
@@ -441,6 +454,7 @@ def test_landing_dry_run_is_admitted_by_the_drain(store, monkeypatch, tmp_path, 
     monkeypatch.setattr(pr_triage, 'discover', lambda events, **kwargs: ([], []))
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: pull())
     monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a, **k: pytest.fail('GitHub landing'))
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(lifecycle, 'land', lambda *a, **k: real(
         *a, **k, request=paged(lambda path: status if path.endswith('/status') else [] if history(path) else pull()),
         run=lambda *a, **k: pytest.fail('dry run executed the helper')))
@@ -486,7 +500,7 @@ def landing(reviews=(), comments=()):
 ])
 def test_green_head_without_a_standing_change_request_lands(history):
     request, run, calls = landing(**history)
-    assert lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=run)[0] == 'merged'
+    assert native(request=paged(request), run=run)[0] == 'merged'
     assert len(calls) == 1
 
 
@@ -504,7 +518,7 @@ def test_green_head_without_a_standing_change_request_lands(history):
 def test_a_standing_change_request_refuses_a_green_landing(history, source):
     request, run, calls = landing(**history)
     with pytest.raises(eph.Refused, match=f'outstanding REQUEST CHANGES \\({source}'):
-        lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=run)
+        native(request=paged(request), run=run)
     assert calls == []
 
 
@@ -513,7 +527,7 @@ def test_an_approve_comment_cannot_clear_a_change_request():
         reviews=[review('REQUEST_CHANGES', OLD, '2026-12-12T09:00:00Z')],
         comments=[dict(body=f'APPROVE at head {SHA}', created_at='2026-12-12T10:00:00Z')])
     with pytest.raises(eph.Refused, match='outstanding REQUEST CHANGES'):
-        lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=run)
+        native(request=paged(request), run=run)
     assert calls == []
 
 
@@ -525,7 +539,7 @@ def test_unproved_review_history_refuses(which, bad):
     def broken(path):
         return rows if f'/{which}?' in path else request(path)
     with pytest.raises(eph.Refused, match=f'complete {which[:-1]} history is unproved'):
-        lifecycle.land('owner/repo', 7, SHA, request=paged(broken), run=run)
+        native(request=paged(broken), run=run)
     assert calls == []
 
 
@@ -589,7 +603,7 @@ class Lane:
         return lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=self.checkout,
                                        records=self.records, request=paged(self.request), run=self.run,
                                        environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
-                                       **dict(dict(reviews=no_objection), **kw))
+                                       **dict(dict(reviews=no_objection, required=not_required), **kw))
 
     def helper_calls(self):
         return [c[2:] for c in self.calls if c[0] != 'git']
@@ -677,6 +691,7 @@ def test_ci_green_lane_refuses_a_foreign_checkout_before_classify(tmp_path, orig
 def test_ci_green_lane_missing_checkout_stays_pending(tmp_path):
     with pytest.raises(eph.Refused, match='local checkout') as error:
         lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path, reviews=no_objection,
+                                required=not_required,
                                 request=paged(Lane(tmp_path).request), environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
                                 run=lambda *a, **k: pytest.fail('helper ran'))
     assert not isinstance(error.value, lifecycle.LandingSettled)
@@ -717,6 +732,7 @@ def test_ci_green_lane_refuses_an_unconfigured_author_before_any_read(tmp_path, 
     environ = {} if author is None else {'SHANTY_LANDING_AUTHOR': author}
     with pytest.raises(eph.Refused, match='SHANTY_LANDING_AUTHOR') as error:
         lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
+                                required=not_required,
                                 request=lambda path: pytest.fail('forge read'),
                                 run=lambda *a, **k: pytest.fail('helper ran'), environ=environ)
     assert not isinstance(error.value, lifecycle.LandingSettled)  # pending until configured
@@ -753,6 +769,7 @@ def test_native_auto_merge_exact_head_replay(store, monkeypatch, tmp_path, reply
         return SimpleNamespace(returncode=0)
 
     land = lifecycle.land
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(lifecycle, "land", lambda *a, **kw: land(*a, request=paged(request), run=run, **kw))
     monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: request)
     monkeypatch.setattr(cli, "_gh_json", lambda *a: pytest.fail("GitHub reconciliation"))
@@ -810,6 +827,7 @@ def test_native_405_blocks_both_merge_jobs_and_offers_one_triage(store, monkeypa
 
     monkeypatch.setattr(cli, '_cmd_spawn', capture)
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(lifecycle, 'land', lambda *a, **kw: land(*a, request=paged(request), run=run, **kw))
     monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: pytest.fail('second merge'))
     args = ('--drain-events', str(stream))
@@ -849,9 +867,10 @@ def test_hold_stops_both_landings_before_any_read(holds, tmp_path, lane, kind, d
         pytest.fail('forge read under a hold')
     with pytest.raises(lifecycle.MergeHeld, match=f'{path.name} present') as error:
         if lane == 'native':
-            lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=no_run, dry_run=dry_run)
+            native(request=paged(request), run=no_run, dry_run=dry_run)
         else:
             lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
+                                required=not_required,
                                     request=paged(request), run=no_run, dry_run=dry_run,
                                     environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'})
     assert not isinstance(error.value, lifecycle.LandingSettled) and not error.value.unreadable
@@ -866,7 +885,7 @@ def test_unreadable_hold_directory_holds(holds, fault):
     else:
         holds.write_text('')
     with pytest.raises(lifecycle.MergeHeld, match='unreadable') as error:
-        lifecycle.land('owner/repo', 7, SHA, request=paged(forge_reply), run=no_run)
+        native(request=paged(forge_reply), run=no_run)
     assert error.value.unreadable
 
 
@@ -888,7 +907,7 @@ def test_no_hold_for_this_repository_lands_unchanged(holds, tmp_path, directory)
     assert lane.land()[0] == 'merged'
     assert [c[0] for c in lane.helper_calls()] == ['classify', 'merge', 'merge']
     request, run, calls = landing()
-    assert lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=run)[0] == 'merged'
+    assert native(request=paged(request), run=run)[0] == 'merged'
     assert len(calls) == 1
 
 
@@ -898,7 +917,7 @@ def test_native_landing_rechecks_a_hold_placed_during_the_forge_reads(holds):
             (holds / 'forgejo-owner-repo').touch()
         return forge_reply(path)
     with pytest.raises(lifecycle.MergeHeld, match='present'):
-        lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=no_run)
+        native(request=paged(request), run=no_run)
 
 
 @pytest.mark.parametrize('step,ran', [('fetch', ['classify']), ('classify', ['classify']),
@@ -951,6 +970,7 @@ def test_drain_reports_held_and_lands_after_the_lift(store, monkeypatch, tmp_pat
         reply = fake.request(path)
         return dict(reply, state='success' if green[0] else 'pending') if path.endswith('/status') else reply
     land, land_ci_green = lifecycle.land, lifecycle.land_ci_green
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
     monkeypatch.setattr(lifecycle, 'land', lambda *a, **kw: land(*a, request=paged(request), run=fake.run, **kw))
     monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: land_ci_green(
@@ -984,18 +1004,17 @@ def test_drain_reports_held_and_lands_after_the_lift(store, monkeypatch, tmp_pat
     green[0] = True
     metric = 'st_forge_landing_paused_since_seconds{reason="classifier-currency"} '
     assert metric + '0\n' in lifecycle.landing_metrics(root)
-    if lane == 'ci-green':
-        monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN'))
-        since = int(clock[0])
-        for _ in range(2):
-            assert _st(root, *args) == cli.CANNOT_TELL
-            assert 'classifier-currency: UNKNOWN' in capsys.readouterr().out
-            assert metric + str(since) + '\n' in lifecycle.landing_metrics(root)
-            assert eid not in pe.first_refused(root) and eid not in pe.settled(root)
-            clock[0] += 7201
-        monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
-        assert _st(root, *args, '--dry-run') == cli.OK
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN'))
+    since = int(clock[0])
+    for _ in range(2):
+        assert _st(root, *args) == cli.CANNOT_TELL
+        assert 'classifier-currency: UNKNOWN' in capsys.readouterr().out
         assert metric + str(since) + '\n' in lifecycle.landing_metrics(root)
+        assert eid not in pe.first_refused(root) and eid not in pe.settled(root)
+        clock[0] += 7201
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
+    assert _st(root, *args, '--dry-run') == cli.OK
+    assert metric + str(since) + '\n' in lifecycle.landing_metrics(root)
     assert _st(root, *args) == cli.OK
     assert metric + '0\n' in lifecycle.landing_metrics(root)
     assert pe.settled(root)[eid]['outcome'] == 'admitted'
@@ -1078,7 +1097,7 @@ def forge_server(monkeypatch):
 
 
 def preview():
-    return lifecycle.land('owner/repo', 7, SHA, dry_run=True)[0]
+    return native(dry_run=True)[0]
 
 
 @pytest.mark.parametrize('state', ['failure', 'error', 'pending', 'warning'])

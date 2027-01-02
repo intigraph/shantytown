@@ -65,7 +65,8 @@ def drain(store, tmp_path, monkeypatch, mode):
             return [f.info] if f.info["state"] == "open" else []
         d.reads.append(path)
         if path.startswith("repos/o/n/issues/7/events?"):
-            return [dict(event="labeled", label={"name": "hold"}, created_at="2027-01-01T00:00:00Z")]
+            return [dict(id=1, event="labeled", label={"name": "hold"}, created_at="2027-01-01T00:00:00Z")
+                    ] if f.info["labels"] else []
         if path.endswith("/status"):
             return {"sha": f.info["head"]["sha"], "state": "pending", "total_count": 1}
         if "/check-runs?" in path:

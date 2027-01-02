@@ -72,6 +72,7 @@ group and others cannot write.
 | `cose_key` | The enrolled public key, as hex |
 | `label` | The label the disposition adds |
 | `writer` | The only authenticated principal allowed to execute |
+| `administrator` | Optional: the crew name of the administrator, when `cose_key` is theirs alone. Only then can a signed choice [end a decision hold](ephemeral-agents.md#reviewed-is-not-released) on a pull request. An older st refuses a policy with this field |
 | `request_graph`, `answer_graph`, `item_graph`, `execution_graph` | Four different graphs |
 | `item_prefix`, `revision_predicate`, `status_predicate`, `open_status` | The item vocabulary the card signs |
 
