@@ -2082,7 +2082,7 @@ slot, also none from recruitment:
 | a required check on the default branch is red | after the interval; one read answers for every waiting task of that repository |
 | a full stop or a freeze of the usage governor, or an answer nobody could read | after the interval; the same drain tries no other ticket of that harness |
 | the priority floor of a usage tier | after the interval; it holds this task only, and other tickets of the harness still launch |
-| the forge, a peer host or the item's comments cannot be read | after the interval |
+| the forge, a peer host, the work item or its comments cannot be read | after the interval |
 | the launch crashed in st itself | once, by a fresh process |
 
 The interval is five minutes (`HOLD_RETRY_S`). Nothing about the ticket is read
@@ -2097,6 +2097,38 @@ updated in the meantime. A second crash in a row drops it, or ends the job as
 failed if the launch already had a job record. A drain also compares st's source
 files with those at its own start before it takes a ticket, and hands over to a
 fresh process when they changed: it would mix old modules with new ones.
+
+**A job waits because its item cannot be read.** It stays queued and starts by itself.
+These notices say so, each of them once (`shantytown/unread_waits.py`):
+
+| When | Who hears | Setting in `[ephemeral]` |
+|---|---|---|
+| a job has waited one hour for this reason | its requester | `unread_tell_minutes = 60` |
+| 3 or more have waited over 30 minutes for the same reason | the administrator and each requester, in one joint notice | `unread_joint_count = 3`, `unread_joint_minutes = 30` |
+| the jobs started, or their items can be read again | everyone who was told, with the number | `unread_settle_minutes = 10` |
+| one day before the queue age limit drops the job, and at the drop | its requester, with the command that queues it again | `queue_drop_warning_hours = 24` |
+
+`0` turns a notice off, except for the settle time. The work item and its comments are
+two reasons, and their jobs are not added up. The time runs from the first failed read
+and is kept in `ephemeral/unread-waits.json`, so a restart or an update does not reset it.
+
+- Whoever got the joint notice gets no single one. Jobs that join later bring no new
+  notice and count in the closing one. A requester whom the joint notice did not reach
+  gets it once, when a job of theirs has waited an hour.
+- After a joint notice the queue TTL below does not report those tickets again.
+- "Can be read again" means that the item answered in every pass for ten minutes. That is
+  two tries of the queue, so a board that fails every other read brings no notice each
+  time. When fewer than three jobs still wait, the closing notice for the others comes
+  one hour after the first of them moved, and names those that still wait.
+- An ephemeral job that ordered a job is gone by then. Whoever gets its result hears.
+  Without a crew card for the requester, the administrator hears.
+
+None of this needs the board, which is what does not answer. A notice is kept in that
+file until its arrival is proven. It is typed into the session. If nothing could be
+typed, it goes to the event queue that a lead's or the administrator's Stop hook empties,
+or waits for the session of a worker. A line whose arrival is not confirmed is never
+typed again. Each pass looks for the proof and prints `arrival UNKNOWN` until then, for
+at most 7 days.
 
 **Queue a dropped ticket again.** The requester's message names the kept file and
 the command:
@@ -3310,7 +3342,8 @@ on its item. It is marked `OVERDUE` on `--list` and **stays queued**, because a
 TTL makes a stuck queue visible and never throws work away. If neither report
 leg lands, the ticket stays unmarked and the next sweep tries again, so a
 breach is never silent. The report also names the configured queue age limit
-below, the one that does drop a ticket, or says that none is set.
+below, the one that does drop a ticket, or says that none is set. Tickets that a joint
+notice about unreadable items named are not reported again.
 
 **Queue age limit.** `[ephemeral] queue_age_limit_hours` (default 168, 7 days;
 `0` = never). A ticket that waited that long is dropped at the next drain. Time
@@ -3645,6 +3678,11 @@ review_handoff = false      # a finished task job asks for the review of its hel
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
+queue_drop_warning_hours = 24 # warn the requester of a job whose item cannot be read this long before that; 0 = off
+unread_tell_minutes = 60    # tell the requester of a job that waits this long for an unreadable item; 0 = off
+unread_joint_minutes = 30   # jobs that wait longer than this count for one joint notice ...
+unread_joint_count = 3      # ... from this many on; 0 = off
+unread_settle_minutes = 10  # the item must answer this long before "moves again"; at least 1
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once
 scratch_parent = ""

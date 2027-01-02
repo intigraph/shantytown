@@ -6051,7 +6051,8 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
             except (RuntimeError, LookupError, OSError, subprocess.SubprocessError) as error:
                 if getattr(a, "_ticket", None) is not None:
                     # Only a comment may name the pull request this job must work on.
-                    raise eph.Passing(f"comments of {req.item} UNKNOWN at launch; kept queued") from error
+                    raise eph.Passing(f"comments of {req.item} UNKNOWN at launch; kept queued",
+                                      unread="comments") from error
                 raise
         bodies = [_comment_body(row) for row in rows]
         if any(body is None for body in bodies):
@@ -8735,12 +8736,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                              or "haul_revisions" in ticket):
                 if req.job == "task" and snapshot is None and ticket.get("bound_members"):
                     # Keep the reservation until a later drain can check the haul afresh.
-                    raise eph.Passing("queued bound haul snapshot UNKNOWN")
+                    raise eph.Passing("queued bound haul snapshot UNKNOWN", unread="item")
                 raise eph.Refused("queued bound haul identity unproved")
             elif req.job == "task" and ticket and snapshot is None:
                 # It used to launch all the same, and a hold or a pull request
                 # that only the item names was lost for the whole job.
-                raise eph.Passing(f"work item {req.item} UNKNOWN at launch; kept queued")
+                raise eph.Passing(f"work item {req.item} UNKNOWN at launch; kept queued",
+                                  unread="item")
             elif (req.job == "task" and policy.ready_hauls and ticket
                   and ticket.get("requester") == pool_requester):
                 # Alert triage shares this requester. Its item need not be
@@ -8749,7 +8751,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 try:
                     ready = recruit.grouped_ready(_spawn_reader(a))
                 except Exception as error:
-                    raise eph.Passing("grouped ready read UNKNOWN") from error
+                    raise eph.Passing("grouped ready read UNKNOWN", unread="item") from error
                 if not any(r["id"] == req.item and "bound_members" not in r for r in ready):
                     raise eph.Refused("item no longer independently ready")
             if (req.job == "task" and not getattr(a, "hold", False) and not read_only
@@ -9701,6 +9703,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     except eph.Refused as e:
         if getattr(a, "_ticket", None) is not None:
             a._ticket_refused = str(e)
+            if getattr(e, "unread", None):
+                from . import unread_waits
+                unread_waits.failed(a.root, a._ticket, e.unread, time.time())
         # Ownership was persisted before worktree creation. Even a refusal
         # before card creation must settle that receipt and release its slot.
         owned = locals().get("rec")
@@ -12468,6 +12473,10 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         except Exception as error:  # noqa: BLE001 — --list still shows the failure
             print(f"  queue: {ticket['id']}: item comment not written ({type(error).__name__})",
                   file=sys.stderr)
+    if not started:
+        from . import unread_waits
+        if unread_waits.tells_drop(a.root, ticket):
+            return      # a kept notice of its own, with the same command
     cards, _up, wake = _spawn_result_route(a, _panes(a))
     if to == pool_requester or to in paused:
         # A pool ticket has no human requester. A paused requester cannot
@@ -13381,6 +13390,12 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             stranded_starts.save(a.root, found)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
             problems.append(f"lost-start check unproved ({type(error).__name__})")
+    # Before the queue TTL, which leaves out what a joint notice already told.
+    if not dry_run:
+        try:
+            lines += _spawn_unread_waits(a, reap_cfg, panes)
+        except Exception as error:  # noqa: BLE001 — a notice must never stop the reap
+            problems.append(f"queue wait notices unproved ({type(error).__name__})")
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
@@ -13450,6 +13465,67 @@ def _spawn_reclaim(a, *, dry_run=False) -> tuple[list[str], list[str]]:
     except Exception as error:  # noqa: BLE001 — a disk read must never stop the reap
         problems.append(f"disk floor check unproved ({type(error).__name__})")
     return lines, problems
+
+
+def _spawn_unread_waits(a, cfg, panes) -> list[str]:
+    """Follow the queued jobs whose item cannot be read, and tell who ordered them."""
+    from . import ephemeral as eph, unread_waits
+    if not unread_waits.path(a.root).exists():
+        return []
+    from . import traits
+    from .tier import deployment_catalog
+    now, policy = time.time(), cfg.ephemeral
+    files = FilesRegistry(Path(a.root) / "crew")
+    card_of, is_up, _wake = _spawn_result_route(a, panes)
+    administrator, _ = _spawn_administrator(files, cfg)
+    tracker = functools.cache(lambda: _tracker(a))
+
+    def read(item, reason):
+        """What a launch would still fail to read, or None."""
+        from .job_context import complete_comments
+        from .work_item import _comments, exact, show_with_comments
+        rows = None
+        try:
+            if callable(getattr(tracker(), "show_with_comments", None)):
+                rows = complete_comments(show_with_comments(tracker(), item)[1])
+            else:
+                exact(tracker(), item)
+        except LookupError as error:
+            from .tracker_result import ItemNotFound
+            if isinstance(error, ItemNotFound) or str(error).startswith("no such item"):
+                return None     # an answer: the drain drops the ticket
+            return unread_waits.ITEM
+        except (Exception, SystemExit):  # noqa: BLE001
+            return unread_waits.ITEM
+        if rows is None and reason == unread_waits.COMMENTS:
+            try:
+                _comments(tracker(), item)
+            except Exception:  # noqa: BLE001
+                return unread_waits.COMMENTS
+        return None
+
+    def recipient(name):
+        if name and eph.is_ephemeral_name(name):
+            # A job is gone before it could read this. Its result goes the same way.
+            row = next((r for r in eph.records(a.root, include_archive=True,
+                                               where=lambda r: r.get("name") == name)
+                        if r.get("name") == name), None)
+            name = eph.result_recipient(row, card_of=card_of, is_up=is_up)[0] if row else None
+        card = card_of(name) if name and card_of else None
+        if card is None or getattr(card, "retired", None):
+            return administrator
+        if name in policy.paused_agents:
+            return eph.failure_recipient(name, card_of, administrator)
+        return name
+
+    def drains(name):
+        card = card_of(name) if card_of else None
+        return card is not None and traits.receives_stops(card, deployment_catalog(a.root))
+
+    unread_waits.step(a.root, now, unread_waits.Limits.of(policy),
+                      seen=unread_waits.look(a.root, read, now),
+                      recipient=functools.cache(recipient), administrator=administrator)
+    return unread_waits.deliver(a.root, _registry(a), panes, drains=drains, now=now)
 
 
 def _spawn_stranded_recipient(a):
