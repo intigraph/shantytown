@@ -841,17 +841,16 @@ def store(tmp_path, monkeypatch, one_commit_checkout):
             return root / "config.toml"
 
     monkeypatch.setattr(cli, "_runtime", lambda a, p: Runtime())
-    read_item = cli._spawn_item_context
+    reader = cli._spawn_reader
 
-    def read_queued_item(a, item):
+    def reader_with_the_queued_item(a):
         # Many tests only declare that a queued item is open. Its launch reads the
-        # item itself and keeps the ticket when nothing is there, so it must exist.
-        if getattr(a, "_ticket", None):
-            tracker = cli._spawn_reader(a)
-            if isinstance(tracker, cli.FilesTracker) and not tracker._path(item).is_file():
-                tracker.update(item, title="work", status="open")
-        return read_item(a, item)
-    monkeypatch.setattr(cli, "_spawn_item_context", read_queued_item)
+        # item and its comments, and keeps the ticket when nothing is there.
+        tracker, item = reader(a), (getattr(a, "_ticket", None) or {}).get("item")
+        if item and isinstance(tracker, cli.FilesTracker) and not tracker._path(item).is_file():
+            tracker.update(item, title="work", status="open")
+        return tracker
+    monkeypatch.setattr(cli, "_spawn_reader", reader_with_the_queued_item)
     monkeypatch.delenv("SHANTY_AGENT", raising=False)
     monkeypatch.setenv("GT_ROOT", str(tmp_path / "gt"))
     return root, panes, launched
