@@ -9,7 +9,8 @@ be closed with neither the result nor a link to it.
 Every delivery here looks first. It takes over an evidence child that is there,
 and creates one only when a complete read proves that there is none. A write
 that was never answered can still land for a while, so its absence proves
-nothing until WRITE_GRACE_S has passed since it was sent.
+nothing until WRITE_GRACE_S has passed since it was sent. job_evidence.waited
+counts that time, so a wall clock that steps does not shorten it.
 
 The tick delivers only jobs that carry job_evidence.request_delivery, which are
 those that ended under this version. An older job is delivered by name alone.
@@ -19,6 +20,7 @@ program can recognize.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import re
 import time
 
@@ -175,12 +177,9 @@ def settle(root, name, *, writer, comment, by_hand=False, dry_run=False,
                 (eph.ledger_dir(root) / f".run-{name}.lock").unlink(missing_ok=True)
 
 
-def _can_land_until(rec):
-    """When the absence of an unanswered write begins to prove that it never landed."""
-    receipt = rec.get("report_evidence") or {}
-    at = receipt.get("at")
-    answered = at and receipt.get("state") not in ("creating", "posting")
-    return (at or rec.get("ended_at") or rec["result"]["at"]) + WRITE_GRACE_S + (0 if answered else CLAIM_LAG_S)
+def _wait(state):
+    """How long after its receipt the absence of a write begins to prove that it never landed."""
+    return WRITE_GRACE_S + (CLAIM_LAG_S if state in ("creating", "posting") else 0)
 
 
 def _settle(root, name, writer, comment, by_hand, dry_run, over, first):
@@ -191,7 +190,7 @@ def _settle(root, name, writer, comment, by_hand, dry_run, over, first):
     state = receipt.get("state")
     if state == "posted":
         return POSTED, "already proven on the item; nothing written"
-    began = time.time()     # before the look: what it did not see was absent by then
+    began = evidence.moment()       # before the look: what it did not see was absent by then
     try:
         seen = writer.look(rec)
     except Exception as error:  # noqa: BLE001 - an unread board is UNKNOWN, never "missing"
@@ -203,9 +202,14 @@ def _settle(root, name, writer, comment, by_hand, dry_run, over, first):
         return REFUSED, f"item {rec['item']} is {seen.status}; {found.why}"
     sent = state in ("creating", "posting", "unknown")
     # Once the child is known, only the comment can still be on its way.
-    in_flight = sent and (not found.child or bool(receipt.get("item"))) and began < _can_land_until(rec)
-    if not found.linked and in_flight:
-        return WAIT, "an unanswered write can still land"
+    passed = evidence.waited(receipt, began)
+    left = _wait(state) - (passed or 0)
+    if not found.linked and sent and (not found.child or receipt.get("item")) and left > 0:
+        if passed is None and not dry_run:
+            # An older receipt. Its age by the wall clock alone proves nothing, so
+            # the whole wait starts now.
+            evidence.claim(root, name, stored, dict(receipt, **began))
+        return WAIT, f"an unanswered write can still land; try again in {math.ceil(left)} s"
     if dry_run:
         return WOULD, found.why + ("; would only record it" if found.linked else
                                    "; would add the link" if found.child else
@@ -246,9 +250,9 @@ def _due(rec, now):
     # and neither does the child of a job that an earlier pass had to cut off.
     if state == "not-written" or state == "created" and rec["evidence_delivery"].get("attempts"):
         return True
-    if state in ("creating", "posting"):
-        return now >= _can_land_until(rec)
-    return now - max(receipt.get("at") or 0, rec.get("ended_at") or 0) >= WRITE_GRACE_S
+    passed = evidence.waited(receipt if state else rec["evidence_delivery"], now)
+    # Without both clocks it is an older receipt: the look starts its wait.
+    return passed is None or passed >= _wait(state)
 
 
 def _note(root, name, **values):
@@ -260,8 +264,8 @@ def _note(root, name, **values):
 
 def retry(root, writer, comment_of, *, clock=time.monotonic) -> list[str]:
     """Try the results that are still due, the longest waiting first."""
-    now = time.time()
-    rows = [rec for rec in eph.records(root) if _due(rec, now)]
+    now, moment = time.time(), evidence.moment()
+    rows = [rec for rec in eph.records(root) if _due(rec, moment)]
     rows.sort(key=lambda rec: rec["evidence_delivery"].get("attempted_at") or 0)
     begun, problems = clock(), []
     for number, rec in enumerate(rows[:RETRY_LIMIT]):
@@ -278,7 +282,7 @@ def retry(root, writer, comment_of, *, clock=time.monotonic) -> list[str]:
             state, why = UNKNOWN, _cause(error)
         if state == CUT:       # it keeps its place, so a later pass takes it first
             _note(root, name, attempted_at=rec["evidence_delivery"].get("attempted_at"))
-        elif state == REFUSED or state != POSTED and now - (rec.get("ended_at") or now) > GIVE_UP_S:
+        elif state == REFUSED or state not in (POSTED, WAIT) and now - (rec.get("ended_at") or now) > GIVE_UP_S:
             _note(root, name, state="left", reason=why)
             why += "; left to a person, see `st agent spawn --undelivered-results`"
         if state != POSTED:

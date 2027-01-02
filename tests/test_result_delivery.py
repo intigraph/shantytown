@@ -35,9 +35,21 @@ class Board(SdTracker):
         self.calls = []
         # Simulated time: what one call takes, and the one write that lands late.
         self.now, self.takes, self.late, self.landing, self.sent = None, 0, None, [], []
+        # The host's clocks: how wrong its wall clock is, and when it started.
+        self.wrong, self.booted, self.boot = 0, NOW - 1000, "boot-1"
 
     def clock(self):
+        """The true time. No code under test can read it."""
         return time.time() if self.now is None else self.now
+
+    def wall(self):
+        return self.clock() + self.wrong
+
+    def uptime(self):
+        return self.clock() - self.booted
+
+    def restart(self):
+        self.booted, self.boot = self.now, f"{self.boot}x"
 
     def spend(self, seconds):
         if self.now is not None:
@@ -152,13 +164,18 @@ class Board(SdTracker):
 def board(monkeypatch):
     made = Board()
     made.put("it-1")
-    monkeypatch.setattr(cli, "_tracker", lambda a, default="files": made)
+    def tracker(a, default="files"):
+        return made
+    tracker.board = made
+    monkeypatch.setattr(cli, "_tracker", tracker)
     real = {name: getattr(rd, name) for name in ("WRITE_GRACE_S", "CLAIM_LAG_S")}
     for name in real:
         monkeypatch.setattr(rd, name, 0)
-    clock = SimpleNamespace(time=made.clock, monotonic=made.clock)
+    clock = SimpleNamespace(time=made.wall, monotonic=made.clock, CLOCK_BOOTTIME=7,
+                            clock_gettime=lambda which: made.uptime())
     monkeypatch.setattr(rd, "time", clock)
     monkeypatch.setattr(job_evidence, "time", clock)
+    monkeypatch.setattr(job_evidence, "boot_id", lambda: made.boot, raising=False)
     made.grace = lambda: [monkeypatch.setattr(rd, name, value) for name, value in real.items()]
     return made
 
@@ -170,10 +187,15 @@ def writer(root):
 
 def at(now):
     """Set the simulated clock, which then runs by what the board's calls take."""
-    board = cli._tracker(None)
-    if isinstance(board, Board):
+    board = getattr(cli._tracker, "board", None)
+    if board:
         board.now = now
     return board
+
+
+def sent(state, at=NOW, **fields):
+    """The receipt of a write that was sent at `at`, on the boot that the board starts with."""
+    return dict(state=state, kind="child", at=at, boot="boot-1", up=at - NOW + 1000, **fields)
 
 
 def tick(root, *, now=NOW + 1, clock=None):
@@ -191,6 +213,7 @@ def by_hand(root, name, *, now=NOW + 1, **kw):
 def ended(root, *, old=False, receipt=None, summary=TEXT, cause="report", **fields):
     """An ended job. `old`: it ended under a version that asked for no delivery."""
     rec = _rec(root, **fields)
+    at(NOW)
     rec = eph.record_result(root, rec["name"], "done", summary, cause, NOW)
     if old:
         rec.pop("evidence_delivery")
@@ -266,7 +289,7 @@ def test_an_item_that_its_own_job_closed_in_the_gap_still_gets_the_result(tmp_pa
 @pytest.mark.parametrize("state, wait", [("unknown", 300), ("creating", 420), ("posting", 420), (None, 300)])
 def test_an_unanswered_write_waits_until_it_can_no_longer_land(tmp_path, board, state, wait):
     board.grace()
-    rec = ended(tmp_path, receipt=state and dict(state=state, kind="child", at=NOW))
+    rec = ended(tmp_path, receipt=state and sent(state))
     assert tick(tmp_path, now=NOW + wait - 1) == [] and board.calls == []
     if state:
         assert by_hand(tmp_path, rec["name"], now=NOW + wait - 1)[0] == rd.WAIT and not board.evidence()
@@ -274,12 +297,27 @@ def test_an_unanswered_write_waits_until_it_can_no_longer_land(tmp_path, board, 
     assert len(board.evidence()) == len(board.told()) == 1
 
 
-def test_an_older_receipt_without_a_time_waits_longer_after_the_end(tmp_path, board):
-    """All that is known is when the job ended; its write was sent some time after that."""
+@pytest.mark.parametrize("state, wait", [("unknown", 300), ("creating", 420), ("posting", 420)])
+@pytest.mark.parametrize("hand", [True, False])
+@pytest.mark.parametrize("known", [{}, dict(at=NOW), dict(at=NOW, boot="boot-1", up="?"), dict(at=True, up=1.0)])
+def test_a_receipt_without_both_clocks_waits_the_full_time_from_its_first_look(
+        tmp_path, board, state, wait, hand, known):
+    """Its age by the wall clock proves nothing: a week may be one wrong step of that clock."""
     board.grace()
-    rec = ended(tmp_path, old=True, receipt=dict(state="unknown", kind="child"))
-    assert by_hand(tmp_path, rec["name"], now=NOW + 419)[0] == rd.WAIT and not board.evidence()
-    assert by_hand(tmp_path, rec["name"], now=NOW + 421)[0] == rd.POSTED
+    rec = ended(tmp_path, old=hand, receipt=dict(state=state, kind="child", **known))
+    first = NOW + 8 * 86400                 # also past the time after which a failure is left to a person
+
+    def look(now, **kw):
+        return (by_hand(tmp_path, rec["name"], now=now, **kw)[0] if hand else tick(tmp_path, now=now))
+    if hand:
+        was = receipt_of(tmp_path, rec)
+        assert look(first - 500, dry_run=True) == rd.WAIT and receipt_of(tmp_path, rec) == was
+    assert look(first) == rd.WAIT if hand else "can still land" in look(first)[0]
+    assert receipt_of(tmp_path, rec)["at"] == first and receipt_of(tmp_path, rec)["state"] == state
+    assert look(first + wait - 1) == (rd.WAIT if hand else []) and not board.sent
+    assert look(first + wait) == (rd.POSTED if hand else [])
+    assert receipt_of(tmp_path, rec)["state"] == "posted"
+    exactly_once(board, [rec])
 
 
 def test_a_lost_create_and_a_lost_comment_are_never_sent_blindly(tmp_path, board):
@@ -399,6 +437,112 @@ def test_a_job_that_was_cut_off_goes_on_in_the_very_next_pass(tmp_path, board, g
     exactly_once(board, jobs)
 
 
+# --- a wall clock that steps, and a host that restarts, in the middle of the wait ---------
+
+DIED = KeyboardInterrupt()
+
+
+def lose_one(root, board, lost, ends):
+    """One job with one unanswered write that lands 250 s after it was sent."""
+    board.grace()
+    [job] = queue(root, board, 1)
+    if lost == "link":                       # the child is there already; only the link is sent
+        child(board, job)
+    board.takes = 1
+    board.late = SimpleNamespace(verb="create" if lost == "create" else "comment", ends=ends, before=0,
+                                 silent=0 if ends is DIED else 30,
+                                 key=job["name"] if lost == "create" else job["item"])
+    try:
+        tick(root, now=NOW + 1)
+    except KeyboardInterrupt:
+        pass
+    assert board.late is None and receipt_of(root, job)["state"] != "posted"
+    return job
+
+
+def go_on(root, board, job, hand):
+    """A try every 10 s. Returns how long after the write was sent the result was proven."""
+    _, began = board.sent[-1]
+    for _ in range(200):
+        now = board.now + 10
+        by_hand(root, job["name"], now=now) if hand else tick(root, now=now)
+        if receipt_of(root, job)["state"] == "posted":
+            return board.now - began
+    raise AssertionError("the result never arrived")
+
+
+def once(board, job, lost):
+    board.spend(1000)
+    board._bd("list")
+    assert not board.landing and len(board.evidence()) == len(board.told(job["item"])) == 1
+    assert [verb for verb, _ in board.sent] == (["comment"] if lost == "link" else ["create", "comment"])
+
+
+@pytest.mark.parametrize("hand", [False, True])
+@pytest.mark.parametrize("ends", [TIMEOUT, DIED])
+@pytest.mark.parametrize("lost", ["create", "comment", "link"])
+@pytest.mark.parametrize("step", [0, 30, 120, 200, 600, 30 * 86400, -30, -200, -600, -30 * 86400])
+def test_a_step_of_the_wall_clock_neither_doubles_nor_loses_a_write(
+        tmp_path, board, step, lost, ends, hand):
+    job = lose_one(tmp_path, board, lost, ends)
+    board.spend(30)
+    board.wrong = step
+    took = go_on(tmp_path, board, job, hand)
+    once(board, job, lost)
+    # A step back may add to the wait, but never more than the wait itself.
+    assert took < (420 if ends is DIED else 330) * (2 if step < 0 else 1) + 60
+
+
+@pytest.mark.parametrize("hand", [False, True])
+@pytest.mark.parametrize("ends", [TIMEOUT, DIED])
+@pytest.mark.parametrize("lost", ["create", "comment", "link"])
+@pytest.mark.parametrize("step", [0, 600, -600])
+@pytest.mark.parametrize("before", [10, 10 ** 6])
+def test_a_restart_in_the_wait_counts_at_most_the_new_uptime(
+        tmp_path, board, before, step, lost, ends, hand):
+    """`before`: the uptime at the start, shorter and longer than what the new boot reaches."""
+    board.booted = NOW - before
+    job = lose_one(tmp_path, board, lost, ends)
+    board.spend(60)
+    board.restart()
+    board.wrong = step
+    took = go_on(tmp_path, board, job, hand)
+    once(board, job, lost)
+    # A try by hand always looks, so it finds the write as soon as that has landed.
+    assert took > (250 if hand else 300) and took < (420 if ends is DIED else 330) * (2 if step < 0 else 1) + 150
+
+
+@pytest.mark.parametrize("since, now, passed", [
+    (("a", 100, 1000), ("a", 150, 1050), 50),
+    (("a", 100, 1000), ("a", 150, 1650), 50),           # the wall clock went forward
+    (("a", 100, 1000), ("a", 150, 1020), 20),           # back, but not behind the start
+    (("a", 100, 1000), ("a", 150, 400), 50),            # back behind it: that measures nothing
+    (("a", 100, 1000), ("b", 30, 9000), 30),            # restarted
+    (("a", 100, 1000), ("b", 900, 9000), 900),
+    (("a", 100, 1000), ("b", 900, 1200), 200),
+    ((None, 100, 1000), ("b", 900, 9000), 800),         # unknown boot: the smaller of the two cases
+    (("a", 100, 1000), (None, 900, 9000), 800),
+    ((None, 100, 1000), (None, 30, 9000), 30),
+])
+def test_the_wait_counts_the_smaller_time(since, now, passed):
+    since, now = (dict(zip(("boot", "up", "at"), row)) for row in (since, now))
+    assert job_evidence.waited(since, now) == passed
+
+
+@pytest.mark.parametrize("field", ["at", "up"])
+@pytest.mark.parametrize("value", [None, True, "5", float("nan"), float("inf"), []])
+def test_a_time_that_is_no_number_measures_nothing(field, value):
+    now = dict(boot="a", up=5, at=5)
+    assert job_evidence.waited(dict(now, **{field: value}), now) is None
+    assert job_evidence.waited({k: v for k, v in now.items() if k != field}, now) is None
+
+
+def test_the_real_clocks_of_this_host():
+    first = job_evidence.moment()
+    assert 0 <= job_evidence.waited(first, job_evidence.moment()) < 60
+    assert first["up"] > 0 and json.loads(json.dumps(first)) == first
+
+
 def test_the_time_limit_alone_never_leaves_a_job_to_a_person(tmp_path, board):
     jobs = queue(tmp_path, board, 1)
     board.takes = 40
@@ -503,6 +647,26 @@ def test_a_record_stays_hot_until_its_result_is_delivered(tmp_path, board, monke
     assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), later) == "result evidence not delivered"
     tick(tmp_path)
     assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), later) != "result evidence not delivered"
+
+
+def test_one_ending_asks_for_the_delivery_and_for_the_review_of_its_draft(tmp_path, board, monkeypatch):
+    """Two features record their request in the same write, and each keeps the record hot."""
+    from shantytown import review_handoff
+    monkeypatch.setattr(archive, "result_event_delivered", lambda *a: True)
+    monkeypatch.setattr(review_handoff, "enabled", lambda root: True)
+    monkeypatch.setattr(review_handoff, "binding", lambda rec: {"repo": "o/n"})
+    rec = ended(tmp_path, receipt=dict(state="not-written", kind="child"))
+    assert review_handoff.open_(rec) and job_evidence.delivery_pending(rec)
+    rec["item_status"] = {}
+    eph.write(tmp_path, rec)
+
+    def kept():
+        return archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), NOW + archive.ARCHIVE_AFTER_S * 2)
+    assert kept() == "review handoff pending"
+    rec[review_handoff.FIELD]["state"] = review_handoff.ADMITTED
+    eph.write(tmp_path, rec)
+    assert kept() == "result evidence not delivered"
+    assert tick(tmp_path) == [] and kept() not in ("review handoff pending", "result evidence not delivered")
 
 
 # --- the old cases, by name ---------------------------------------------------------

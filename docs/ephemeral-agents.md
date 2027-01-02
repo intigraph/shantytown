@@ -1321,10 +1321,17 @@ item first. It takes over a closed child item titled `Ephemeral run result: <job
 and creates one only when a complete read shows none. It adds the comment only when
 no comment names that child. An unanswered write can still land, so its absence counts
 only five minutes after the write itself ended without an answer. When the process died
-in the write, only the earlier time of its claim is known, and the wait is seven minutes. When the item shows something that st cannot judge, or
-after seven days, the reap leaves the job to a person. Like the report itself, it also
-writes to an item that is closed by then. Alert jobs are excluded: their evidence is
-never written a second time.
+in the write, only the earlier time of its claim is known, and the wait is seven minutes.
+
+The receipt holds the time of each write as wall clock, boot id and uptime. The wait
+counts the smaller elapsed time, and after a restart of the host at most the new
+uptime. So a wall clock that steps forward never ends the wait early. One that was set
+back behind the write measures nothing, and the uptime alone counts. A receipt of an
+older version lacks the uptime: its whole wait starts at the first look.
+
+When the item shows something that st cannot judge, or after seven days, the reap leaves
+the job to a person. Like the report itself, it also writes to an item that is closed
+by then. Alert jobs are excluded: their evidence is never written a second time.
 
 Until then the comment that settles the item says `Result text: only in the job
 ledger of <job>.`, and the notice to the recipient names the ledger too.
@@ -1346,6 +1353,8 @@ incomplete read is always `UNKNOWN`. Exit 2 means that at least one answer is `U
 The second is for the administrator or a lead and takes one job. It reads again and
 makes only the writes that are missing. It writes nothing to a closed item, nothing when a
 comment already has the text, and nothing when the answer is `UNKNOWN`; it says why.
+The first call for an older job with an unanswered write only starts the wait, unless
+the evidence item is there. It says after how many seconds to repeat the command.
 Repeating it changes nothing. There is no option for all jobs, because a result that
 somebody posted in other words cannot be recognized.
 
