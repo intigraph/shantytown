@@ -261,14 +261,14 @@ def test_a_removal_that_the_tracker_only_claims_is_not_believed(tmp_path, board,
 def test_an_item_that_changes_during_the_pass_is_judged_again(tmp_path, board, monkeypatch):
     waiting(tmp_path, board)
     board.update("it-1", external_ref=PR)
-    real = FilesTracker.label_rows
+    real = ub._labelled
 
-    def raced(self, label):
-        rows = real(self, label)
-        self.update("it-1", notes="changed since")
+    def raced(tracker, label):
+        rows = real(tracker, label)
+        tracker.update("it-1", notes="changed since")
         return rows
     with monkeypatch.context() as race:
-        race.setattr(FilesTracker, "label_rows", raced)
+        race.setattr(ub, "_labelled", raced)
         assert "judged again" in sweep(tmp_path, board)[0]
     assert sweep(tmp_path, board) == [] and row(board)["labels"] == ["lane:x"]
 
@@ -279,7 +279,7 @@ def test_an_unreadable_board_keeps_the_last_judgement_and_its_time(tmp_path, boa
     waiting(tmp_path, board)
     sweep(tmp_path, board)
     before = ub.metrics(tmp_path, "h", now=LATER)
-    monkeypatch.setattr(FilesTracker, "label_rows", lambda *a: 1 / 0)
+    monkeypatch.setattr(ub, "_labelled", lambda *a: 1 / 0)
     problem, = sweep(tmp_path, board, now=LATER + 999)
     assert "UNKNOWN (ZeroDivisionError" in problem
     assert ub.metrics(tmp_path, "h", now=LATER) == before
@@ -287,6 +287,12 @@ def test_an_unreadable_board_keeps_the_last_judgement_and_its_time(tmp_path, boa
     assert cli.main(["--root", str(tmp_path), "agent", "spawn", "--list", "--needs-pull-request"]) == cli.CANNOT_TELL
     captured = capsys.readouterr()
     assert not captured.out and "UNKNOWN" in captured.err
+
+
+def test_a_damaged_item_file_makes_the_count_unknown(tmp_path, board):
+    waiting(tmp_path, board)
+    board._path("it-9").write_text("{")
+    assert "UNKNOWN" in sweep(tmp_path, board)[0] and ub.metrics(tmp_path, "h") == ""
 
 
 def test_an_unreadable_item_is_unknown_and_the_others_are_still_listed(tmp_path, board, monkeypatch):

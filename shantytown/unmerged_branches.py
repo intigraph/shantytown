@@ -148,6 +148,17 @@ def _recorded(row, seen) -> str:
     return ""
 
 
+def _labelled(tracker, label) -> list[dict]:
+    """Every item with this label, closed ones too; raises when the answer is not whole."""
+    from .ask_visibility import label_names
+    if hasattr(tracker, "label_rows"):
+        return tracker.label_rows(label)
+    # The files tracker. Its public methods are a contract that this does not widen.
+    rows = [dict(json.loads(path.read_text()), id=path.stem) for path in sorted(tracker.root.glob("*.json"))]
+    return [dict(row, revision=row.get("revision", 1)) for row in rows
+            if label in label_names(row.get("labels"))]
+
+
 def _kept(root, label) -> dict[str, dict]:
     """item -> row of the last judgement. A damaged file costs new reads, not the pass:
     only a pass that ends writes a good one in its place."""
@@ -169,7 +180,7 @@ def evaluate(root, tracker, label, *, now=None, clock=time.monotonic) -> dict:
     from .job_item_status import _cause, read_row
     now = time.time() if now is None else now
     try:
-        listed = tracker.label_rows(label)
+        listed = _labelled(tracker, label)
     except Exception as error:  # noqa: BLE001 - whatever failed, no count is known
         raise Unreadable(f"items with label {label} UNKNOWN ({_cause(error)})") from error
     kept, until, reads, rows = _kept(root, label), clock() + PASS_BUDGET_S, 0, []
@@ -232,7 +243,7 @@ def sweep(root, tracker_of, *, acting=None, now=None, clock=time.monotonic) -> l
     try:
         label = setting(root)
         tracker = tracker_of() if label else None
-        if not hasattr(tracker, "label_rows"):
+        if not getattr(tracker, "_supports_closed_children", False):
             # Off, or a tracker that gets no label either: an old count would be a claim.
             _latest(root).unlink(missing_ok=True)
             return []
