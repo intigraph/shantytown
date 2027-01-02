@@ -446,6 +446,7 @@ def test_landing_dry_run_is_admitted_by_the_drain(store, monkeypatch, tmp_path, 
     monkeypatch.setattr(pr_triage, 'discover', lambda events, **kwargs: ([], []))
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: pull())
     monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a, **k: pytest.fail('GitHub landing'))
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(lifecycle, 'land', lambda *a, **k: real(
         *a, **k, request=paged(lambda path: status if path.endswith('/status') else [] if history(path) else pull()),
         run=lambda *a, **k: pytest.fail('dry run executed the helper')))
@@ -760,6 +761,7 @@ def test_native_auto_merge_exact_head_replay(store, monkeypatch, tmp_path, reply
         return SimpleNamespace(returncode=0)
 
     land = lifecycle.land
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(lifecycle, "land", lambda *a, **kw: land(*a, request=paged(request), run=run, **kw))
     monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: request)
     monkeypatch.setattr(cli, "_gh_json", lambda *a: pytest.fail("GitHub reconciliation"))
@@ -817,6 +819,7 @@ def test_native_405_blocks_both_merge_jobs_and_offers_one_triage(store, monkeypa
 
     monkeypatch.setattr(cli, '_cmd_spawn', capture)
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
+    monkeypatch.setattr(cli, '_landing_required', lambda a, ev: not_required)
     monkeypatch.setattr(lifecycle, 'land', lambda *a, **kw: land(*a, request=paged(request), run=run, **kw))
     monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: pytest.fail('second merge'))
     args = ('--drain-events', str(stream))

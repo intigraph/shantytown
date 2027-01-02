@@ -2812,8 +2812,14 @@ incomplete, the original stays open.
   After the dry run the drain also reads the pull request again. A moved head, a
   draft or a hold label stops the merge. If the base moved, its new list of
   protected paths is fetched first. A `--dry-run` drain fetches nothing, so it
-  cannot see protected paths, and says so. The `review-satisfied` and
-  `green-and-approved` events do not ask this question.
+  cannot see protected paths, and says so.
+
+  **Every Forgejo event that can land a head** asks about the recorded reviews and
+  the required review: `ci-green`, `review-satisfied`, `green-and-approved`, and a
+  `new-head-unreviewed` review event, which lands when `repo_review_mode` is `none`.
+  The last three run no `classify` and no dry run. They ask before anything else
+  and again right before the execute, and they fetch the base and head only when no
+  recorded APPROVE proves the review.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,

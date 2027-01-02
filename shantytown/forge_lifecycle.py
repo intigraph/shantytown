@@ -201,6 +201,20 @@ def _git(checkout, run):
     return read
 
 
+def _fetched_git(repo, checkout, request, info, run):
+    """git in the shared checkout, which gets the base and head on first use.
+
+    A landing whose review is proved asks git nothing, so it needs no checkout.
+    A failed fetch raises inside the read that wanted it, which makes it UNKNOWN."""
+    ready = []
+
+    def read(*args):
+        if not ready:
+            ready.append(_git(_checkout(repo, checkout, request, info, run), run))
+        return ready[0](*args)
+    return read
+
+
 def _helper():
     helper = Path.home() / '.local/share/aegis-exec-src/scripts/pr-risk.py'
     from .deployment_values import fleet_script
@@ -210,10 +224,24 @@ def _helper():
         raise eph.Refused(f'forge landing helper unusable: {error}') from error
 
 
-def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
-    """The native helper owns CI, review, holds and serialized landing policy."""
+def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run, reviews=None,
+         required=None, checkout=None):
+    """The native helper owns CI, review, holds and serialized landing policy.
+
+    It reads the forge only. A rejection that stands on the tracker, and a review
+    that was asked for and never ran, are invisible to it: a review event under
+    policy `none` merged both. So an event landing passes `reviews` and `required`
+    as in land_ci_green; they are asked first and again before the execute. The
+    landing of a review job's own APPROVE passes neither: it is that review.
+    """
     request = request or api({'forge': 'forgejo'}, None)
-    _preflight(repo, pr, head, request)
+    info = _preflight(repo, pr, head, request)
+    if reviews:
+        refuse_rejected(repo, pr, head, reviews)
+    if required:
+        # The list of protected paths needs a fetch, and a preview writes nothing.
+        git = None if dry_run else _fetched_git(repo, checkout, request, info, run)
+        refuse_unreviewed(info, required, git)
     helper = _helper()
     # Read-only deployment copies do not carry an executable bit.
     argv = [sys.executable, str(helper), 'merge', '--forge', 'forgejo', '--repo', repo,
@@ -221,7 +249,16 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
     if dry_run:
         # The drain admits only dry-run among preview states; any other name
         # made every Forgejo landing preview look like a refusal.
-        return 'dry-run', f'would land forge {repo}#{pr}@{head} through pr-risk'
+        return 'dry-run', (f'would land forge {repo}#{pr}@{head} through pr-risk'
+                           + (', unless it changes a protected path without a review' if required else ''))
+    if reviews:
+        refuse_rejected(repo, pr, head, reviews)
+    if required:
+        fresh = _open_at(repo, pr, head, request)
+        if fresh['base'].get('sha') != info['base'].get('sha'):
+            # The base moved, and its new list of protected paths is not fetched yet.
+            git = _fetched_git(repo, checkout, request, fresh, run)
+        refuse_unreviewed(fresh, required, git)
     refuse_held(repo)  # again: the forge reads above take time a hold can land in
     try:
         result = run([*argv, '--execute'], capture_output=True, text=True, timeout=120)

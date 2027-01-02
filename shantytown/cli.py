@@ -10972,7 +10972,11 @@ def _drain_events(a, discovery=None) -> int:
                             records=pe.ledger_path(a.root).parent / "pr-risk-records")
                     elif providers.for_record(ev).native_landing:
                         from .forge_lifecycle import land
-                        _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
+                        _state, receipt = land(
+                            ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
+                            reviews=_landing_reviews(a, ev, cfg),
+                            required=_landing_required(a, ev),
+                            checkout=_spawn_checkout({"repo": ev["repo"]}))
                     else:
                         with capture_execution() as execution:
                             _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])

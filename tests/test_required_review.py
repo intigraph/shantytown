@@ -17,10 +17,14 @@ from shantytown.precompact import CHECKPOINT_MARKER
 from shantytown.work_item import _comments
 
 from test_ephemeral import _st, store  # noqa: F401
-from test_forge_lifecycle import SHA, Lane, ci_green_event, holds, paged  # noqa: F401
+from test_forge_lifecycle import SHA, Lane, ci_green_event, event, holds, paged  # noqa: F401
 from test_review_gate import OLD, record, review
 
 BASE, NEXT_BASE = 'b' * 40, 'd' * 40
+JOBS = {'new-head-unreviewed': 'review', 'review-satisfied': 'auto-merge', 'green-and-approved': 'merge',
+        'ci-green': 'merge'}
+# The events that the drain lands through `land`, without the classifier.
+NATIVE = ('new-head-unreviewed', 'review-satisfied', 'green-and-approved')
 WRITER, REVIEWER = 'eph-task-abc123', 'eph-review-aaa111'
 PEERS = 'roles/vpn_server/defaults/main.yml'
 ORDER = ('Queueing this now.\n- OPEN THE PULL REQUEST AS A DRAFT AND ADD THE LABEL `hold` IN THE SAME STEP. '
@@ -95,7 +99,7 @@ def drain(store, source, monkeypatch, tmp_path, holds, capsys):  # noqa: F811
     stream = tmp_path / 'events.jsonl'
     stream.write_text(json.dumps(wire) + '\n')
     fake, policy = Landing(tmp_path, source), SimpleNamespace(mode='none', asked=0)
-    real = lifecycle.land_ci_green
+    real, native = lifecycle.land_ci_green, lifecycle.land
 
     def rows(*args, **kwargs):
         policy.asked += 1
@@ -106,6 +110,9 @@ def drain(store, source, monkeypatch, tmp_path, holds, capsys):  # noqa: F811
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: fake.request)
     monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: real(
         *a, **dict(kw, checkout=fake.checkout, request=paged(fake.request), run=fake.run)))
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: fake.checkout)
+    monkeypatch.setattr(lifecycle, 'land', lambda *a, **kw: native(
+        *a, **dict(kw, request=paged(fake.request), run=lambda *c, **k: fake.run(*c, **k))))
     spawned, command = [], cli._cmd_spawn
 
     def spawn(ns):
@@ -115,13 +122,20 @@ def drain(store, source, monkeypatch, tmp_path, holds, capsys):  # noqa: F811
         return cli.OK
     monkeypatch.setattr(cli, '_cmd_spawn', spawn)
 
+    def offer(*reasons):
+        """Replace the stream. `run().settled` then answers for the first event."""
+        wires = [dict(event(job=JOBS[reason]), reason=reason, item=item) for reason in reasons]
+        stream.write_text(''.join(json.dumps(row) + '\n' for row in wires))
+        first[0] = wires[0]
+    first = [wire]
+
     def run(*extra):
         rc = _st(root, '--drain-events', str(stream), *extra)
         out = capsys.readouterr()
         return SimpleNamespace(rc=rc, out=out.out + out.err, spawned=list(spawned),
                                merged=any('--execute' in c for c in fake.calls),
-                               settled=pe.settled(root).get(pe.parse(json.dumps(wire))['event_id']))
-    return SimpleNamespace(run=run, root=root, tracker=tracker, fake=fake, policy=policy, item=item,
+                               settled=pe.settled(root).get(pe.parse(json.dumps(first[0]))['event_id']))
+    return SimpleNamespace(run=run, root=root, tracker=tracker, fake=fake, policy=policy, item=item, offer=offer,
                            say=lambda text: _comments(tracker, item, text))
 
 
@@ -356,6 +370,99 @@ def test_a_pull_request_that_changed_during_the_classifier_is_not_landed(drain, 
     result = drain.run()
     assert not result.merged and result.settled is None
     assert ('PR/head/hold binding unproved' if change == 'head' else 'draft or carries a hold') in result.out
+
+
+# The other landing. With policy `none` a review event lands too, and the emitter
+# also sends one when it could not read the policy. It can come before ci-green.
+
+def test_a_review_event_before_ci_green_does_not_land_a_head_that_needs_a_review(drain):
+    drain.say(ORDER)
+    drain.offer('new-head-unreviewed', 'ci-green')
+    result = drain.run()
+    assert not result.merged and 'independent review required' in result.out, result.out
+    assert result.spawned == [('review', 7, SHA)]             # one review, not one per event
+
+
+def test_a_review_event_alone_does_not_land_a_rejected_head(drain):
+    evidence = record(drain.tracker, review('request-changes'))
+    drain.offer('new-head-unreviewed')
+    result = drain.run()
+    not_landed(result, 'held ', 'REQUEST-CHANGES', f'evidence {evidence}')
+    assert result.spawned == []
+
+
+@pytest.mark.parametrize('reason', NATIVE)
+def test_every_native_event_waits_for_the_required_review(drain, reason):
+    drain.fake.commits('roles/vpn_server/\n')
+    drain.offer(reason)
+    result = drain.run()
+    assert not result.merged and PEERS in result.out and result.spawned == [('review', 7, SHA)]
+
+
+@pytest.mark.parametrize('reason', NATIVE)
+def test_every_native_event_still_lands_what_it_may(drain, reason):
+    drain.offer(reason)
+    result = drain.run()                                      # nothing demands a review
+    assert result.merged and result.settled['outcome'] == 'admitted' and result.spawned == []
+
+
+def test_a_native_event_lands_a_head_that_was_approved(drain):
+    drain.say(ORDER)
+    drain.fake.commits('roles/vpn_server/\n')
+    record(drain.tracker, review('approve', REVIEWER))
+    drain.offer('review-satisfied')
+    assert drain.run().merged
+    assert not [c for c in drain.fake.calls if c[0] == 'git']  # the proof needs no checkout
+
+
+def test_a_native_event_holds_on_what_it_cannot_read(drain, monkeypatch):
+    drain.offer('review-satisfied')
+    drain.policy.mode = TimeoutError('graph')
+    unknown(drain.run(), 'repository review policy', 'TimeoutError')
+    drain.policy.mode = 'none'
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    unknown(drain.run(), 'protected paths', 'needs a local checkout')
+
+
+def test_a_native_event_holds_on_unread_reviews(drain, monkeypatch):
+    drain.offer('new-head-unreviewed')
+    monkeypatch.setattr('shantytown.files.review_results', lambda *a: (_ for _ in ()).throw(OSError('store')))
+    result = drain.run()
+    not_landed(result, 'held ', 'UNKNOWN', 'OSError: store')
+    assert result.rc == cli.CANNOT_TELL and result.spawned == []
+
+
+def second_look(drain, change):
+    """Make a change after the first look at the protected paths, before the execute."""
+    run = drain.fake.run
+
+    def once(argv, **kwargs):
+        done = run(argv, **kwargs)
+        if argv[0] == 'git' and argv[3] == 'diff':
+            drain.fake.run = run
+            change()
+        return done
+    drain.fake.run = once
+
+
+@pytest.mark.parametrize('change,words', [
+    (lambda drain: drain.say(ORDER), 'independent review required'),
+    (lambda drain: record(drain.tracker, review('request-changes')), 'REQUEST-CHANGES'),
+    (lambda drain: drain.fake.changed.update(labels=[dict(name='hold')]), 'draft or carries a hold'),
+    (lambda drain: drain.fake.changed.update(head=dict(sha=OLD, repo=dict(full_name='owner/repo'))),
+     'PR/head/hold binding unproved')])
+def test_a_native_landing_asks_again_before_the_execute(drain, change, words):
+    drain.offer('review-satisfied')
+    second_look(drain, lambda: change(drain))
+    not_landed(drain.run(), words)
+
+
+def test_a_native_preview_reports_the_missing_review_and_fetches_nothing(drain):
+    drain.say(ORDER)
+    drain.offer('new-head-unreviewed')
+    result = drain.run('--dry-run')
+    not_landed(result, 'independent review required')
+    assert drain.fake.calls == [] and result.spawned == []
 
 
 # The words, and the preview.
