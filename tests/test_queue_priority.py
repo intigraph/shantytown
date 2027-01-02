@@ -322,6 +322,22 @@ def test_start_conditions(row, why):
     assert why in found and bool(found) == bool(why)
 
 
+def test_a_listing_does_not_renew_a_wait_the_drain_described_further(tmp_path):
+    """The drain also names what still holds an ended deferral. A listing knows only the
+    date: taking that for a new reason would put off the next check for ever."""
+    _ticket(tmp_path, "it-1", 1, NOW, "a" * 12)
+    row = _row("it-1", 1, status="deferred", defer_until="2020-01-02T00:00:00Z")
+    qp.listed(tmp_path, [row], NOW, now=NOW)
+    ticket, = eph.tickets(tmp_path)
+    waits = dict(ticket["waits_on"], why=ticket["waits_on"]["why"] + "; active gate")
+    eph.update_ticket_without_grant(tmp_path, dict(ticket, waits_on=waits))
+    qp.listed(tmp_path, [row], NOW + 200, now=NOW + 200)
+    assert eph.tickets(tmp_path)[0]["waits_on"] == waits
+    # Another reason is still a new wait.
+    qp.listed(tmp_path, [dict(row, defer_until="2099-01-02")], NOW + 210, now=NOW + 210)
+    assert eph.tickets(tmp_path)[0]["waits_on"]["until"] == NOW + 210 + qp.HOLD_S
+
+
 def test_a_parked_item_does_not_start_because_it_became_p0(tmp_path):
     _ticket(tmp_path, "it-parked", 2, NOW - 9, "a" * 12)
     _ticket(tmp_path, "it-next", 1, NOW, "b" * 12)

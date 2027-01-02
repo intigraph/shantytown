@@ -8670,6 +8670,27 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     "pass --despite-live REASON for a deliberate parallel slice")
             return held
 
+        a._deferral = (ticket or {}).get("deferral")
+
+        def end_deferral(snapshot, context):
+            """Reopen a deferred item whose time has passed; the context of the reopened item."""
+            from . import job_deferral
+            shown = getattr(a, "_spawn_item_shown", None)
+            a._deferral = job_deferral.release(
+                snapshot, shown[1] if shown else None, _spawn_reader(a),
+                dry_run=a.dry_run, read_only=read_only, queued=ticket is not None)
+            if a.dry_run or read_only:
+                return context
+            # PR adoption and the job claim must use the reopened revision.
+            context = _spawn_item_context(a, req.item)
+            current = a._spawn_item_snapshot
+            if (getattr(current, "status", None) != "open" or current.defer_until
+                    or getattr(current, "blocker_kind", None)
+                    or current.revision != snapshot.revision + 1):
+                raise (eph.Passing if ticket else eph.Refused)(
+                    f"{req.item}: {a._deferral}, reopen not confirmed")
+            return context
+
         def read_spawn_item():
             nonlocal req, group
             # Avoid a tracker read for duplicates and preserve the original lane
@@ -8703,7 +8724,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise eph.Refused("task identity UNKNOWN before haul binding") from error
                 a._spawn_item_snapshot = snapshot
                 context = eph.item_context(snapshot)
+            # The override starts the job beside the deferral, which then stays.
+            deferred = (req.job == "task" and getattr(snapshot, "status", None) == "deferred"
+                        and not (getattr(a, "despite_blocker", None) or "").strip())
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
+                if deferred:
+                    from . import job_deferral
+                    job_deferral.refuse_haul(snapshot, queued=ticket is not None)
                 if read_only or unattended or req.pr or not policy.task_publish_first:
                     raise eph.Refused("bound haul requires a writable attended task with publish-first and its own PR")
                 expected = None
@@ -8746,6 +8773,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # Alert triage shares this requester. Its item need not be
                 # ready work, and refusing here would drop the alert's ticket.
                 from . import recruit
+                if deferred:
+                    # A deferred item is in no ready list, so asking first dropped
+                    # the ticket of every deferral that had ended.
+                    context, deferred = end_deferral(snapshot, context), False
                 try:
                     ready = recruit.grouped_ready(_spawn_reader(a))
                 except Exception as error:
@@ -8758,6 +8789,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise eph.Refused("the work item or the brief says \"opens with hold\": " + why)
                 a.hold = True
                 print("  hold: the work item or the brief says \"opens with hold\"")
+            if deferred:
+                context = end_deferral(snapshot, context)
             return context
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
@@ -9169,6 +9202,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
                 rec["event_to_spawn_s"] = round(delta, 3) if delta is not None and delta >= 0 else None
             from .terminal_reconciliation import capture
+            if a._deferral:
+                rec["deferral"] = a._deferral
             rec['item_ownership'] = capture(getattr(a, '_spawn_item_snapshot', None))
             if thread_action is not None:
                 rec["external_thread"] = pe.thread_wire(thread_action)
@@ -9900,6 +9935,8 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, *, read=False) -> dict:
     replacement = eph.ticket_for(req, harness=rec["harness"], priority=a.priority,
                                  requester=actor, now=time.time())
     replacement["rank"] = _spawn_rank(a, req.item)
+    if rec.get("deferral"):
+        replacement["deferral"] = rec["deferral"]
     if rec.get("raised"):
         replacement["raised"] = dict(rec["raised"])
     if getattr(a, "_auto_harness", False):
@@ -10103,7 +10140,8 @@ def _spawn_item_state(a, item) -> str:
     from .work_item import exact
     try:
         at = time.time()
-        found = exact(_tracker(a), item)
+        tracker = _tracker(a)
+        found = exact(tracker, item)
     except ItemNotFound:
         return "missing"
     except LookupError as e:
@@ -10119,6 +10157,12 @@ def _spawn_item_state(a, item) -> str:
     if (getattr(found, "status", None) or "").lower() in CLOSED_STATUSES:
         return "closed"
     why = start_condition(vars(found), time.time())
+    if why and getattr(found, "status", None) == "deferred":
+        from .job_deferral import holding
+        if not (held := holding(found, tracker)):
+            return "open"           # the launch reopens it, or keeps the ticket
+        if not held.startswith("waiting until"):
+            why += "; " + held
     return WAITS + why if why else "open"
 
 
@@ -10148,6 +10192,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
     ticket["rank"] = rank
+    if getattr(a, "_deferral", None):
+        ticket["deferral"] = a._deferral
     if req.job == "review" and not req.head and getattr(a, "_review_head_pin", None):
         # Matched by a later duplicate check; never replayed as --head.
         seen, note = a._review_head_pin
