@@ -2870,6 +2870,9 @@ incomplete, the original stays open.
     its first line ends with `launch hold: yes` or `launch hold: no`, and its
     `Publication:` and `End publication:` lines show a hold set later. st quotes
     (`> `) such a line in the job's own summary, so a job cannot write one.
+    Another host reads only the result of the branch's own job. The hold of a job
+    that repaired another job's branch reaches it only as the label, the draft state
+    or words on the work item. If the label is lost, write the demand on the item.
   - The title, text, acceptance criteria or a comment of the work item asks for a
     pull request that opens with a hold, or says "only after an independent review"
     or "not merged before (without, until) an independent review". Automatic
@@ -2897,8 +2900,8 @@ incomplete, the original stays open.
 - **Last look.** Every Forgejo landing, by an event or by an APPROVE, asks all of
   this again right before it runs the execute, in this order: classifier currency,
   the recorded reviews, the pull request (a moved head, a draft, a hold label, or
-  an answer without draft state or labels stops it), the required review, then the pull request and the operator hold files
-  once more. If the base moved, its new list of protected paths is fetched first.
+  an answer without draft state or labels stops it), the required review, then the
+  pull request and the operator hold files once more. If the base moved, its new list of protected paths is fetched first.
   The holds come last because the other reads take time in which one can be set.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
@@ -3628,6 +3631,7 @@ unattended = false          # keep approval prompts; omission inherits the admin
 require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
+review_handoff = false      # a finished task job asks for the review of its held draft
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
@@ -5441,6 +5445,83 @@ ready and unheld, and the next ordinary pass or a lead arms it.
 
 On Forgejo an approve never releases a draft or a hold: there is no queue that
 takes a pinned head before its checks are green. The result says that a person does it.
+
+##### A finished held draft asks for its own review
+
+The PR lifecycle producer skips drafts, and what has to wait for a review opens as a
+held draft. With `[ephemeral] review_handoff = true` (default `false`) the task job
+that published the draft asks for the review itself. There is no timer: the request
+is part of the job's recorded result, and the queue drain that runs when a job ends
+decides it.
+
+A request is recorded only when the job's own ledger record proves the publication:
+verdict `done` with `--item-outcome waits-for-merge`, and a final, verified
+publication whose item, repository, number, branch and full head agree everywhere.
+Unfinished haul members, `--no-pr` and read-only jobs record none. Switching the key
+on covers jobs that end from then on. It does not look for older drafts.
+
+Before a ticket is queued the drain reads the pull request, its verdicts and the work
+item. This can only stop the review; no text on the pull request can ask for one:
+
+| What it finds | Result |
+|---|---|
+| closed, merged, or another head | `superseded`; the newer publication has its own request |
+| not a draft, no hold label, an outside author, a fork, another branch | `declined` |
+| label `no-review` or `wip` on the pull request or item, a WIP title, a closed item | `declined` |
+| a hold of kind `order`, `window` or `decision`, or no record that st held it | `declined` |
+| a review that runs, waits or already has a verdict at this head, or a ticket that was cancelled | `covered` |
+| three review rounds used | `capped`, raised once to the administrator |
+| another task or triage job on the same item or pull request | waits, without reading the forge |
+| anything unreadable | UNKNOWN: waits 5 minutes, doubling to 4 hours |
+| 8 failed reads, or 24 hours | `expired`, raised once to the administrator; `superseded` and quiet if one last read proves that the pull request is closed or its head moved |
+
+Waiting requests start no process. They are looked at again by the next drain after
+their delay, and `st agent spawn --list` shows them with the reason.
+
+The result is one ordinary review ticket. Budget, harness choice, pool size, pause,
+priority and expiry are those of every ticket, and a draining or switched-off pool
+takes none. The step has the same event id as the lifecycle's own review of that head,
+so a draft that becomes ready later is not reviewed twice.
+
+A ticket can wait for hours, so each launch from the queue reads the pull request and
+the work item again:
+
+- It drops the ticket if the pull request is closed, its head moved, either side now
+  has a `no-review` or `wip` label, the title starts with WIP, or the item is closed.
+- If one of these facts cannot be read, the ticket stays queued and is tried again
+  later. Nothing launches on a guess.
+- Removing the mark later does not ask again for the same head. Start the review by
+  hand, or use `st agent spawn --requeue TICKET`. Both are requests by a person, so
+  the marks do not stop them and their approve releases holds as usual.
+
+An approve from such a review changes nothing on the pull request: draft and hold
+stay, the landing state is `held`, and the result goes to a lead, who lifts them. This
+also applies where the hold says `release: independent-review`, because nobody asked
+for this review. Reviews started by a person or the lifecycle release as described
+above. Once a person has lifted draft and hold, the ordinary landing applies.
+
+Forgejo drafts are not covered: no such review is queued there. The landing step keeps
+the rule for both forges all the same. On Forgejo such an approve also does not answer
+a hold that only a job's record still shows, so nothing lands at that moment. Once its
+result is recorded it counts like any other review at the next event for the head.
+
+**Going back to an older st.** A version without this feature does not know that a
+ticket or a running review came from it. It treats the approve as one somebody asked
+for, and that can release a hold marked `release: independent-review` and arm the
+merge. It also refuses the whole configuration over the unknown key. So, on every
+host, before you install the older version:
+
+1. Run `st agent spawn --pool drain`, so that nothing new is queued or launched.
+2. Remove `review_handoff` from the configuration.
+3. Find what is left. `<root>` is the state root:
+   `grep -ls st:held-draft-published <root>/ephemeral/queue/q-*.json <root>/ephemeral/eph-review-*.json`
+4. Cancel each ticket it names with `st agent spawn --stop q-...`. Let each review job
+   that still runs finish, or end it with `st agent spawn --stop NAME`. Ended jobs
+   stay in the list and need nothing.
+5. Install the older version, then run `st agent spawn --pool resume`.
+
+Requests that still waited on a job's record are ignored by the older version. No
+label or draft has to be changed.
 
 ##### The list of held paths
 

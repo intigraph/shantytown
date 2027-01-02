@@ -22,7 +22,7 @@ from test_task_checkpoint import source  # noqa: F401
 from test_task_publication import repair  # noqa: F401
 
 from shantytown import cli, ephemeral as eph, hold_comment, pr_auto_merge, pr_hold, review_hold
-from shantytown import files, forge_lifecycle, task_publication as pub
+from shantytown import files, forge_lifecycle, review_handoff, task_publication as pub
 
 NEW = "d" * 40
 AUTHOR = "eph-task-abc123"
@@ -209,6 +209,49 @@ def test_the_attended_report_and_the_mailbox_take_the_same_step(tmp_path, monkey
     cli._spawn_land_approval(a_for(tmp_path), JOB, HEAD)
     assert seen == [(("o/n", 7, HEAD), dict(review_job=JOB, approval=JOB)),
                     (("o/n", 7, HEAD), dict(review_job=None, approval=JOB))]
+
+
+@pytest.fixture
+def land(tmp_path, monkeypatch):
+    """One approve through the landing step that every report takes, with the real arm."""
+    signed(monkeypatch, APPROVED)
+    arm = cli._spawn_auto_merge
+
+    def go(f, **over):
+        monkeypatch.setattr(cli, "_gh_json", f.gh)
+        monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: arm(
+            *a, gh=f.gh, run=f.run, quipu=object(), review_reader=lambda *a, **k: [{"mode": "non-author"}], **k))
+        return cli._spawn_land_approval(a_for(tmp_path), {**JOB, **over}, HEAD)
+    return go
+
+
+SELF = dict(recruit=dict(review_handoff.RECRUIT))
+
+
+def test_only_an_approve_that_was_asked_for_opens_the_held_draft(tmp_path, land):
+    f = DraftForge()
+    author(tmp_path)
+    state, receipt = land(f, **SELF)
+    assert state == "held" and "a person lifts them" in receipt and untouched(f) and not f.calls
+    assert land(f)[0] == "auto-merge" and f.steps == ["ready", "unhold", "arm"]
+
+
+def test_a_hold_that_returns_after_the_first_look_is_not_released_either(tmp_path, land):
+    """The first look saw neither draft nor hold, so the approve went on to the arm."""
+    f = DraftForge()
+    author(tmp_path)
+    shown, reads = f.gh, []
+
+    def gh(path):
+        answer = shown(path)
+        if path == "repos/o/n/pulls/7" and not reads:
+            reads.append(path)
+            answer.update(draft=False, labels=[])
+        return answer
+    f.gh = gh
+    with pytest.raises(eph.Refused):
+        land(f, **SELF)
+    assert reads and untouched(f) and not f.calls
 
 
 def test_a_second_approve_changes_nothing(tmp_path, approve):

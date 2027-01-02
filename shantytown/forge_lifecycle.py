@@ -150,7 +150,7 @@ def _open_at(repo, pr, head, request):
             or any(not isinstance(x, dict) or not isinstance(x.get('name'), str) for x in labels)):
         # An answer without them read as "no draft and no hold" and was landed.
         raise MergeHeld('draft state or labels of the PR UNKNOWN: the forge did not give them', unreadable=True)
-    if info['draft'] or {x['name'] for x in labels} & {'hold', 'do-not-merge'}:
+    if info['draft'] or {x['name'].casefold() for x in labels} & {'hold', 'do-not-merge'}:
         # This forge has no head-pinned queue to hand the PR to, so an approve
         # never releases a review hold here as it does on GitHub.
         raise eph.Refused('forge landing refused: the PR is a draft or carries a hold; '

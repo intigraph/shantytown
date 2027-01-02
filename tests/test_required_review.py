@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from shantytown import (cli, ephemeral as eph, forge_lifecycle as lifecycle, pr_events as pe, pr_hold,
-                        required_review, review_hold, task_checkpoint)
+                        required_review, review_handoff, review_hold, task_checkpoint)
 from shantytown.answer import Answer
 from shantytown.files import FilesTracker
 from shantytown.precompact import CHECKPOINT_MARKER
@@ -691,7 +691,7 @@ APPROVER = 'eph-review-eee555'
 @pytest.fixture
 def lane(drain, monkeypatch, tmp_path, holds):  # noqa: F811
     """Land through one entry point, with `late` done after the whole first look."""
-    def start(name, late=lambda: None):
+    def start(name, late=lambda: None, **over):
         ends = name in ('approve', 'late-approve')
         helper, seen = cli._landing_required, []
 
@@ -714,7 +714,7 @@ def lane(drain, monkeypatch, tmp_path, holds):  # noqa: F811
             result = drain.run()
             return SimpleNamespace(merged=result.merged, out=result.out, settled=result.settled)
         rec = dict(job(APPROVER, job='review', item=drain.item, state=eph.LIVE if name == 'approve' else eph.DONE,
-                       result=None if name == 'approve' else dict(verdict='approve', cause='report', at=2.0)))
+                       result=None if name == 'approve' else dict(verdict='approve', cause='report', at=2.0)), **over)
         args = SimpleNamespace(root=drain.root)
         if name == 'approve':
             eph.write(drain.root, rec)
@@ -815,3 +815,103 @@ def test_an_approve_waits_for_other_reviews(lane, drain, monkeypatch, fault):
     result = lane('approve')
     assert not result.merged
     assert ('not finished: eph-review-fff666' if fault == 'running' else 'UNKNOWN (OSError: store)') in result.out
+
+
+# A review that st asked for by itself (review_handoff). Its APPROVE is an opinion on
+# the head. It lifts no hold: not one on the pull request, and not one that only a
+# job's record still shows.
+
+SELF = dict(recruit=dict(review_handoff.RECRUIT))
+ENDS = ('approve', 'late-approve')
+
+
+@pytest.mark.parametrize('name', ENDS)
+@pytest.mark.parametrize('shown', [dict(draft=True, labels=[dict(name='hold')]), dict(draft=True),
+                                   dict(labels=[dict(name='hold')]), dict(labels=[dict(name='Hold')])], ids=str)
+def test_a_self_requested_approve_leaves_a_held_draft(lane, drain, name, shown):
+    drain.fake.changed.update(shown)
+    result = lane(name, **SELF)
+    assert not result.merged and drain.fake.calls == []
+    assert 'a person lifts them' in result.out and 'unproved' not in result.out
+    landing = (eph.read(drain.root, APPROVER) or {}).get('landing') or {}
+    assert name == 'approve' or landing['state'] == 'held'    # the state that reaches a lead
+
+
+@pytest.mark.parametrize('asked', [SELF, {}], ids=['self-requested', 'asked-for'])
+@pytest.mark.parametrize('host', ['own', 'other'])
+def test_only_an_approve_that_was_asked_for_answers_a_launch_hold(lane, drain, elsewhere, held_job, host, asked):
+    """Label and draft state are gone; the hold stands only in the job's record."""
+    rec = held_job('failed')
+    if host == 'own':
+        eph.write(drain.root, rec)
+    else:
+        elsewhere(eph.report_text(rec))
+    result = lane('approve', **asked)
+    if asked:
+        assert not result.merged and LAUNCH_HOLD in result.out
+    else:
+        assert result.merged, result.out
+
+
+@pytest.mark.parametrize('asked', [SELF, {}], ids=['self-requested', 'asked-for'])
+@pytest.mark.parametrize('host', ['own', 'other'])
+@pytest.mark.parametrize('label', ['hold', 'Hold', 'do-not-merge'])
+def test_a_late_label_wins_over_every_approve(lane, drain, elsewhere, host, asked, label):
+    rec = complete()
+    eph.write(drain.root, rec) if host == 'own' else elsewhere(eph.report_text(rec))
+    late = []
+
+    def hold():
+        late.append(label)
+        drain.fake.changed.update(labels=[dict(name=label)])
+    result = lane('approve', hold, **asked)
+    assert late and not result.merged and 'carries a hold' in result.out
+
+
+@pytest.mark.parametrize('name', ENDS)
+def test_a_self_requested_approve_lands_what_nothing_holds(lane, name):
+    """Once a person has lifted both, and nothing else demands a review. The job
+    that is landing is still live here; it must not wait for itself."""
+    result = lane(name, **SELF)
+    assert result.merged, result.out
+
+
+REPAIRER = 'eph-task-ddd444'
+
+
+@pytest.mark.parametrize('host', ['own', pytest.param('other', marks=pytest.mark.xfail(
+    strict=True, raises=AssertionError,
+    reason="another host reads only the shared result of the branch's own job, not that of a repair job"))])
+def test_the_hold_of_a_repair_job_on_another_jobs_branch(drain, elsewhere, monkeypatch, host):
+    """A --hold repair of a pull request that another job opened. Its label was lost,
+    and the work item does not ask for a hold. The host of the repair holds the head;
+    every other host lands it unreviewed. Strict, so a fix turns this red and
+    forces the marker off."""
+    opened = complete()
+    repair = job(REPAIRER, hold=True, publication=own(hold=dict(set=True), hold_policy=dict(sources=['manual'])))
+    if host == 'own':
+        eph.write(drain.root, opened)
+        eph.write(drain.root, repair)
+    else:
+        elsewhere(eph.report_text(opened))
+        record(drain.tracker, dict(repair, item=drain.item))
+        read = FilesTracker.pull_request_records
+
+        def both(self, address, name):
+            rows = read(self, address, name).exact()
+            return Answer.complete_read([*rows, dict(rows[0], author=REPAIRER, text=eph.report_text(repair))],
+                                        how='test')
+        monkeypatch.setattr(FilesTracker, 'pull_request_records', both)
+    result = drain.run()
+    assert not result.merged, result.out
+
+
+@pytest.mark.parametrize('kept', ['label', 'item'])
+def test_a_repair_jobs_hold_reaches_other_hosts_by_label_or_item(drain, elsewhere, kept):
+    """What still stops that head there: the label itself, or the words on the item."""
+    elsewhere(eph.report_text(complete()))
+    if kept == 'label':
+        drain.fake.changed.update(labels=[dict(name='hold')])
+    else:
+        drain.say(ORDER)
+    assert not drain.run().merged
