@@ -331,6 +331,10 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
     explicitly.  It is *not* general lead capacity: only an existing anchor is
     resumed and Claude remains untouched. `strict` and `looks` mean what they
     mean in free_feedable_workers.
+
+    `active_beads` must have passed the caller's haul_filter. This function does
+    not open its own: a second reading of the job ledger could disagree with the
+    one the caller then serves from.
     """
     from . import harness as harness_mod
     from . import triage as triage_mod
@@ -528,10 +532,18 @@ def haul_metrics(root) -> str:
             f"st_haul_ledger_unreadable_total {total}\n")
 
 
-def haul_filter(root, log):
-    """One stop's haul exclusions: the ledger is read once and each item is
-    judged once, however many candidate lists the stop asks about. A stop
-    once repeated every ledger and forge read, and every log line, three times."""
+def haul_filter(root, log, *, waits=True, count=True):
+    """One pass's haul exclusions: the ledger is read once and each item is
+    judged once, however many candidate lists the pass asks about. A stop
+    once repeated every ledger and forge read, and every log line, three times.
+
+    Both haul triggers, the stop and the periodic pass, ask this one filter.
+    The periodic pass once read the gates only, and served an owner the same
+    item again and again while a job was working on it.
+
+    `waits=False` leaves recorded CI and install waits unread; that can need the
+    forge. `count=False` leaves the unreadable-record counter alone; that takes
+    the ledger lock, which a launch can hold for as long as it runs."""
     from . import ephemeral, quiet_waits
     from .plate_capacity import drop_gated
     holds = None
@@ -548,7 +560,7 @@ def haul_filter(root, log):
                 reason = f"live job UNKNOWN ({type(exc).__name__})"
             for name in unreadable:
                 log(f"haul: job record {name} unreadable; it holds only the items it names, others proceed")
-            if unreadable:
+            if unreadable and count:
                 _count_unreadable(root, unreadable, log)
             holds = ({item: f"live job UNKNOWN ({why})" for item, why in unknown.items()}
                      | {item: "held by " + ", ".join(on) for item, on in held.items()}
@@ -565,8 +577,10 @@ def haul_filter(root, log):
             else:
                 fresh.append(row)
         if fresh:
-            served = {row.get("id") for row in quiet_waits.ready(
-                drop_gated(fresh, log), root=root, log=log)}
+            served = drop_gated(fresh, log)
+            if waits:
+                served = quiet_waits.ready(served, root=root, log=log)
+            served = {row.get("id") for row in served}
             for row in fresh:
                 decided[row.get("id")] = row.get("id") in served
         return [row for row in rows if decided.get(row.get("id"))]
@@ -574,12 +588,18 @@ def haul_filter(root, log):
     return available
 
 
-def haul_candidates(rows, *, root, log):
-    """Items in `rows` that nothing holds: no live job, no queued task, no gate, no pending CI wake."""
-    return haul_filter(root, log)(rows)
+def occupancy_filter(root, log=None):
+    """haul_filter for a caller that asks who has work, and serves nothing.
+
+    A worker whose only items are held by jobs, tickets or gates has no next
+    work, so it must read as free. A recorded CI or install wait still counts as
+    its work here, as it always has."""
+    return haul_filter(root, log or (lambda msg: print(msg, file=sys.stderr)),
+                       waits=False, count=False)
 
 
-def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str, list[str]]:
+def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None,
+          available=None) -> dict[str, list[str]]:
     """worker name -> the READY beads already assigned to them: each worker's
     own queue (the HAUL, in tracker-native terms — aegis-wjgt).
 
@@ -607,19 +627,18 @@ def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str
     is in no haul, on no plate and out of `bd ready` — it leaves the board
     entirely, and the agent that handed it back did everything right. Pretending
     someone owns it would hide that; the fix is resetting the status to `open`.
+
+    `available` is the filter this pass already opened (haul_filter or
+    occupancy_filter), so that one pass judges every list by one reading of the
+    job ledger. Without it, `root` opens a full one. With neither, only the
+    gates are read: right for rows that were filtered before, and for nothing else.
     """
     out: dict[str, list[str]] = {}
     log = log or (lambda msg: print(msg, file=sys.stderr))
     rows = [b for b in [*in_progress_beads, *ready_beads] if b.get("assignee")]
-    # Occupancy-only callers have no deployment root and need no event I/O.
-    # A gate still counts for them: its ledger is in the row, and a worker with
-    # only gated items has no next work, so it must stay on the free list.
-    if root is not None:
-        rows = haul_candidates(rows, root=root, log=log)
-    else:
-        from .plate_capacity import drop_gated
-        rows = drop_gated(rows, log)
-    for b in rows:
+    if available is None:
+        available = haul_filter(root, log, waits=root is not None)
+    for b in available(rows):
         assignee = b.get("assignee")
         # A message is not a queue; NEITHER is a decision-gated bead. A worker
         # whose only ready item is a decision-needed bead has NO real queue, so
@@ -908,7 +927,10 @@ def gate_inputs(root, reg, panes, runtime, me: str | None = None, admits=None,
     # and the coordinator was asked to feed work it already owned. Fail open to
     # the old, narrower answer: this widens a queue, so a bd hiccup must degrade
     # to today's behaviour, never wedge the gate the whole crew loop hangs on.
-    free = [w for w in free if w not in hauls(ready_beads, active)]
+    # An item that a job or a ticket holds is nobody's next work, so it must not
+    # hide its owner. Asked once: per worker, every log line came once per worker.
+    hauling = hauls(ready_beads, active, available=occupancy_filter(root))
+    free = [w for w in free if w not in hauling]
     if not free:
         return [], [], []
     # THE GOVERNOR IS ASKED LAST, over the beads that survived every other

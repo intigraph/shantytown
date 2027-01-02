@@ -24762,7 +24762,8 @@ def _dream_sweep(a, cfg, agents, panes, *, force=False, dry_run=False):
                                            owners=owners)
     free = feed_check.free_feedable_workers(_registry(a), panes, _runtime(a, panes),
                                             root=a.root)
-    free = [name for name in free if name not in feed_check.hauls(ready, active)]
+    hauling = feed_check.hauls(ready, active, available=feed_check.occupancy_filter(a.root))
+    free = [name for name in free if name not in hauling]
     candidates = []
     cfg_now, governors = _governors(a)
     verdicts = {name: governor.evaluate(persist=False)

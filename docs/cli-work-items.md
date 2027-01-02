@@ -202,9 +202,11 @@ wait with no defer date. Haul selection also honors an exact CI marker on
 ready work. If a CI marker has a `defer_until` backstop, the wait expires
 at that time. A live ephemeral job of any kind independently holds the item
 through teardown, as does a queued or claimed task ticket for it (the spawn
-guard's source). Haul selection reads the job ledger once per stop and logs
-each hold. A job record with an unknown state holds only the item it names,
-logged as UNKNOWN. A record with no readable item is logged and counted in
+guard's source). The stop hook and the idle-haul sweep of `st fleet tend` use
+the same filter: each reads the job ledger once per pass and logs each hold. An
+owner whose only items are held this way counts as free: it is not woken or
+paged for them, and it can get other work. A job record with an unknown state
+holds only the item it names, logged as UNKNOWN. A record with no readable item is logged and counted in
 `st_haul_ledger_unreadable_total`, and other items proceed. An unlistable
 ledger or unreadable event observation skips delivery. A Chaski CI event for the same
 item, forge, repository and commit can release the wait directly if it was

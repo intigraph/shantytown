@@ -1128,6 +1128,11 @@ class IdleFleetAlerter:
             unknown(pane_stage, feed_check.PaneUnknown("pane UNKNOWN", looks.unknown))
 
         check_panes('workers')
+        # One reading of the job ledger for the whole pass, by the filter the
+        # stop-time advance uses. A census only reads, and it runs while a
+        # launch may hold the ledger lock that counting a bad record takes.
+        available = feed_check.haul_filter(self._shanty_root, self._log,
+                                           count=not census_only)
         # Read anchors before the idle ledger: an idle Codex continuation is
         # deliberately absent from free_feedable_workers (it already owns
         # work), but is exactly the state this fallback must recover.
@@ -1142,9 +1147,9 @@ class IdleFleetAlerter:
             active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
             # Before the resumable read and the head choice below: both take a
-            # started item from this list without asking hauls().
-            from .plate_capacity import drop_gated
-            active = drop_gated(active, self._log)
+            # started item from this list without asking hauls(), so an item
+            # that a job or a queued ticket holds must be out of it already.
+            active = available(active)
         except Exception as exc:      # noqa: BLE001
             if census_only:
                 raise incomplete('anchors', exc) from exc
@@ -1238,13 +1243,8 @@ class IdleFleetAlerter:
             return []
         # in_progress counts as a haul (aegis-ap4gm) — same reason as the
         # feed_check gate: an item the worker already started is its next work,
-        # and `bd ready` structurally cannot report it.
-        # in_progress counts as a haul (aegis-ap4gm) — same reason as the
-        # feed_check gate: an item the worker already started is its next work,
         # and `bd ready` structurally cannot report it. Fails open.
-        from .quiet_waits import ready as quiet_wait_ready
-        active = quiet_wait_ready(active, root=self._root, log=self._log)
-        queues = feed_check.hauls(ready_beads, active)
+        queues = feed_check.hauls(ready_beads, active, available=available)
         # Gate before choosing/deduplicating the next head: a governor-held
         # first item must neither hide an admitted sibling nor consume delivery
         # state. Active anchors are continuations, not new admissions.
@@ -2025,7 +2025,11 @@ class LeadStallAlerter:
             # item. Only roster pruning is needed without a lead pane.
             if candidates:
                 active = list(self._in_progress())
-                ready = list(self._ready())
+                # Ready work that a job or a queued ticket holds is being done,
+                # whoever started the job; "wake the lead" would be wrong.
+                from .feed_check import occupancy_filter
+                ready = occupancy_filter(self._root, self._log)(
+                    row for row in self._ready() if row.get("assignee"))
                 waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
         except Exception as exc:
             # Nothing is raised on a failed read, and nothing is recorded either, so
