@@ -131,13 +131,13 @@ def judge(rows, *, now: float, grace_s: float, pulls: dict, ended: dict,
     A row inside its grace period is left out: its replacement may still be queued."""
     out = []
     for row in rows:
-        if row.get("class") == lost_starts.UNREVIEWED:
-            continue          # the item is closed: no start is owed, only a review
+        if row.get("class") == lost_starts.UNREVIEWED or row.get("review_only"):
+            continue          # the item is closed, or may be: only a review can be owed
         if now - row["at"] < grace_s:
             continue
         why, kind = [], row["class"]
         if row.get("state") == "unknown":
-            why.append("item state UNKNOWN")
+            why.append("item cannot be read: " + lost_starts.UNREAD[row["unread"]])
         if hosts_unread:
             why.append("later starts on " + ", ".join(hosts_unread) + " UNKNOWN")
         if row["at"] < starts_since:
@@ -180,8 +180,9 @@ def judge(rows, *, now: float, grace_s: float, pulls: dict, ended: dict,
 
 def evaluate(root, *, now=None, run=subprocess.run, reads=PR_READS_PER_PASS,
              keep=False) -> dict:
-    """Judge every lost start now. Reads each named pull request once, `reads` at most,
-    and the items no listing shows, within the limits of `lost_starts`.
+    """Judge every lost start, and every start whose item cannot be read, now. Reads each
+    named pull request once, `reads` at most, and the items no listing shows, within the
+    limits of `lost_starts`.
 
     `keep`: the tend pass also saves the lost-start evaluation it judged, so the pass
     evaluates once."""
@@ -190,7 +191,7 @@ def evaluate(root, *, now=None, run=subprocess.run, reads=PR_READS_PER_PASS,
     found = (lost_starts.refresh if keep else lost_starts.evaluate)(
         root, now=now, extras=extras, reads=lost_starts.ITEM_READS_PER_PASS)
     grace = grace_seconds(root)
-    rows = [*found["lost"], *extras["waited"]]
+    rows = [*found["lost"], *found["unreadable"], *extras["waited"]]
     named = {f"{pull[0]}#{pull[1]}": pull[:2] for row in rows if now - row["at"] >= grace
              and (pull := named_pull(row["reason"]))}
     unknown = list(found["unknown"])
@@ -209,7 +210,7 @@ def evaluate(root, *, now=None, run=subprocess.run, reads=PR_READS_PER_PASS,
                    hosts_unread=[*found["hosts_unread"], *extras["starts_unread"]])
     return {"at": now, "grace_s": grace, "tickets": judged,
             "unreadable_records": sorted(set(unknown)), "items_unread": found["items_unread"],
-            "lost": len(found["lost"])}
+            "lost": len(found["lost"]), "unreadable_starts": len(found["unreadable"])}
 
 
 def cannot_tell(result: dict) -> bool:

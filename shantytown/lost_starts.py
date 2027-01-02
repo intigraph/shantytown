@@ -19,6 +19,11 @@ queued review came to be dropped with nobody told that the change went in unread
 closed item settles a lost task but never a lost review. A verdict does, in st's own
 records or on the pull request itself (`lost_review_evidence`).
 
+A start is LOST when its item was read and is open, or when its item closed without the
+review. With no usable answer about the item nobody can say that. It was counted as lost
+all the same, and a tracker that did not answer made old, finished work an urgent alert.
+So each start is in exactly one list: `lost`, or `unreadable` with the reason.
+
 Only what st recorded can be found. A spawn refused at the prompt of whoever typed it
 leaves no ticket and no job, and that caller has the refusal in hand.
 """
@@ -44,6 +49,11 @@ UNREVIEWED = "merged-without-review"
 CLASSES = ("approved-head", "done-head", "red-base", "limit", "crash", "expired", "other",
            UNREVIEWED)
 PRIORITIES = ("0", "1", "2", "3", "4", "unknown")
+#: Why nothing usable is known about the item of a start, and the words for a person.
+READ_FAILED, NOT_REACHED, BOARD_OLD = "read-failed", "not-reached", "board-old"
+UNREAD = {READ_FAILED: "the last read failed",
+          NOT_REACHED: "the board copy does not show it and no pass has read it yet",
+          BOARD_OLD: "the board copy is missing or too old and no pass has read it yet"}
 #: Job endings that mean the agent never got to work or its process went away.
 _CRASHED = ("launch failed", "launch stalled", "died")
 #: Endings that hand the work on: the ticket or the replacing job carries it.
@@ -187,6 +197,8 @@ def _from_ticket(ticket: dict, path: Path) -> dict:
             "startup_incident": ticket.get("startup_incident", False),
             "class": classify(reason, crashed=bool(ticket.get("lost"))), "reason": reason,
             "requester": ticket.get("requester"), "priority": ticket.get("priority"),
+            "priority_at": (_number(ticket.get("item_priority_at"))
+                            or _number(ticket.get("enqueued_at")) or 0.0),
             "source": ticket.get("id"), "start": start, **_review(ticket)}
 
 
@@ -335,11 +347,13 @@ def _parked(row: dict, now: float) -> bool:
 def turns(path: Path, unknown: list) -> dict[str, dict]:
     """name -> {"at": when it was last read, "facts": what that found}. Kept on disk, because a turn
     counted in memory starts at the front of the list again after every restart.
-    "tried" is there when a later read failed and the facts of "at" still hold."""
+    "tried" is there when a later read failed and the facts of "at" still hold. After a
+    failed read that left no facts, "priority" is the last one read, at "priority_at"."""
     try:
         rows = json.loads(path.read_text())
         if not all(_number(row["at"]) is not None and isinstance(row["facts"], dict)
                    and _number(row.get("tried", row["at"])) is not None
+                   and _number(row.get("priority_at", row["at"])) is not None
                    for row in rows.values()):
             raise ValueError("malformed")
         return rows
@@ -366,11 +380,22 @@ def save_turns(root, path: Path, seen: dict, keep) -> None:
         _write(root, path, {name: row for name, row in seen.items() if name in keep})
 
 
+def _read_priority(was: dict | None) -> tuple[float, object]:
+    """(when, the priority) a read last found. A failed read keeps it: the item of an
+    urgent start must not look like one without a priority because nobody can read it."""
+    if not was:
+        return 0.0, None
+    return (was.get("priority_at", was["at"]),
+            was["facts"].get("priority", was.get("priority")))
+
+
 def _merge_item_reads(root, path, before, answers, now, unknown, renewing=frozenset()):
     """A concurrent listing may have cleared a closure while another item was read.
 
     `renewing` names the closures read before they expire. A failed read of one leaves it
-    as it was, with its old time: it must neither end the closure early nor extend it."""
+    as it was, with its old time: it must neither end the closure early nor extend it.
+    The same holds for an open answer, which is used for an hour. One failed read would
+    otherwise turn a start known to be lost into one that cannot be judged."""
     with _item_cache_lock(root):
         current = turns(path, unknown)
         listed_at, listing = _board(root, unknown)
@@ -378,9 +403,13 @@ def _merge_item_reads(root, path, before, answers, now, unknown, renewing=frozen
             previous = current.get(item)
             if previous and previous["at"] > now:
                 continue
-            if (not facts and item in renewing and previous
-                    and previous["facts"].get("status") in eph.CLOSED_STATUSES):
-                current[item] = dict(previous, tried=now)
+            if not facts and previous:
+                status = previous["facts"].get("status")
+                if item in renewing if status in eph.CLOSED_STATUSES else status:
+                    current[item] = dict(previous, tried=now)
+                    continue
+                at, priority = _read_priority(previous)
+                current[item] = {"at": now, "facts": {}, "priority": priority, "priority_at": at}
                 continue
             if facts.get("status") in eph.CLOSED_STATUSES:
                 if previous is None and item in before:
@@ -411,6 +440,7 @@ def _read_items(root, items: list) -> dict[str, dict]:
         try:
             tracker = cli._raw_tracker(SimpleNamespace(root=Path(root)))
         except (Exception, SystemExit):  # backend selection can refuse with SystemExit
+            answers.update((item, {}) for item in items)      # a failed read of each
             return
         for item in items:
             left = deadline - time.monotonic()
@@ -503,7 +533,7 @@ def _previous(root, unknown: list) -> list[dict]:
 
 
 def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> dict:
-    """Every lost start and every silent priority item.
+    """Every lost start, every start that cannot be judged and every silent priority item.
 
     `reads`: how many items no fresh listing shows may be read from the tracker now. At 0,
     the default, their state is the one saved by the last run that was allowed to read.
@@ -518,6 +548,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     whose later starts are UNKNOWN)."""
     from .ephemeral_archive import archived_records
     from .investigate_alert import alert_ticket
+    from .item_status import KNOWN_STATUSES
     now = time.time() if now is None else now
     unknown: list[str] = []
     kept = list(eph.kept_tickets(root, unreadable=unknown).values())
@@ -676,6 +707,9 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         ran[item] = (max(began, row["at"]), ended)
     board_at, board = _board(root, unknown)
     fresh = board_at is not None and now - board_at <= BOARD_STALE_S
+    # A row without a readable status says nothing about the item, so it needs a read.
+    listed = {item for item, facts in board.items()
+              if fresh and facts.get("status") in KNOWN_STATUSES}
 
     seen_path = directory(root) / "item-reads.json"
     seen = turns(seen_path, unknown)
@@ -685,17 +719,17 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         was = seen.get(row["item"])
         return bool(was and was["facts"].get("status") in eph.CLOSED_STATUSES
                     and was["at"] >= row["at"] and 0 <= now - was["at"] < CLOSURE_TTL_S
-                    and not (fresh and row["item"] in board and board_at > was["at"]))
+                    and not (row["item"] in listed and board_at > was["at"]))
 
     def facts_for(row):
         """What st knows of the item, {} when that is nothing recent."""
         item, was = row["item"], seen.get(row["item"])
         if over(row):
             facts = was["facts"]
-        elif fresh and item in board:
+        elif item in listed:
             facts = board[item]
-        elif (was and now - was["at"] <= BOARD_STALE_S
-              and was["facts"].get("status") not in eph.CLOSED_STATUSES):
+        elif (was and was["facts"].get("status") and now - was["at"] <= BOARD_STALE_S
+              and was["facts"]["status"] not in eph.CLOSED_STATUSES):
             facts = was["facts"]
         else:
             facts = {}
@@ -705,11 +739,19 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     def is_closed(row):
         return facts_for(row).get("status") in eph.CLOSED_STATUSES
 
+    def read_failed(item):
+        was = seen.get(item)
+        return bool(was and (not was["facts"] or "tried" in was)
+                    and now - was.get("tried", was["at"]) <= BOARD_STALE_S)
+
     def candidate(row):
         facts = facts_for(row)
         if is_closed(row) or (facts and _parked(facts, now)):
             return None
-        return dict(row, state="open" if facts else "unknown")
+        if facts:
+            return dict(row, state="open")
+        return dict(row, state="unknown", unread=(
+            READ_FAILED if read_failed(row["item"]) else NOT_REACHED if fresh else BOARD_OLD))
 
     def decided(row):
         """Somebody settled this start, or took a later ticket out on purpose."""
@@ -720,7 +762,12 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         return row["item"] in held or ran.get(row["item"], (0.0, 0.0))[0] > row["at"]
 
     for row in (*failed.values(), *reviews.values()):
-        row["priority"] = board.get(row["item"], {}).get("priority", row["priority"])
+        # The last one known, also when the item cannot be read now.
+        known_at = [(row.get("priority_at") or 0.0, row["priority"]),
+                    (board_at or 0.0, board.get(row["item"], {}).get("priority")),
+                    _read_priority(seen.get(row["item"]))]
+        row["priority"] = max((one for one in known_at if one[1] is not None),
+                              key=lambda one: one[0], default=(0.0, None))[1]
     tasks = [row for row in failed.values() if not replaced(row) and not decided(row)]
     # While its item is open, a lost review is one more failed start of that item. Once
     # the item is closed nothing starts it again, so only a verdict or a holder ends it.
@@ -739,7 +786,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     # Each item once, though a review can also be the latest failed task.
     asked = [*tasks, *(r for r in unread.values() if not r.get("closed")), *waiting]
     uncovered = [row for row in asked
-                 if not (fresh and row["item"] in board) and not over(row)]
+                 if row["item"] not in listed and not over(row)]
     if reads > 0:
         due = [row for row in asked if over(row)
                and now - seen[row["item"]]["at"] >= CLOSURE_TTL_S - CLOSURE_RENEW_S]
@@ -756,9 +803,8 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
             answers = _read_items(root, order)
             seen = _merge_item_reads(root, seen_path, seen, answers, now, unknown, renewing)
     # Not reached yet, which is not the same as a read that failed. Both are UNKNOWN.
-    unreached = {row["item"] for row in uncovered if not facts_for(row) and not (
-        row["item"] in seen and not seen[row["item"]]["facts"]
-        and now - seen[row["item"]]["at"] <= BOARD_STALE_S)}
+    unreached = {row["item"] for row in uncovered
+                 if not facts_for(row) and not read_failed(row["item"])}
 
     owed = [row for row in unread.values() if row.get("closed") or is_closed(row)]
     if reads > 0 and owed:
@@ -768,7 +814,8 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         if known != evidence_was:
             unread = still_unread()
 
-    lost = [found for row in tasks if (found := candidate(row))]
+    judged = [found for row in tasks if (found := candidate(row))]
+    said = {row["item"] for row in tasks}
     for row in unread.values():
         if row.get("closed") or is_closed(row):
             approval = evidence.review(known, row)
@@ -777,18 +824,24 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
             start = row["start"]
             if "--ephemeral" in start and "--despite-blocker" not in start:
                 start += " --despite-blocker 'WHY'"     # a closed item refuses without it
-            lost.append(dict(row, state="closed", start=start, approval=approval,
-                             **{"class": UNREVIEWED}))
-    lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
+            judged.append(dict(row, state="closed", start=start, approval=approval,
+                               **{"class": UNREVIEWED}))
+        elif row["item"] not in said and not facts_for(row):
+            # Other work replaced this start, so the review is lost only if the item is
+            # closed, and that is what cannot be read.
+            judged.append(dict(candidate(row), review_only=True))
+    judged.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
+    lost = [row for row in judged if row["state"] != "unknown"]
+    unjudged = [row for row in judged if row["state"] == "unknown"]
     if extras is not None:
         extras.update(ended=done_at, starts_unread=starts_unread, starts_since=since,
                       waited=[found for row in waiting if (found := candidate(row))])
     silent, unseen = (None, None)
     if fresh:
-        skip = held | {r["item"] for r in lost} | {
+        skip = held | {r["item"] for r in judged} | {
             i for i, (_, ended) in ran.items() if now - ended < QUIET_AFTER_JOB_S}
         silent, unseen = _silent(root, board, skip, now, unknown)
-    return {"at": now, "board_at": board_at, "lost": lost, "silent": silent,
+    return {"at": now, "board_at": board_at, "lost": lost, "unreadable": unjudged, "silent": silent,
             "silent_unread": unseen, "unknown": sorted(set(unknown)), "hosts_unread": unread_hosts,
             "items_unread": len(unreached),
             "carried": [r for r in from_jobs
@@ -916,7 +969,7 @@ def _approval_note(row: dict) -> str:
 
 
 def line(row: dict, now: float) -> str:
-    """One line per lost start, with a recovery step."""
+    """One line per lost start, or per start that cannot be judged, with the next step."""
     # The diagnostic can contain arbitrary launcher output. Keep it in the
     # evidence used for classification, out of the list and recurring Stop.
     reason = f"item {row['item']} is closed" if row.get("closed") else "startup failed"
@@ -929,15 +982,19 @@ def line(row: dict, now: float) -> str:
         recovery = f"inspect Haul {row['item']} and queue ticket {row['source']} to verify membership"
     else:
         recovery = f"start again: {row['start']}"
+    unread = row["state"] == "unknown"
+    if unread:
+        # The item may be finished: a command to copy must not come first.
+        recovery = "read the item first; if it still needs this, " + recovery
     what = row["class"]
     if what == UNREVIEWED:
         what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
                 + (f" at {row['head'][:12]}" if row.get("head") else ""))
     return _one_line(
-        f"{row['item']}  LOST START  {_p(row['priority'])}  "
+        f"{row['item']}  {'CANNOT BE READ' if unread else 'LOST START'}  {_p(row['priority'])}  "
         f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
         f"{reason}"
-        + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
+        + (f"  [item state UNKNOWN: {UNREAD[row['unread']]}]" if unread else "")
         + _approval_note(row)
         + f"  {recovery}")
 
@@ -945,7 +1002,7 @@ def line(row: dict, now: float) -> str:
 def render(result: dict) -> list[str]:
     """The lines `st agent spawn --list` puts first."""
     now = result["at"]
-    lines = [line(row, now) for row in result["lost"]]
+    lines = [line(row, now) for row in (*result["lost"], *result["unreadable"])]
     if lines:
         lines.append(SETTLE)
     lines += [f"{row['item']}  SILENT  P{row['priority']}  directive item, open, with no job, "
@@ -990,17 +1047,31 @@ def metrics(root, *, now=None) -> str:
     now = time.time() if now is None else now
     try:
         result = refresh(root, now=now)
-        counts = dict.fromkeys(((p, c) for p in PRIORITIES for c in CLASSES), 0)
-        oldest = dict.fromkeys(PRIORITIES, 0.0)
-        for row in result["lost"]:
-            priority = _priority(row["priority"])
-            counts[priority, row["class"]] += 1
-            oldest[priority] = max(oldest[priority], now - row["at"])
+        # Every series is always there, also at zero: a reader that keeps the last sample
+        # of a day would otherwise show a settled start until the next day.
+        def count(rows, reasons, key):
+            counts = dict.fromkeys(((p, c) for p in PRIORITIES for c in reasons), 0)
+            oldest = dict.fromkeys(PRIORITIES, 0.0)
+            for row in rows:
+                priority = _priority(row["priority"])
+                counts[priority, row[key]] += 1
+                oldest[priority] = max(oldest[priority], now - row["at"])
+            return counts, oldest
+        counts, oldest = count(result["lost"], CLASSES, "class")
+        unread, unread_oldest = count(result["unreadable"], UNREAD, "unread")
         lines = ["# TYPE st_eph_lost_starts gauge"]
         lines += [f'st_eph_lost_starts{{priority="{p}",reason="{c}"}} {n}'
                   for (p, c), n in counts.items()]
         lines += [f'st_eph_lost_start_oldest_age_seconds{{priority="{p}"}} {age:.0f}'
                   for p, age in oldest.items()]
+        # The same name with one more label. A rule that takes the maximum by priority was
+        # written when these starts counted as lost, and it must not go blind to them
+        # before it names them itself.
+        lines += [f'st_eph_lost_start_oldest_age_seconds{{priority="{p}",evidence="unreadable"}} '
+                  f"{age:.0f}" for p, age in unread_oldest.items()]
+        lines.append("# TYPE st_eph_unreadable_starts gauge")
+        lines += [f'st_eph_unreadable_starts{{priority="{p}",reason="{c}"}} {n}'
+                  for (p, c), n in unread.items()]
         lines += [f"st_eph_lost_start_unknown_records {len(result['unknown'])}",
                   f"st_eph_lost_start_unread_items {result['items_unread']}",
                   f"st_eph_lost_start_evaluated_timestamp_seconds {now:.0f}"]
@@ -1023,8 +1094,8 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
 
     Only the first may hold a stop. Nobody can solve a record that does not read by
     taking a turn, so the second is a line and a metric, and never a reason to block.
-    The same goes for lost starts whose item may be closed: a missing listing made every
-    old refusal lost again and held each stop.
+    The same goes for starts whose item cannot be read, as it may be closed: a missing
+    listing made every old refusal lost again and held each stop.
 
     The administrator, who schedules the jobs, sees every lost start; anyone else sees
     those they asked for. The last tend evaluation says whether to look. The lines come
@@ -1035,13 +1106,14 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
         return "", ""
     now = time.time() if now is None else now
     age = "UNKNOWN"
-    def mine(result):
-        return [r for r in result["lost"] if administrator or r.get("requester") == me]
+    def mine(result, which="lost"):
+        return [r for r in result[which] if administrator or r.get("requester") == me]
     try:
         last = json.loads((directory(root) / "latest.json").read_text())
-        if not mine(last) and not last["unknown"]:
+        none = not mine(last) and not mine(last, "unreadable")
+        if none and not last["unknown"]:
             return "", ""
-        if not mine(last) and not administrator:
+        if none and not administrator:
             return "", unknown_line(last["unknown"])
         age = f"{_age(now - last['at'])} ago"
     except FileNotFoundError:
@@ -1049,17 +1121,20 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass                              # the new evaluation names it as unknown
     result = evaluate(root, now=now)
-    rows = mine(result)
+    rows, unjudged = mine(result), mine(result, "unreadable")
     unread = unknown_line(result["unknown"]) if result["unknown"] else ""
-    counts = Counter(_p(row["priority"]) for row in rows)
-    counted = f"{len(rows)} (" + ", ".join(f"{p} {n}" for p, n in sorted(counts.items())) + ")"
-    if all(row["state"] == "unknown" for row in rows):
-        aside = [f"lost starts with item state UNKNOWN: {counted}, no fresh listing shows the "
-                 f"item; last tend pass: {age}; see `st agent spawn --list`"] * bool(rows)
+    def counted(rows):
+        counts = Counter(_p(row["priority"]) for row in rows)
+        return f"{len(rows)} (" + ", ".join(f"{p} {n}" for p, n in sorted(counts.items())) + ")"
+    if not rows:
+        aside = [f"job starts whose item cannot be read: {counted(unjudged)}; last tend pass: "
+                 f"{age}; see `st agent spawn --list`"] * bool(unjudged)
         return "", "\n".join(aside + [unread] * bool(unread))
     # One line with the counts, then the newest urgent ones. The first day found dozens
     # of old cases, and a wall of lines at every stop is what people learn to skip.
-    head = f"LOST STARTS, shown at every stop until solved: {counted}"
+    head = f"LOST STARTS, shown at every stop until solved: {counted(rows)}"
+    if unjudged:
+        head += f"; and {counted(unjudged)} whose item cannot be read"
     if administrator and result["silent"]:
         head += f"; {len(result['silent'])} silent P0/P1 directive item(s)"
     urgent = sorted((r for r in rows if r["priority"] in (0, 1)), key=lambda r: -r["at"])

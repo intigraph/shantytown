@@ -13372,8 +13372,9 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             # Lost starts, then the stranded ones among them, told once to their lead.
             # Here and not in a loop of its own: the reap rides every tend pass already.
             found = stranded_starts.evaluate(a.root, keep=True)
-            if found["lost"] or found["unreadable_records"]:
-                lines.append(f"lost starts: {found['lost']}, unreadable records: "
+            if found["lost"] or found["unreadable_starts"] or found["unreadable_records"]:
+                lines.append(f"lost starts: {found['lost']}, starts whose item cannot be read: "
+                             f"{found['unreadable_starts']}, unreadable records: "
                              f"{len(found['unreadable_records'])}; `st agent spawn --list` names them")
             lines += stranded_starts.alert(
                 a.root, found, recipient=_spawn_stranded_recipient(a),
