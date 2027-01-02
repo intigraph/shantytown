@@ -57,6 +57,8 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
     monkeypatch.setattr(review_enqueue.job_review, 'connection', lambda: q)
     endings = []
     monkeypatch.setattr(cli, '_spawn_end', lambda *a, **kw: endings.append(a))
+    # No board here, and a pass that cannot read one says so in its exit code.
+    monkeypatch.setattr('shantytown.unmerged_branches.sweep', lambda *a, **k: [])
     for _ in range(2):
         status = cli._spawn_reap(SimpleNamespace(root=root), quiet=True)
         if fault != "lost":

@@ -1270,6 +1270,46 @@ st does not look for the head in the default branch, because a squash merge neve
 Until then a second task job on the item is refused: see
 [Already-landed items](#already-landed-items).
 
+**A finished branch without a pull request is marked and listed.** The write that
+carries the comment also adds the label `[ephemeral] pull_request_label` (default
+`needs-pull-request`, empty = off) to the item (`shantytown/unmerged_branches.py`). This
+applies to a job that reported `done` or `merged`, whatever it stated, also when somebody
+else has the item by then: recruitment skips the item after such a report, so nobody would
+come back to the branch. Read-only jobs, jobs that pushed nothing and jobs that reported
+`blocked` or `failed` add no label. If the setting cannot be read, the ending of such a
+job stays open in `--list` and is retried.
+
+The reap that `st fleet tend` runs reads every item with the label in one board read and
+takes the label off when
+
+- the item is closed, or
+- a pull request is recorded for it: the item's external reference names one, or a later
+  job in this host's ledger has one. A pull request that the item named before the branch
+  was pushed does not count, because it does not hold that branch.
+
+A failed read or write is reported by the reap, the item keeps the label and stays in the
+count, and the next pass tries again. Do not set the label by hand. Items that finished
+before this existed have no label. After a change of the setting, st no longer takes off
+the label with the old name.
+
+`st agent spawn --list --needs-pull-request [--json]` lists these items, oldest first:
+item, priority, status, branch, full head and age. Branch and head come from the comment
+on the item, so every host that reads the board shows the same list. The command exits
+with "cannot tell" when the board or one of the items cannot be read. The reap saves its
+judgement and the governor push publishes it, so the push reads no board:
+
+| Metric | Meaning |
+|---|---|
+| `PREFIX_eph_unmerged_branch_items{host}` | items that carry the label |
+| `PREFIX_eph_unmerged_branch_oldest_age_seconds{host}` | age of the oldest, 0 when there is none |
+| `PREFIX_eph_unmerged_branch_unknown_items{host}` | those whose branch or age st could not read |
+| `PREFIX_eph_unmerged_branch_evaluated_timestamp_seconds{host}` | time of the judgement |
+
+The count is that of the whole board: hosts that share a board publish the same one, so a
+rule takes the maximum and not the sum. Without a judgement no count is published. When
+the board cannot be read, the last one stays with its old time. `PREFIX` is the one of the
+[stranded start tickets](#stranded-start-tickets).
+
 st never closes an epic, an item with open children, an item on hold or blocked,
 or an open request for a decision or a signature. It does not put them in review
 either, because the merge would then close them. They return to the status they
@@ -3583,6 +3623,7 @@ scratch_jobs = 0
 scratch_min_free_gb = 0
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 part_label = ""             # label for an item whose job ended with `part`, so a merge leaves it open; "" = off
+pull_request_label = "needs-pull-request"  # label for an item whose finished work is only on a pushed branch; "" = off
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
 disk_path = ""              # absolute path to watch; "" = worktree storage root, else the st root

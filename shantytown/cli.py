@@ -2452,6 +2452,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--stranded", action="store_true",
                     help="with --list: only ended start tickets that nothing replaced "
                          "(STRANDED) or that st cannot judge (UNKNOWN), with the next step")
+    sp.add_argument("--needs-pull-request", action="store_true",
+                    help="with --list: only the items whose finished work is on a pushed branch "
+                         "without a pull request, with branch, full head and age")
     sp_mode.add_argument("--startup-failures", action="store_true",
                          help="launches whose Codex submission was not verified, once each, "
                               "including requeued ones, and what became of the work")
@@ -6935,6 +6938,24 @@ def _spawn_item_status(a, name, *, timeout=None, snapshot=None) -> str:
                                    timeout=timeout, row=row)
 
 
+def _spawn_list_unmerged(a) -> int:
+    """`--list --needs-pull-request`: a read, it takes no label off."""
+    from . import unmerged_branches
+    try:
+        label = unmerged_branches.setting(a.root)
+        if not label:
+            raise unmerged_branches.Unreadable("[ephemeral] pull_request_label is empty, nothing is marked")
+        found = unmerged_branches.evaluate(a.root, _tracker(a), label)
+    except unmerged_branches.Unreadable as error:
+        print(f"st agent spawn: {error}", file=sys.stderr)
+        return CANNOT_TELL
+    if a.json:
+        print(json.dumps(found, indent=2, sort_keys=True))
+    else:
+        print("\n".join("  " + line for line in unmerged_branches.render(found)))
+    return CANNOT_TELL if unmerged_branches.cannot_tell(found) else OK
+
+
 def _spawn_item_assignee(a, rec=None):
     """assignee_of for eph.notify (aegis-0dh5): the job's item owner, read by
     exact ID when the result is routed. Built lazily so an unreachable tracker
@@ -7703,6 +7724,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               "st sets the label itself and no job command changes it")
         if getattr(a, "stranded", False) and not a.list:
             raise eph.Refused("--stranded belongs to --list")
+        if getattr(a, "needs_pull_request", False):
+            if not a.list or getattr(a, "stranded", False):
+                raise eph.Refused("--needs-pull-request belongs to --list, without --stranded")
+            return _spawn_list_unmerged(a)
         if a.list and getattr(a, "stranded", False):
             from . import stranded_starts
             found = stranded_starts.evaluate(a.root)
@@ -13254,6 +13279,12 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
         except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
             problems.append(f"item status retry unproved ({type(error).__name__})")
+        # After the retry, so an ending that it just settled is counted in this pass.
+        from . import unmerged_branches
+        try:
+            problems += unmerged_branches.sweep(a.root, lambda: _tracker(a), acting=_declared_actor)
+        except Exception as error:  # noqa: BLE001 — a label must never stop the reap
+            problems.append(f"branches without a pull request unproved ({type(error).__name__})")
         try:
             from . import review_followups
             lines += review_followups.file_pending(a.root, lambda: _tracker(a))

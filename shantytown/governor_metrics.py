@@ -777,6 +777,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         body += lost_metrics(root, now=now)
         from .stranded_starts import metrics as stranded_metrics
         body += stranded_metrics(root, instance, now=now)
+        from .unmerged_branches import metrics as unmerged_metrics
+        body += unmerged_metrics(root, instance, now=now)
         from .owner_plate_metrics import metrics as owner_metrics
         body += owner_metrics(supplied_time)
         from .vocabulary_metrics import metrics as vocabulary_metrics

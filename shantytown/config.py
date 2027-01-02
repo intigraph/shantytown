@@ -305,6 +305,10 @@ class Ephemeral:
     # Added to an item when its task job ends with `part`, so that a merge does not
     # close it (shantytown/job_item_status.py). Empty = st changes no label.
     part_label: str = ""
+    # On an item while the finished work of its last job is only on a pushed branch
+    # (shantytown/unmerged_branches.py). On by default: a comment alone was not seen.
+    # Empty = off.
+    pull_request_label: str = "needs-pull-request"
     # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
     # sessions win when the host is busy. 0 = leave the scope alone.
     cpu_weight: int = 0
@@ -1987,7 +1991,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "runtime_warn_percent", "runtime_grace_minutes",
                    "disk_floor_gb", "disk_path", "cache_before_spawn", "cache_target_gb", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
-                   "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "cpu_quota_percent", "build_root", "build_idle_minutes",
+                   "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "pull_request_label", "cpu_weight", "cpu_quota_percent", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -2154,11 +2158,15 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if values["scratch_reap"] not in ("off", "list", "remove"):
         raise ConfigError(f"{path}: ephemeral.scratch_reap must be off, list or remove, "
                           f"got {values['scratch_reap']!r}")
-    part_label = values["part_label"] = tbl.get("part_label", Ephemeral.part_label)
-    # A comma would make two labels in the trackers that take a comma list.
-    if (not isinstance(part_label, str) or len(part_label) > 100 or part_label != part_label.strip()
-            or any(c in part_label for c in ",\r\n\0")):
-        raise ConfigError(f"{path}: ephemeral.part_label must be one label or empty")
+    for key in ("part_label", "pull_request_label"):
+        value = values[key] = tbl.get(key, getattr(Ephemeral, key))
+        # A comma would make two labels in the trackers that take a comma list.
+        if (not isinstance(value, str) or len(value) > 100 or value != value.strip()
+                or any(c in value for c in ",\r\n\0")):
+            raise ConfigError(f"{path}: ephemeral.{key} must be one label or empty")
+    if values["part_label"] and values["part_label"] == values["pull_request_label"]:
+        # Each is taken off by its own rule, so one name would lose both meanings.
+        raise ConfigError(f"{path}: ephemeral.part_label and pull_request_label must differ")
     if values["cpu_weight"] > 10000:
         raise ConfigError(f"{path}: ephemeral.cpu_weight must be at most 10000")
     if "foreground_signal" in tbl:

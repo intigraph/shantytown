@@ -32,7 +32,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import config, ephemeral as eph, publication_providers as providers, spawn_attempt
+from . import config, ephemeral as eph, publication_providers as providers, spawn_attempt, unmerged_branches
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
@@ -219,7 +219,7 @@ def stated(rec):
     # the merge of a pull request, found by its number: a squash merge never contains
     # the head, so no test by ancestry could ever see that this branch landed.
     if branch := eph.unmerged_branch(rec):
-        return UNMERGED, (f"Not merged: branch {branch[0]}, head {branch[1]}, needs a pull request.\n"
+        return UNMERGED, (f"Not merged: {unmerged_branches.sentence(*branch)}\n"
                           "Whoever opens the pull request puts its address on the item (sd update "
                           f"{rec['item']} --status in_review --external-ref URL). Existing holds still apply.")
     ending, pr = rec.get("end_publication") or {}, pull_request(rec)
@@ -275,11 +275,12 @@ def marker(rec) -> str:
     return f"Written by st when task job {rec['name']} ended ({rec['result']['verdict']})."
 
 
-def decide(rec, row, *, heir="", busy=False, label=""):
+def decide(rec, row, *, heir="", busy=False, label="", branch_label=""):
     """The one write that settles this item, or None when there is nothing to write.
 
     `busy`: another task job works on it. `heir`: the one that takes the claim over.
-    `label`: what marks an item whose job said `part`; empty changes no label."""
+    `label`: what marks an item whose job said `part`; empty changes no label.
+    `branch_label`: the same for a finished job that left a branch without a pull request."""
     from .ask_visibility import label_names
     status, assignee = row["status"], row.get("assignee") or ""
     mine = assignee == rec["name"]
@@ -291,6 +292,14 @@ def decide(rec, row, *, heir="", busy=False, label=""):
     first = f"Not finished: {missing}"
     if outcome == UNMERGED:
         outcome, first = PART, missing
+    present = label_names(row.get("labels"))
+    branch, more = unmerged_branches.branch_of(rec) if branch_label else None, []
+    if branch:
+        # The list and the tick read these lines back, so the item itself says what waits.
+        text = unmerged_branches.sentence(*branch)
+        more = [line for line in ("" if text in first else f"Not merged: {text}",
+                                  unmerged_branches.old_reference(row)) if line]
+    marks = [branch_label] if branch and branch_label not in present else []
     if not mine:
         # Before every outcome. No status and no external reference either: those
         # are what a later merge would close the item by.
@@ -298,8 +307,11 @@ def decide(rec, row, *, heir="", busy=False, label=""):
             first = "The job states that every done-line is met."
         elif outcome == WAITS:
             first = f"The work of the job waits in {ref}."
-        first += f"\nItem not changed: {f'{assignee} has it' if assignee else 'it does not carry the claim of this job'}."
-        return dict(comment=_comment(rec, first, ref), children=())
+        # The label says something about the branch, whoever has the item now.
+        kept = f"Only the label {branch_label} was added" if marks else "Item not changed"
+        first += f"\n{kept}: {f'{assignee} has it' if assignee else 'it does not carry the claim of this job'}."
+        return dict(comment=_comment(rec, first, ref, more), children=(),
+                    **({"add_labels": marks} if marks else {}))
     if outcome != PART:
         why, children = never_close(row)
         if not why and busy:
@@ -320,19 +332,20 @@ def decide(rec, row, *, heir="", busy=False, label=""):
         fields["status"] = before(rec)["status"]
     if fields.get("status") == status:
         fields.pop("status")
+    drops = [branch_label] if fields.get("status") == "closed" and branch_label in present else []
     if label:
-        present = label in label_names(row.get("labels"))
         # A failed check can also yield PART. Only the job's own statement adds a label.
-        if (not present and rec["result"]["cause"] == "report"
+        if (label not in present and rec["result"]["cause"] == "report"
                 and (rec.get("item_statement") or {}).get("outcome") == PART):
-            fields["add_labels"] = [label]
-        elif present and outcome in (COMPLETES, WAITS):
-            fields["remove_labels"] = [label]
-    return dict(fields, comment=_comment(rec, first, ref), children=children)
+            marks.append(label)
+        elif label in present and outcome in (COMPLETES, WAITS):
+            drops.append(label)
+    fields.update({key: names for key, names in (("add_labels", marks), ("remove_labels", drops)) if names})
+    return dict(fields, comment=_comment(rec, first, ref, more), children=children)
 
 
-def _comment(rec, first, ref):
-    body = [first]
+def _comment(rec, first, ref, more=()):
+    body = [first, *more]
     if ref and ref not in first:
         body.append(f"Pull request: {ref}")
     evidence = (rec.get("report_evidence") or {}).get("item")
@@ -482,7 +495,11 @@ def _settle(root, rec, tracker):
     # An unreadable optional setting must not strand the claim or change labels.
     settings, error = config.load_or_default(root)
     label = "" if error else settings.ephemeral.part_label
-    change = decide(rec, row, heir=_heir(others), busy=bool(others), label=label)
+    # A finished branch is the exception: without its label nobody would look for it,
+    # so that ending waits for a readable setting and is listed until then.
+    branch_label = (unmerged_branches.setting(root) if unmerged_branches.branch_of(rec)
+                    else "" if error else settings.ephemeral.pull_request_label)
+    change = decide(rec, row, heir=_heir(others), busy=bool(others), label=label, branch_label=branch_label)
     if change is None:
         return "left", f"status {row['status']} kept"
     children, comment = change.pop("children", ()), change.pop("comment")
