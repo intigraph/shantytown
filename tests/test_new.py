@@ -1165,6 +1165,36 @@ def test_unverified_ephemeral_startup_records_failure_before_return(codex_startu
     assert diagnostic['prompt_bytes'] == len(sent[0].encode('utf-8'))
 
 
+@pytest.mark.parametrize("kind, message, refused", [
+    ("PaneSubmissionUnverified", "UNVERIFIED: typed Codex input not observed before initial submission", True),
+    ("PaneSubmissionUnverified", "UNVERIFIED: empty composer in st-x not confirmed; nothing added", True),
+    ("PaneSubmissionUnverified", "UNVERIFIED: Codex submission in st-x not observed", False),
+    ("PaneBusyDeferred", "UNVERIFIED: empty composer in st-x not confirmed; nothing added", False),
+])
+def test_redacted_startup_failure_keeps_composer_verdict(codex_startup, monkeypatch, kind, message, refused):
+    from dataclasses import replace
+    from shantytown import ephemeral, queue_startup, tmux
+    from test_codex_submission import READY as codex_ready
+    args, original, _ = codex_startup
+    name = 'eph-task-abc123'
+    card = replace(original, name=name, pane='st-' + name)
+    ephemeral.write(args.root, {'name': name, 'spawned_at': 1, 'state': 'running'})
+    monkeypatch.setattr(cli, '_spawn_job_prompt', lambda rec: 'assigned work')
+
+    class Panes:
+        def capture(self, *args, **kwargs):
+            return codex_ready
+
+        def send(self, *args, **kwargs):
+            raise getattr(tmux, kind)(message)
+
+    assert cli._deliver_startup_inbox(args, card, Panes(), card.pane) is None
+    assert args._startup_failure == f"startup delivery failed ({kind})"
+    # The redacted text alone is ambiguous and must never count.
+    assert not queue_startup.composer_refused(args._startup_failure)
+    assert args._startup_composer_refused is refused
+
+
 def test_refresh_tracks_mcp_before_claude_send(tmp_path, monkeypatch):
     import subprocess
     from shantytown import provision

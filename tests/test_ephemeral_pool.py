@@ -412,3 +412,52 @@ def test_recruitable_room_with_live_p0_and_waiting_tickets(tmp_path):
     assert "1 recruitable slot" in _status(tmp_path, max_agents=2, priority_slots=1)
     eph._put(tmp_path, dict(held, not_before=NOW + 60))
     assert "0 recruitable slot" in _status(tmp_path, max_agents=2, priority_slots=1)
+
+
+@pytest.mark.parametrize("lane,auto,claude_cap,priority,expected", [
+    ("claude", False, 2, 1, "blocked: startup hold"),
+    ("claude", True, 2, 0, "blocked: startup hold"),
+    ("codex", True, 0, 0, "blocked: startup hold"),
+    ("codex", True, 2, 1, "fits general"),
+    ("codex", True, 2, 0, "fits P0 reserve"),
+])
+def test_ticket_fit_observes_startup_holds(tmp_path, lane, auto, claude_cap, priority, expected):
+    from shantytown import queue_startup
+
+    ticket = _ticket(tmp_path, "first", priority, NOW, "1" * 12)
+    ticket = dict(ticket, auto_harness=auto)
+    eph._put(tmp_path, ticket)
+    for _ in range(2):
+        queue_startup.record(tmp_path, lane, queued=True, delivered=False,
+                             failure="no composer on screen; nothing typed")
+    settings = dict(max_agents=2, priority_slots=1, max_agents_by_harness={"claude": claude_cap})
+    caps = eph.queue_routing(tmp_path, config.Ephemeral(**settings))
+    ready = eph.claimable([ticket], [], [], NOW, **caps)
+    assert bool(ready) == expected.startswith("fits")
+    out = _status(tmp_path, **settings)
+    assert ("fits " in out) == bool(ready), out
+    assert expected in out
+    assert queue_startup.held(tmp_path) == {lane}
+    assert eph.read_ticket(tmp_path, ticket["id"]) == ticket
+
+
+def test_ticket_fit_unknown_when_guard_unreadable(tmp_path):
+    _ticket(tmp_path, "first", 0, NOW, "1" * 12)
+    guard = eph.ledger_dir(tmp_path) / "queue-startup.json"
+    guard.write_text("invalid")
+    out = _status(tmp_path, max_agents=2, priority_slots=1)
+    assert "capacity UNKNOWN: unreadable startup holds" in out
+    assert "first" in out and "fits " not in out and "recruitable" not in out
+    assert guard.read_text() == "invalid"
+
+
+def test_uncertain_startup_blocks_only_affected_lane(tmp_path):
+    _ticket(tmp_path, "first", 0, NOW, "1" * 12)
+    other = _ticket(tmp_path, "second", 1, NOW, "2" * 12)
+    eph._put(tmp_path, dict(other, harness="codex"))
+    marker = eph.ledger_dir(tmp_path) / ".queue-startup-unknown" / "claude"
+    marker.parent.mkdir()
+    marker.touch()
+    out = _status(tmp_path, max_agents=2, priority_slots=1)
+    assert "blocked: startup hold" in out and "fits P0" not in out
+    assert "fits general" in out and marker.exists()

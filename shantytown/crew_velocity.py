@@ -832,6 +832,7 @@ class Sources:
     check_budget: Callable = lambda: None
     live_jobs: list | None = None
     repo_work: Callable | None = None
+    refill_demand: Callable | None = None  # (ready rows, cutoff) -> recruiter's view
 
 
 # A failed census names where it stopped and a short code from fixed sets,
@@ -970,6 +971,16 @@ def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
             row.pop("work", None)
 
 
+def _refill_evidence(sources, rows, stamp) -> dict:
+    """The recruiter's view of the same ready rows, or a stated UNKNOWN.
+
+    It never makes the census partial: the raw ready counts stay in force."""
+    try:
+        return sources.refill_demand(rows, stamp)
+    except Exception as exc:  # noqa: BLE001 — no count survives a failed read
+        return {"complete": False, "timestamp": stamp, "reason": reason_code(exc)}
+
+
 def tend_callback(root: Path, census_path: Path, sources: Sources, *,
                   writer: str | None = None, now: float | None = None,
                   run=subprocess.run,
@@ -1014,6 +1025,9 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         if sources.live_jobs is not None or sources.repo_work:
             _work_evidence(idle_path.with_name("work.json"), sources, data, inventory,
                            rows, observed, stamp)
+        if sources.refill_demand is not None:
+            # After the work evidence, whose open PR listing it reuses.
+            data["refill_demand"] = _refill_evidence(sources, rows, stamp)
         sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
         why = str(exc) if isinstance(exc, Unknown) else f"{step}: {_cause(exc)}"

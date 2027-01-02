@@ -66,6 +66,12 @@ HOLD_LABELS = frozenset({"hold", "do-not-merge"})
 # A head red only on a title the PR has since fixed: no job can clear it, the
 # next edited/synchronize event does (see pr_title_fixed).
 TITLE_FIXED = "title-fixed-awaiting-event"
+# The forge proved the PR closed and unmerged at the event's own head. It can be
+# reopened at that head, so PR_REOPENED, written when the open-PR listing shows
+# it again, offers the event once more. Both end the pending clock: the time
+# before a close or spent closed must not expire the reopened step.
+PR_CLOSED = "pr-closed"
+PR_REOPENED = "pr-reopened"
 # A hold notice the PR's lead has received. It never starts or clears anything.
 NOTIFIED = "notified"
 # Written before a hold notice is sent, naming its recipient: a retry after a
@@ -78,7 +84,7 @@ ARMED_HOLD = "PR is armed for auto-merge"
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
 SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
-            "held", TITLE_FIXED, LANDING_REFUSED, LANDING_UNKNOWN, NOTIFIED)
+            "held", TITLE_FIXED, PR_CLOSED, LANDING_REFUSED, LANDING_UNKNOWN, NOTIFIED)
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -699,7 +705,8 @@ def recent_ci_events(root):
     for line in lines[1 if start else 0:]:
         record = json.loads(line)
         if (record.get("reason") not in CI_REASONS or not record.get("item")
-                or record.get("outcome") in ("superseded", "expired", "arm-unverified")):
+                or record.get("outcome") in ("superseded", "expired", "arm-unverified",
+                                             PR_CLOSED, PR_REOPENED)):
             continue
         when = parse_stamp(record.get("observed_at"))
         if when is None:
@@ -736,7 +743,7 @@ def settled(root) -> dict[str, dict]:
     for r in _ledger(root):
         if r.get("outcome") in SETTLING:
             out[r["event_id"]] = r
-        elif r.get("outcome") == "arm-unverified":
+        elif r.get("outcome") in ("arm-unverified", PR_REOPENED):
             out.pop(r["event_id"], None)
     return out
 
@@ -894,7 +901,7 @@ def first_refused(root, after: dict[str, float] | None = None) -> dict[str, floa
     wait of the attempt before it, and expire at its first hold."""
     out: dict[str, float] = {}
     for r in _ledger(root):
-        if r.get("outcome") in (MERGE_HELD, REVIEW_AWAITED):
+        if r.get("outcome") in (MERGE_HELD, REVIEW_AWAITED, PR_CLOSED, PR_REOPENED):
             out.pop(r["event_id"], None)
         if (r.get("outcome") in {"refused", "arm-unverified"} and isinstance(r.get("at"), (int, float))
                 and r["at"] > (after or {}).get(r["event_id"], float("-inf"))):
@@ -1190,6 +1197,20 @@ def capped(ev: dict, reviewed: set[str]) -> bool:
     if len(reviewed) < MAX_REVIEW_ROUNDS:
         return False
     return ev["job"] in ("task", "triage") or (ev["job"] == "review" and ev["head"] not in reviewed)
+
+
+def closed_reopens(settled: dict, events: list[dict], listed: dict[str, list]) -> list[dict]:
+    """Events settled PR_CLOSED whose PR the forge lists as open again at the
+    same head; `listed` holds its open-PR rows by repository. Only a row proves
+    that: an absent or unreadable one keeps the settlement, and another head has
+    its own events."""
+    def reopened(ev):
+        return any(isinstance(row, dict) and row.get("number") == ev["pr"]
+                   and row.get("state") == "open" and isinstance(row.get("head"), dict)
+                   and row["head"].get("sha") == ev["head"] for row in listed.get(ev["repo"], ()))
+    return list({ev["event_id"]: ev for ev in events
+                 if settled.get(ev["event_id"], {}).get("outcome") == PR_CLOSED
+                 and reopened(ev)}.values())
 
 
 def landing_repairs(settled, heads):

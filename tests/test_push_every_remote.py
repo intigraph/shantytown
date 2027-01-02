@@ -668,21 +668,36 @@ def test_explicit_empty_source_with_detached_tree_never_publishes_stale_canonica
     assert _sha(wt, 'HEAD') != canonical
 
 
-@pytest.mark.timeout(180)
-def test_default_timeout_allows_real_slow_hook(two_remotes):
-    # Two peers each run the 61-second hook: the default 120-second test
-    # deadline would kill this positive control before the second push ends.
+def test_default_timeout_allows_real_slow_hook(two_remotes, monkeypatch):
+    """A hook slower than the old one-minute budget still publishes by default.
+
+    Both clocks run 60 times faster: a real 61-second hook on two peers held one
+    core idle for 122 seconds of every serial run. The hook, the push and the
+    deadline that would kill them stay real. A 60-second default ends after one
+    second here, before the hook does.
+    """
+    from shantytown import workspace
     repo, wt, origin, forge = two_remotes
     _commit(wt, "slow-hook-feature")
     hooks = Path(_git(wt, "rev-parse", "--git-path", "hooks"))
     if not hooks.is_absolute():
         hooks = wt / hooks
     hook = hooks / "pre-push"
-    hook.write_text("#!/bin/sh\nsleep 61\nexit 0\n")
+    hook.write_text("#!/bin/sh\nsleep 1.1\nexit 0\n")       # 66 seconds
     hook.chmod(0o755)
+    original, pushes = workspace.run_with_group_timeout, []
+
+    def faster(argv, timeout, **kwargs):
+        if argv[3] == "push":
+            pushes.append(argv)
+            timeout /= 60
+        return original(argv, timeout, **kwargs)
+
+    monkeypatch.setattr(workspace, "run_with_group_timeout", faster)
     assert main(["repo", "push", str(repo), "ellie", "--branch", "slow-feature"]) == OK
     assert _sha(origin, "slow-feature") == _sha(wt, "HEAD")
     assert _sha(forge, "slow-feature") == _sha(wt, "HEAD")
+    assert len(pushes) == 2, "the faster clock did not reach both pushes"
 
 
 @pytest.mark.parametrize("override,expected", [(None, 600), (1, 1), (60, 60), (90, 90)])
