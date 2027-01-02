@@ -754,12 +754,14 @@ def test_the_other_forge_reads_notices_too(drain, place, monkeypatch, comments, 
         not_landed(result, IN_WINDOW)
 
 
-@pytest.mark.parametrize('name', ['approve', 'late-approve', 'ci-green', *NATIVE])
+@pytest.mark.parametrize('name,reviewed', [('approve', True), ('late-approve', True), *(
+    (name, reviewed) for name in ('ci-green', *NATIVE) for reviewed in (True, False))])
 @pytest.mark.parametrize('rows,why', [(SHOWN['released'], USED), (AGAIN, None), (OSError('forge'), 'could not be read')])
-def test_every_way_to_a_landing_on_the_other_forge_asks_too(lane, drain, place, monkeypatch, name, rows, why):  # noqa: F811
-    """No job recorded a hold, so nothing but the label history says that there was one."""
+def test_every_way_to_a_landing_on_the_other_forge_asks_too(lane, drain, place, monkeypatch, name, reviewed, rows, why):  # noqa: F811
+    """No job recorded a hold, so nothing but the label history says that there was one.
+    The head lands with or without a review, because nothing demands one here."""
     place('own', complete())
-    if name not in ('approve', 'late-approve'):
+    if reviewed and name not in ('approve', 'late-approve'):
         approved(drain.tracker, 'asked', monkeypatch)
     request = drain.fake.request
     used = [dict(id=1, body=notice(10), created_at=iso(1500), updated_at=iso(1500))]
