@@ -842,7 +842,8 @@ session or the trusted job record. An unattended review speaks only for the pull
 request and head bound at launch. An attended review keeps that pull request but
 may also name a newer head, if GitHub returns it as the current one at the time
 of the report. A missing target or launch head is bound by the same check. Any
-other head is refused. A queued send uses the original job name even under another controller.
+other head is refused. A queued send uses the original job name even under another
+controller.
 
 Only exit zero with a single JSON object containing just a string `body`
 permits a send. Yupana returns the final Markdown. Shantytown checks the
