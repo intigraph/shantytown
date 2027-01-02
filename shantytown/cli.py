@@ -12601,25 +12601,26 @@ def _spawn_recover_launches(a) -> list[str]:
         name, panes = rec["name"], _panes(a)
         delivered = rec.get("turns") or (rec.get("delivery") or {}).get("state") == "verified"
         try:
-            if delivered and getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
-                # The agent has its job. Requeueing would do the work twice.
-                eph.run_begin(a.root, name)
-                eph.mark_live(a.root, name)
-                lines.append(f"{name}: launcher died after the job started; job kept")
-                continue
-            started = delivered or (rec.get("bound_haul") or {}).get("started")
-            ticket = None if started else eph.abandoned_ticket(a.root, rec)
-            if ticket is None:
-                _spawn_end(a, name, "failed", "job not started: "
-                           + (rec.get("launch_crash") or "its launcher died")
-                           if not started else "launcher and agent both died",
-                           "launcher died", detached=False, drain=False)
-                lines.append(f"{name}: launcher died -> ended as failed, not queued again")
-                continue
-            eph.teardown(a.root, name, requeue=ticket, session_exists=panes.exists,
-                         kill_session=lambda session, panes=panes: _spawn_kill_session(panes, session, root=a.root))
-            lines.append(f"{name}: {ticket['last_reason']}; {rec['job']} on {rec['item']} "
-                         f"is back in the queue as {ticket['id']}")
+            with eph.claim_teardown(a.root, name):
+                if delivered and getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
+                    # The agent has its job. Requeueing would do the work twice.
+                    eph.run_begin(a.root, name)
+                    eph.mark_live(a.root, name)
+                    lines.append(f"{name}: launcher died after the job started; job kept")
+                    continue
+                started = delivered or (rec.get("bound_haul") or {}).get("started")
+                ticket = None if started else eph.abandoned_ticket(a.root, rec)
+                if ticket is None:
+                    _spawn_end(a, name, "failed", "job not started: "
+                               + (rec.get("launch_crash") or "its launcher died")
+                               if not started else "launcher and agent both died",
+                               "launcher died", detached=False, drain=False)
+                    lines.append(f"{name}: launcher died -> ended as failed, not queued again")
+                    continue
+                eph.teardown(a.root, name, requeue=ticket, session_exists=panes.exists,
+                             kill_session=lambda session, panes=panes: _spawn_kill_session(panes, session, root=a.root))
+                lines.append(f"{name}: {ticket['last_reason']}; {rec['job']} on {rec['item']} "
+                             f"is back in the queue as {ticket['id']}")
         except (eph.Refused, OSError, ValueError) as error:
             # Another pass owns it, or its end is unproved: the record stays.
             lines.append(f"{name}: launcher died; not settled yet ({str(error)[:160]})")
@@ -13052,6 +13053,21 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None, reclaim=
     return CANNOT_TELL if problems else OK
 
 
+def _spawn_claimed(root, recs, busy, problems):
+    """Each job whose teardown is free, with that teardown claimed while the loop
+    body runs. A job that another process tears down is named in `busy`: its
+    mailbox stays unread, so the later pass repeats no landing and no comment."""
+    from . import ephemeral as eph
+    for rec in recs:
+        try:
+            with eph.claim_teardown(root, rec['name']):
+                yield rec
+        except eph.TeardownBusy as error:
+            busy.append(f"{rec['name']}: {error}; left to a later pass")
+        except (eph.Refused, OSError) as error:
+            problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
+
+
 def _spawn_reap_say(lines) -> None:
     for line in lines:
         print(f"  ephemeral: {line}", file=sys.stderr)
@@ -13063,7 +13079,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
     from .actor_identity import IdentityError
     import subprocess
     panes = _panes(a)
-    problems = []
+    problems, busy = [], []
 
     if not dry_run:
         _policy, reap_cfg = _spawn_verdict_policy(a)
@@ -13076,9 +13092,8 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
         jobs = eph.live(a.root)
         if orphan_budget_s is not None:
             print(f"  tend reap live_jobs={len(jobs)}", file=sys.stderr)
-        for rec in jobs:
-            if 'uid_binding' not in rec or rec['state'] == eph.ENDING:
-                continue
+        bound = [r for r in jobs if 'uid_binding' in r and r['state'] != eph.ENDING]
+        for rec in _spawn_claimed(a.root, bound, busy, problems):
             try:
                 state = job_launch.poll(a.root, rec)
                 result, cause = eph.apply_mailbox(a.root, rec['name'], state, time.time())
@@ -13209,7 +13224,8 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
     if recovered:
         eph.kick_drain(a.root)
     from .submission_trace_retention import pane_snapshot
-    lines = recovered + eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
+    lines = busy + recovered + eph.reap(
+                     a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
                      orphan_budget_s=orphan_budget_s, rejection_over=_rejection_over(a))
     if not dry_run:
