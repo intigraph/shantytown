@@ -16,9 +16,10 @@ proves nothing. A decision needs the administrator's signed disposition as well
 (landing_disposition).
 
 With a shared login the history shows that the label was removed, never by whom.
-So nothing here says so. For the same reason st must never remove its own review
-label while one of these holds stands: that removal would read as a release, and
-review_hold asks here first.
+So nothing here says so. For the same reason st writes a notice on the pull request
+before it removes its own review label (hold_comment.announce), and a removal with
+such a notice is no release. st once relied on asking here first and on setting the
+label again afterwards: a hold that came in between was released when st died there.
 """
 from __future__ import annotations
 
@@ -131,17 +132,23 @@ def unreleased(ev, info, holds, *, asked, seen, api, comments, tracker, role_of)
             # No release can be proved to be newer than a record without a time.
             steps.append('wait for its end' if hold.coming else landing_disposition.BY_ADMINISTRATOR)
             unknown, person = True, person and not hold.coming
+    what = 'the label history'
     try:
         changes, moves = hold_comment.release_history(api(), repo, pr, ev.get('forge') or 'github')
         newest = max([newest, *(at for _, at, added in changes if added)])
         if why := _event(head, max((hold.at for hold in holds if hold.at is not None), default=0.0),
                          changes, seen, moves):
             missing.append(why)
+        else:
+            # After the history, never before it or together with it: see announced.
+            what = 'the list of removal notices'
+            if why := hold_comment.announced(api(), repo, pr, ev.get('forge') or 'github', changes):
+                missing.append(why)
     except hold_comment.Ambiguous as error:
-        missing.append(f'the label history is ambiguous ({error})')
+        missing.append(f'{what} is ambiguous ({error})')
         unknown = True
     except Exception as error:  # noqa: BLE001 - an unread history is UNKNOWN, never a release
-        missing.append(f'the label history could not be read ({type(error).__name__}: {str(error)[:120]})')
+        missing.append(f'{what} could not be read ({type(error).__name__}: {str(error)[:120]})')
         unknown, person = True, False
     release = bool(missing)
     for item in dict.fromkeys(hold.item for hold in left if hold.kind == DECISION):

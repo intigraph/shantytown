@@ -40,6 +40,11 @@ class ReviewForge(Forge):
         if path.startswith("repos/o/n/issues/7/events?per_page=100&page="):
             page = int(path.rsplit("=", 1)[1])
             return self.events[(page - 1) * 100:page * 100]
+        if path.startswith("repos/o/n/issues/7/comments?per_page=100&page="):
+            page = int(path.rsplit("=", 1)[1])
+            return self.issue_comments[(page - 1) * 100:page * 100]
+        if path == "repos/o/n/pulls/7":
+            return {**super().gh(path), "comments": len(self.issue_comments)}
         prefix = "repos/o/n/pulls/7/reviews/"
         if path.startswith(prefix):
             rid = int(path[len(prefix):])
@@ -52,6 +57,12 @@ class ReviewForge(Forge):
                             "created_at": datetime.now(timezone.utc).isoformat(),
                             "actor": {"login": self.login}})
 
+    def comment(self, body, at=None, **over):
+        at = at or datetime.now(timezone.utc).isoformat()
+        self.issue_comments.append({**dict(
+            id=len(self.issue_comments) + 1, body=body, user={"login": self.login},
+            author_association="MEMBER", created_at=at, updated_at=at), **over})
+
     def run(self, argv, **kw):
         if argv[:2] == ["gh", "api"] and "-X" in argv:
             method, path = argv[argv.index("-X") + 1], argv[argv.index("-X") + 2]
@@ -62,6 +73,9 @@ class ReviewForge(Forge):
                     self.label_event("unlabeled", "hold")
                 self.info["labels"] = [x for x in self.info["labels"] if x["name"] != "hold"]
                 return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
+            if method == "POST" and path == "repos/o/n/issues/7/comments":
+                self.comment(payload["body"])
+                return CompletedProcess(argv, 0, json.dumps(self.issue_comments[-1]), "")
             if method == "POST" and path == "repos/o/n/pulls/7/reviews":
                 self.posted.append(payload)
                 if self.post_reply is not None:

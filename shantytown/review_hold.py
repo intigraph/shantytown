@@ -21,7 +21,10 @@ Neither of the two removes a label that another hold of the PR still needs. The
 forge's history shows st's removal like anybody else's, so a hold whose own label
 was lost was "set and removed" by a refusal and its later approve, and the head
 landed. `stands` is the question that every landing asks (required_review.state).
-It comes directly before the removal and once more after it.
+It comes before the removal and once more after it. Neither look helps when st dies
+in between, or when another host looks at that moment. So a notice that this removal
+releases nothing is on the pull request first (hold_comment.announce); without it the
+label stays. Putting the label back is a help for people, and nothing rests on it.
 
 Every outcome is a line for the job result. A read or write that cannot be
 proved says UNKNOWN; nothing here reports "held" without the label read back.
@@ -203,6 +206,16 @@ def _api(run, method, path, payload=None):
     return ""
 
 
+def _announce(gh, run, repo, pr, head, event):
+    """The notice that must be on the PR before st removes its label; raises without it."""
+    from . import hold_comment
+
+    def api(path, body=None):
+        # A refused or lost write is settled by the read back.
+        return gh(path) if body is None else _api(run, "POST", path, body)
+    hold_comment.announce(api, repo, pr, head, event)
+
+
 def place(root, rec: dict, refused: str, *, gh, run=subprocess.run, now=None) -> tuple[str, str]:
     """Hold repo#pr after a REQUEST CHANGES at `refused`. Returns (note, problem).
 
@@ -310,8 +323,11 @@ def _release(root, rec, repo, pr, approved, *, gh, stands, run):
         if note:
             return note, ""
         # The record stays: once that hold is over, a later approve can go on.
-        if not asked and (why := stands(info)):
-            return f"hold kept on {repo}#{pr}: another hold needs the {LABEL} label. {why}", ""
+        if not asked:
+            if why := stands(info):
+                return f"hold kept on {repo}#{pr}: another hold needs the {LABEL} label. {why}", ""
+            # Not earlier: while the label stays for another hold, its removal is a release.
+            _announce(gh, run, repo, pr, current, record["event"])
     error = _api(run, "DELETE", f"repos/{repo}/issues/{pr}/labels/{LABEL}")
     try:
         gone = LABEL not in _labels(_pr(gh, repo, pr)[0])
@@ -383,7 +399,7 @@ class ReviewRelease:
         self.gh, self.run, self.approved, self.stands = gh, run, approved, stands
 
     def _check(self, info):
-        """ValueError unless the hold on this PR is st's own and waits only for a review."""
+        """The event that set the hold; ValueError unless it is st's own and waits only for a review."""
         from . import hold_comment
         repo, pr = self.repo, self.pr
         if not self.approved:
@@ -422,6 +438,7 @@ class ReviewRelease:
         words = json.loads(said["body"].splitlines()[0].removeprefix("hold-v1 ")) if said else {}
         if any(words.get(key) != hold_comment.DEFAULT[key] for key in ("kind", "reason")):
             raise ValueError("its newest hold-v1 comment gives another reason, or none can be read")
+        return newest[0]
 
     def plan(self, info):
         """(the PR as it reads once released, "") or (None, why draft and hold stay)."""
@@ -446,7 +463,7 @@ class ReviewRelease:
         with _release_lock(self.root, self.repo, self.pr):
             try:
                 info = self._fresh()
-                self._check(info)
+                event = self._check(info)
                 was_draft = info["draft"]
                 if was_draft:
                     error = self._mark_ready(info["node_id"])
@@ -454,11 +471,13 @@ class ReviewRelease:
                     if info.get("draft") is not False:
                         raise ValueError(f"the PR did not read back as ready ({error or 'no error'})")
                     # The label may have become somebody else's in the meantime.
-                    self._check(info)
+                    event = self._check(info)
                 if why := self.stands(info):
                     raise ValueError(why)
+                _announce(self.gh, self.run, self.repo, self.pr, self.head, event)
                 info = self._fresh()
-                self._check(info)
+                if self._check(info) != event:
+                    raise ValueError(f"the {LABEL} label was set again")
             except Exception as error:  # noqa: BLE001 - the label is still on the PR
                 raise Refused(f"review hold release stopped on {where}: {type(error).__name__}: "
                               f"{str(error)[:200]}; the hold label was not removed") from error

@@ -13,6 +13,7 @@ DEFAULT = dict(kind="review", reason="waits for an independent review", until=No
 KINDS = {"order", "window", "review", "security", "permissions", "credentials", "workflow", "decision"}
 PR = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*#[1-9][0-9]*")
 DAY = timedelta(days=1)
+REMOVAL = "hold-removal-v1"
 
 
 def arguments(parser):
@@ -85,13 +86,13 @@ def _trusted(api, path, row, login, forge, permissions):
     return permissions[key] not in ("read", "none")
 
 
-def newest(api, path, login, forge, permissions=None):
+def newest(api, path, login, forge, permissions=None, mark="hold-v1"):
     from .pr_preflight import pages
     candidates = []
     if permissions is None:
         permissions = {}
     for row in pages(api, path):
-        if not row["body"].startswith("hold-v1"):
+        if not row["body"].startswith(mark):
             continue
         if not _trusted(api, path, row, login, forge, permissions):
             continue
@@ -186,9 +187,86 @@ def release_history(api, repo, number, forge):
     return ([event[:3] for event in found if event[3]], [event[:3] for event in found if not event[3]])
 
 
+def notice(forge, repo, number, head, event):
+    """One line that takes the value of a release from the end of labelling `event`."""
+    return f"{REMOVAL} " + json.dumps(dict(
+        forge=forge, repo=repo, pr=number, head=head, event=event,
+        note="the removal of this hold label releases no other hold"), separators=(",", ":"))
+
+
+def _noticed(line):
+    """(the label event that a notice names or None, whether it is exactly what notice writes)."""
+    try:
+        values = json.loads(line.removeprefix(REMOVAL))
+        event = values["event"] if type(values["event"]) is int and values["event"] > 0 else None
+        return event, event is not None and line == notice(
+            *(values[key] for key in ("forge", "repo", "pr", "head")), event)
+    except (KeyError, TypeError, ValueError):
+        return None, False
+
+
+def announce(api, repo, number, head, event, *, forge="github"):
+    """Write the notice for a removal that is about to happen; Refused unless it reads back.
+
+    The label history shows such a removal like a person's. A process that died right
+    after it could correct nothing, so what it means must be on the forge before."""
+    from .review_hold import _own_login
+    body, login = notice(forge, repo, number, head, event), _own_login(api)
+    path = f"repos/{repo}/issues/{number}/comments"
+    if not matches(newest(api, path, login, forge, mark=REMOVAL), login, body):
+        # No start: the event in the text binds it to one labelling.
+        write(api, repo, number, body, forge=forge, start=None, login=login)
+
+
+def announced(api, repo, number, forge, changes):
+    """Why the removal at the end of `changes` (release_history) is no release, or ''.
+
+    Call it only after that history was read. A notice is older than its removal, so
+    each removal in the history then has its notice in view; comments read before the
+    history could miss it. Anybody can write a notice, because it can only hold."""
+    from .pr_preflight import pages
+    ended, since = set(), float("inf")
+    for event, at, added in reversed(changes[:-1]):
+        if not added:
+            break
+        ended.add(event)
+        since = at
+    known = {event for event, _, added in changes if added}
+    count = 0
+    if providers.provider_for(forge).short_page_terminal:
+        # A short page ends the list there, so a list cut short looks complete.
+        count = api(f"repos/{repo}/pulls/{number}").get("comments")
+        if type(count) is not int:
+            raise eph.Refused("the number of comments is unreadable")
+    rows = pages(api, f"repos/{repo}/issues/{number}/comments")
+    if len(rows) < count:
+        raise eph.Refused(f"only {len(rows)} of {count} comments")
+    odd = False
+    for row in rows:
+        if not isinstance(row.get("body"), str):
+            raise eph.Refused("a comment without a text")
+        for line in row["body"].splitlines():
+            if not line.startswith(REMOVAL):
+                continue
+            event, exact = _noticed(line)
+            if event in ended:
+                return "a notice from before the removal of the label says that it releases no hold"
+            try:
+                at = datetime.fromisoformat(row["created_at"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                at = float("inf")
+            # One from before this labelling cannot mean it, so a label set again still helps.
+            odd = odd or at >= since and (
+                not exact or event not in known or row.get("updated_at") != row["created_at"])
+    if odd:
+        raise Ambiguous("one that is broken, edited or for a label event that the history does not show")
+    return ""
+
+
 def current(row, start):
     # Forge timestamps may truncate the label and its comment to the same second.
-    return row is not None and datetime.fromisoformat(row["created_at"]) >= start.replace(microsecond=0)
+    return row is not None and (
+        start is None or datetime.fromisoformat(row["created_at"]) >= start.replace(microsecond=0))
 
 
 def write(api, repo, number, body, *, forge, start, login, permissions=None):
@@ -198,9 +276,10 @@ def write(api, repo, number, body, *, forge, start, login, permissions=None):
         api(path, {"body": body})
     except Exception:  # A lost reply can still leave a readable comment.
         pass
-    row = newest(api, path, login, forge, permissions)
+    mark = body.partition(" ")[0]
+    row = newest(api, path, login, forge, permissions, mark)
     if not matches(row, login, body) or not current(row, start):
-        raise eph.Refused("hold-v1 comment missing or unverified")
+        raise eph.Refused(f"{mark} comment missing or unverified")
     if not labelled(api(f"repos/{repo}/pulls/{number}")):
         raise eph.Refused("hold label no longer verified")
 

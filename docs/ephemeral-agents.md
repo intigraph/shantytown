@@ -5493,9 +5493,32 @@ publication or its end publication), also when the label and the draft are gone:
   the pull request shows another hold which that approve does not release, or while a
   record is unknown or unreadable. That includes a hold that was released before the
   refusal, because a label set again is a new hold. The result names the hold that keeps
-  the label. Remove it by hand once that hold may end. st asks directly before the removal, reads the
-  label again, and asks once more after it: a hold that came in between gets the label
-  back. The same applies when an approve opens a draft that waited only for its review.
+  the label. Remove it by hand once that hold may end.
+
+  Before st removes its label it writes a comment on the pull request and reads it back.
+  The same applies when an approve opens a draft that waited only for its review:
+
+  ```text
+  hold-removal-v1 {"forge":"github","repo":"OWNER/REPO","pr":NUMBER,"head":"HEAD","event":ID,"note":"..."}
+  ```
+
+  `event` is the label event that set the label. If the comment cannot be written, or does
+  not read back as written, the label stays and the result says so. A landing on any host
+  first reads the label history, and only then the comments. The comment is older than
+  the removal, so whoever sees the removal also finds the comment, also when st stopped
+  right after it. What such a comment does:
+  - The removal that ended the labelling with this event is no release, whatever else the
+    comment says and whoever wrote it. A head that no other hold keeps still lands, and so
+    does one whose only hold is answered by an asked-for approve.
+  - It can only hold. It never releases anything and replaces no review or disposition.
+  - One that is broken, edited or names an event that the history does not show makes the
+    release UNKNOWN, and the head stays held. So do comments that could not be read
+    completely; on GitHub their number must match the pull request's own count.
+  - Setting the label again starts a new labelling. Its removal without such a comment is a
+    release as before, and a broken comment from before it no longer counts.
+
+  After the removal st asks once more, and a hold that came in between gets the label
+  back. That is a help for people. Nothing rests on it.
 - **Only the administrator ends a decision hold, and only with a signature.** The author
   name on a comment proves nothing, because the writer chooses it. Where all agents
   share one Unix user and one signing key, that key proves the host and not the person.
@@ -5536,9 +5559,20 @@ label once at that head and remove it again. No record becomes "no hold" by its 
   not who did it. So st does not say who.
 - The time of a signed disposition is the one that the store named in the policy
   recorded. The signature covers only the deadline before which it was recorded.
-- A forge cannot remove a label on a condition. Between st's last question and its
-  removal, and until st has put a label back, another host can see the pull request
-  without the label. If st stops in exactly that moment, the label stays off.
+- A forge cannot remove a label on a condition. If another hold comes between st's last
+  question and its removal, the label can be off while that hold stands, and it stays
+  off if st stops there. The head is still held, because that removal is no release.
+  Only the label does not show it.
+- A removal by an older st has no `hold-removal-v1` comment, so it still reads as a
+  release. Update st on every host that removes labels.
+- st cannot see that somebody deleted such a comment, or edited it so that no line of it
+  starts with `hold-removal-v1`. The removal then reads as a release.
+- If a forge answers with the label history from after the removal and, a moment later,
+  with both the comments and their number from before it, st cannot tell.
+- If st stopped after the comment and before the removal, a removal of that same label by
+  hand is no release either. The held line then asks to set the label again and remove it.
+- Anybody who can comment can hold a release this way, until the label is set again or
+  the comment is deleted.
 - The hold of a job that repaired another job's branch is seen only on the host that
   ran it.
 
