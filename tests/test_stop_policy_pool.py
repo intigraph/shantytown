@@ -639,3 +639,18 @@ def test_bound_haul_refill_counts_one_ticket(tmp_path, holders, planned, general
     assert f"{len(holders) + planned}/3 slots used or planned" in line
     assert f"{general} general, {reserve} P0-only" in line
     assert f"{successors} locally eligible successors, short by {3 - successors}" in line
+
+
+def test_refill_does_not_plan_automatic_work_on_a_held_harness(tmp_path):
+    from shantytown import queue_startup, stop_pool
+
+    _deployment(tmp_path, POOL.format(size=2) + "[ephemeral.max_agents_by_harness]\nclaude = 1\ncodex = 1\n")
+    cfg = config.load(tmp_path)
+    _live(tmp_path, 0)
+    _ticket(tmp_path, 1, requester="boss", auto_harness=True)
+    assert "2/2 slots used or planned" in stop_pool.refill_line(tmp_path, cfg, time.time()).line
+    for _ in range(2):
+        queue_startup.record(tmp_path, "codex", queued=True, delivered=False,
+                             failure="no composer on screen; nothing typed")
+    line = stop_pool.refill_line(tmp_path, cfg, time.time()).line
+    assert "1/2 slots used or planned" in line and "1 locally eligible successors" in line

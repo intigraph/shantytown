@@ -361,8 +361,9 @@ def test_six_tickets_and_four_free_slots_start_the_four_most_urgent(pool):
 
 def test_launches_overlap_outside_the_admission_lock(pool):
     pool.times.update(census=0.3, boot=8.0)
-    for item in ("a", "b"):
-        _tk(pool.root, item, 1)
+    # Each harness reserves its own lane until startup settles.
+    _tk(pool.root, "a", 1, harness="claude")
+    _tk(pool.root, "b", 1, harness="codex")
     for pid in [pool.fork("--drain") for _ in range(2)]:
         os.waitpid(pid, 0)
     at = pool.at()
