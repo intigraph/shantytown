@@ -586,7 +586,7 @@ def shared_key(desk, monkeypatch):
     (lambda d, m: m.delattr(FilesTracker, 'prove_store'), 'this tracker keeps no signed choices', cli.OK)])
 def test_without_a_policy_that_binds_one_key_no_comment_counts(desk, drain, monkeypatch, change, why, rc):  # noqa: F811
     change(desk, monkeypatch)
-    for _ in range(2):
+    for drain.fake.timeline in (RELEASED, []):
         result = desk.write(desk.choose(), dict(author='boss'))
         not_landed(result, 'kind decision) is not released', NO_PROOF, why, BY_HAND)
         assert result.rc == rc and desk.reads == 0

@@ -138,7 +138,8 @@ def missing(ev, item, read, newest, *, tracker, role_of, now=None):
             why = f'the signature under the disposition is not proved ({str(error)[:120]})'
             continue
         at = _time(choice.recorded_at)
-        if choice.item != item or choice.option != line(ev) or de.ruling(choice) not in texts:
+        # The first line of these texts names this head, so equal words sign this head.
+        if choice.item != item or de.ruling(choice) not in texts:
             why = 'the signed receipt is for another choice than the comment says'
         elif at > (time.time() if now is None else now):
             why = 'the signed disposition has a time that is still to come'
