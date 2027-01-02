@@ -189,6 +189,12 @@ def keep_reason(root, rec: dict, now: float, *, over=frozenset()) -> str | None:
         return "ended within the archive window"
     if eph._ended_trees(rec):
         return "tree still on disk"
+    from . import job_tmp
+    placed = job_tmp.claude_folder(rec)
+    if placed is not None and placed.exists():
+        # Evidence stays two days, a record one. Only the sweep over hot records
+        # removes the folder, and only the record says whose it is.
+        return "scratch folder still on disk"
     mini = rec.get("mini_outcome") if isinstance(rec.get("mini_outcome"), dict) else {}
     if rec.get("mini") and mini.get("phase") != "retired":
         return "mini not retired"
