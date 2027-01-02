@@ -234,6 +234,35 @@ def test_an_overdue_ticket_is_reported_once_and_stays_queued(tmp_path):
     assert len(events) == 1
 
 
+@pytest.mark.parametrize("hours,says", [
+    (48, "dropped after 48h in the queue"), (0, "No queue age limit is set")])
+def test_the_tend_notice_names_the_configured_queue_age_limit(store, monkeypatch, hours, says):
+    """Both legs, through the sweep that sends them: naming only the TTL, the
+    notice read as an expiry, and naming the default would be wrong here."""
+    root, _panes, _launched = store
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 1\nqueue_ttl_minutes = 1\n"
+        f"queue_age_limit_hours = {hours}\n")
+    comments, events = [], []
+    monkeypatch.setattr(cli, "_spawn_item_comment",
+                        lambda a, **_: lambda i, b: comments.append(b))
+    monkeypatch.setattr("shantytown.events.FilesEvents.persist",
+                        lambda self, **kw: events.append(kw))
+    _ticket(root, "it-1", 1, 1.0, "2" * 12)
+    assert _st(root, "--reap") == cli.OK
+    [event] = [e for e in events if e["reason"] == "ephemeral-queue-ttl"]
+    assert event["rose"] is True                  # still blocks a stop, as before
+    for text in (*comments, event["detail"]):
+        assert says in text and "168h" not in text
+        assert "--stop" in text                   # the detail's length cap cut nothing
+    # An alert ticket has its own recheck limit, and a caller that did not read
+    # the setting names no limit: neither may quote this one or the default.
+    t = _ticket(root, "it-2", 1, 1.0, "3" * 12)
+    for text in (eph.overdue_text(dict(t, alert_event="e"), 1, NOW, hours),
+                 eph.overdue_text(t, 1, NOW)):
+        assert "dropped after" not in text and "No queue age limit" not in text
+
+
 def test_an_overdue_ticket_nobody_heard_about_is_retried_never_silent(tmp_path):
     _ticket(tmp_path, "it-old", 1, NOW, "e" * 12)
     def down(*a, **kw):

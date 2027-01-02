@@ -46,12 +46,14 @@ from .query_identity import declared_command
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+from functools import cache
 from pathlib import Path
 
-from .tmux import shell_foreground
+from .tmux import SHELL_COMMANDS, shell_foreground
 from . import triage
 from . import workflow
 from .answer import CouldNotLook, PartialAnswer
@@ -1472,7 +1474,8 @@ def _leave_on_lane(root, reg, me, holder, ident):
 
 def _drain(events: FilesEvents, me: str, reg=None, panes=None,
            shows_ready_ui=None, awaiting_answer=None, *, plate=None, rank=None,
-           stood_down: bool = False, stopped=None, event_ids=None, root=None) -> int:
+           stood_down: bool = False, stopped=None, event_ids=None, root=None,
+           told: list | None = None) -> int:
     """Deliver MY events — minus the ones whose sender is still working. For an
     administrator, also append a prioritized workflow over fleet state.
 
@@ -1489,6 +1492,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     whether to block, it only stops the enrichment demanding dispatch the operator
     has already declined (#29). The events themselves are delivered either way.
     `stopped` is the same shape, per agent — a `st agent stop` record reader (stopped.py).
+    `told` collects the stops this block reports as an idle agent with no open item.
     """
     now = time.time()
     verdicts: dict[str, str] = {}
@@ -1561,7 +1565,8 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
                                   [e for e in got if not is_governance(e.reason)], me,
                                   stood_down=stood_down, stopped=stopped, now=now,
                                   verdicts=verdicts, pool=declared,
-                                  jobs_available=bool(snapshot), leave_on_lane=leave)
+                                  jobs_available=bool(snapshot), leave_on_lane=leave,
+                                  root=root)
         if extra:
             reason = reason + "\n\n" + extra
     payload = json.dumps({"decision": "block", "reason": reason})
@@ -1573,6 +1578,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     claimed = events.drain(me, lambda e: e.id in prepared_ids)
     if not claimed:
         return 0
+    idle = _reported_idle(claimed, verdicts, current_items)
     if {e.id for e in claimed} != prepared_ids:
         try:
             reason = _compose_reason(claimed, verdicts, now,
@@ -1584,17 +1590,195 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
             reason = "\n".join(
                 f"{e.id} {e.frm} {e.reason or 'stop'} {e.item or '?'} {e.detail or ''}"
                 for e in claimed)
+            idle = []                            # this text names no pane verdict
         payload = json.dumps({"decision": "block", "reason": reason})
     # Deliver to the MODEL via the block protocol. reason, never systemMessage.
     print(payload, flush=True)
+    if told is not None:
+        told.extend(idle)
     return 0
+
+
+# Any of these on the visible screen means the program's model calls fail or are
+# being retried. The runtime's own banner checks read the last rows only and know
+# fewer wordings. A healed banner or a quoted one costs a line the administrator
+# also got before, never a lost worker. This list is a second look, NOT the proof:
+# it once was, and a codex lead with an expired login or no credits passed it.
+_CALLS_FAIL = re.compile(
+    r"login expired|/login\b|limit reached|hit your .{0,40}limit|api error"
+    r"|reconnecting(?:\.\.\.|…)", re.I)
+# Codex starts EVERY error cell with this mark in the first column, whatever the
+# sentence says (codex-rs/tui/src/history_cell/notices.rs, new_error_event). What
+# the model writes is indented, so a quoted mark is not one.
+_CODEX_ERROR = re.compile(r"^■", re.M)
+# First column of what the program itself wrote: a claude or codex message or tool
+# call, and the line each of them draws when a turn is over.
+_ANSWER_MARKS = ("●", "⏺", "•", "✻", "▸")
+
+
+def _ends_on_an_answer(plain: str) -> bool:
+    """Is the last thing above the input box something the program answered? A
+    prompt nobody answered, a warning, the tail of a long error, a fresh or cleared
+    session and every shape not known here are not: they prove nothing."""
+    rows = plain.splitlines()
+    box = max((i for i, row in enumerate(rows)
+               if row.lstrip()[:1] in triage._PROMPT_GLYPHS and row.strip()), default=0)
+    for row in reversed(rows[:box]):
+        if row.strip() and not row[0].isspace() and row[0] != "─":
+            return row[0] in _ANSWER_MARKS
+    return False
+
+
+def _failures_are_seen(root, panes, card) -> bool:
+    """Would a failed model call of this program show? "No failure on record" is
+    evidence only where the hook that writes the record runs. Codex has no such
+    hook and marks each error on its screen; any other program is not understood."""
+    from . import harness, stop_failure
+    program = harness.running_name(panes.cmdline(card.pane))
+    return program == "codex" or (program == "claude" and stop_failure.verify_wiring(
+        root, card.name, card.pane, panes.cmdline) == "verified")
+
+
+def _proven_able(root, panes, card, states) -> bool:
+    """Does the PROGRAM in this card's pane answer as able to work, in one of
+    `states`? A pane that exists proves nothing: a worker was once hidden from
+    the administrator while its lead's pane held a bare shell, a login that had
+    expired or a spent usage budget. Everything unread or unclear is False."""
+    from . import feed_check, stop_failure
+    try:
+        if root is None or card.retired or not card.pane or not panes.exists(card.pane):
+            return False
+        # shell_foreground reads "could not ask" as "no shell"; a proof cannot.
+        foreground = panes.foreground(card.pane)
+        if not foreground or foreground in SHELL_COMMANDS:
+            return False
+        if (stop_failure.state(root, card.name) not in ("", stop_failure.RECOVERED)
+                or feed_check.haul_hold_reason(root, card.name)
+                or not _failures_are_seen(root, panes, card)):
+            return False
+        screen = panes.capture(card.pane, attrs=True)
+        plain = triage.strip_attrs(screen)
+        if _CALLS_FAIL.search(" ".join(plain.split())) or _CODEX_ERROR.search(plain):
+            return False
+        # work_state reads "no input box on screen" as idle, so a startup banner or
+        # the last footer row alone passed for a lead that could take work.
+        if triage.input_state(screen) not in (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER):
+            return False
+        runtime = ClaudeRuntime(panes, lambda _card: None, root=root)
+        state = triage.work_state(
+            screen, runtime.shows_ready_ui(plain),
+            awaiting=runtime.awaiting_answer(plain), auth_dead=runtime.auth_dead(plain),
+            limited=runtime.limit_reached(plain))
+        return state in states and (state == triage.BUSY or _ends_on_an_answer(plain))
+    except Exception as exc:  # noqa: BLE001 — an unread pane is no proof
+        print(f"stop_event: {card.name} not proven able to work ({type(exc).__name__})",
+              file=sys.stderr)
+        return False
+
+
+#: How long a told lead keeps its idle worker off the administrator's list. A lead
+#: that did nothing with it, or lost the text to a cleared context, must not hide
+#: the worker for good.
+TOLD_FOR = 30 * 60
+
+
+def _reported_idle(events, verdicts, items) -> list[tuple[str, float]]:
+    """(agent, stop time) of each plain stop that the block renders as `now: idle`
+    with no open item. Only the newest stop of an agent is rendered."""
+    latest = {e.frm: e for e in sorted(events, key=lambda e: (e.ts, e.id))
+              if not is_governance(e.reason)}
+    return [(e.frm, e.ts) for e in latest.values()
+            if e.ts and not e.reason and not e.rose
+            and verdicts.get(e.frm) == triage.IDLE and items.get(e.frm) == (None, None)]
+
+
+def _told_path(root, worker) -> Path:
+    return Path(root) / "idle-told" / (hashlib.sha256(worker.encode()).hexdigest() + ".json")
+
+
+def _record_told(root, me, told) -> None:
+    """Keep that `me` was told of these idle agents. Called only after the block
+    left this process: the delivered mark of an event is set BEFORE its text is
+    printed, so a hook killed in between looks delivered and told nobody."""
+    from .files import write_json_atomic
+    from .stop_failure import _launch
+    try:
+        for worker, stop in told:
+            path = _told_path(root, worker)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(path, {"lead": me, "stop": stop, "at": time.time(),
+                                     "launch": _launch(root, me)})
+    except OSError as exc:                       # the administrator keeps the worker
+        print(f"stop_event: told record not written ({type(exc).__name__})", file=sys.stderr)
+
+
+def _record_answered(root, me) -> None:
+    """`me` ended a turn: its model calls worked after all it was told before. Both
+    programs skip the Stop hooks of a turn that an API error ended. Called before
+    this stop is delivered, so a block cannot count as the answer to itself. The
+    reader compares the launch: the answer of a later launch is none."""
+    from .files import write_json_atomic
+    for path in (Path(root) / "idle-told").glob("*.json"):
+        try:
+            saved = json.loads(path.read_text())
+            if saved["lead"] == me:
+                write_json_atomic(path, {**saved, "answered": True})
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"stop_event: told record not read ({type(exc).__name__})", file=sys.stderr)
+
+
+def _was_told(root, lead: str, worker: str, newest_stops, last_tool) -> bool:
+    """Was THIS session of `lead` told of the worker's newest stop, recently, and
+    did its model answer since: a turn that ended, or a tool call in a turn that
+    still runs? A lead whose login or credits ran out shows a healthy input box,
+    so a screen without a known error was never proof that it heard. A later stop
+    of the worker is a new idle time that nobody has reported yet."""
+    from .stop_failure import _launch
+    try:
+        saved = json.loads(_told_path(root, worker).read_text())
+        return (saved["lead"] == lead and 0 <= time.time() - saved["at"] < TOLD_FOR
+                and saved["launch"] == _launch(root, lead) != "UNKNOWN"
+                and saved["stop"] == newest_stops()[worker]
+                and (saved.get("answered") is True
+                     or last_tool().get(lead, 0) > saved["at"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _held_by_told_lead(root, reg, panes, agents, candidates, events) -> dict[str, str]:
+    """Idle worker -> its lead, only where that lead WAS told of it, answered since
+    and is PROVEN alive: its program is able to work and its running hooks will
+    drain. A stop that was routed here is never taken off the list, whoever leads
+    its sender: it can be older than the one the lead was told of."""
+    if root is None:
+        return {}
+    from . import stats
+    cards, senders = {a.name: a for a in agents}, {e.frm for e in events}
+    newest_stops = cache(FilesEvents(Path(root) / "events").latest_by_sender)
+    last_tool = cache(lambda: stats.last_activity(root, kind="tool") or {})
+    drains = _lead_is_up(reg, panes)
+    alive = cache(lambda name: _proven_able(root, panes, cards[name], (triage.IDLE, triage.BUSY))
+                  and bool(drains(name)))
+    held = {}
+    for c in candidates:
+        lead = getattr(cards.get(c.agent), "reports_to", None)
+        if (lead not in cards or c.state != workflow.AgentState.IDLE or c.rose
+                or c.agent in senders):
+            continue
+        try:
+            if (_was_told(root, lead, c.agent, newest_stops, last_tool) and alive(lead)
+                    and _proven_able(root, panes, cards[c.agent], (triage.IDLE,))):
+                held[c.agent] = lead
+        except Exception as exc:  # noqa: BLE001 — must never cost the stops
+            print(f"stop_event: lead {lead} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    return held
 
 
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       stood_down: bool = False, stopped=None,
                       now: float | None = None, verdicts: dict | None = None,
                       pool: bool = False, jobs_available=True,
-                      leave_on_lane=frozenset()) -> str:
+                      leave_on_lane=frozenset(), root=None) -> str:
     """Admin-only: a prioritized workflow over fleet state, appended to the drained
     stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
     raises — a down ranker degrades to the rule-based order; the hook must idle or
@@ -1624,6 +1808,13 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
     candidates = workflow.fold_events(
         candidates, events, ready={name for name, state in (verdicts or {}).items()
                                    if state == triage.IDLE})
+    # A stood-down fleet is fed by nobody, so there is nothing to leave to a lead.
+    held = {} if stood_down else _held_by_told_lead(root, reg, panes, agents,
+                                                    candidates, events)
+    if held:
+        candidates = [c for c in candidates if c.agent not in held]
+        print("  note: idle worker(s) their own lead was told of: " + ", ".join(
+            f"{name} ({lead})" for name, lead in sorted(held.items())), file=sys.stderr)
     try:
         # `at_least()`, not `exact()`: a partial weighting is USABLE here — the
         # rule-based order still stands underneath it and an unweighed candidate
@@ -1711,12 +1902,21 @@ def _main(argv: list[str] | None = None) -> int:
     from .owner_display_cache import hook_reads
     with hook_reads():
         from . import notice_bundle
+        told = []
+        if mode == "drain":
+            _record_answered(root, me)
         if mode in ("drain", "haul") and notice_bundle.database(root).exists():
-            return notice_bundle.stop_turn(root, me, lambda: _dispatch(mode, reg, events, panes, me, root))
-        return _dispatch(mode, reg, events, panes, me, root)
+            status = notice_bundle.stop_turn(
+                root, me, lambda: _dispatch(mode, reg, events, panes, me, root, told))
+        else:
+            status = _dispatch(mode, reg, events, panes, me, root, told)
+        if told:
+            # Here, not in _drain: stop_turn holds the block back until it returns.
+            _record_told(root, me, told)
+        return status
 
 
-def _dispatch(mode, reg, events, panes, me, root) -> int:
+def _dispatch(mode, reg, events, panes, me, root, told=None) -> int:
     if mode == "send":
         result = _send(reg, events, panes, me, root)
         from . import agent_hold
@@ -1786,7 +1986,8 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
     return _drain(events, me, reg, panes, runtime.shows_ready_ui,
                   runtime.awaiting_answer, plate=plate, rank=rank,
                   stood_down=_stood_down(root),
-                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids, root=root)
+                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids, root=root,
+                  told=told)
 
 
 def _stop_identity(reg, panes, me_env: str) -> str | None:

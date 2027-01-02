@@ -16,6 +16,8 @@ from shantytown import pr_preflight as preflight
 from shantytown import publication_receipt as receipts
 from shantytown.tmux import NullPanes
 
+from test_result_delivery import board  # noqa: F401
+
 NOW = 1_800_000_000.0
 HEAD = "a" * 40
 BEFORE, DAMAGED, AFTER = "eph-task-00000a", "eph-task-00000b", "eph-task-00000c"
@@ -282,3 +284,56 @@ def test_the_command_says_cannot_tell_for_a_damaged_receipt(tmp_path, monkeypatc
     assert (f"{DAMAGED}: publication UNKNOWN" in said) is damaged
     assert code == (cli.CANNOT_TELL if damaged else cli.OK)
     assert done.names == ([BEFORE, AFTER] if damaged else [BEFORE, DAMAGED, AFTER])
+
+
+@pytest.mark.parametrize("repaired_first", ["receipt", "board"])
+@pytest.mark.parametrize("away", ["one item", "whole board"])
+@pytest.mark.parametrize("kind", ["cut", "foreign-job", "link"])
+def test_a_damaged_receipt_and_an_unproven_result_are_each_named_in_one_pass(
+        tmp_path, forge, board, monkeypatch, capsys, kind, away, repaired_first):  # noqa: F811
+    """Two faults of two jobs: neither hides the other, and the healthy job ends once."""
+    (tmp_path / "crew").mkdir()
+    _three(tmp_path)
+    for name in (BEFORE, DAMAGED, AFTER):
+        board.put(f"it-{name[-1]}")
+    _damage(tmp_path, kind)
+    kept, real, finished = eph.read(tmp_path, DAMAGED), eph.teardown, []
+    monkeypatch.setattr(eph, "teardown",
+                        lambda root, name, **kw: (real(root, name, **kw), finished.append(name))[0])
+    monkeypatch.setattr(eph, "account_slot_released", lambda *a, **k: None)
+    monkeypatch.setattr(eph, "kick_drain", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_panes", lambda _a: NullPanes(live=set()))
+    hidden = board.rows.pop(f"it-{AFTER[-1]}") if away == "one item" else None
+    board.away = away == "whole board"
+
+    def reap():
+        args = cli._parse_args(["--root", str(tmp_path), "agent", "spawn", "--reap"])
+        code, said = cli._spawn_reap(args, quiet=True), capsys.readouterr().err.splitlines()
+        return code, *(sorted(name for line in said if what in line for name in (BEFORE, DAMAGED, AFTER)
+                              if f" {name}: " in line) for what in ("publication UNKNOWN", "result not proven"))
+
+    def repair_receipt():
+        _file(tmp_path, DAMAGED).unlink()       # a person found that nothing was published
+
+    def repair_board():
+        board.away = False
+        board.rows.update({hidden["id"]: hidden} if hidden else {})
+
+    unproven = [BEFORE, AFTER] if board.away else [AFTER]
+    for _ in range(2):
+        assert reap() == (cli.CANNOT_TELL, [DAMAGED], unproven)
+        assert finished == [BEFORE, AFTER] and eph.read(tmp_path, DAMAGED) == kept
+    if repaired_first == "receipt":
+        repair_receipt()
+        # That job ends now, and its own result meets the same board.
+        assert reap() == (cli.CANNOT_TELL, [], sorted([*unproven, DAMAGED]) if board.away else unproven)
+        repair_board()
+    else:
+        repair_board()
+        assert reap() == (cli.CANNOT_TELL, [DAMAGED], [])
+        repair_receipt()
+    for _ in range(2):
+        assert reap() == (cli.OK, [], [])
+    assert finished == [BEFORE, AFTER, DAMAGED]
+    assert sorted(child["parent"] for child in board.evidence()) == ["it-a", "it-b", "it-c"]
+    assert [len(board.told(f"it-{letter}")) for letter in "abc"] == [1, 1, 1]

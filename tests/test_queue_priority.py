@@ -532,14 +532,21 @@ def test_launch_rechecks_order_and_keeps_demoted_ticket(board, monkeypatch, comp
         assert checked == [("it-a", 2, 2)] * 2
 
 
-def test_exact_claim_still_counts_when_context_is_unreadable(board, monkeypatch):
+def test_an_unreadable_item_starts_nothing_and_its_priority_counts_once_it_is_read(board, monkeypatch):
     for item in ("it-a", "it-b"):
         board.put(item, 1)
         assert _st(board.root, *TASK, item) == cli.OK
     qp.listed(board.root, [vars(i) for i in board.items.values()], cli.time.time())
     board.put("it-a", 2)
     _stop_running(board.root)
-    monkeypatch.setattr(cli, "_spawn_item_context", lambda a, item: "")
+    with monkeypatch.context() as gap:
+        gap.setattr(cli, "_spawn_item_context", lambda a, item: "")
+        assert _st(board.root, "--drain") == cli.OK
+    # Only the item may say how its job must work, so neither ticket starts.
+    assert eph.live(board.root) == [] and len(_order(board.root)) == 2
+    with eph.lock(board.root):
+        for ticket in eph.tickets(board.root):
+            eph._put(board.root, dict(ticket, not_before=None))
     assert _st(board.root, "--drain") == cli.OK
     assert [r["item"] for r in eph.live(board.root)] == ["it-b"]
     assert _order(board.root) == [("it-a", 2)]

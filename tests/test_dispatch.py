@@ -570,6 +570,7 @@ def test_a_GENUINELY_TOMBSTONED_bead_is_not_mistaken_for_a_placeholder():
         ],
     })
     assert item.unreadable_deps == 0
+    assert item.open_blockers == (), "a deleted blocker holds nothing"
 
 
 def test_a_fully_readable_item_reports_ZERO_unreadable(tmp_path):

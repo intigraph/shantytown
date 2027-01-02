@@ -436,6 +436,47 @@ def review_results(proof, repo: str, pr: int, *, timeout: int = 30) -> Answer[li
                                 how="Seeds review evidence of one exact pull request")
 
 
+@declared_read_operation("run-results")
+def run_results(proof, identifier: str, title: str, *, timeout: int = 30) -> Answer[list[dict]]:
+    """Every item whose title is exactly `title`, under any parent; raises when unread.
+
+    A caller creates an item when this finds none, so an empty answer must be
+    proof. It is read from the primary, and the same answer must show the parent
+    `identifier`: a graph of another board or an older format has no such title
+    either."""
+    parent = SEEDS + "item/" + quote(identifier, safe="")
+    branches = []
+    for graph in (proof.graph, proof.graph + "#seeds-ephemeral"):
+        branches.append(f"{{ GRAPH {_iri(graph)} {{ {_iri(parent)} a <{SCHEMA}Action> }} "
+                        f'BIND("parent" AS ?kind) }}')
+        branches.append(f"{{ GRAPH {_iri(graph)} {{ ?r <{SCHEMA}name> {json.dumps(title)} . "
+                        f"OPTIONAL {{ ?r <{SCHEMA}isPartOf> ?of }} "
+                        f"OPTIONAL {{ ?r <{SEEDS}ontology/status> ?status }} "
+                        f"OPTIONAL {{ ?r <{SCHEMA}description> ?text }} }} "
+                        f'BIND("result" AS ?kind) }}')
+    with seeds_read_cache.exact_reads(), seeds_read_cache.direct_reads():
+        rows = _query(proof, "SELECT ?kind (STR(?r) AS ?item) (STR(?of) AS ?parent) ?status ?text WHERE { "
+                      + " UNION ".join(branches) + " } LIMIT 100", timeout)["rows"]
+    if len(rows) >= 100:
+        raise ValueError("run result row budget reached")
+    if sum(row.get("kind") == "parent" for row in rows) != 1:
+        raise ValueError("run result parent absent or ambiguous")
+
+    def name(value):
+        if not isinstance(value, str) or not value.startswith(SEEDS + "item/"):
+            raise ValueError("unexpected run result")
+        return unquote(value.removeprefix(SEEDS + "item/"))
+
+    found = []
+    for row in rows:
+        if row.get("kind") == "result":
+            found.append(dict(id=name(row.get("item")), status=row.get("status"), text=row.get("text"),
+                              parent=None if row.get("parent") is None else name(row["parent"])))
+        elif row.get("kind") != "parent":
+            raise ValueError("unexpected run result")
+    return Answer.complete_read(found, how="Seeds items of one exact title")
+
+
 @declared_read_operation("closed-statuses")
 def closed_statuses(proof, identifiers, *, timeout: int = 30, batch_size=25) -> dict[str, bool | None]:
     """Bounded candidate-only conditions; never a pre-mutation freshness check.

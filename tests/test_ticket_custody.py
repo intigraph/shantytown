@@ -103,7 +103,8 @@ def test_a_launch_stopped_after_its_grant_is_queued_once_then_fails(quiet, monke
     if not isinstance(error, Killed):
         assert str(error) in rec["result"]["summary"]
     # The job's own ending reports to the item. The queue adds no second report.
-    assert comments == [] and rec["report_evidence"]
+    [(item, body)] = comments
+    assert item == "it-1" and body.endswith(f"Evidence: {rec['report_evidence']['item']}.")
 
 
 def test_a_stopped_launch_is_retried_and_then_launches_once(quiet, monkeypatch):  # noqa: F811

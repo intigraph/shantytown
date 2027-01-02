@@ -3798,22 +3798,32 @@ def overdue(root, ttl_minutes: int, now: float) -> list[dict]:
             and now - (t.get("enqueued_at") or now) > ttl_minutes * 60]
 
 
-def overdue_text(t: dict, ttl_minutes: int, now: float) -> str:
+def overdue_text(t: dict, ttl_minutes: int, now: float,
+                 age_limit_hours: int | None = None) -> str:
+    """`age_limit_hours` is the CONFIGURED limit that drops a ticket (0 = never).
+    The notice named only the TTL, which drops nothing, and was read as an expiry:
+    tickets that would still have launched were cancelled on it. None, a caller
+    that did not read the setting, names no limit rather than the default."""
+    from .investigate_alert import alert_ticket    # its own recheck limit drops it
+    limit = ("" if age_limit_hours is None or alert_ticket(t) else
+             f"It is dropped after {age_limit_hours}h in the queue, pauses not counted "
+             "(queue_age_limit_hours). " if age_limit_hours else
+             "No queue age limit is set, so its age never drops it. ")
     age = int((now - (t.get("enqueued_at") or now)) // 60)
     return (f"Ephemeral queue ticket {t['id']} ({t['job']} on {t['item']}, requested by "
             f"{t.get('requester')}) has waited {age}m, past the {ttl_minutes}m queue TTL. "
-            "It is still queued. `st agent spawn --pool status` shows why nothing "
+            f"It is still queued. {limit}`st agent spawn --pool status` shows why nothing "
             f"launched; `st agent spawn --stop {t['id']}` cancels it.")
 
 
 def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float, *,
-                   persist_event, comment) -> list[str]:
+                   persist_event, comment, age_limit_hours: int | None = None) -> list[str]:
     """Tell the administrator and the item about each overdue ticket. Marked
     reported only when a leg landed: with both legs down it stays unmarked, so
     the next sweep tries again instead of going quiet. Caller holds lock()."""
     lines = []
     for t in overdue(root, ttl_minutes, now):
-        text, landed, problems = overdue_text(t, ttl_minutes, now), 0, []
+        text, landed, problems = overdue_text(t, ttl_minutes, now, age_limit_hours), 0, []
         if administrator:
             try:
                 persist_event(to=administrator, frm=t["id"], reason="ephemeral-queue-ttl",
@@ -7289,6 +7299,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
+            from .job_evidence import request_delivery
+            request_delivery(rec)
             from . import review_handoff
             review_handoff.capture(root, rec, now)
             if failed_start and not (duplicate and cause == "launch refused"):
@@ -7398,8 +7410,12 @@ def wake_text(rec: dict) -> str:
     from .job_evidence import requires_alert_evidence
     receipt = rec.get("report_evidence") or {}
     pointer = f"{report_head(rec)} for {rec['item']}."
-    if receipt.get("item") and (receipt.get("state") == "posted" or not requires_alert_evidence(rec)):
+    alert = requires_alert_evidence(rec)
+    if receipt.get("item") and (receipt.get("state") == "posted" or not alert):
         return f"{pointer} Read the result on evidence item {receipt['item']}."
+    if receipt or alert:
+        # Its reader was sent to an item that said nothing about the result.
+        return f"{pointer} The result is not proven on the item. Read it in the job ledger of {rec['name']}."
     return f"{pointer} Read the result on the item."
 
 
@@ -7565,7 +7581,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         except ValueError:
             # A pointer too large for delivery must not also prevent teardown.
             text = "Result evidence UNKNOWN. Inspect the job ledger."
-    elif rec.get('report_evidence'):
+    elif receipt.get('state') == 'not-written':
+        text = f"Result evidence is not on item {rec['item']} yet; until then inspect the job ledger."
+    elif receipt:
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
         text = report_text(rec)
@@ -8706,8 +8724,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         except Exception as error:
             rec = read(root, name)
             # A repeat ending must still name the first write's recorded cause.
-            cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
-            evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
+            receipt = rec.get('report_evidence') or {}
+            cause = receipt.get('error') or failure_class(error)
+            evidence_problems.append(
+                f"report evidence not on the item yet ({cause}); the next tick tries again"
+                if receipt.get('state') == 'not-written' else
+                f"report evidence UNKNOWN ({cause}); inspect before retrying")
     from .config import load_or_default
     cfg, _ = load_or_default(root)
     problems = group_problems + evidence_problems + notify(

@@ -1452,6 +1452,29 @@ class SdTracker(BrTracker):
         from .seeds_plate import review_results
         return review_results(self.prove_store(), repo, pr, timeout=self.timeout)
 
+    def run_results(self, identifier: str, title: str) -> Answer[list[dict]]:
+        """Every item of exactly this title. An incomplete read raises: a caller
+        creates one when there is none."""
+        if self._use_remote_projection():
+            from .seeds_plate import run_results
+            return run_results(self.prove_store(), identifier, title, timeout=self.timeout)
+        result = self._bd("list", "--all", "--title-contains", title, "--limit", "0", "--json")
+        if result.returncode:
+            raise RuntimeError(f"sd list exited {result.returncode}: {_failure_reason(result)[:160]}")
+        payload = json.loads(result.stdout)
+        rows = payload.get("issues") if isinstance(payload, dict) else None
+        if (not isinstance(rows, list) or payload.get("has_more") is not False
+                or any(not isinstance(row, dict) or not isinstance(row.get("title"), str) for row in rows)):
+            raise ValueError("run result listing did not prove completeness")
+        from .br import show
+        found = []
+        for row in rows:
+            if row["title"] == title:
+                full = show(self, row["id"])
+                found.append(dict(id=full["id"], parent=full.get("parent"), status=full.get("status"),
+                                  text=full.get("description")))
+        return Answer.complete_read(found, how="sd list of one exact title, every status")
+
     def closed_statuses(self, identifiers, *, batch_size=25) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():
             return None
