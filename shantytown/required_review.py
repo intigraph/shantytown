@@ -11,16 +11,19 @@ So the landing asks here. Only the APPROVE that a review job recorded for
 exactly this head proves a review. Without one, each place that can demand a
 review is read again. The label and the draft state are not among them: they are
 what got lost. A place that cannot be read is UNKNOWN, never "not required".
+
+A reviewed head is not a released one. Whether the holds in the records of this
+pull request have ended is asked separately (hold_release), review or not.
 """
 from __future__ import annotations
 
 import json
 import re
 
-from . import pr_events, pr_hold, review_gate
+from . import hold_release, pr_events, pr_hold, review_gate
 from .precompact import CHECKPOINT_MARKER
 
-REQUIRED, UNKNOWN = 'required', 'unknown'
+REQUIRED, HELD, UNKNOWN = 'required', 'held', 'unknown'
 
 #: Words that make a landing wait although they ask for no label. Narrow on
 #: purpose: "needs review" stands in half of all items and orders nothing.
@@ -30,6 +33,11 @@ _REVIEW = re.compile(r'\b(?:only\s+after|not\s+(?:be\s+)?merged?\s+(?:before|wit
 
 class Unread(Exception):
     """A fact that decides whether a review is required could not be read."""
+
+
+class Why(str):
+    """`person`: this landing goes on only after somebody acts, so a decision item names it."""
+    person = False
 
 
 def _why(error):
@@ -58,6 +66,17 @@ def approval(rows, head, writer):
     return proven, note
 
 
+def asked_for(rows, head, writer):
+    """Whether a standing APPROVE in these rows comes from a review that somebody asked for."""
+    found = False
+    for row in rows:
+        if row['verdict'] in review_gate.BLOCKING and row['head'] in (None, head):
+            found = False
+        elif row['verdict'] == 'approve' and row['head'] == head and row['job'] != writer:
+            found = found or row.get('asked') is True
+    return found
+
+
 def _paths(git, info):
     """Why the base branch's own list protects a changed file, or ''."""
     base, head = (info.get('base') or {}).get('sha'), info['head']['sha']
@@ -71,14 +90,6 @@ def _paths(git, info):
         # to hold; here it is a read to repair, and no review is started for it.
         raise Unread(why)
     return why
-
-
-def _held(name, *publications, hold=False):
-    """Why a job's record demands a review, or ''. The record keeps the demand
-    when the label or the draft state never reached the pull request."""
-    if hold or any(row.get('hold') or (row.get('hold_policy') or {}).get('sources') for row in publications):
-        return f'job {name} was launched or published with a hold'
-    return ''
 
 
 #: The headline of ephemeral.report_text, alone on its line and written by st.
@@ -106,100 +117,137 @@ def _line(text, label):
     return value
 
 
-def _shared_hold(writer, text):
-    """Why the shared result of this job demands a review, or ''; Unread when it
+def _shared(writer, text):
+    """(hold kinds, publication lines) of this job's shared result; Unread when it
     does not say, or when its lines are broken, doubled or contradict each other."""
     head = _RUN.match(text)
     if not head or head[2] != writer:
         raise Unread('broken headline')
     _, said, value = head[1].partition(_LAUNCH_HOLD)
-    if said and value not in ('yes', 'no'):
+    launch = re.fullmatch(r'no|(yes)(?:, kind (\S+))?', value)
+    if said and not launch:
         raise Unread('broken launch hold')
+    launched, kind = (bool(launch[1]), launch[2]) if said else (False, None)
+    if kind and not hold_release.stated_kind(dict(kind=kind)):
+        raise Unread('unknown kind of the launch hold')
     lines = [_line(text, label) for label in ('Publication', 'End publication')]
     answers = {bool({'manual', 'decision'} & set(row['hold_policy']['sources']))
                for row in lines if 'hold_policy' in row}
-    answers |= {value == 'yes'} if said else set()
+    answers |= {launched} if said else set()
     if len(answers) > 1 or len({row['pr'] for row in lines if row.get('pr') is not None}) > 1:
         raise Unread('its lines contradict each other')
-    reason = _held(writer, *lines, hold=value == 'yes')
+    kinds = hold_release.kinds(launched, kind, lines)
     # A result without a launch hold is from an older st. Its "Publication:" line
     # can be the job's own words. Nearly every ending of a task appends an "End
     # publication:" line, so a second one shows there as doubled.
-    if not reason and not said and 'hold_policy' not in lines[1]:
+    if not kinds and not said and 'hold_policy' not in lines[1]:
         raise Unread(_SILENT)
-    return reason
+    return kinds, lines
+
+
+def _shows(ev, publications):
+    """Whether one of these publications put the head of `ev` on its pull request."""
+    return any(row.get('head') == ev['head'] and row.get('pr') == ev['pr']
+               and (row.get('verified') is True or row.get('state') == 'published') for row in publications)
+
+
+def _recorded_at(rec):
+    at = (rec.get('result') or {}).get('at') or rec.get('ended_at')
+    return float(at) if type(at) in (int, float) else None
 
 
 def _launch(ev, branch, records, rows):
-    """(reason, items, unread) from the job records of this host and the shared results.
+    """(holds, items, seen) from the job records of this host and the shared results.
 
-    `unread` says why the launch is UNKNOWN: a shared result that does not answer,
-    or a branch of a job that neither place has. It hides no demand and no item."""
-    writer, found, reason, items, unread = pr_events.job_of_branch(branch), False, '', [], ''
+    A shared result that does not answer is a silent hold, and so is a branch of a
+    job that neither place has. `seen` is when records show this head published."""
+    writer, found, holds, items, seen = pr_events.job_of_branch(branch), False, [], [], []
+    answered = False
     for rec in records:
-        found = found or rec.get('name') == writer
-        items.append(rec.get('item'))
-        reason = reason or _held(rec['name'], rec.get('publication') or {}, rec.get('end_publication') or {},
-                                 hold=pr_hold.wanted(rec))
+        name, item, at = rec['name'], rec.get('item'), _recorded_at(rec)
+        found = found or name == writer
+        answered = answered or name == writer and rec.get('pr') == ev['pr']
+        items.append(item)
+        publications = [rec.get('publication') or {}, rec.get('end_publication') or {}]
+        stated = hold_release.stated_kind(rec.get('hold_details')) or (
+            hold_release.DECISION if rec.get('hold_source') == 'decision' else None)
+        holds += [hold_release.Hold(name, kind, at, item, coming=not rec.get('result') and at is None)
+                  for kind in hold_release.kinds(pr_hold.wanted(rec), stated, publications)]
+        if at is not None and _shows(ev, publications):
+            seen.append(at)
     for row in rows:
         # A haul member's result has the same title and author. It starts with the
         # job's name, holds only the job's own words and answers nothing.
         if row['kind'] != 'run' or row['author'] != writer or row['text'].startswith(f'{writer} '):
             continue
-        bound = pr_events._binds(ev, branch, row)
+        bound, at, item = pr_events._binds(ev, branch, row), row.get('at'), row['item']
         try:
-            demand = _shared_hold(writer, row['text'])
+            kinds, lines = _shared(writer, row['text'])
         except Unread as error:
-            if bound or str(error) != _SILENT:
-                unread = unread or f'shared result of job {writer}: {error}'
-            demand = ''
+            # The full record on this host says what an old result left out.
+            if str(error) != _SILENT or bound and not answered:
+                holds.append(hold_release.Hold(writer, None, at, item,
+                                               silent=f'shared result of job {writer}: {error}'))
+            kinds, lines = (), ()
         if bound:
             found = True
-            items.append(row['item'])
-            reason = reason or demand
+            items.append(item)
+            holds += [hold_release.Hold(writer, kind, at, item) for kind in kinds]
+            if at is not None and _shows(ev, lines):
+                seen.append(at)
     if writer and not found:
-        unread = unread or f'no record of job {writer}, whose branch this is, on this host or on the tracker'
-    return reason, [item for item in items if item], '' if reason else unread
+        holds.append(hold_release.Hold(
+            writer, None, None, coming=True,
+            silent=f'no record of job {writer}, whose branch this is, on this host or on the tracker'))
+    return holds, [item for item in items if item], seen
 
 
-def _item(tracker, item):
-    """Why the work item or a comment on it asks for a review, or ''."""
-    from .job_context import acceptance_field, complete_comments
+def _read_item(tracker, item):
+    """(the work item, its raw row, the complete comments as (text, row), oldest first)."""
+    from .job_context import complete_comments
     from .work_item import _comment_body, _comments, exact
     show = getattr(tracker, 'show_with_comments', None)
     found, raw = show(item) if callable(show) else (exact(tracker, item), {})
     if found.id != item:
         raise Unread(f'the tracker answered another item than {item}')
     rows = complete_comments(raw)
-    bodies = [_comment_body(row) for row in (_comments(tracker, item) if rows is None else rows)]
-    if None in bodies:
+    comments = [(_comment_body(row), row) for row in (_comments(tracker, item) if rows is None else rows)]
+    if any(body is None for body, _ in comments):
         raise Unread(f'a comment on {item} is unreadable')
+    if all(type(row.get('id')) is int for _, row in comments):
+        comments.sort(key=lambda comment: comment[1]['id'])
+    return found, raw, comments
+
+
+def _item(tracker, item):
+    """Why the work item or a comment on it asks for a review, or ''."""
+    from .job_context import acceptance_field
+    found, raw, rows = _read_item(tracker, item)
     # A checkpoint quotes a whole session, other pull requests included.
-    comments = [body for body in bodies if not body.startswith(CHECKPOINT_MARKER)]
+    comments = [body for body, _ in rows if not body.startswith(CHECKPOINT_MARKER)]
     for text in (found.title, found.description, acceptance_field(raw), *comments):
         if isinstance(text, str) and (match := pr_hold.asks(text) or _REVIEW.search(text)):
             return f'{item} says "{" ".join(match[0].split())}"'
     return ''
 
 
-def state(ev, info, *, git, mode, records, tracker, approving=None):
-    """('', '') when this head may land, else (REQUIRED or UNKNOWN, why).
+def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None, release_only=False):
+    """('', '') when this head may land, else (REQUIRED, HELD or UNKNOWN, why).
+
+    Two questions, for every landing on either forge: is this head reviewed, and are
+    the holds in its records released? An answer to one never answers the other.
 
     `info` is the forge's pull request, `git` runs git in a checkout that has
     its base and head (None leaves the protected paths out, for a preview),
     `mode()` says why the repository's policy requires a review, `records()`
-    gives this host's task records and `tracker()` the tracker. `approving` is the
-    APPROVE of the review job that is landing this head, as in review_gate.recorded."""
+    gives this host's task records and `tracker()` the tracker. `api()` is the forge
+    client that reads the label history, `role_of(name)` the crew role of a comment's
+    author. `approving` is the APPROVE of the review job that is landing this head,
+    as in review_gate.recorded. `release_only`: the forge's own gate asks for the
+    review (GitHub), and only the second question is left."""
     repo, pr, branch = ev['repo'], ev['pr'], (info.get('head') or {}).get('ref')
-    writer = pr_events.job_of_branch(branch)
-    try:
-        proven, note = approval(review_gate.recorded(tracker(), repo, pr, approving),
-                                ev['head'], writer)
-    except Exception as error:  # noqa: BLE001 - an unread review is not a missing one
-        proven, note = None, f'recorded reviews ({_why(error)})'
-    if proven:
-        return '', ''
-    needed, unread = [], []
+    writer, where = pr_events.job_of_branch(branch), f"{ev['repo']}#{ev['pr']} at {ev['head'][:12]}"
+    unread, needed = [], []
 
     def ask(what, read, default=''):
         try:
@@ -209,29 +257,72 @@ def state(ev, info, *, git, mode, records, tracker, approving=None):
             return default
 
     def launch():
-        shared = getattr(tracker(), 'pull_request_records', None)
+        shared = getattr(tracker(), 'pull_request_records', None) if writer else None
         rows = shared(pr_events.pr_address(ev), writer) if shared else None
         return _launch(ev, branch, records(), [] if rows is None else rows.exact())
+
+    holds, items, seen = ask('launch record', launch, (None, [], []))
+    if release_only and not unread and not holds:
+        return '', ''
+    rows, note = [], ''
+    try:
+        rows = review_gate.recorded(tracker(), repo, pr, approving)
+        proven, note = approval(rows, ev['head'], writer)
+    except Exception as error:  # noqa: BLE001 - an unread review is not a missing one
+        proven, note = None, f'recorded reviews ({_why(error)})'
+    reviewed = release_only or proven
+
+    def open_holds(asked):
+        return holds and hold_release.unreleased(
+            ev, info, holds, asked=asked, api=api, role_of=role_of,
+            seen=[*seen, *(row['at'] for row in rows if row['head'] == ev['head'] and row['at'])],
+            comments=lambda item: _read_item(tracker(), item)[2])
+
+    def result(kind, text, person):
+        why = Why(text)
+        shown = pr_hold.labelled(info) or info.get('draft') is not False
+        why.person = person and not shown
+        return kind, why
+
+    if reviewed:
+        if unread:
+            return result(UNKNOWN, f'{where}: whether a hold still stands is UNKNOWN; could not read '
+                          f"{', '.join(unread)}. Repair that read", False)
+        left = open_holds(asked_for(rows, ev['head'], writer))
+        if not left:
+            return '', ''
+        if proven is None:
+            # An APPROVE that could not be read may be all that a review hold waits for.
+            return result(UNKNOWN, f'{where}: {left.holds} is not released: {left.missing}; could not read '
+                          f'{note}. Repair that read, or {left.action}', False)
+        return result(UNKNOWN if left.unknown else HELD,
+                      f'{where}: {left.holds} is not released: {left.missing}. To release it, {left.action}',
+                      left.person and (proven or not any(hold.coming for hold in holds)))
 
     needed.append(ask('repository review policy', mode))
     if git:
         needed.append(ask('protected paths', lambda: _paths(git, info)))
-    reason, items, silent = ask('launch record', launch, ('', [], ''))
-    needed.append(reason)
-    if silent:
-        unread.append(f'launch record ({silent})')
+    needed += dict.fromkeys(f'job {hold.job} was launched or published with a hold'
+                            for hold in holds or () if not hold.silent)
     for item in dict.fromkeys([ev.get('item'), *items]):
         if item:
             needed.append(ask(f'work item {item}', lambda item=item: _item(tracker(), item)))
     needed = '; '.join(why for why in needed if why)
-    if not needed and not unread:
+    silent = [] if needed else [f'launch record ({hold.silent})' for hold in holds or () if hold.silent]
+    if not needed and not unread and not silent:
         return '', ''
+    # What the review alone would leave open. The one that is asked for now counts.
+    left = open_holds(True)
+    after = f' The review does not release {left.holds}: {left.missing}. After it, {left.action}' if left else ''
     if needed and proven is False:
-        return REQUIRED, f'independent review required: {needed}; {note}'
+        return result(REQUIRED, f'{where}: independent review required: {needed}; {note}.{after}', False)
+    person = proven is False and not unread and not any(hold.coming for hold in holds) and (
+        not left or left.person)
+    unread += silent
     # Without the recorded reviews an APPROVE may exist: start no second review.
     if proven is None:
         unread.insert(0, note)
-    return UNKNOWN, ((f'independent review required: {needed}; ' if needed else
-                      'whether this head needs a review is UNKNOWN; ')
-                     + f"could not read {', '.join(unread)}. Repair that read, "
-                     'or let a review job APPROVE exactly this head')
+    return result(UNKNOWN, (f'{where}: ' + (
+        f'independent review required: {needed}; ' if needed else 'whether this head needs a review is UNKNOWN; ')
+        + f"could not read {', '.join(unread)}. Repair that read, "
+        'or let a review job APPROVE exactly this head.' + after), person)

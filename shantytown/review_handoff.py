@@ -398,7 +398,7 @@ def landing_held(rec, gh) -> str:
     """Why the approve of a handed-off review lands nothing, or ''.
 
     Nobody asked for this review, so its approve must not lift a hold that somebody
-    set. Once a person has lifted both, the ordinary landing applies again."""
+    set. Once both are off, the ordinary landing applies again."""
     if not dispatched(rec):
         return ""
     info = gh(f"repos/{rec['repo']}/pulls/{rec['pr']}")

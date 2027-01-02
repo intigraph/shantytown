@@ -417,7 +417,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         queue_policy=None, priority=lambda: None, veto=None, serial_selected=None,
         review_release=None):
     """`veto`, when given, is re-read immediately before the forge mutation and
-    returns why arming must not happen ("" when nothing stands). The gate below
+    returns why arming must not happen ("" when nothing stands), or raises it as Vetoed. The gate below
     reads verdicts before the file, release and policy reads; a REQUEST CHANGES
     signed in that window was otherwise armed over.
 
@@ -585,8 +585,8 @@ def _vetoed(veto):
         return
     try:
         why = veto()
-    except Exhausted:
-        raise
+    except (Exhausted, Vetoed):
+        raise                                   # forge_lifecycle.MergeHeld keeps its kind
     except eph.Refused as exc:
         raise Vetoed(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - an unread veto may be the standing one

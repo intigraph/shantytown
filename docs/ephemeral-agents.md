@@ -2858,7 +2858,7 @@ incomplete, the original stays open.
   independent review. An APPROVE that a review job recorded on the tracker for
   exactly this head is the only proof. It must be the newest opinion on the head,
   and the job that owns the branch cannot give it. An APPROVE on the pull request
-  alone, a formal forge review and a removed label prove nothing here. Without that
+  alone, a formal forge review and a removed label prove no review here. Without that
   proof, each of these can require the review:
   - Quipu's `repo_review_mode` for the repository is not `none`. A complete
     documentation-only change is exempt, as on GitHub.
@@ -2867,12 +2867,13 @@ incomplete, the original stays open.
   - The job of the branch, or a job on this host that worked on the pull request,
     was launched or published with a hold. Its record keeps that when the label or
     the draft state was lost. The result on the tracker carries it between hosts:
-    its first line ends with `launch hold: yes` or `launch hold: no`, and its
-    `Publication:` and `End publication:` lines show a hold set later. st quotes
-    (`> `) such a line in the job's own summary, so a job cannot write one.
+    its first line ends with `launch hold: no` or with `launch hold: yes, kind KIND`,
+    and its `Publication:` and `End publication:` lines show a hold set later. st
+    quotes (`> `) such a line in the job's own summary, so a job cannot write one.
     Another host reads only the result of the branch's own job. The hold of a job
     that repaired another job's branch reaches it only as the label, the draft state
-    or words on the work item. If the label is lost, write the demand on the item.
+    or words on the work item. If the label is lost there, write the demand on the
+    item.
   - The title, text, acceptance criteria or a comment of the work item asks for a
     pull request that opens with a hold, or says "only after an independent review"
     or "not merged before (without, until) an independent review". Automatic
@@ -2887,7 +2888,8 @@ incomplete, the original stays open.
   a `hold_policy` in the `End publication:` line answers it. The landing prints
   `held` with what could not be read, settles nothing, starts no review, and the
   drain exits 2. Repair that read, or let a review job approve the head. When
-  everything was read and nothing requires a review, the head lands as before.
+  everything was read and nothing requires a review, the head lands as before. An
+  approve alone does not end a hold: see the next question.
 
   A `--dry-run` drain fetches nothing, so it cannot see protected paths, and says so.
 
@@ -2897,11 +2899,15 @@ incomplete, the original stays open.
   The last three run no `classify` and no dry run. They ask before anything else
   and again right before the execute, and they fetch the base and head only when no
   recorded APPROVE proves the review.
+- **Released hold.** A reviewed head is not yet a released one. Whenever a record
+  shows a hold, each landing on both forges also asks whether that hold has ended,
+  even if the label and the draft are gone. See
+  [Reviewed is not released](#reviewed-is-not-released).
 - **Last look.** Every Forgejo landing, by an event or by an APPROVE, asks all of
   this again right before it runs the execute, in this order: classifier currency,
   the recorded reviews, the pull request (a moved head, a draft, a hold label, or
-  an answer without draft state or labels stops it), the required review, then the
-  pull request and the operator hold files once more. If the base moved, its new list of protected paths is fetched first.
+  an answer without draft state or labels stops it), the required review and the
+  released hold, then the pull request and the operator hold files once more. If the base moved, its new list of protected paths is fetched first.
   The holds come last because the other reads take time in which one can be set.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
@@ -2911,7 +2917,10 @@ incomplete, the original stays open.
   open or closed, is recorded instead of filing a second one. Each drain also
   hands off earlier refusals that have no item, if the PR is still open at that
   head. A failed board write or an unreadable PR makes the drain exit 2 and is
-  tried again; the landing never is. The item approves nothing. This needs the
+  tried again; the landing never is. The item approves nothing. A head that is held
+  only because a hold in a job's record was not released gets the same item once,
+  on both forges, as soon as its label and draft are off. That landing stays on
+  offer and goes on when the named action is done. This needs the
   Seeds or files tracker; `--dry-run` only prints it. `landing-unknown` heads are
   not covered.
 - **Operator merge holds** stop both Forgejo landing paths. A file named `ALL`
@@ -5446,6 +5455,55 @@ ready and unheld, and the next ordinary pass or a lead arms it.
 On Forgejo an approve never releases a draft or a hold: there is no queue that
 takes a pinned head before its checks are green. The result says that a person does it.
 
+##### Reviewed is not released
+
+An approve answers "was this head reviewed". It never answers by itself "was the hold
+released". Every landing on Forgejo, and every auto-merge, queue entry or merge job on
+GitHub, asks both questions at the head it lands, last of all before the write. The
+second one is asked whenever a record of the pull request shows a hold (its launch, its
+publication or its end publication), also when the label and the draft are gone:
+
+| The record shows | What releases this head |
+|---|---|
+| no hold | nothing is needed |
+| kind `review` (plain `--hold`, or words on the item such as "opens with hold"), or a list of held paths with `release: independent-review` | an approve of a review that somebody asked for, or a release event |
+| kind `decision` | a release event **and** a disposition on the work item |
+| every other kind, a list without that line, or a kind that is not stated | a release event |
+| it does not say whether there was a hold, or there is no record of the job | a release event |
+
+- **A release event** is in the forge's own label history: the hold was set and then
+  removed, the removal is newer than every recorded hold and every labelling, and
+  this head was the current one when the label went. That last part needs older
+  evidence: a push in the history, a recorded review of this head, or a record of its
+  publication. A head pushed later needs its own release. A label set again is a new
+  hold. st never guesses from the label being gone now: a history without a hold, with
+  events that have no usable time or order, or one that could not be read keeps the
+  head held.
+- **A review that st started by itself** counts as a review and releases nothing. The
+  first line of a shared review result says `review asked for: yes` or `no`. A result
+  that does not say it, from an older st, releases nothing either.
+- **A release replaces no review**, and no approve replaces a disposition.
+- **A disposition** is a comment on the work item of the job that had the hold. Its
+  first line is exactly this, with the full head:
+
+  ```text
+  Landing disposition: OWNER/REPO#NUMBER@HEAD may land
+  ```
+
+  The same line with `withdrawn` in place of `may land` takes it back; the newest one
+  for the head counts. It must be newer than the newest hold, and the author recorded
+  on the comment must have the crew role `lead` or `administrator`. A job's comment,
+  a quotation, a checkpoint and a report are none.
+
+A held line names the pull request, the head, the job, what is missing and the one
+action that helps. For an old record that is: have the head reviewed, then set the hold
+label once at that head and remove it again. No record becomes "no hold" by its age.
+
+**What this does not prove.** With one shared forge login the history shows *that* the
+label was removed, not who did it. The same holds for the author of a comment, as far as
+the tracker does not check it. So st says neither. The hold of a job that repaired
+another job's branch is seen only on the host that ran it.
+
 ##### A finished held draft asks for its own review
 
 The PR lifecycle producer skips drafts, and what has to wait for a review opens as a
@@ -5498,12 +5556,13 @@ An approve from such a review changes nothing on the pull request: draft and hol
 stay, the landing state is `held`, and the result goes to a lead, who lifts them. This
 also applies where the hold says `release: independent-review`, because nobody asked
 for this review. Reviews started by a person or the lifecycle release as described
-above. Once a person has lifted draft and hold, the ordinary landing applies.
+above. Once draft and hold are off, the ordinary landing applies.
 
 Forgejo drafts are not covered: no such review is queued there. The landing step keeps
-the rule for both forges all the same. On Forgejo such an approve also does not answer
-a hold that only a job's record still shows, so nothing lands at that moment. Once its
-result is recorded it counts like any other review at the next event for the head.
+the rule for both forges all the same. On both, such an approve also does not release a
+hold that only a job's record still shows, not at that moment and not at a later event.
+It stays a review of the head: after a
+[release event](#reviewed-is-not-released) the head lands without a second one.
 
 **Going back to an older st.** A version without this feature does not know that a
 ticket or a running review came from it. It treats the approve as one somebody asked

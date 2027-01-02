@@ -1,10 +1,14 @@
-"""One visible decision for each Forgejo landing the drain refused for good.
+"""One visible decision for each landing that the drain cannot finish by itself.
 
 A `landing-refused` settlement is terminal: the drain never offers that head
 again. It was written to the event ledger and to the drain's stderr, and nobody
 reads either, so a green PR waited days for a person who was never told. This
 module gives each such refusal one owned item on the work board. It decides
 nothing: no landing, retry or review starts from here.
+
+A head whose hold still stands in a job's record gets the same item, on either
+forge, once its label and draft are off: it is offered again at every drain, but
+only a decision moves it, and a `held` line on stderr is read by nobody either.
 
 The caller holds pr_events.lock throughout.
 """
@@ -37,6 +41,11 @@ def identity(rec) -> tuple:
 
 def key(rec) -> str:
     return hashlib.sha256(json.dumps(identity(rec)).encode()).hexdigest()
+
+
+def handed_off(root, rec) -> bool:
+    """Whether this head already has its item, whatever it was filed for."""
+    return any(r.get("outcome") == HANDED_OFF and identity(r) == identity(rec) for r in pe._ledger(root))
 
 
 def pending(root, heads) -> list[dict]:
@@ -101,6 +110,24 @@ def content(rec, owner, url=None) -> tuple[str, str]:
     lost reply asks for the same item."""
     forge, repo, pr, head = identity(rec)
     where = f"{repo}#{pr}"
+    if rec["outcome"] == pe.MERGE_HELD:
+        return f"Landing decision: {where} at {head[:12]}", "\n".join([
+            f"The automatic landing of {forge} {where} is held and goes on only after a decision.",
+            "",
+            f"Reason: {rec['detail']}",
+            f"Owner: {owner} (administrator)",
+            f"PR: {url or where}",
+            f"Head: {head}",
+            f"Work item: {rec.get('item') or 'UNKNOWN'}",
+            "",
+            "OPTIONS:",
+            "A. Do what the reason names. The next drain then lands this head through every gate.",
+            "B. Return it for changes. A new head needs its own review and its own release.",
+            "C. Close the PR.",
+            "REC: A. This item approves nothing, releases nothing and overrides no gate.",
+            "",
+            MARKER + key(rec),
+        ])
     body = [
         f"The automatic landing of {forge} {where} ended with a refusal. It will not be retried at this head.",
         "",

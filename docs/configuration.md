@@ -981,7 +981,7 @@ hauls retain their usual handoff and yield rules.
 
 `[ephemeral] review_handoff` defaults to `false`. When it is `true`, a task job that
 finishes with a held draft pull request queues one independent review of that exact
-head. Draft and hold stay until a person lifts them. It does not pick up drafts
+head. Draft and hold stay, and the approve of that review does not release them. It does not pick up drafts
 published before the switch. Install a version that knows the key on every host that
 reads the file first: an older one refuses a file with an unknown key. Before going
 back to an older version, remove the key and cancel the tickets it queued. See

@@ -993,6 +993,8 @@ def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
     monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: {})
     if case == 'p0':
         f.info['head']['ref'] = 'wt/eph-task-123abc'
+        eph.write(tmp_path, dict(name='eph-task-123abc', job='task', repo='o/n', pr=7, item='work-1',
+                                 state=eph.DONE, result=dict(verdict='done', at=2.0)))
         monkeypatch.setattr(eph, 'read', lambda *a: {'repo': 'o/n', 'pr': 7, 'item': 'work-1'})
         monkeypatch.setattr(cli, '_tracker', lambda a: object())
         from shantytown import work_item

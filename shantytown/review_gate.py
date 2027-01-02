@@ -18,6 +18,8 @@ from . import ephemeral, job_names, job_profiles
 BLOCKING = ('request-changes', 'blocked')
 # The first line of ephemeral.report_head, which st builds from its own ledger.
 _RESULT = re.compile(r'\[ephemeral review (\S+?)#(\d+)\] (\S+) \([^()\n]*\): ([A-Z-]+)')
+# The end of that line (ephemeral.review_origin). An older st did not write it.
+_ASKED = re.compile(r'; review asked for: (yes|no)')
 _SHA = re.compile(r' SHA: ([0-9a-f]{40})\.')
 
 
@@ -26,11 +28,12 @@ def result_prefix(repo, pr):
 
 
 def result(repo, pr, evidence, author, text, comments, at=None):
-    """One evidence item and its parent's comments as {job, evidence, verdict, head, at}.
+    """One evidence item and its parent's comments as {job, evidence, verdict, head, at, asked}.
 
     `head` is None when no st receipt names this evidence: the item and the
     receipt are two writes, and the second one can be lost. `author` is None on
-    a tracker that records none. `at` is when the evidence was written, or None."""
+    a tracker that records none. `at` is when the evidence was written, or None.
+    `asked` is whether somebody asked for this review, None when it does not say."""
     match = _RESULT.match(text)
     if not match or (match[1], match[2]) != (repo, str(pr)):
         raise ValueError(f'review evidence {evidence} is unreadable')
@@ -45,7 +48,9 @@ def result(repo, pr, evidence, author, text, comments, at=None):
              and (found := _SHA.search(body))}
     if len(heads) > 1:
         raise ValueError(f'review evidence {evidence} names two heads')
-    return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None), at=at)
+    origin = _ASKED.findall(text.split('\n', 1)[0])
+    return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None), at=at,
+                asked=origin[0] == 'yes' if len(origin) == 1 else None)
 
 
 def recorded(tracker, repo, pr, approving=None):

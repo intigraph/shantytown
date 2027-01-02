@@ -13,6 +13,7 @@ from . import classifier_currency
 from . import ephemeral as eph
 from .pr_preflight import ForgejoAPI
 from .pr_events import LANDING_REFUSED, LANDING_UNKNOWN
+from .pr_auto_merge import Vetoed
 from .deployment_values import forge_value
 
 
@@ -107,14 +108,16 @@ def outstanding_change_request(repo, pr, head, request):
         head, eph.review_verdicts(github_reviews, change_comments))
 
 
-class MergeHeld(eph.Refused):
+class MergeHeld(Vetoed):
     """An operator hold, or a classifier not proved current, stops this landing
     for now. It is never a settled outcome: the caller offers the same landing
     again once the hold is lifted."""
 
-    def __init__(self, reason, *, unreadable=False):
+    def __init__(self, reason, *, unreadable=False, person=False):
         super().__init__(reason)
         self.unreadable = unreadable
+        #: Nothing but somebody's decision moves it, so the drain files an item.
+        self.person = person
 
 
 def refuse_held(repo):
@@ -185,17 +188,18 @@ def refuse_rejected(repo, pr, head, reviews):
 
 
 def refuse_unreviewed(info, required, git=None):
-    """Raise while this head still needs its first independent review.
+    """Raise while this head needs its first independent review or a hold stands.
 
-    Required and not there: ReviewRequired, so that the caller starts that
-    review as it does for a GitHub head. UNKNOWN: held and offered again."""
+    A review that is required and not there: ReviewRequired, so that the caller
+    starts it as for a GitHub head. A hold in a record that was not released, and
+    everything UNKNOWN: held and offered again."""
     from . import required_review
     from .pr_auto_merge import ReviewRequired
     state, why = required(info, git)
     if state == required_review.REQUIRED:
         raise ReviewRequired(why)
     if state:
-        raise MergeHeld(why, unreadable=True)
+        raise MergeHeld(why, unreadable=state == required_review.UNKNOWN, person=getattr(why, 'person', False))
 
 
 def _git(checkout, run):

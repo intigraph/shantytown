@@ -104,11 +104,15 @@ def matches(row, login, body):
             and row["body"].splitlines()[0] == body)
 
 
-def label_history(api, repo, number, forge):
+def _history(api, repo, number, forge):
     from .pr_preflight import pages
     endpoint = "timeline" if providers.provider_for(forge).timeline_labels else "events"
+    return pages(api, f"repos/{repo}/issues/{number}/{endpoint}")
+
+
+def label_history(api, repo, number, forge):
     changes = []
-    for row in pages(api, f"repos/{repo}/issues/{number}/{endpoint}"):
+    for row in _history(api, repo, number, forge):
         if (row.get("label") or {}).get("name", "").casefold() != "hold":
             continue
         if providers.provider_for(forge).timeline_labels:
@@ -123,6 +127,63 @@ def label_history(api, repo, number, forge):
     if not changes:
         raise eph.Refused("hold event unreadable")
     return sorted(changes, key=lambda change: change[0])
+
+
+class Ambiguous(eph.Refused):
+    """The history was read, and it does not say in which order things happened."""
+
+
+def _pushed(row):
+    """The head that a push in a Forgejo timeline left, or None when it names none."""
+    try:
+        commits = json.loads(row["body"])["commit_ids"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    # Oldest first; a forced push names the old head and the new one.
+    return commits[-1] if isinstance(commits, list) and commits and isinstance(commits[-1], str) else None
+
+
+def release_history(api, repo, number, forge):
+    """(label changes, head moves) of one pull request, oldest first, as (id, time, value).
+
+    The value is True for a hold label that was set and False for one that was
+    removed; for a move it is the new head, or None when the forge does not name it.
+    GitHub lists only forced pushes here. label_history skips a row that it cannot
+    read, which is harmless for a comment. A release rests on the order of these
+    rows, so here one odd row makes the whole history ambiguous."""
+    timeline = providers.provider_for(forge).timeline_labels
+    found = []
+    for row in _history(api, repo, number, forge):
+        what = row.get("type" if timeline else "event") if isinstance(row, dict) else None
+        if not isinstance(what, str) or not what:
+            raise Ambiguous("an event without a type")
+        label = what == "label" if timeline else what in ("labeled", "unlabeled")
+        if label:
+            name = (row.get("label") or {}).get("name") if isinstance(row.get("label"), dict) else None
+            if not isinstance(name, str) or not name.strip():
+                raise Ambiguous("a label event without a label")
+            if name.casefold() != "hold":
+                continue
+            if timeline and row.get("body") not in ("1", ""):
+                raise Ambiguous("a label event that does not say set or removed")
+            value = row["body"] == "1" if timeline else what == "labeled"
+        elif what == ("pull_push" if timeline else "head_ref_force_pushed"):
+            value = _pushed(row) if timeline else None
+        else:
+            continue
+        where = row.get("pull_request_url")
+        if where and str(where).rstrip("/").rsplit("/", 1)[-1] != str(number):
+            raise Ambiguous("an event of another pull request")
+        try:
+            at = datetime.fromisoformat(row["created_at"])
+            assert at.tzinfo is not None and type(row["id"]) is int and row["id"] > 0
+        except (AssertionError, KeyError, TypeError, ValueError):
+            raise Ambiguous("an event without a usable time or id") from None
+        found.append((row["id"], at.timestamp(), value, label))
+    found.sort(key=lambda event: event[0])
+    if any(a[0] == b[0] or a[1] > b[1] for a, b in zip(found, found[1:])):
+        raise Ambiguous("events whose ids and times disagree about the order")
+    return ([event[:3] for event in found if event[3]], [event[:3] for event in found if not event[3]])
 
 
 def current(row, start):

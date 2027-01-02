@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from shantytown import (cli, ephemeral as eph, forge_lifecycle as lifecycle, pr_events as pe, pr_hold,
+from shantytown import (cli, ephemeral as eph, forge_lifecycle as lifecycle, hold_comment, pr_events as pe, pr_hold,
                         required_review, review_handoff, review_hold, task_checkpoint)
 from shantytown.answer import Answer
 from shantytown.files import FilesTracker
@@ -61,7 +61,7 @@ class Landing(Lane):
     def __init__(self, tmp_path, source):
         super().__init__(tmp_path)
         self.source, self.branch, self.base = source, 'crew/topic', BASE
-        self.classified, self.changed = lambda: None, {}
+        self.classified, self.changed, self.timeline = lambda: None, {}, []
         self.commits(None)
 
     def commits(self, listed, changed=PEERS):
@@ -69,6 +69,10 @@ class Landing(Lane):
         self.shas = {BASE: base, SHA: self.source.commit({changed: 'peers: [one]\n'}, base)}
 
     def request(self, path):
+        if '/timeline?' in path:
+            if isinstance(self.timeline, Exception):
+                raise self.timeline
+            return self.timeline if path.startswith('repos/owner/repo/issues/7/') else []
         info = super().request(path)
         if isinstance(info, dict) and 'head' in info:
             info['head']['ref'], info['base']['sha'] = self.branch, self.base
@@ -307,8 +311,8 @@ def elsewhere(drain, monkeypatch):
     monkeypatch.setattr(FilesTracker, 'pull_request_records', lambda self, address, name:
                         Answer.complete_read(list(rows), how='test'), raising=False)
 
-    def write(*texts, author=WRITER):
-        rows[:] = [dict(kind='run', author=author, item=drain.item, text=text) for text in texts]
+    def write(*texts, author=WRITER, at=2.0):
+        rows[:] = [dict(kind='run', author=author, item=drain.item, text=text, at=at) for text in texts]
     return write
 
 
@@ -321,7 +325,7 @@ def held_job(source, tmp_path, monkeypatch):
         assert git('checkout', '-q', '-b', f'wt/{WRITER}').returncode == 0
         head = source.commit({'module.py': 'two\n'})
         rec = job(workspace=str(tmp_path / 'source'), worktree_base_sha=base, head=head, hold=True,
-                  state=eph.LIVE, publication=own(head=head), pr=None)
+                  hold_details=dict(hold_comment.DEFAULT), state=eph.LIVE, publication=own(head=head), pr=None)
         root.mkdir()
         eph.write(root, rec)
         monkeypatch.setattr(task_checkpoint, 'publish', lambda *a, **k: (_ for _ in ()).throw(OSError('forge')))
@@ -487,7 +491,8 @@ def test_unread_reviews_start_no_second_review():
     state, why = required_review.state(
         dict(repo='owner/repo', pr=7, head=SHA, forge='forgejo', item=None),
         dict(head=dict(ref='topic', sha=SHA), base=dict(sha=BASE)),
-        git=None, mode=lambda: 'the review policy is non-author', records=list, tracker=fail)
+        git=None, mode=lambda: 'the review policy is non-author', records=list, tracker=fail,
+        api=fail, role_of=fail)
     assert state == required_review.UNKNOWN and 'required: the review policy' in why and 'OSError: store' in why
 
 
@@ -848,7 +853,7 @@ def test_only_an_approve_that_was_asked_for_answers_a_launch_hold(lane, drain, e
         elsewhere(eph.report_text(rec))
     result = lane('approve', **asked)
     if asked:
-        assert not result.merged and LAUNCH_HOLD in result.out
+        assert not result.merged and f'the hold of job {WRITER} (kind review) is not released' in result.out
     else:
         assert result.merged, result.out
 
