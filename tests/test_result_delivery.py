@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,15 @@ class Board(SdTracker):
         self._native_projection = False
         self.rows, self.away, self.away_after, self.drop = {}, False, None, None
         self.calls = []
+        # Simulated time: what one call takes, and the one write that lands late.
+        self.now, self.takes, self.late, self.landing, self.sent = None, 0, None, [], []
+
+    def clock(self):
+        return time.time() if self.now is None else self.now
+
+    def spend(self, seconds):
+        if self.now is not None:
+            self.now += seconds
 
     def put(self, name, **fields):
         self.rows[name] = dict(id=name, title="work", status="open", assignee=None, revision=1, priority=2,
@@ -49,6 +59,14 @@ class Board(SdTracker):
         args = self._translate(args)
         verb = "comment" if args[:2] == ["comments", "add"] or args[:2] == ("comments", "add") else args[0]
         self.calls.append(verb)
+        for due, land in [pair for pair in self.landing if pair[0] <= self.clock()]:
+            self.landing.remove((due, land))
+            land()
+        if verb in ("create", "comment"):
+            self.sent.append((verb, self.clock()))
+            if self.late and self.late.verb == verb and self.late.key in str(args):
+                return self.lose(args)
+        self.spend(self.takes)
         if verb in ("show", "list", "comments", "ready") and self.away:
             return subprocess.CompletedProcess(args, 5, json.dumps({"error": {"code": "REFUSED", "message": AWAY}}),
                                                "sd: " + AWAY)
@@ -59,6 +77,19 @@ class Board(SdTracker):
         if verb == self.away_after:
             self.away, self.away_after = True, None
         return subprocess.CompletedProcess(args, code, json.dumps(out), "")
+
+    def lose(self, args):
+        """The write is sent `late.before` s into its command and lands 250 s later; no answer comes."""
+        late, self.late = self.late, None
+        values = list(args[1:])
+        if late.verb == "comment":     # the caller deletes the file
+            item, text = args[2], open(args[args.index("--file") + 1]).read()
+            land = lambda: self.say(item, text)                      # noqa: E731
+        else:
+            land = lambda: self.do_create(values)                    # noqa: E731
+        self.landing.append((self.now + late.before + 250, land))
+        self.spend(late.before + late.silent)
+        raise late.ends
 
     @staticmethod
     def flags(args):
@@ -123,6 +154,12 @@ def board(monkeypatch):
     made.put("it-1")
     monkeypatch.setattr(cli, "_tracker", lambda a, default="files": made)
     monkeypatch.setattr(rd, "WRITE_GRACE_S", 0)
+    monkeypatch.setattr(rd, "CLAIM_LAG_S", 0, raising=False)
+    clock = SimpleNamespace(time=made.clock, monotonic=made.clock)
+    monkeypatch.setattr(rd, "time", clock)
+    monkeypatch.setattr(job_evidence, "time", clock)
+    made.grace = lambda: (monkeypatch.setattr(rd, "WRITE_GRACE_S", 300),
+                          monkeypatch.setattr(rd, "CLAIM_LAG_S", 120, raising=False))
     return made
 
 
@@ -131,14 +168,24 @@ def writer(root):
     return cli._spawn_result_evidence(args), lambda name: cli._spawn_item_comment(args, actor=name)
 
 
-def tick(root, *, now=NOW + 1, **kw):
+def at(now):
+    """Set the simulated clock, which then runs by what the board's calls take."""
+    board = cli._tracker(None)
+    if isinstance(board, Board):
+        board.now = now
+    return board
+
+
+def tick(root, *, now=NOW + 1, clock=None):
+    board = at(now)
     create, comment_of = writer(root)
-    return rd.retry(root, create, comment_of, now=now, **kw)
+    return rd.retry(root, create, comment_of, clock=clock or board.clock)
 
 
 def by_hand(root, name, *, now=NOW + 1, **kw):
+    at(now)
     create, comment_of = writer(root)
-    return rd.settle(root, name, writer=create, comment=comment_of(name), by_hand=True, now=now, **kw)
+    return rd.settle(root, name, writer=create, comment=comment_of(name), by_hand=True, **kw)
 
 
 def ended(root, *, old=False, receipt=None, summary=TEXT, cause="report", **fields):
@@ -216,32 +263,149 @@ def test_an_item_that_its_own_job_closed_in_the_gap_still_gets_the_result(tmp_pa
     assert receipt_of(tmp_path, rec)["state"] == "posted"
 
 
-@pytest.mark.parametrize("state", ["creating", "unknown", None])
-def test_an_unanswered_create_waits_until_it_can_no_longer_land(tmp_path, board, monkeypatch, state):
-    monkeypatch.setattr(rd, "WRITE_GRACE_S", 300)
+@pytest.mark.parametrize("state, wait", [("unknown", 300), ("creating", 420), ("posting", 420), (None, 300)])
+def test_an_unanswered_write_waits_until_it_can_no_longer_land(tmp_path, board, state, wait):
+    board.grace()
     rec = ended(tmp_path, receipt=state and dict(state=state, kind="child", at=NOW))
-    assert tick(tmp_path, now=NOW + 299) == [] and board.calls == []
+    assert tick(tmp_path, now=NOW + wait - 1) == [] and board.calls == []
     if state:
-        assert by_hand(tmp_path, rec["name"], now=NOW + 299)[0] == rd.WAIT and not board.evidence()
-    assert tick(tmp_path, now=NOW + 301) == []
+        assert by_hand(tmp_path, rec["name"], now=NOW + wait - 1)[0] == rd.WAIT and not board.evidence()
+    assert tick(tmp_path, now=NOW + wait + 1) == []
     assert len(board.evidence()) == len(board.told()) == 1
 
 
-def test_a_lost_create_and_a_lost_comment_are_never_sent_blindly(tmp_path, board, monkeypatch):
-    monkeypatch.setattr(rd, "WRITE_GRACE_S", 300)
+def test_an_older_receipt_without_a_time_waits_longer_after_the_end(tmp_path, board):
+    """All that is known is when the job ended; its write was sent some time after that."""
+    board.grace()
+    rec = ended(tmp_path, old=True, receipt=dict(state="unknown", kind="child"))
+    assert by_hand(tmp_path, rec["name"], now=NOW + 419)[0] == rd.WAIT and not board.evidence()
+    assert by_hand(tmp_path, rec["name"], now=NOW + 421)[0] == rd.POSTED
+
+
+def test_a_lost_create_and_a_lost_comment_are_never_sent_blindly(tmp_path, board):
+    board.grace()
     rec = ended(tmp_path, receipt=dict(state="not-written", kind="child"))
-    board.drop = "create"
+    board.takes, board.drop = 7, "create"
     [problem] = tick(tmp_path, now=NOW + 1)
     assert "TimeoutExpired after 60 s" in problem and TEXT not in problem
-    assert receipt_of(tmp_path, rec)["state"] == "unknown"
+    lost = receipt_of(tmp_path, rec)
+    # The time of the write, not of the pass that made three reads before it.
+    assert lost["state"] == "unknown" and lost["at"] >= board.sent[-1][1] > NOW + 20
     board.drop, board.away = "comment", False
-    assert tick(tmp_path, now=NOW + 100) == [] and not board.evidence()
-    tick(tmp_path, now=NOW + 302)
-    assert receipt_of(tmp_path, rec)["state"] == "unknown" and len(board.evidence()) == 1
+    assert tick(tmp_path, now=lost["at"] + 299) == [] and not board.evidence()
+    tick(tmp_path, now=lost["at"] + 300)
+    lost = receipt_of(tmp_path, rec)
+    assert lost["state"] == "unknown" and len(board.evidence()) == 1
+    assert lost["at"] >= board.sent[-1][1]
     board.drop, board.away = None, False
-    assert tick(tmp_path, now=NOW + 400) == [] and not board.told()
-    assert tick(tmp_path, now=NOW + 603) == []
+    assert tick(tmp_path, now=lost["at"] + 299) == [] and not board.told()
+    assert tick(tmp_path, now=lost["at"] + 300) == []
     assert len(board.evidence()) == len(board.told()) == 1
+
+
+# --- a slow board: writes that land late, and the time of one pass ---------------------
+
+def queue(root, board, count):
+    """`count` undelivered jobs, each with its own item, in the order a pass takes them."""
+    for n in range(1, count + 1):
+        board.put(f"it-{n}")
+        ended(root, item=f"it-{n}", receipt=dict(state="not-written", kind="child"))
+    return eph.records(root)
+
+
+def run_until_posted(root, board, *, every=None):
+    """Tend passes until all is posted. `every`: seconds between two starts, else back to back."""
+    took, start = [], NOW + 1
+    for _ in range(200):
+        tick(root, now=start)
+        took.append(board.now - start)
+        if all(receipt_of(root, rec)["state"] == "posted" for rec in eph.records(root)):
+            return took
+        start = start + every if every else board.now + 10
+    raise AssertionError("the results never arrived")
+
+
+def exactly_once(board, jobs):
+    board.spend(1000)
+    board._bd("list")               # whatever is still on its way lands now
+    assert not board.landing
+    parents = [child["parent"] for child in board.evidence()]
+    assert sorted(parents) == sorted(rec["item"] for rec in jobs)
+    assert [len(board.told(rec["item"])) for rec in jobs] == [1] * len(jobs)
+    assert [verb for verb, _ in board.sent].count("create") == len(jobs)
+    assert [verb for verb, _ in board.sent].count("comment") == len(jobs)
+
+
+TIMEOUT = subprocess.TimeoutExpired(["sd"], 30)
+
+
+@pytest.mark.parametrize("every", [None, 300])
+@pytest.mark.parametrize("verb", ["create", "comment"])
+@pytest.mark.parametrize("takes, count", [(7, 1), (7, 2), (20, 1), (20, 2)])
+@pytest.mark.parametrize("ends, before, silent", [
+    (TIMEOUT, 0, 0),                # the answer is lost at once
+    (TIMEOUT, 0, 30),
+    (KeyboardInterrupt(), 50, 0),   # the process dies; its claim is older than the reads and the sending
+])
+def test_a_write_that_lands_after_250_s_is_never_sent_twice(
+        tmp_path, board, every, verb, takes, count, ends, before, silent):
+    board.grace()
+    jobs = queue(tmp_path, board, count)
+    board.takes = takes
+    board.late = SimpleNamespace(verb=verb, key=jobs[-1]["item"] if verb == "comment" else jobs[-1]["name"],
+                                 ends=ends, before=before, silent=silent)
+    try:
+        run_until_posted(tmp_path, board, every=every)
+    except KeyboardInterrupt:
+        for _ in range(60):
+            tick(tmp_path, now=board.now + 10)
+    assert board.late is None, "the late write never happened, so this proves nothing"
+    exactly_once(board, jobs)
+    assert all(receipt_of(tmp_path, rec)["state"] == "posted" for rec in jobs)
+
+
+@pytest.mark.parametrize("takes", [0, 7, 20, 29, 40])
+def test_a_pass_keeps_its_time_inside_one_job_too(tmp_path, board, takes):
+    """After the limit no step starts. Only the first job may make one write after its
+    look, because a board whose look alone takes the whole time would get nothing."""
+    board.grace()
+    jobs = queue(tmp_path, board, 4)
+    board.takes = takes
+    took = run_until_posted(tmp_path, board, every=300)
+    look = write = 3 * takes
+    assert max(took) <= (rd.RETRY_BUDGET_S if takes < 8 else max(rd.RETRY_BUDGET_S, look) + write)
+    assert len(took) == 1 if not takes else len(took) <= 2 * len(jobs)
+    exactly_once(board, jobs)
+
+
+@pytest.mark.parametrize("gap", ["before the create", "between create and comment"])
+def test_a_job_that_was_cut_off_goes_on_in_the_very_next_pass(tmp_path, board, gap):
+    board.grace()
+    jobs = queue(tmp_path, board, 2)
+    cut = jobs[1] if gap == "before the create" else jobs[0]
+    say = board.say
+    if gap == "before the create":          # the board becomes slow after the first job
+        board.say = lambda *args: (say(*args), setattr(board, "takes", 30))
+    else:
+        board.takes = 20
+    problems = tick(tmp_path, now=NOW + 1)
+    assert [p for p in problems if p.startswith(cut["name"]) and "next pass" in p]
+    assert receipt_of(tmp_path, cut)["state"] == ("not-written" if gap == "before the create" else "created")
+    assert not board.told(cut["item"])
+    board.say, board.takes = say, 7
+    tick(tmp_path, now=board.now + 1)          # far sooner than an unanswered write would wait
+    assert receipt_of(tmp_path, cut)["state"] == "posted" and len(board.told(cut["item"])) == 1
+    run_until_posted(tmp_path, board)
+    exactly_once(board, jobs)
+
+
+def test_the_time_limit_alone_never_leaves_a_job_to_a_person(tmp_path, board):
+    jobs = queue(tmp_path, board, 1)
+    board.takes = 40
+    [problem] = tick(tmp_path, now=NOW + rd.GIVE_UP_S + 1)
+    assert "left to a person" not in problem
+    assert tick(tmp_path, now=board.now + 1) == []
+    exactly_once(board, jobs)
 
 
 def test_a_refused_create_was_not_sent(tmp_path, board, monkeypatch):

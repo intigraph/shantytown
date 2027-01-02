@@ -159,9 +159,13 @@ def claim(root, name, was, receipt):
         return current
 
 
-def write_child(root, name, rec, create, *, was, alert=False, now=None):
-    """Claim, create and prove the evidence child. Returns the receipt."""
-    receipt = {'state': 'creating', 'kind': 'child', 'at': time.time() if now is None else now}
+def write_child(root, name, rec, create, *, was, alert=False):
+    """Claim, create and prove the evidence child. Returns the receipt.
+
+    `at` is always read here and never handed in. The start of a whole pass was
+    stored once: the wait for an unanswered write then ended minutes early, and a
+    write that landed late was sent a second time."""
+    receipt = {'state': 'creating', 'kind': 'child', 'at': time.time()}
     rec['report_evidence'] = receipt
     claim(root, name, was, dict(receipt))
     try:
@@ -174,24 +178,26 @@ def write_child(root, name, rec, create, *, was, alert=False, now=None):
         # An alert's child is never created twice, not even after a write that
         # was never sent, so its receipt keeps the word that stops a retry.
         unsent = isinstance(error, NotWritten) and not alert
-        receipt.update(state='not-written' if unsent else 'unknown', error=failure_class(error))
+        receipt.update(state='not-written' if unsent else 'unknown', error=failure_class(error),
+                       at=time.time())      # no later than this was it sent; the claim is older
         _save(root, name, receipt)
         raise
     return receipt
 
 
-def write_link(root, name, rec, receipt, post, *, alert=False, now=None):
+def write_link(root, name, rec, receipt, post, *, alert=False):
     """Claim and write the one parent comment that links the child."""
     body = summary(rec, receipt['item'])
     was = dict(receipt)
-    receipt.update(state='posting', at=time.time() if now is None else now)
+    receipt.update(state='posting', at=time.time())
     receipt.pop('error', None)
     claim(root, name, was, dict(receipt))
     try:
         post(body)
     except Exception as error:
         unsent = isinstance(error, NotWritten) and not alert
-        receipt.update(state='created' if unsent else 'unknown', error=failure_class(error))
+        receipt.update(state='created' if unsent else 'unknown', error=failure_class(error),
+                       at=time.time())
         _save(root, name, receipt)
         raise
     receipt['state'] = 'posted'

@@ -1313,11 +1313,15 @@ The evidence receipt `report_evidence` in that ledger says what the board has:
 | `creating`, `posting`, `unknown` | a write was sent, or may have been, and was not answered |
 
 The reap that `st fleet tend` runs settles every state except `posted`, at most ten
-jobs and about 60 seconds in one pass, the longest waiting first. It reads the
+jobs and about 60 seconds in one pass, the longest waiting first. After 60 seconds no
+further write starts, also not inside one job; a step that is running ends. The next
+pass goes on with that job. Only the first job of a pass may still make one write
+after its read, so that a very slow board gets its results too. The reap reads the
 item first. It takes over a closed child item titled `Ephemeral run result: <job>`,
 and creates one only when a complete read shows none. It adds the comment only when
 no comment names that child. An unanswered write can still land, so its absence counts
-only after five minutes. When the item shows something that st cannot judge, or
+only five minutes after the write itself ended without an answer. When the process died
+in the write, only the earlier time of its claim is known, and the wait is seven minutes. When the item shows something that st cannot judge, or
 after seven days, the reap leaves the job to a person. Like the report itself, it also
 writes to an item that is closed by then. Alert jobs are excluded: their evidence is
 never written a second time.

@@ -9,7 +9,7 @@ be closed with neither the result nor a link to it.
 Every delivery here looks first. It takes over an evidence child that is there,
 and creates one only when a complete read proves that there is none. A write
 that was never answered can still land for a while, so its absence proves
-nothing until WRITE_GRACE_S has passed.
+nothing until WRITE_GRACE_S has passed since it was sent.
 
 The tick delivers only jobs that carry job_evidence.request_delivery, which are
 those that ended under this version. An older job is delivered by name alone.
@@ -25,6 +25,10 @@ import time
 from . import ephemeral as eph, job_evidence as evidence
 
 WRITE_GRACE_S = 300
+#: How long after its claim a write can have been sent: one read (30 s) and the write
+#: command itself (60 s), with room. Only a process that died in the write leaves no
+#: later time than the claim.
+CLAIM_LAG_S = 120
 RETRY_LIMIT = 10
 RETRY_BUDGET_S = 60
 #: After this the tick stops and the list keeps the job: its item may be gone.
@@ -34,6 +38,7 @@ SILENT = 3
 
 CHILD, COMMENT, MISSING, UNKNOWN = "child", "comment", "missing", "UNKNOWN"
 POSTED, REFUSED, WAIT, WOULD = "posted", "nothing written", "wait", "dry run"
+CUT = "cut off"
 GOOD = (POSTED, WOULD)
 UNREAD = "the board could not be read ({})"
 #: st's own closing comment quotes the start of a summary. It is not the result.
@@ -151,22 +156,34 @@ def _cause(error):
     return f"{name}: {redact_cause(_words(error)[:2000])[:160]}"
 
 
-def settle(root, name, *, writer, comment, by_hand=False, dry_run=False, now=None) -> tuple[str, str]:
+def settle(root, name, *, writer, comment, by_hand=False, dry_run=False,
+           over=lambda: False, first=True) -> tuple[str, str]:
     """Look, then make at most the writes that are missing. Returns (state, why).
 
     `by_hand` is the command: it writes nothing to a closed item. The tick does,
-    as the report itself does, since the job's own ending may have closed it."""
-    now = time.time() if now is None else now
+    as the report itself does, since the job's own ending may have closed it.
+
+    No write starts once `over()` says that the pass has used its time, except one
+    write of the `first` job: a board whose look alone takes that long would
+    otherwise never get a result."""
     with eph.run_lock(root, name):
         try:
-            return _settle(root, name, writer, comment, by_hand, dry_run, now)
+            return _settle(root, name, writer, comment, by_hand, dry_run, over, first)
         finally:
             if (eph.read(root, name) or {}).get("state") in (None, eph.DONE):
                 # Teardown removed this lock file; do not leave a new one behind.
                 (eph.ledger_dir(root) / f".run-{name}.lock").unlink(missing_ok=True)
 
 
-def _settle(root, name, writer, comment, by_hand, dry_run, now):
+def _can_land_until(rec):
+    """When the absence of an unanswered write begins to prove that it never landed."""
+    receipt = rec.get("report_evidence") or {}
+    at = receipt.get("at")
+    answered = at and receipt.get("state") not in ("creating", "posting")
+    return (at or rec.get("ended_at") or rec["result"]["at"]) + WRITE_GRACE_S + (0 if answered else CLAIM_LAG_S)
+
+
+def _settle(root, name, writer, comment, by_hand, dry_run, over, first):
     rec = eph.read(root, name)
     _refuse(name, rec)
     stored = rec.get("report_evidence")
@@ -174,6 +191,7 @@ def _settle(root, name, writer, comment, by_hand, dry_run, now):
     state = receipt.get("state")
     if state == "posted":
         return POSTED, "already proven on the item; nothing written"
+    began = time.time()     # before the look: what it did not see was absent by then
     try:
         seen = writer.look(rec)
     except Exception as error:  # noqa: BLE001 - an unread board is UNKNOWN, never "missing"
@@ -184,15 +202,16 @@ def _settle(root, name, writer, comment, by_hand, dry_run, now):
     if not found.linked and by_hand and seen.status in eph.CLOSED_STATUSES:
         return REFUSED, f"item {rec['item']} is {seen.status}; {found.why}"
     sent = state in ("creating", "posting", "unknown")
-    last = receipt.get("at") or rec.get("ended_at") or rec["result"]["at"]
     # Once the child is known, only the comment can still be on its way.
-    in_flight = sent and (not found.child or bool(receipt.get("item"))) and now - last < WRITE_GRACE_S
+    in_flight = sent and (not found.child or bool(receipt.get("item"))) and began < _can_land_until(rec)
     if not found.linked and in_flight:
         return WAIT, "an unanswered write can still land"
     if dry_run:
         return WOULD, found.why + ("; would only record it" if found.linked else
                                    "; would add the link" if found.child else
                                    "; would create the evidence item and the link")
+    if not found.linked and not first and over():
+        return CUT, "the time of this pass is used up; the next pass goes on"
     try:
         if found.child:
             receipt = dict(receipt, state="posted" if found.linked else "created", kind="child", item=found.child)
@@ -201,8 +220,10 @@ def _settle(root, name, writer, comment, by_hand, dry_run, now):
             if found.linked:
                 return POSTED, found.why + "; nothing written"
         else:
-            receipt = evidence.write_child(root, name, rec, writer, was=stored, now=now)
-        evidence.write_link(root, name, rec, receipt, lambda body: comment(rec["item"], body), now=now)
+            receipt = evidence.write_child(root, name, rec, writer, was=stored)
+            if over():
+                return CUT, f"evidence item {receipt['item']} is there; the next pass adds its link"
+        evidence.write_link(root, name, rec, receipt, lambda body: comment(rec["item"], body))
     except eph.Refused:
         raise
     except Exception as error:  # noqa: BLE001 - the receipt says what may have landed
@@ -220,9 +241,14 @@ def _due(rec, now):
     if not evidence.delivery_pending(rec):
         return False
     receipt = rec.get("report_evidence") or {}
-    # A new ending still runs in its own process; an unsent write belongs to nobody.
-    return (receipt.get("state") == "not-written"
-            or now - max(receipt.get("at") or 0, rec.get("ended_at") or 0) >= WRITE_GRACE_S)
+    state = receipt.get("state")
+    # A new ending still runs in its own process; an unsent write belongs to nobody,
+    # and neither does the child of a job that an earlier pass had to cut off.
+    if state == "not-written" or state == "created" and rec["evidence_delivery"].get("attempts"):
+        return True
+    if state in ("creating", "posting"):
+        return now >= _can_land_until(rec)
+    return now - max(receipt.get("at") or 0, rec.get("ended_at") or 0) >= WRITE_GRACE_S
 
 
 def _note(root, name, **values):
@@ -232,23 +258,27 @@ def _note(root, name, **values):
         eph.write(root, rec)
 
 
-def retry(root, writer, comment_of, *, clock=time.monotonic, now=None) -> list[str]:
+def retry(root, writer, comment_of, *, clock=time.monotonic) -> list[str]:
     """Try the results that are still due, the longest waiting first."""
-    now = time.time() if now is None else now
+    now = time.time()
     rows = [rec for rec in eph.records(root) if _due(rec, now)]
     rows.sort(key=lambda rec: rec["evidence_delivery"].get("attempted_at") or 0)
-    until, problems = clock() + RETRY_BUDGET_S, []
-    for rec in rows[:RETRY_LIMIT]:
-        if clock() >= until:
-            break
+    begun, problems = clock(), []
+    for number, rec in enumerate(rows[:RETRY_LIMIT]):
+        used = clock() - begun
+        if number and used + used / number > RETRY_BUDGET_S:
+            break       # a job like those before it would not fit
         name = rec["name"]
         # Before the try: one that kills the pass must not be first again next time.
-        _note(root, name, attempted_at=now, attempts=rec["evidence_delivery"].get("attempts", 0) + 1)
+        _note(root, name, attempted_at=time.time(), attempts=rec["evidence_delivery"].get("attempts", 0) + 1)
         try:
-            state, why = settle(root, name, writer=writer, comment=comment_of(name), now=now)
+            state, why = settle(root, name, writer=writer, comment=comment_of(name),
+                                over=lambda: clock() - begun >= RETRY_BUDGET_S, first=number == 0)
         except Exception as error:  # noqa: BLE001 - one job must not stop the others
             state, why = UNKNOWN, _cause(error)
-        if state == REFUSED or state != POSTED and now - (rec.get("ended_at") or now) > GIVE_UP_S:
+        if state == CUT:       # it keeps its place, so a later pass takes it first
+            _note(root, name, attempted_at=rec["evidence_delivery"].get("attempted_at"))
+        elif state == REFUSED or state != POSTED and now - (rec.get("ended_at") or now) > GIVE_UP_S:
             _note(root, name, state="left", reason=why)
             why += "; left to a person, see `st agent spawn --undelivered-results`"
         if state != POSTED:
