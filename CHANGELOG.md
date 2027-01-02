@@ -23,6 +23,7 @@
 
 ### Bug Fixes
 
+* An agent's `[session_budget.context_by_agent]` table that sets only thresholds no longer hides the `context_window` its role declares. Capacity resolves on its own: agent, then role, then harness, then fleet. Thresholds are unchanged.
 * Acknowledging a message that `st inbox` listed from a message window is one `sd msg ack` instead of `sd msg show` plus `sd msg read`. An ID without a known window, or an `sd` without that verb, keeps the two calls. A lost answer stays UNKNOWN and reads nothing wider.
 * A job with a free slot is in it sooner. `st agent spawn` parsed every job record again for each of more than ten checks, much of it under the lock that other starts wait for, and read the fleet census one pane at a time after the forge. It now parses a record again only when its file changed, reads peers alongside local panes after forge checks when checking item holders, and reads the repository row once. Every check still runs before the agent does, on a ledger as fresh as before.
 * The transcript scrub at a turn end no longer reads sessions that did not change, and appends new records to the derivative instead of writing it again. A refused relocation was cleaned in full and parsed again at every stop; it is now refused before its transcript is read, and its residual count is kept until the file or the policy changes. A stop that overlaps an active archive worker makes that worker run once more, so the records of the last stop are not left out. Only one scrub runs at a time on a host. The capture of raw text never waits for it, and a scrub that waits more than 30 minutes (`ST_HISTORY_SCRUB_WAIT`) is logged as failed and tried again at the next stop. A derivative is on the disk before the record that calls it current.
@@ -50,6 +51,64 @@
 * `st ops hooks check` reports a harness with no evidence of use on the host (no running process, card pinned to the host, or recent session record, including the XDG codex rollout store) as `not-in-use` on the live and firing layers, distinct from `not-checked`, never ok and never holding exit 2 (aegis-9uq.2).
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
+
+## [0.75.0](https://github.com/intigraph/shantytown/compare/v0.74.0...v0.75.0) (2027-01-01)
+
+
+### Features
+
+* **publication:** record whether a requested PR title was kept or applied ([#1632](https://github.com/intigraph/shantytown/issues/1632)) ([d4fd671](https://github.com/intigraph/shantytown/commit/d4fd67137b7009eee7e29a1697d101f27b2e4799))
+* **spawn:** correlate launch outcomes and logical item reads ([#1850](https://github.com/intigraph/shantytown/issues/1850)) ([10930b7](https://github.com/intigraph/shantytown/commit/10930b77e02bf25ac88404baea979dbaaa5c4d7a))
+
+
+### Bug Fixes
+
+* **input:** distinguish ambiguous Codex prompts from missing styling ([#1827](https://github.com/intigraph/shantytown/issues/1827)) ([a3e6b88](https://github.com/intigraph/shantytown/commit/a3e6b88bfbea554b2c7f491e041648543016c2d5))
+
+## [0.74.0](https://github.com/intigraph/shantytown/compare/v0.73.3...v0.74.0) (2027-01-01)
+
+
+### Features
+
+* **storage:** reclaim idle tool caches before disk admission ([#1788](https://github.com/intigraph/shantytown/issues/1788)) ([d00d1e6](https://github.com/intigraph/shantytown/commit/d00d1e671032073c335f18f7e91d3e72df633311))
+
+
+### Bug Fixes
+
+* **ephemeral:** check the job record before a stop or teardown acts on it ([#1671](https://github.com/intigraph/shantytown/issues/1671)) ([592aa19](https://github.com/intigraph/shantytown/commit/592aa19909e28763f5f77301b362dcc3afda0e16))
+* **ephemeral:** delete an ended job's files after the crew restarts, in bounded time ([#1920](https://github.com/intigraph/shantytown/issues/1920)) ([6e79164](https://github.com/intigraph/shantytown/commit/6e7916440e0bd29ec2c446a57f214caec3ea6816))
+* **hooks:** keep yupana hook lines quiet on a host without yupana ([#1922](https://github.com/intigraph/shantytown/issues/1922)) ([0714841](https://github.com/intigraph/shantytown/commit/071484155c461a5e2dd06b7fa473ade51fac781a))
+* **pool:** request a refill when the last job exits with no queued work ([#1810](https://github.com/intigraph/shantytown/issues/1810)) ([fa8f3f6](https://github.com/intigraph/shantytown/commit/fa8f3f6518205b95705aa1d2c71134abc0494f0a))
+* **session_budget:** resolve the context window apart from thresholds ([#1650](https://github.com/intigraph/shantytown/issues/1650)) ([05efc3e](https://github.com/intigraph/shantytown/commit/05efc3e318ad931c259613e453f54b3f6211965f))
+
+
+### Continuous Integration
+
+* **forge:** run the shared direct-comparison lint beside the own one ([#1905](https://github.com/intigraph/shantytown/issues/1905)) ([dcb5b67](https://github.com/intigraph/shantytown/commit/dcb5b671ea62bd4971daa3e7abe754c2edf15ad8))
+
+## [0.73.3](https://github.com/intigraph/shantytown/compare/v0.73.2...v0.73.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **monitoring:** renew a saved closure before it expires ([#1916](https://github.com/intigraph/shantytown/issues/1916)) ([3f5ba5c](https://github.com/intigraph/shantytown/commit/3f5ba5cabeb86f79092784fb912a8b763a57e0b9))
+* **queue:** explain merged links from yielded Haul checkpoints ([#1878](https://github.com/intigraph/shantytown/issues/1878)) ([db7ffe5](https://github.com/intigraph/shantytown/commit/db7ffe545ae71c8f930c0a834a48f65e63607732))
+
+## [0.73.2](https://github.com/intigraph/shantytown/compare/v0.73.1...v0.73.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **spawn:** count an independent approval on the pull request as a review ([#1921](https://github.com/intigraph/shantytown/issues/1921)) ([2cba210](https://github.com/intigraph/shantytown/commit/2cba2100702fcac4bacf8ac5d8c3534b63180fb6))
+
+## [0.73.1](https://github.com/intigraph/shantytown/compare/v0.73.0...v0.73.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **codex:** warn on runtime storage pressure without removing homes ([#1798](https://github.com/intigraph/shantytown/issues/1798)) ([89ddfff](https://github.com/intigraph/shantytown/commit/89ddfff903319b28ff9094b4d804d0f76ff41bef))
+* **velocity:** count shared ordinary capacity once across harnesses ([#1907](https://github.com/intigraph/shantytown/issues/1907)) ([a8cd9fc](https://github.com/intigraph/shantytown/commit/a8cd9fc9a9b8529f7cddb75a9f1d369fdad894c8))
+* **velocity:** read only ready items for the crew velocity census ([#1917](https://github.com/intigraph/shantytown/issues/1917)) ([159ac63](https://github.com/intigraph/shantytown/commit/159ac63bdb019aa227856cf9b3975ccf98bfb0a6))
 
 ## [0.73.0](https://github.com/intigraph/shantytown/compare/v0.72.0...v0.73.0) (2026-12-31)
 

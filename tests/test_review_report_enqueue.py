@@ -45,7 +45,7 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
         return pr_auto_merge.arm("o/n", 7, head, gh=forge.gh, run=forge.run,
                                  verdict={"approved": True})
     monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
-    policy = SimpleNamespace(queue_ttl_minutes=0, review_enqueue_enabled=True,
+    policy = config.Ephemeral(queue_ttl_minutes=0, review_enqueue_enabled=True,
                              review_enqueue_command=(sys.executable, "unused-adapter"))
     monkeypatch.setattr(cli.config, 'load_or_default', lambda _: (SimpleNamespace(ephemeral=policy), None))
     monkeypatch.setattr(cli, '_panes', lambda _: SimpleNamespace(exists=lambda _: True))

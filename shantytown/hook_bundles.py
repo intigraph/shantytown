@@ -298,8 +298,19 @@ def same_command_key(cmd: str) -> str:
     `~` are expanded to THIS host's home, because the shell will expand them
     identically. A portable bundle writes `$HOME/...`; st may emit the
     absolute path. They are one hook, and treating them as two would render and
-    fire it twice. Comparison only: the rendered text is never rewritten."""
-    return _HOME_RE.sub(str(Path.home()), cmd)
+    fire it twice. The presence guard st puts before its own lines is ignored for
+    the same reason: a bundle may carry the line with it or without it.
+    Comparison only: the rendered text is never rewritten."""
+    from .runtime import without_presence_guard  # runtime imports this module
+    return _HOME_RE.sub(str(Path.home()), without_presence_guard(cmd))
+
+
+def _texts_of(groups: Any, matcher: str | None, key: str) -> set[str]:
+    """The exact spellings under which these groups carry one hook."""
+    return {h["command"] for g in groups or [] if isinstance(g, dict) and g.get("matcher") == matcher
+            for h in g.get("hooks") or []
+            if isinstance(h, dict) and isinstance(h.get("command"), str)
+            and same_command_key(h["command"]) == key}
 
 
 def _commands_in(groups: Any) -> set[tuple[str | None, str]]:
@@ -521,8 +532,11 @@ def check(root, agent_roles: dict[str, str] | None = None, other_layers=(),
                     # 2026-09-29: 22 actions, 22 records, not 44). A DIFFERENT
                     # spelling of the same command ($HOME vs an absolute path) is
                     # not identical text, so it is not de-duplicated and runs twice.
-                    same_text = sorted({f for f, raw in copies if raw == h.command})
-                    other_text = sorted({f for f, raw in copies if raw != h.command})
+                    # Compared with the text in the EMITTED file, not in the bundle:
+                    # where st emits the hook itself, its spelling is the one that runs.
+                    emitted = _texts_of(hooks.get(h.event), h.matcher, same_command_key(h.command))
+                    same_text = sorted({f for f, raw in copies if emitted == {raw}})
+                    other_text = sorted({f for f, raw in copies if emitted != {raw}})
                     if harness == "claude" and other_text:
                         item["configured"] = "duplicate"
                         item["detail"] = ("ALSO installed in " + ", ".join(other_text)

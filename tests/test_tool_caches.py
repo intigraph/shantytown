@@ -417,3 +417,170 @@ def test_a_pass_within_its_budget_is_not_cut(tmp_path, tools):
              now=1_000_000.0, user="u", tmp=tmp_path / "T", clock=clock)
     assert host.ran("cache", "prune")
     assert not any("cut short" in l for l in lines)
+
+
+def test_admission_oldest_first_stops_at_target(tmp_path, tools, monkeypatch):
+    free = [27]
+    monkeypatch.setattr(tc.shutil, "disk_usage", lambda path: usage(free[0])(path))
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    for name, stamp in [("uv", 20), ("go", 10), ("pip", 30)]:
+        folder = tmp_path / name
+        folder.mkdir()
+        os.utime(folder, (stamp, stamp))
+    (tmp_path / "npm").symlink_to(tmp_path / "go")
+    actions = []
+
+    def run(cmd, timeout, **kwargs):
+        assert 0 < timeout <= 60
+        binary = Path(cmd[0]).name
+        if binary == "pgrep":
+            return subprocess.CompletedProcess(cmd, 0 if "brew" in cmd[-1] else 1)
+        if binary == "du":
+            return subprocess.CompletedProcess(cmd, 0, "12" if Path(cmd[-1]).name in actions else "50")
+        if cmd[1:] in (["cache", "dir"], ["env", "GOCACHE"], ["config", "get", "cache"]):
+            return subprocess.CompletedProcess(cmd, 0, str(tmp_path / binary))
+        actions.append(binary)
+        free[0] += 1.5
+        return subprocess.CompletedProcess(cmd, 0, "freed 999 bytes")
+
+    def attempt(now):
+        return tc.before_spawn(tmp_path, policy, tc.disk.read(policy, tmp_path), run=run, now=now)
+
+    lines = attempt(1000)
+    assert actions == ["go", "uv"]
+    assert sum("before=51200 after=12288 freed=38912 bytes" in line for line in lines) == 2
+    assert any("brew: skipped" in line for line in lines)
+    assert any("npm: skipped" in line for line in lines)
+    free[0] = 27
+    assert not attempt(1000 + 21599)
+    assert attempt(1000 + 21600)
+    assert actions == ["go", "uv"] * 2
+
+
+def test_low_notice_once_with_five_largest(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    notices = []
+
+    def run(cmd, **kwargs):
+        assert cmd[0] == "du"
+        return subprocess.CompletedProcess(cmd, 0, "".join(
+            f"{i}\t{tmp_path}/dir{i}\n" for i in range(7)) + f"100\t{tmp_path}\n")
+
+    for now, free in [(1, 25), (2, 22), (3, 22), (86401, 23)]:
+        reading = tc.disk.read(policy, tmp_path, usage=usage(free))
+        tc.low_notice(tmp_path, policy, reading, notices.append, run=run, now=now)
+    assert len(notices) == 1
+    assert all(f"dir{i}" in notices[0] for i in range(2, 7))
+    assert "dir1" not in notices[0] and "dir0" not in notices[0]
+    tc.low_notice(tmp_path, policy, reading, notices.append, run=run, now=86402)
+    assert len(notices) == 2
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_disabled_admission_keeps_low_reap_without_reread(tmp_path, monkeypatch, dry_run):
+    from shantytown import cli
+    policy = config.Ephemeral(disk_floor_gb=25, disk_path=str(tmp_path))
+    reading = tc.disk.read(policy, tmp_path, usage=usage(22))
+    monkeypatch.setattr(tc.disk, "read", lambda *a: pytest.fail("extra disk reading"))
+    monkeypatch.setattr(cli, "_pressure_reap", lambda *a: ["reaped"])
+    args = SimpleNamespace(root=tmp_path, dry_run=dry_run)
+    assert cli._spawn_floor_reap(args, policy, reading) == ["reaped"]
+
+
+def test_admission_budget_includes_sizes_and_notice(tmp_path, monkeypatch):
+    from shantytown import cli
+    host = Host(tmp_path)
+    clock = Clock(host, step=0)
+    monkeypatch.setattr(tc.time, "monotonic", clock)
+    monkeypatch.setattr(tc.shutil, "which", lambda name: name if name in ("go", "uv") else None)
+    monkeypatch.setattr(tc.shutil, "disk_usage", usage(22))
+    monkeypatch.setattr(cli, "_pressure_reap", lambda *a: ["reaped"])
+    timeouts = []
+
+    def run(cmd, timeout, **kwargs):
+        assert clock.t < 180
+        timeouts.append(timeout)
+        clock.t += min(timeout, 25)
+        return host(cmd)
+
+    monkeypatch.setattr(tc, "_run", run)
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    lines = cli._spawn_floor_reap(SimpleNamespace(root=tmp_path), policy)
+    assert timeouts == [30, 60, 30, 60, 30, 30, 30, 5]
+    assert host.calls[-1][0] == "du" and clock.t == 180
+    assert any("180 s budget spent" in line for line in lines)
+    assert lines[-1] == "reaped"
+
+
+def test_time_spent_in_file_checks_shortens_the_next_scan(tmp_path, monkeypatch):
+    """The path check, the claim and the scan all spend the same budget."""
+    clock = Clock(None, step=0)
+    monkeypatch.setattr(tc.time, "monotonic", clock)
+    scans = []
+
+    def run(cmd, timeout, **kwargs):
+        scans.append((Path(cmd[0]).name, timeout))
+        return subprocess.CompletedProcess(cmd, 1, "")
+
+    def slow(result, seconds):
+        def step(*args, **kwargs):
+            clock.t += seconds
+            return result
+        return step
+
+    def cleaner(left):
+        p = tc.Pass(tmp_path, run=run, usage=usage(22), log=lambda line: None, now=0,
+                    clock=clock, deadline=clock.t + left)
+        monkeypatch.setattr(p, "safe", slow(True, 2))
+        return p
+
+    cache = tc.Cache("go", tmp_path, "go", ["go", "clean", "-cache"])
+    cleaner(1).clean(cache, admission=True)
+    cleaner(1).report("go", tmp_path, 5, "done")
+    assert scans == []
+    cleaner(12).clean(cache, admission=True)
+    cleaner(12).report("go", tmp_path, 5, "done")
+    assert scans == [("du", 10), ("du", 10)]
+
+    del scans[:]
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    reading = tc.disk.read(policy, tmp_path, usage=usage(22))
+    monkeypatch.setattr(tc, "_claim", slow(True, 2))
+    notices = []
+    tc.low_notice(tmp_path, policy, reading, notices.append, run=run, deadline=clock.t + 12)
+    tc.low_notice(tmp_path, policy, reading, notices.append, run=run, deadline=clock.t + 1)
+    assert scans == [("du", 10)]
+    assert len(notices) == 2 and notices[1].endswith("UNKNOWN")
+
+
+def test_failed_cleanup_notifies_admin_once(tmp_path, monkeypatch):
+    from shantytown import cli
+    import json
+    (tmp_path / "crew").mkdir()
+    (tmp_path / "crew" / "admin.json").write_text(json.dumps(
+        {"role": "administrator", "pane": "st-admin", "dangerous": True}))
+    monkeypatch.setattr(tc.shutil, "disk_usage", usage(22))
+    monkeypatch.setattr(tc.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli, "_pressure_reap", lambda *args: [])
+    notices = []
+    inbox = SimpleNamespace(deliver=lambda to, body, frm: notices.append((to, body)))
+    monkeypatch.setattr(cli, "_inbox", lambda *a, **kw: inbox)
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "pgrep":
+            return subprocess.CompletedProcess(cmd, 2)
+        assert cmd[0] == "du"
+        return subprocess.CompletedProcess(cmd, 0, "".join(
+            f"{i}\t{cmd[-1]}/folder{i}\n" for i in range(6)))
+
+    monkeypatch.setattr(tc, "_run", run)
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    args = SimpleNamespace(root=tmp_path, dry_run=True)
+    assert not cli._spawn_floor_reap(args, policy)
+    assert not notices
+    args.dry_run = False
+    assert cli._spawn_floor_reap(args, policy)
+    assert not cli._spawn_floor_reap(args, policy)
+    assert len(notices) == 1 and notices[0][0] == "admin"
+    assert "folder5" in notices[0][1] and "folder0" not in notices[0][1]

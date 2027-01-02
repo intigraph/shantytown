@@ -1,10 +1,12 @@
 """A supervisory pass must not wait for another process's teardown of one job.
 
-A detached teardown removed a large temporary tree for minutes. The fleet pass
+A detached teardown once ran for minutes. The fleet pass
 reached the same job, waited for its lock without a limit, and published no census
 until the disposal was over. Every lock here is a real one, held by a real process."""
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import subprocess
 import sys
 import threading
@@ -90,6 +92,16 @@ def _reap(root, end, **kw):
     return eph.reap(root, pane_alive=lambda _pane: False, end=end, now=NOW + 7200, **kw)
 
 
+def _list_as(monkeypatch, root, rec):
+    """The pass lists this job as it was before something changed its record."""
+    real, path = eph._hot_records, eph.record_path(root, rec["name"])
+
+    def hot(where, ended):
+        for row in real(where, ended):
+            yield (path, rec, None) if row[0] == path and not ended else row
+    monkeypatch.setattr(eph, "_hot_records", hot)
+
+
 def _args(root):
     (root / "crew").mkdir(parents=True, exist_ok=True)
     return cli._parse_args(["--root", str(root), "agent", "spawn", "--reap"])
@@ -139,6 +151,24 @@ def test_tend_reaches_the_steps_after_the_reap_while_a_teardown_is_busy(
     assert f"{BUSY}: another teardown" in err and "reap failed" not in err
 
 
+def test_a_whole_tend_pass_publishes_its_census_while_a_teardown_is_busy(
+        tmp_path, owner, quiet, monkeypatch):
+    _job(tmp_path, BUSY)
+    (tmp_path / "crew").mkdir(exist_ok=True)
+    (tmp_path / "shantytown.toml").write_text(
+        f'[velocity]\ncensus = "{tmp_path / "census.json"}"\nrepos = ["example.invalid/o/r"]\n')
+    disposer, census = owner(tmp_path), []
+    monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: NullPanes())
+    monkeypatch.setattr(cli, "runs_fleet_sweeps", lambda *_a, **_k: True)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")     # no tracker program of this host
+    monkeypatch.setattr(cli, "_crew_velocity",
+                        lambda *_a, **_k: census.append(disposer.holding) or "stub")
+    from tests.test_tend import _Args
+    cli._tend_once(_Args(tmp_path, backend="files"))
+    assert census == [True]
+    assert eph.read(tmp_path, BUSY)["state"] == eph.ENDING
+
+
 def test_a_deferred_teardown_is_no_problem_for_the_reap_command(tmp_path, owner, quiet, capsys):
     _job(tmp_path, BUSY)
     disposer = owner(tmp_path)
@@ -177,10 +207,23 @@ def test_a_pending_final_check_is_deferred_too(tmp_path, owner, monkeypatch):
 
 def test_a_job_settled_since_the_listing_is_not_disposed_of_twice(tmp_path, monkeypatch):
     stale = _job(tmp_path, BUSY)
-    real = eph.records
     eph.write(tmp_path, dict(stale, state=eph.DONE, torn_down_at=NOW))
-    monkeypatch.setattr(eph, "records", lambda root, **kw: real(root, **kw) if kw else [stale])
+    _list_as(monkeypatch, tmp_path, stale)
     _reap(tmp_path, lambda *_: pytest.fail("disposed of a finished job"))
+
+
+def test_a_record_spoiled_since_the_listing_fails_its_own_job_and_not_the_pass(
+        tmp_path, quiet, monkeypatch, capsys):
+    """The look after the claim must not be the one place where a bad record ends the pass."""
+    spoiled, _other = _job(tmp_path, BUSY), _job(tmp_path, OTHER, state=eph.LIVE)
+    path = eph.record_path(tmp_path, BUSY)
+    path.write_text("{")
+    _list_as(monkeypatch, tmp_path, spoiled)
+    assert cli._spawn_reap(_args(tmp_path), quiet=True) == cli.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert f"{BUSY}: termination unproven" in err and "Recovery: an administrator" in err
+    assert path.read_text() == "{"
+    assert eph.read(tmp_path, OTHER)["state"] == eph.DONE
 
 
 def test_a_busy_mailbox_job_is_left_unread_and_the_next_one_is_drained(
@@ -221,6 +264,37 @@ def test_a_dead_launch_with_a_busy_teardown_is_queued_once_by_a_later_pass(
     cli._spawn_recover_launches(args)
     cli._spawn_recover_launches(args)
     assert [t["item"] for t in eph.tickets(tmp_path)] == [rec["item"]]
+
+
+@pytest.mark.parametrize("in_pass", [False, True])
+def test_a_claimed_teardown_deletes_files_only_after_the_lock_is_free(
+        tmp_path, quiet, monkeypatch, in_pass):
+    """A queue drain settles a dead launch too, and it is no reap pass: the files
+    would go under the claim, and a stop of that job would wait for all of them."""
+    from shantytown import discard
+    rec = _job(tmp_path, BUSY, workspace=str(tmp_path / "gone"))
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(eph, "JOB_TMP_PARENT", tmp_path / "tmp")
+    eph.make_job_tmpdir(rec)
+    (eph.job_tmpdir(rec) / "file").write_text("x")
+    real, seen = discard.drain, []
+
+    def drain(root, **kw):
+        # Recorded, not raised: a teardown never fails on its late deletion.
+        with eph._lock_file(root, f".teardown-{BUSY}.lock") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.append("free")
+            except BlockingIOError:
+                seen.append("held")
+        return real(root, **kw)
+    monkeypatch.setattr(discard, "drain", drain)
+    with eph.reap_pass() if in_pass else contextlib.nullcontext():
+        with eph.claim_teardown(tmp_path, BUSY):
+            eph.teardown(tmp_path, BUSY, kill_session=lambda _s: None)
+            assert seen == [] and not eph.job_tmpdir(rec).exists()
+    assert seen == ([] if in_pass else ["free"])
+    assert len(list((tmp_path / "cleanup" / "discards").glob("*.json"))) == in_pass
 
 
 @pytest.mark.parametrize("how", ["exits", "crashes"])

@@ -593,9 +593,14 @@ establish that a real subscription or its native refresh works.
 and agent overrides use the existing `context_by_role` and `context_by_agent`
 tables. `[session_budget.context_by_harness.<harness>]` declares only a
 `context_window` for every agent whose card resolves to that harness (card, role,
-fleet default, as launched), including agents named at launch. For capacity, a
-window declared in the agent's or role's own table wins, then the harness window,
-then the fleet `context_window`; thresholds still come from fleet, role and agent.
+fleet default, as launched), including agents named at launch. Capacity is
+resolved apart from the thresholds: a window declared in the agent's own table
+wins, then one declared in its role's table, then the harness window, then the
+fleet `context_window`. An agent table that sets only thresholds therefore keeps
+its role's window. Thresholds come from the agent's table when it has one, else
+the role's; keys that table omits come from the fleet settings. To remove an
+override, delete its key, and delete the table too when that was its only key: an
+empty agent, role or harness table is refused.
 A threshold crossing produces a visible hook instruction to checkpoint
 and request `st agent cycle --self --checkpoint-file <notes-file>`.
 `context_hard_pct` sets a separate handoff line (default 75%, configurable above
@@ -896,6 +901,19 @@ source as that pushed branch at every ending, and resume the most recent pushed
 branch or published PR for the same item and repository. Unfinished work never
 opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
+
+`[ephemeral] receipt_title_kept` defaults to `false`. When it is `true`, a job's
+`--publish` on an existing PR writes the boolean `title_kept` in its publication
+receipt (see [ephemeral agents](ephemeral-agents.md)). A supervisor that cannot
+read the field refuses the whole receipt, and a version that does not know this
+key refuses the configuration file, so enable it in this order:
+
+1. Install a version that reads the field on every host that uses this root.
+2. Restart every long-lived `st` process that started on the older version.
+3. Set `receipt_title_kept = true`.
+
+To go back to an older version, reverse the order. Remove the key, wait until
+the jobs that published while it was set have ended, and then downgrade.
 
 For a verified GitHub DONE publication on a task branch, the controller writes
 `<root>/ephemeral/<branch-job>.binding-v1.json` beside the job records. The
@@ -1317,15 +1335,21 @@ runs and the doctor and the anchor print exactly what they printed before.
 ## Velocity census (`[velocity]`)
 
 Off unless `census` is set. On the fleet owner host, every tend pass reads one
-cutoff: live ephemeral jobs against each lane's allowance (the harness cap, the
-host cap and the governor ceiling less the persistent agents already charged to
-it), ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
+cutoff covering ordinary ephemeral slot holders and capacity, ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
 PRs over 169 hours and PR comments and reviews over six hours for every listed
 repository, and the stale-ready counts. It writes them as one JSON file and
 hands that file to `writer`. A blind governor, a truncated forge page or any
 failed read writes `complete: false` instead, so the consumer drops the sample
-rather than alerting on a number nobody could read. The idle clock only
+rather than alerting on a number nobody could read. A harness whose cap is 0
+has no capacity to govern, so it needs no governor reading. The idle clock only
 advances on complete passes.
+
+Sum `live_eph` and `allowed` across `lanes` for utilization. When the host
+or a shared governor limits the total below the sum of the harness allowances,
+one `shared` row replaces the harness rows. P0 jobs take reserved slots first
+at both host and harness level. They consume governor room alongside persistent
+agents and reduce ordinary capacity when they exceed a reservation. A pause or
+drain sets capacity to zero without hiding live ordinary jobs.
 
 The optional `repos[repo].work` and `lead_work[lead]` records share the census
 timestamp. A missing record leaves the original rate or idle signal in force.
@@ -1414,10 +1438,12 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
 
-A ready-items read that the tracker refuses with `reason=proof_budget` is read
-again after 5 seconds, at most twice, inside the same budget. A third refusal,
-a refusal with no time left for the wait, and any other error make the census
-incomplete.
+On a `br` or `seeds` board the pass asks the tracker for its ready items only,
+in one exact read per store. It does not list in-progress items, because no
+census field uses them. A ready-items read that the tracker refuses with
+`reason=proof_budget` is read again after 5 seconds, at most twice, inside the
+same budget. A third refusal, a refusal with no time left for the wait, and any
+other error make the census incomplete.
 
 A pass held by a busy launch admission still reads one velocity census, with
 its own 90-second budget, after the held duty census has decided the pass's
@@ -1548,7 +1574,10 @@ to the administrator. Three successors clear the planning request even
 when a P0-only opening keeps the administrator's request active.
 
 The drain never wakes a pane for this request. A turn or the usual bundle
-dispatch delivers it. A pending request updates in place. After delivery,
+dispatch delivers it. When the last job exits, its immediate inbox nudge
+can claim the same idle notice. Only one path delivers that escalation per
+low period. The inbox message stays unread, and an uncertain pane attempt
+stays unconfirmed. A pending request updates in place. After delivery,
 a low buffer can escalate once when general or P0-only capacity opens,
 and again when no slots are used or planned and work can start. A P0-only
 opening still requires P0 work. The alerts reset when all openings are
