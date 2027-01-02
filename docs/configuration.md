@@ -984,6 +984,14 @@ and context window. Launch checks the current group again before starting.
 Turning the option off prevents queued grouped events from starting. Running
 hauls retain their usual handoff and yield rules.
 
+`[ephemeral] review_handoff` defaults to `false`. When it is `true`, a task job that
+finishes with a held draft pull request queues one independent review of that exact
+head. Draft and hold stay until a person lifts them. It does not pick up drafts
+published before the switch. Install a version that knows the key on every host that
+reads the file first: an older one refuses a file with an unknown key. Before going
+back to an older version, remove the key and cancel the tickets it queued. See
+[A finished held draft asks for its own review](ephemeral-agents.md#a-finished-held-draft-asks-for-its-own-review).
+
 With `[ephemeral]` recruiting enabled (`recruit = true`), set
 `require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
 refill to explicit tasks carrying that exact, case-sensitive label. The value
