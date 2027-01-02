@@ -125,9 +125,14 @@ def _bd_failure(what: str, r, tool: str = "bd") -> RuntimeError:
 
 
 def is_open_blocker(dep: dict) -> bool:
-    """Share the spawn gate's edge direction and placeholder exclusions."""
+    """Share the spawn gate's edge direction and placeholder exclusions.
+
+    A deleted blocker reads back as "tombstone". Counting it as open refused the
+    start of an item the plate already showed as ready. Only these exact statuses
+    release the item: an absent or unknown one proves nothing and still blocks.
+    """
     return (dep.get("dependency_type") == "blocks"
-            and dep.get("status") != "closed"
+            and dep.get("status") not in ("closed", "tombstone")
             and bool(dep.get("id"))
             and not _is_placeholder_dep(dep))
 

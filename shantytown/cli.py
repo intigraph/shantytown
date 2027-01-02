@@ -26940,9 +26940,9 @@ def _tend_once(a, quiet: bool = False) -> int:
         blocked_told = _sweep("cycle-blocked-notify", lambda:
             notify_mod.CycleBlockedNotifier(
                 Path(a.root), _registry(a), panes).deliver_withdrawn(
-                    cycle_mod.Requests(a.root)), must_run=True)
+                    cycle_mod.Requests(a.root), log=_log), must_run=True)
         if blocked_told:
-            print(f"  ⚠ told {len(blocked_told)} agent(s) their requested cycle is "
+            print(f"  ⚠ told {len(blocked_told)} agent(s) their cycle is "
                   f"refused and withdrawn: {', '.join(blocked_told)}", file=sys.stderr)
         # ALERT THE IDLE FLEET (aegis-nk0e): the SOFT half of Rule Zero. If free
         # feedable workers and dispatchable beads coexist, push the coordinator —

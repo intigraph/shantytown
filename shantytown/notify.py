@@ -651,7 +651,22 @@ class CycleBlockedNotifier:
                     f"run `st repo push {tree}`. ")
         return f"Inspect `st agent cycle {shlex.quote(agent)} --dry-run -r 'inspect refusal'`. "
 
+    @staticmethod
+    def _restart_cause(request) -> str:
+        """Why st filed this request itself, or "" when the agent asked."""
+        if request.get("auto") is not True:
+            return ""
+        if request.get("settings_stale"):
+            return "it runs on older settings than its settings file now has"
+        update = request.get("runtime_update")
+        if isinstance(update, dict):
+            return (f"its program is to be updated from {update.get('running')} "
+                    f"to {update.get('installed')}")
+        return "its context is past the limit"
+
     def _withdrawn_message(self, agent, request, reason, paths):
+        cause = self._restart_cause(request)
+        wanted = f"st wanted to restart this session because {cause}" if cause else ""
         # Only specialize the known DurableGate refusal for the same item.
         # A reason-only retry cannot create the missing tracker comment.
         item = request.get("checkpoint_bead")
@@ -661,7 +676,8 @@ class CycleBlockedNotifier:
             from .handoff_text import CHECKPOINT_TEMPLATE, CYCLE_CMD
             replace = " --no-in-place" if request.get("no_in_place") else ""
             return (f"Cycle REFUSED and withdrawn. There is no durable handoff on {item} "
-                    "since launch. Fill in one notes file using this template.\n"
+                    f"since launch. {wanted + '. ' if wanted else ''}"
+                    "Fill in one notes file using this template.\n"
                     f"{CHECKPOINT_TEMPLATE}\n"
                     "Submit one NEW request. It posts the file for you.\n"
                     f"`{CYCLE_CMD} --checkpoint-file <notes> --checkpoint-bead {item} "
@@ -669,43 +685,72 @@ class CycleBlockedNotifier:
                     "Once accepted, end your turn so the idle waiter can run. "
                     "Do not poll or reissue an accepted request.")
 
-        msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
+        if wanted:
+            msg = f"{wanted}. That restart was REFUSED and withdrawn: {reason}. "
+        else:
+            msg = f"your requested context cycle was REFUSED and withdrawn: {reason}. "
         if paths:
             msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
                     "Commit + `st repo push` in those trees. ")
         msg += self.remedy(agent, paths)
+        if wanted:
+            # No promise of a retry: a runtime update is not filed again by itself.
+            return msg + "Keep working; you need not submit a new request."
         msg += ("Keep working; after fixing the refusal, submit a NEW request with "
                 "`st agent cycle --self -r '<updated checkpoint>'`. "
                 "The withdrawn request will not be retried.")
         return msg
 
-    def deliver_withdrawn(self, requests) -> list[str]:
+    def deliver_withdrawn(self, requests, log=None) -> list[str]:
         """Retry terminal refusal delivery until the pane accepts it.
 
         The outbox is separate from pending cycles: failed input delivery may
         delay this message, but must never keep a worker cycle-blocked.
+
+        A refusal from before the agent's launch is dropped: it describes a
+        process that is gone, and the new session was sent to look for that
+        process's background shells. Equal refusals become one message, because
+        the throttle below released them one per thirty minutes for hours.
         """
+        from .launched import FilesLaunches
+        launches = FilesLaunches(self.path.parent.parent / "launched")
         told = []
         ledger = self._load()
+        groups = {}
         for key, event in sorted(requests.refusal_notifications().items()):
             agent = event["agent"]
             refused = event["request"]["refused"]
             reason = str(refused.get("reason") or "no reason recorded")
-            paths = refused.get("paths") or []
-            sig = self.signature(reason, paths)
+            at = refused.get("at")
+            if not isinstance(at, (int, float)) or isinstance(at, bool):
+                at = None
+            launched = launches.launched_at(agent)
+            # Either time unreadable: cannot order them, so deliver.
+            if at is not None and launched is not None and at < launched:
+                requests.acknowledge_refusal(key)
+                if log:
+                    log(f"cycle: dropped a refusal notice for {agent} from before "
+                        f"its current launch: {reason}")
+                continue
+            sig = self.signature(reason, refused.get("paths"))
+            groups.setdefault((agent, sig), []).append((at or 0, key, event["request"]))
+        for (agent, sig), events in groups.items():
+            _, _, request = max(events, key=lambda e: e[:2])
+            reason = str(request["refused"].get("reason") or "no reason recorded")
+            paths = request["refused"].get("paths") or []
             previous = ledger.get(agent)
             sent_at = previous.get('sent_at') if isinstance(previous, dict) else None
             if (isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool)
                     and previous.get('signature') == sig
                     and 0 <= time.time() - sent_at < 1800):
-                # Keep this event: suppressed is not delivered.
+                # Keep these events: suppressed is not delivered.
                 continue
-            msg = self._withdrawn_message(agent, event["request"], reason, paths)
+            msg = self._withdrawn_message(agent, request, reason, paths)
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue
             ledger[agent] = {'signature': sig, 'sent_at': time.time()}
             self._save(ledger)
-            requests.acknowledge_refusal(key)
+            requests.acknowledge_refusal(*(key for _, key, _ in events))
             told.append(agent)
         return told
 
