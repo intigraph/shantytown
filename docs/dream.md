@@ -199,7 +199,9 @@ usage even on a host with no standing agents. Jobs on a draining harness
 finish their current work. New launches need a known item priority at or
 below `priority_max`. Raising queue priority alone cannot qualify an item.
 A refused retry leaves the running job in place. A retry admitted before the
-drain starts still replaces its job if the drain starts meanwhile. An offline
+drain starts still replaces its job if the drain starts meanwhile. When a
+drain ends, tend starts the spawn queue once, and every other hold and limit
+still applies. An offline
 administrator card can receive results even when no standing agents are running.
 This mode starts no sprint, retro or podcast. Both `retro` and
 `retro_wait_minutes` require `weekly = true`.

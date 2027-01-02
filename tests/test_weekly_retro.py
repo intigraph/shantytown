@@ -881,7 +881,7 @@ def test_pool_drain_without_standing_agents(tmp_path, weekly):
 
 
 def test_non_owner_tend_drains_local_pool(tmp_path, monkeypatch):
-    from shantytown import cli, dream_drain, governor
+    from shantytown import cli, dream_drain, ephemeral, governor
     from test_tend import _Args, _Panes, _Runtime, _roster
 
     _roster(tmp_path, {})
@@ -900,3 +900,15 @@ min_priority = 1
         pct={"five_hour": 10, "seven_day": 85}))
     cli._tend_once(_Args(tmp_path, backend="files"))
     assert dream_drain.pool_limit(tmp_path, "claude") == 1
+    kicks = []
+    monkeypatch.setattr(ephemeral, "kick_drain", lambda root: kicks.append(root))
+    cli._tend_once(_Args(tmp_path, backend="files"))
+    assert not kicks
+    state = tmp_path / sprint_boundary.STATE_FILE
+    saved = sprint_boundary._read(state)
+    saved["drains"]["claude"]["sources"] = {name: 1 for name in saved["drains"]["claude"]["sources"]}
+    sprint_boundary._save(state, saved)
+    monkeypatch.setattr(governor, "reader_for", lambda policy: governor.StubReader(
+        pct={"five_hour": 10, "seven_day": 1}))
+    cli._tend_once(_Args(tmp_path, backend="files"))
+    assert dream_drain.pool_limit(tmp_path, "claude") is None and kicks == [tmp_path]

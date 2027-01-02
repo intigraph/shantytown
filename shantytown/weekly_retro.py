@@ -185,15 +185,40 @@ def sweep(root, cfg, reg, governors, tracker, inbox, panes, log, *, now=None, re
     now = time.time() if now is None else now
     path = Path(root) / sprint.STATE_FILE
     alerts = []
+    ended = set()
+
+    def drains(unread):
+        # _check reports a broken state file; here it only proves no end.
+        try:
+            return set(sprint._read(path).get("drains", {}))
+        except Exception:
+            return unread
 
     try:
         with sprint._locked(path.with_name("weekly-retro.json")):
-            _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
-                   path, alerts)
+            # A weekly owner's drain never holds its job pool.
+            before = set() if cfg.dream.sprint.weekly else drains(set())
+            try:
+                _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
+                       path, alerts)
+            finally:
+                # Ask the file, not the pass: a later error can follow a saved
+                # end, and no other pass would see that drain end again.
+                ended = before - drains(before)
     except Exception as error:
         message = f"check or alert delivery failed ({type(error).__name__}), inspect receipts"
         log(f"Weekly retro ALERT: {message}")
         alerts.append(message)
+    if ended:
+        # An idle host has no job end to start the tickets this drain held. The
+        # normal queue drain still applies every other hold and limit.
+        from . import ephemeral
+        try:
+            ephemeral.kick_drain(root)
+        except Exception as error:
+            message = f"queue not started after the dream drain ended ({type(error).__name__})"
+            log(f"Weekly retro ALERT: {message}")
+            alerts.append(message)
     return alerts
 
 
