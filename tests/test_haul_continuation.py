@@ -525,3 +525,18 @@ def test_kick_drain_starts_a_drain_only_when_the_ledger_proves_it(store, monkeyp
     higher(root, now)
     eph.kick_drain(root)
     assert len(started) == 1
+
+
+@pytest.mark.parametrize("broken", ["pool", "stop"])
+def test_a_continuation_that_breaks_never_stops_the_queue(town, monkeypatch, broken):
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+    if broken == "pool":
+        real, asked = eph.pool_state, []
+        monkeypatch.setattr(eph, "pool_state", lambda *a, **k: (
+            real(*a, **k) if asked or asked.append(1) else fail()))
+    else:
+        town.board.items["it-b"] = replace(town.board.items["it-b"], status="closed")
+        monkeypatch.setattr(hc, "_save", fail)
+    cli._drain_haul_continuation(SimpleNamespace(root=town.root), config.load(town.root).ephemeral)
+    assert successors(town) == []

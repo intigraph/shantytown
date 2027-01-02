@@ -12905,11 +12905,16 @@ def _drain_haul_continuation(a, policy) -> None:
             ticket["task_brief"] = rec["task_brief"]
         return queue_priority.place(ticket, item.priority, at)
 
-    pool = eph.pool_state(a.root)
-    line = haul_continuation.advance(
-        a.root, tracker=lambda: _tracker(a), build=build,
-        hold=(eph.pool_refusal(pool) if pool["draining"] else
-              "the pool is off" if policy.max_agents <= 0 else ""))
+    if policy.haul_continuation is None:
+        return
+    try:
+        pool = eph.pool_state(a.root)
+        line = haul_continuation.advance(
+            a.root, tracker=lambda: _tracker(a), build=build,
+            hold=(eph.pool_refusal(pool) if pool["draining"] else
+                  "the pool is off" if policy.max_agents <= 0 else ""))
+    except Exception as error:  # noqa: BLE001 - one continuation never stops the queue
+        line = f"UNKNOWN ({type(error).__name__})"
     if line:
         print(f"  haul continuation: {line}", file=sys.stderr)
 
