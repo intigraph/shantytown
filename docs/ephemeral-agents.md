@@ -2614,6 +2614,15 @@ incomplete, the original stays open.
   (`pr-merged`), closed (`pr-closed`) or a head other than the event's
   (`head moved to ...`) settles the event as superseded with no spawn. A forge
   that cannot be read is noted and the event is offered as recorded.
+- **Closed** (settled as `pr-closed`): the auto-merge or disarm step of a GitHub
+  event found the PR closed and never merged at the event's own head, before it
+  wrote anything. The REST and GraphQL reads must agree on the PR and the head,
+  and show no merge, queue entry or auto-merge request. Anything less, or a
+  close read only after a write, leaves the event pending. Until this existed a
+  PR closed with its hold label on was read again on every drain, because time
+  on hold never expires an event. A closed PR can be reopened at the same head:
+  when the drain's open-PR listing shows that, it records `pr-reopened` and
+  offers the event again with a new 24h clock. A new head has its own events.
 - **Held** (settled, aegis-87h): a triage or fix (`task`) event never
   launches a job on a PR someone has already finished with or is working on:
   - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read),
