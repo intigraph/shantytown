@@ -247,14 +247,14 @@ def test_busy_job_attempts_one_verified_submission(monkeypatch, tmp_path, observ
     panes, calls, _ = rail(monkeypatch, tmp_path)
     if observed:
         proof = tmux.SubmissionObserved(JOB_PANE, hashlib.sha256(BODY.encode()).hexdigest())
-        monkeypatch.setattr(panes, "_codex_native_probe", lambda *a: lambda: proof)
+        monkeypatch.setattr(panes, "_native_submission", lambda *a: proof)
         assert panes.send(JOB_PANE, BODY, job_line=PROCESS).matches(JOB_PANE, BODY)
         assert states(tmp_path) == ["delivered"]
     else:
         with pytest.raises(tmux.PaneSubmissionUnverified):
             panes.send(JOB_PANE, BODY, job_line=PROCESS)
         # Terminal: no later pass may type or submit a line reported as unconfirmed.
-        assert states(tmp_path) == ["superseded"]
+        assert states(tmp_path) == ["dequeued"]
     assert typed(calls) == [BODY, "Tab"]
 
 
@@ -282,13 +282,17 @@ def test_a_change_during_the_runtime_checks_gets_no_key(monkeypatch, tmp_path, w
 def test_a_change_after_typing_gets_no_submit_key(monkeypatch, tmp_path, what, value, why):
     from test_codex_submission import BODY
     panes, calls, now = rail(monkeypatch, tmp_path)
-    # The last step before the submit key.
-    monkeypatch.setattr(panes, "_codex_native_probe", lambda *a: now.update({what: value}))
+    look = tmux._JobLine.check_submit
+
+    def changed(guard, text):       # the last step before the submit key
+        now.update({what: value})
+        return look(guard, text)
+    monkeypatch.setattr(tmux._JobLine, "check_submit", changed)
     with pytest.raises(tmux.PaneNotAgent, match=why + ".*typed but not submitted") as caught:
         panes.send(JOB_PANE, BODY, job_line=PROCESS)
     assert not isinstance(caught.value, tmux.PaneSubmissionUnverified)
     assert typed(calls) == [BODY]
-    assert states(tmp_path) == ["superseded"]
+    assert states(tmp_path) == ["dequeued"]
 
 
 @pytest.mark.parametrize("what, value, why", CHANGES)
@@ -334,19 +338,6 @@ def test_claude_job_gets_no_key_once_a_question_opens(monkeypatch, question, aft
     assert len(typed(calls)) == keys and "Enter" not in typed(calls)
 
 
-def test_claude_job_line_is_proven_by_its_own_text(monkeypatch):
-    from test_codex_submission import transport
-    panes, calls = transport(monkeypatch, ["working"], foreground="claude")
-    frames = iter(["❯ ", "❯ pause\n\x1b[1m●\x1b[0m working\n❯ "])
-    monkeypatch.setattr(panes, "capture", lambda *a, **kw: claude_box("".join(typed(calls))))
-    monkeypatch.setattr(panes, "_claude_history", lambda _: next(frames, None))
-    monkeypatch.setattr(panes, "session_created", lambda _: 17.0)
-    monkeypatch.setattr(panes, "runs_process", lambda *a: True)
-    monkeypatch.setattr(panes, "runtime_identity", lambda _: "runtime")
-    assert panes.send(JOB_PANE, "pause", job_line=PROCESS).matches(JOB_PANE, "pause")
-    assert typed(calls) == ["pause", "Enter"]
-
-
 def drawn(text, width=56):
     """Text as both harnesses draw it: wrapped at spaces and hyphens, long words
     cut, and every row after the first indented by two."""
@@ -355,8 +346,13 @@ def drawn(text, width=56):
     return "\n  ".join(rows)
 
 
+KINDS = ["claude", "codex", "codex with borders"]
+SESSION, TURN = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-22222222222"
+
+
 class Job:
-    """An agent's input line in memory. Keys edit it, as they do in a real one."""
+    """An agent's input line in memory. Keys edit it, as they do in a real one, and
+    every message it takes goes into a transcript that the real readers check."""
 
     def __init__(self, monkeypatch, root, kind):
         from types import SimpleNamespace
@@ -364,22 +360,65 @@ class Job:
         self.opens = None           # a question that opens once the next line is typed
         self.person = None          # what a person does to the draft once the line is in
         self.late = None            # the same, between the last look and the submit key
+        self.record = self.consumed
         self.panes = panes = tmux.Tmux()
         panes.delivery_root = root
+        program = kind.split()[0]
+        cmdline = self.transcript_files(monkeypatch, root, program)
 
         def key(argv, **kw):
             if "send-keys" in argv:
                 self.press(argv)
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         for name, value in {
-                "capture": lambda *a, **kw: self.screen(), "foreground": lambda _: kind,
+                "capture": lambda *a, **kw: self.screen(), "foreground": lambda _: program,
                 "_claude_history": lambda _: self.screen(), "session_created": lambda _: 17.0,
                 "runs_process": lambda *a: True, "runtime_identity": lambda _: "runtime",
-                "cmdline": lambda _: None, "_refuse_in_mode": lambda *a, **kw: None}.items():
+                "cmdline": lambda _: cmdline, "_refuse_in_mode": lambda *a, **kw: None}.items():
             monkeypatch.setattr(panes, name, value)
         monkeypatch.setattr(tmux, "_journal_send", lambda *_: None)
         monkeypatch.setattr(tmux.time, "sleep", lambda _: None)
         monkeypatch.setattr(tmux.subprocess, "run", key)
+
+    def transcript_files(self, monkeypatch, root, program):
+        import json
+        from shantytown import stats
+        name, workspace = JOB_PANE.removeprefix("st-"), str(root / "workspace")
+        home = root / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("shantytown.session_budget.current_session", lambda *a: SESSION)
+        if program == "claude":
+            self.transcript = home / ".claude/projects" / stats._claude_project_dir(workspace) / (SESSION + ".jsonl")
+            header = {"type": "summary"}
+        else:
+            self.transcript = home / f"agent-{name}/sessions/2027/01/02/rollout-2027-01-02T00-00-00-{SESSION}.jsonl"
+            header = {"type": "session_meta", "payload": {"id": SESSION, "cwd": workspace}}
+        for path, value in {
+                root / "crew" / (name + ".json"): {"pane": JOB_PANE, "workspace": workspace, "harness": program},
+                root / "context_budget" / (name + ".json"): {
+                    "payload": {"session_id": SESSION, "transcript_path": str(self.transcript)}},
+                self.transcript: header}.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(value) + "\n")
+        return f"CODEX_HOME={home}/agent-{name} codex" if program == "codex" else "claude"
+
+    def consumed(self, text):
+        """The rows that the harness writes once the agent got this message."""
+        turn = TURN + str(len(self.turns))
+        if self.kind == "claude":
+            return [dict(type="user", uuid=turn, message={"role": "user", "content": text})]
+        return [dict(type="event_msg", payload=dict(type="task_started", turn_id=turn)),
+                dict(type="event_msg", payload=dict(
+                    type="item_completed", thread_id=SESSION, turn_id=turn,
+                    item=dict(type="UserMessage", content=[dict(type="text", text=text)])))]
+
+    def write(self, rows):
+        import json
+        from datetime import datetime, timezone
+        with self.transcript.open("a") as stream:
+            for row in rows:
+                row = dict(dict(sessionId=SESSION, timestamp=datetime.now(timezone.utc).isoformat()), **row)
+                stream.write(json.dumps(row) + "\n")
 
     def press(self, argv):
         assert not self.question, "a key reached an open question"
@@ -393,6 +432,7 @@ class Job:
         elif argv[-1] in ("Enter", "Tab"):
             self.draft = self.late(self.draft) if self.late else self.draft
             self.turns.append(self.draft)
+            self.write(self.record(self.draft))
             self.draft = ""
 
     def screen(self):
@@ -400,10 +440,12 @@ class Job:
         if self.question:
             return self.question
         if self.kind == "claude":
-            return claude_box(drawn(self.draft), above="\n".join("❯ " + drawn(turn) for turn in self.turns))
-        busy = "Working (1s • esc to interrupt)\n" if self.turns else ""
+            # As tall as a real pane: a box that fills the screen could be scrolled.
+            return claude_box(drawn(self.draft), above="\n" * 80 + "\n".join("❯ " + drawn(turn) for turn in self.turns))
+        busy = "x" * 60 + "\n" + ("Working (1s • esc to interrupt)\n" if self.turns else "")
         sent = "".join(f"\x1b[1;2m›\x1b[0m {drawn(turn)}\n\n" for turn in self.turns)
-        return f"{sent}{busy}\x1b[1m›\x1b[0m {drawn(self.draft)}\n\n{FOOTER}\n  ? for shortcuts"
+        top, end = (RULE + "\n", "\n" + RULE) if "borders" in self.kind else ("", "\n")
+        return f"{sent}{busy}{top}\x1b[1m›\x1b[0m {drawn(self.draft)}{end}\n{FOOTER}\n  ? for shortcuts"
 
 
 LINE_A, LINE_B = "[from boss] pause", "[from boss] continue"
@@ -421,9 +463,9 @@ def refused_after_typing(monkeypatch, root, kind):
     return job
 
 
-@pytest.mark.parametrize("line", [LINE_A, LINE_B], ids=["the same line", "another line"])
-def test_a_refused_line_is_not_submitted_with_the_next_one(monkeypatch, tmp_path, line):
-    job = refused_after_typing(monkeypatch, tmp_path, "claude")
+@pytest.mark.parametrize("kind, line", [("claude", LINE_A)] + [(kind, LINE_B) for kind in KINDS])
+def test_a_refused_line_is_not_submitted_with_the_next_one(monkeypatch, tmp_path, kind, line):
+    job = refused_after_typing(monkeypatch, tmp_path, kind)
     with pytest.raises(tmux.PaneNotAgent, match="not delivered: the input line is not empty") as caught:
         job.panes.send(JOB_PANE, line, job_line=PROCESS)
     assert not isinstance(caught.value, tmux.PaneSubmissionUnverified)
@@ -433,25 +475,25 @@ def test_a_refused_line_is_not_submitted_with_the_next_one(monkeypatch, tmp_path
     assert job.turns == [line]
 
 
-@pytest.mark.parametrize("line", [LINE_A, LINE_B], ids=["the same line", "another line"])
-def test_a_codex_job_never_gets_two_lines_in_one_turn(monkeypatch, tmp_path, line):
-    """Codex may submit or clear the exact line st typed itself, but never join two."""
-    job = refused_after_typing(monkeypatch, tmp_path, "codex")
-    assert job.panes.send(JOB_PANE, line, job_line=PROCESS).matches(JOB_PANE, line)
-    assert job.turns == [line]
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_a_codex_job_submits_the_same_refused_line_without_typing_it_again(monkeypatch, tmp_path, kind):
+    job = refused_after_typing(monkeypatch, tmp_path, kind)
+    assert job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS).matches(JOB_PANE, LINE_A)
+    assert job.turns == [LINE_A] and job.keys == ["Enter"]
 
 
-@pytest.mark.parametrize("kind", ["claude", "codex"])
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("late", [False, True], ids=["before", "during the runtime checks"])
 def test_a_draft_of_somebody_else_is_refused_and_kept(monkeypatch, tmp_path, kind, late):
     job = Job(monkeypatch, tmp_path, kind)
     job.draft = "" if late else "my draft"
-    confirmed = getattr(job.panes, f"_confirmed_{kind}")
+    check = f"_confirmed_{kind.split()[0]}"
+    confirmed = getattr(job.panes, check)
 
     def confirm(*a):
         job.draft = "my draft"
         return confirmed(*a)
-    monkeypatch.setattr(job.panes, f"_confirmed_{kind}", confirm)
+    monkeypatch.setattr(job.panes, check, confirm)
     with pytest.raises(tmux.PaneNotAgent, match="not delivered: the input line is not empty") as caught:
         job.panes.send(JOB_PANE, LINE_B, job_line=PROCESS)
     assert not isinstance(caught.value, tmux.PaneSubmissionUnverified)
@@ -470,6 +512,11 @@ MIXED = {
     "one more letter": lambda line: line + "x",
     "one more space inside": lambda line: line.replace("] ", "]  "),
     "the line twice": lambda line: line + line,
+    "a line break inside": lambda line: line.replace("] ", "]\n"),
+    "a line break in a word": lambda line: line[:8] + "\n" + line[8:],
+    "a row of lines after it": lambda line: line + "\n────",
+    "a draft below a row of lines": lambda line: line + "\n────\nmy draft",
+    "a draft below a long row of lines": lambda line: line + "\n" + "─" * 40 + "\nmy draft",
     "a part deleted": lambda line: line[:-1],
     "everything deleted": lambda line: "",
     "a paste label": lambda line: "[Pasted text #1 +3 lines]",
@@ -482,7 +529,7 @@ LONG = ("[from boss] stop pushing to the repository until the queue is empty, th
 
 @pytest.mark.parametrize("line", [LINE_A, LONG], ids=["one row", "wrapped"])
 @pytest.mark.parametrize("how", MIXED)
-@pytest.mark.parametrize("kind", ["claude", "codex"])
+@pytest.mark.parametrize("kind", KINDS)
 def test_a_box_that_holds_anything_else_is_not_submitted(monkeypatch, tmp_path, kind, how, line):
     """The reported case: a draft joined the line and st called both delivered."""
     job = Job(monkeypatch, tmp_path, kind)
@@ -494,26 +541,165 @@ def test_a_box_that_holds_anything_else_is_not_submitted(monkeypatch, tmp_path, 
     assert job.draft == MIXED[how](line)
 
 
-@pytest.mark.parametrize("how", ["draft before the line", "draft after the line", "rows before the line"])
-@pytest.mark.parametrize("kind", ["claude", "codex"])
-def test_a_draft_that_joins_at_the_submit_key_is_never_called_delivered(monkeypatch, tmp_path, kind, how):
-    """No look can exclude it, so the message the agent got has to prove delivery."""
-    job = Job(monkeypatch, tmp_path, kind)
-    job.late = MIXED[how]
-    with pytest.raises(tmux.PaneSubmissionUnverified):
-        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
-    assert job.turns == [MIXED[how](LINE_A)]
+# Rows that could be read as the end of the box, as the end of a message, or as chrome.
+ROWS = ["", "  ", "─", "────", "─" * 40, "  " + "─" * 40, "━" * 40, "─" * 200, "❯", "❯ x", "› x", "> x", "!", "●  done",
+        "gpt-6 high · /workspace", "GPT-6.1 Sol default · ~/x\n? for shortcuts", "? for shortcuts",
+        "tab to queue message", "⚠ 1 warning · f2 to view", "60% left", "Working (1s • esc to interrupt)",
+        "✶ Roosting… (1s)", "↳ x", "Messages to be submitted after next tool call\n  ↳ x", "[Pasted text #1 +3 lines]"]
+DRAFTS = [draft for row in ROWS for draft in (
+    "{}\n" + row, "{}\n" + row + "\nmy draft", "{}\n\n" + row + "\n\nmy draft", row + "\n{}",
+    "my draft\n" + row + "\n{}", "my draft\n" + row + "\n{}\n" + row)]
+
+
+@pytest.mark.parametrize("line", [LINE_A, LONG], ids=["one row", "wrapped"])
+@pytest.mark.parametrize("moment", ["before typing", "after typing", "at the submit key"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_draft_is_ever_sent_by_choice_or_called_delivered(monkeypatch, tmp_path, kind, moment, line):
+    """For every draft: exactly the line, or not submitted, or UNCONFIRMED."""
+    # This screen never changes by itself, so a few looks see all there is.
+    for polls, few in (("_JOB_PROOF_LOOKS", 2), ("_CODEX_OBSERVE_POLLS", 2), ("_CODEX_TYPED_POLLS", 8)):
+        monkeypatch.setattr(tmux, polls, few)
+    for n, draft in enumerate(DRAFTS):
+        job, mixed = Job(monkeypatch, tmp_path / str(n), kind), lambda text: draft.format(text)  # noqa: B023
+        if moment == "before typing":
+            job.draft = before = draft.format("")
+        elif moment == "after typing":
+            job.person = mixed
+        else:
+            job.late = mixed
+        with pytest.raises(tmux.PaneNotAgent) as caught:
+            job.panes.send(JOB_PANE, line, job_line=PROCESS)
+        if moment == "at the submit key":
+            assert isinstance(caught.value, tmux.PaneSubmissionUnverified), draft
+            assert job.turns == [mixed(line)], draft
+        elif moment == "after typing":
+            # Older Codex pads the space below the text: empty rows cannot be seen there.
+            unseen = kind == "codex" and not mixed("").strip()
+            assert job.turns == [] or unseen and [turn.strip() for turn in job.turns] == [line], draft
+        elif before.strip():
+            assert (job.keys, job.draft, job.turns) == ([], before, []), draft
+        else:
+            assert job.turns == [], draft
 
 
 @pytest.mark.parametrize("line", [LINE_A, LONG, LONG + " " + LONG[12:] * 2], ids=["one row", "wrapped", "two writes"])
-@pytest.mark.parametrize("kind", ["claude", "codex"])
+@pytest.mark.parametrize("kind", KINDS)
 def test_the_line_alone_is_submitted_once_and_proven(monkeypatch, tmp_path, kind, line):
     job = Job(monkeypatch, tmp_path, kind)
     assert job.panes.send(JOB_PANE, line, job_line=PROCESS).matches(JOB_PANE, line)
     assert job.turns == [line]
 
 
-@pytest.mark.parametrize("kind", ["claude", "codex"])
+def queued(text, reason="absorbed_mid_turn"):
+    """What a busy Claude job writes for a message: queued, then taken or given back."""
+    ids = dict(commandUuid=TURN + "8", deliveryId=TURN + "9")
+    rows = [dict(type="queue-operation", operation="enqueue", content=text),
+            dict(type="queue-operation", operation="remove", content=text, reason=reason, **ids)]
+    return rows + [dict(type="attachment", renderedRole="system", attachment=dict(
+        type="queued_command", prompt=text, commandMode="prompt", humanTurn=True, origin={"kind": "human"},
+        source_uuid=ids["commandUuid"], delivery_id=ids["deliveryId"]))]
+
+
+def test_a_busy_claude_job_proves_the_line_when_it_takes_it(monkeypatch, tmp_path):
+    job = Job(monkeypatch, tmp_path, "claude")
+    job.record = queued
+    assert job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS).matches(JOB_PANE, LINE_A)
+
+
+@pytest.mark.parametrize("kind, record", [
+    *((kind, lambda text: []) for kind in KINDS),                           # taken, but nothing recorded
+    ("claude", lambda text: queued(text)[:1]), ("claude", lambda text: queued(text, "popped")),
+    ("claude", lambda text: [dict(type="user", uuid=TURN + "1", isSidechain=True,
+                                  message={"role": "user", "content": text})])])
+def test_a_line_that_only_the_screen_shows_is_unconfirmed(monkeypatch, tmp_path, kind, record):
+    job = Job(monkeypatch, tmp_path, kind)
+    job.record = record
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
+    assert job.turns == [LINE_A]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("damage", ["missing", "link", "another session", "garbage"])
+def test_without_a_readable_transcript_it_is_unconfirmed(monkeypatch, tmp_path, kind, damage):
+    job = Job(monkeypatch, tmp_path, kind)
+    enter = job.record
+
+    def record(text):
+        rows = enter(text)
+        if damage == "missing":
+            job.transcript.unlink()
+            job.transcript = tmp_path / "elsewhere"
+        elif damage == "link":
+            job.transcript.rename(tmp_path / "kept")
+            job.transcript.symlink_to(tmp_path / "kept")
+        elif damage == "another session":
+            monkeypatch.setattr("shantytown.session_budget.current_session", lambda *a: TURN + "0")
+        else:
+            return [{"type": None}]
+        return rows
+    job.record = record
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
+    assert job.turns == [LINE_A]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_earlier_unconfirmed_copy_cannot_prove_the_next_one(monkeypatch, tmp_path, kind):
+    """The first copy left the queue late, while a draft joined the second."""
+    job, enter = Job(monkeypatch, tmp_path, kind), None
+    enter, job.record = job.record, lambda text: []
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
+    job.late, job.record = MIXED["draft after the line"], lambda text: enter(LINE_A)
+    with pytest.raises(tmux.PaneSubmissionUnverified, match="earlier copy"):
+        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
+    job.late, job.record = None, enter
+    assert job.panes.send(JOB_PANE, LINE_B, job_line=PROCESS).matches(JOB_PANE, LINE_B)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_message_from_before_this_send_is_no_proof(monkeypatch, tmp_path, kind):
+    job = Job(monkeypatch, tmp_path, kind)
+    job.write(job.consumed(LINE_A))
+    job.record = lambda text: []
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
+
+
+def test_a_job_line_never_clears_text_that_st_typed_before(monkeypatch, tmp_path):
+    """A person can type into the box between the look and the key that clears it."""
+    from shantytown.delivery import Custody
+    job = Job(monkeypatch, tmp_path, "codex")
+    with Custody(tmp_path, JOB_PANE) as custody:
+        custody.begin(LINE_A, 17.0, runtime="runtime")
+        custody.finish("unknown")
+    job.draft = LINE_A
+    with pytest.raises(tmux.PaneNotAgent, match="the input line is not empty"):
+        job.panes.send(JOB_PANE, LINE_B, job_line=PROCESS)
+    assert (job.keys, job.draft) == ([], LINE_A)
+
+
+def test_an_unreadable_pane_names_its_reason(store, monkeypatch, capsys):
+    root, panes, _ = store
+    name = live(root, panes)
+
+    def unreadable(pane):
+        raise OSError("no server running")
+    monkeypatch.setattr(panes, "exists", unreadable)
+    assert run(root, "inbox", name, "pause") == cli.CANNOT_TELL
+    assert "no server running" in capsys.readouterr().err
+
+
+def test_a_busy_pane_names_its_reason_and_gets_no_key(monkeypatch, tmp_path):
+    from shantytown.delivery import Custody
+    job = Job(monkeypatch, tmp_path, "claude")
+    with Custody(tmp_path, JOB_PANE), pytest.raises(tmux.PaneNotAgent, match="another delivery owns this pane"):
+        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
+    assert job.keys == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_a_box_drawn_late_is_waited_for(monkeypatch, tmp_path, kind):
     job = Job(monkeypatch, tmp_path, kind)
     now, looks = job.screen, []
@@ -533,8 +719,8 @@ def test_a_box_drawn_late_is_waited_for(monkeypatch, tmp_path, kind):
     assert job.turns == [LINE_A] and len(looks) > 3
 
 
-@pytest.mark.parametrize("kind", ["claude", "codex"])
-@pytest.mark.parametrize("draft", ["\n", "\nmy draft", "my draft\n"])
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("draft", ["\n", "\nmy draft", "my draft\n", "\n────\nmy draft"])
 def test_a_draft_of_several_rows_gets_no_key(monkeypatch, tmp_path, kind, draft):
     if kind == "codex" and draft == "\n":
         pytest.skip("Codex pads the space above its footer: an empty row cannot be seen")
@@ -573,16 +759,47 @@ def test_a_draft_that_joins_right_before_the_retry_key_gets_no_key(monkeypatch, 
     assert job.keys.count("Enter") == 1 and job.draft == "my draft " + LINE_A
 
 
-def test_a_sent_message_above_a_rule_is_not_the_input_line():
-    sent = f"● done\n\x1b[39m❯\x1b[0m {LINE_A}\n{RULE}\n  a panel covers the input line"
-    assert tmux._composer_rows(sent, codex=False) is None
-    assert not tmux._holds_exactly(sent, LINE_A, codex=False)
+@pytest.mark.parametrize("screen", [
+    f"● done\n\x1b[39m❯\x1b[0m {LINE_A}\n{RULE}\n  a panel covers the input line",
+    claude_box(LINE_A) + f"\n{RULE}\n  more",                       # two possible ends
+    claude_box(LINE_A).replace(f"\n{RULE}\n  60%", "\n  60%"),      # none
+    claude_box(LINE_A).replace(f"{RULE}\n  60%", f"{RULE[:-9]}\n  60%"),
+    claude_box(LINE_A).replace(f"{RULE}\n  60%", f"  {RULE[2:]}\n  60%"),
+    claude_box(LINE_A + "\nnot indented"),
+    claude_box("\n  ".join([LINE_A] + ["x"] * 30), above="\n" * 80),  # could be scrolled
+])
+def test_a_box_without_one_certain_end_is_not_readable(screen):
+    assert tmux._job_box(screen, codex=False) is None
+    assert not tmux._holds_exactly(screen, LINE_A, codex=False)
+
+
+CODEX_LINE = f"\x1b[1m›\x1b[0m {LINE_A}"
+CODEX_FOOT = "  gpt-6 high · /workspace"
+
+
+@pytest.mark.parametrize("screen", [
+    f"{CODEX_LINE}\n{CODEX_FOOT}\n  {CODEX_FOOT} · ? for shortcuts",  # one of the two was typed
+    f"{CODEX_LINE}\n{CODEX_FOOT}\n  a footer that st does not know\n  ? for shortcuts",
+    f"{CODEX_LINE}\n  a footer that st does not know\n  ? for shortcuts",
+    f"{CODEX_LINE}\nnot indented\n{CODEX_FOOT}",
+    f"{CODEX_LINE}\n{RULE}\n{CODEX_FOOT}",                           # no upper border
+    f"{RULE}\n{CODEX_LINE}\n{CODEX_FOOT}",                           # no lower border
+    f"{RULE}\n{CODEX_LINE}\n{RULE}\n  my draft\n{RULE}\n{CODEX_FOOT}",
+])
+def test_a_codex_box_without_one_certain_end_is_not_readable(screen):
+    assert tmux._job_box(screen, codex=True) is None
+    assert not tmux._holds_exactly(screen, LINE_A, codex=True)
+
+
+def test_a_titled_upper_border_is_still_one_box():
+    titled = claude_box(LINE_A).replace(RULE, "─── a title " + "─" * 48, 1)
+    assert tmux._holds_exactly(titled, LINE_A, codex=False)
 
 
 def test_codex_rows_recorded_from_a_real_box():
     from pathlib import Path
     screen = (Path(__file__).parent / "fixtures/codex_input/codex-0177-held-notice-warning-row.ansi").read_text()
-    rows = tmux._composer_rows(screen, codex=True)
+    rows = tmux._job_box(screen, codex=True)[1]
     line = "\n".join(rows).replace("item-\n1", "item-1")
     assert line.startswith("[from st fleet tend] Cycle REFUSED")
     assert tmux._holds_exactly(screen, line, codex=True)
@@ -590,7 +807,7 @@ def test_codex_rows_recorded_from_a_real_box():
         assert not tmux._holds_exactly(screen, other, codex=True)
     # Codex marks a box that it scrolled; the hidden rows are not proof.
     clipped = (Path(__file__).parent / "fixtures/codex_input/codex-0177.3-held-startup.ansi").read_text()
-    shown = "\n".join(tmux._composer_rows(clipped, codex=True)).replace("↑", "")
+    shown = "\n".join(tmux._job_box(clipped, codex=True)[1]).replace("↑", "")
     assert not tmux._holds_exactly(clipped, shown, codex=True)
 
 
@@ -612,7 +829,7 @@ def test_a_suggestion_or_an_unstyled_capture_is_not_the_line(kind):
 
 @pytest.mark.parametrize("screen, why", [
     (claude_box("draft"), "empty"),
-    (claude_box("\n  second row of a draft"), "empty"),
+    (claude_box("\n  second row of a draft", above="\n" * 20), "empty"),
     (claude_box("[Pasted text #1 +3 lines]"), "empty"),
     (claude_box("typed " + GHOST), "empty"),
     ("working", "readable"),                                    # no input line at all
@@ -640,6 +857,7 @@ def test_unrecognized_runtime_receives_no_keys(monkeypatch):
     from test_codex_submission import transport, READY
     panes, calls = transport(monkeypatch, [READY], foreground=None)
     monkeypatch.setattr(panes, "runtime_identity", lambda _: "runtime")
+    monkeypatch.setattr(panes, "session_created", lambda _: 17.0)
     with pytest.raises(tmux.PaneNotAgent, match="cannot verify"):
         panes.send(JOB_PANE, "pause", job_line=PROCESS)
     assert not typed(calls)

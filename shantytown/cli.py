@@ -15812,7 +15812,7 @@ def _job_pane(a, panes, *, text=None, sender=None):
         print(f"  refused: {exc}", file=sys.stderr)
         return REFUSED
     except (OSError, subprocess.SubprocessError, ValueError, OverflowError, TypeError, KeyError) as exc:
-        print(f"  could not verify job or pane for {name} ({type(exc).__name__})", file=sys.stderr)
+        print(f"  could not verify job or pane for {name} ({type(exc).__name__}: {exc})", file=sys.stderr)
         return CANNOT_TELL
 
 

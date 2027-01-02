@@ -22,9 +22,9 @@ was typed but not submitted. `st` does not send a refused or unconfirmed line ag
 `st` types only into an input line that the screen proves empty. Otherwise it types
 nothing and answers `not delivered: the input line is not empty` or `not delivered:
 the input line is not readable`. A line that was typed but not submitted can cause
-this. In a Claude job `st` leaves that text alone, because somebody else may have
-typed it: clear the input line in the pane, then send again. In a Codex job `st`
-may submit or clear the exact line that it typed itself, never other text.
+this. `st` never clears the input line, because somebody else may have typed there:
+clear it in the pane, then send again. If a Codex job still holds exactly the line that
+you send, `st` submits it without typing it again.
 
 Directly before the submit key, `st` reads the input line again. It submits only if
 the input line holds exactly the line that it typed. A wrapped line is compared row by
@@ -34,10 +34,22 @@ changes nothing. It answers `not delivered: the input line does not hold exactly
 line` or `is not readable`, and that the line was typed but not submitted. Remove the
 line from the input line in the pane before you send it again.
 
-`delivered` means that `st` saw this pane take exactly this line as one message.
-Without that proof the answer is `delivery UNCONFIRMED`; inspect the log before you
-send it again. This is also the answer if a draft joined the line in the moment
-between the last reading and the submit key, or if the same line is already on the screen.
+The input line ends at its border, a full row at the left edge. An indented row of lines
+is text that somebody typed. If the screen shows no such end, or more than one, the input
+line is not readable.
+
+`delivered` means that the job's own transcript records exactly this line as one
+message, sent after this command started. The screen is no proof. `st` waits about 25
+seconds for it. Otherwise the answer is `delivery UNCONFIRMED`; inspect the log before you
+send the line again. The reasons can be:
+
+- The job is busy. It takes a queued message only after its current step, which can last
+  longer than the wait.
+- The transcript is missing or not readable.
+- A draft joined the line in the moment between the last reading and the submit key.
+- An earlier copy of the same line is unconfirmed too, so the transcript cannot tell which
+  one arrived. Use other words for the next line.
+
 Delivery to the pane does not establish that the job acted on the message.
 
 Both commands work only on [the recorded process](#the-session-process) of the
