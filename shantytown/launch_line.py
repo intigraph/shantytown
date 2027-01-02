@@ -133,8 +133,11 @@ def _bounded_launch():
     fd = _launcher_handle(pid)
     if fd is not None:
         try:
+            # Its own session: Ctrl-Z stops the launcher's whole group, and a guard
+            # in that group stopped with it and left the line blocked for ever.
             guard = Popen([sys.executable, "-I", "-S", "-c", _WATCH,
-                           str(fd), str(HANG_S), str(pid)], stdin=PIPE, pass_fds=(fd,))
+                           str(fd), str(HANG_S), str(pid)], stdin=PIPE, pass_fds=(fd,),
+                          start_new_session=True)
         finally:
             os.close(fd)
         with guard:
