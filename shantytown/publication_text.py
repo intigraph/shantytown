@@ -851,10 +851,254 @@ def _release_lines(read, commit, path, proof, item_exists):
     return lines
 
 
+# A commit that changes a fixture usually changes only the sha256 line of the
+# object that names it. The added line alone then held an opaque digest and the
+# correct update was refused. The tree being published holds both halves, so
+# prove the pair there; a reading with any doubt in it leaves the refusal.
+_PROOF_LIMIT = 1 << 20
+_PIN_SOURCES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json")
+_JS_STRING = re.compile(r"""'(?:[^'\\\n]|\\[\s\S])*+'|"(?:[^"\\\n]|\\[\s\S])*+\"""")
+_JS_TEMPLATE = re.compile(r"(?:[^`\\$]|\\[\s\S]|\$(?!\{))*+(`|\$\{)")
+_JS_REGEX = re.compile(r"/(?:[^\\/\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*+\])++/\w*")
+_JS_WORD = re.compile(r"[\w$#@]+")
+_JS_BEFORE_REGEX = frozenset("return typeof case delete void throw new in instanceof do else default".split())
+_JS_UNSURE = frozenset("yield await of break continue debugger".split())
+
+
+def _starts_regex(text, tokens, pos):
+    """True for a regular expression, False for a division; otherwise raise.
+
+    Reading one as the other lets a quote inside it swap code and strings."""
+    def after_operator(index):
+        if index < 0:
+            return True
+        kind, value, start, _ = tokens[index]
+        return kind == "punct" and (value in {*"(,=:[;?&|{", "${"}
+                                    or value == ">" and text[start - 1] == "=")
+
+    if text[pos - 1:pos] == "<" or text[pos + 1:pos + 2] == ">":
+        raise ValueError("markup")
+    if after_operator(len(tokens) - 1):
+        return True
+    kind, value, _, end = tokens[-1]
+    if kind == "punct" and value == "!" and after_operator(len(tokens) - 2):
+        return True
+    member = len(tokens) > 1 and tokens[-2][1] == "."
+    if kind == "word" and value in _JS_BEFORE_REGEX and not member:
+        return True
+    # A line break can end the statement, and the slash then starts a new one.
+    if "\n" not in text[end:pos] and (kind != "punct" or value == "]") and (
+            kind != "word" or value not in _JS_BEFORE_REGEX | _JS_UNSURE):
+        return False
+    # A regular expression closes on its own line, so a lone slash divides.
+    line_end = text.find("\n", pos)
+    if "/" in text[pos + 1:line_end if line_end >= 0 else len(text)]:
+        raise ValueError("ambiguous slash")
+    return False
+
+
+def _script_tokens(text):
+    """Split JavaScript, TypeScript or JSON into (kind, value, start, end).
+
+    Comments are dropped. Templates and regular expressions are opaque, and a
+    string with an escape has no value: neither can supply a literal."""
+    tokens, braces = [], []
+    pos = 0
+    if text.startswith("#!"):
+        pos = (text + "\n").index("\n")
+    while pos < len(text):
+        char, start = text[pos], pos
+        if char.isspace():
+            pos += 1
+        elif text.startswith("//", pos):
+            pos = (text + "\n").index("\n", pos)
+        elif text.startswith("/*", pos):
+            pos = text.index("*/", pos + 2) + 2
+        elif char == "\\" or text.startswith(("<!--", "-->"), pos):
+            raise ValueError("unsupported source")
+        elif char == "`" or char == "}" and braces[-1:] == ["${"]:
+            if char == "}":
+                braces.pop()
+                tokens.append(("punct", char, pos, pos + 1))
+            part = _JS_TEMPLATE.match(text, pos + 1)
+            if not part:
+                raise ValueError("open template")
+            pos = part.end()
+            tokens.append(("opaque", None, start, pos))
+            if part[1] == "${":
+                braces.append("${")
+                tokens.append(("punct", "${", pos - 2, pos))
+        elif char in "'\"":
+            part = _JS_STRING.match(text, pos)
+            if not part:
+                raise ValueError("open string")
+            pos = part.end()
+            value = part[0][1:-1]
+            tokens.append(("string", None if "\\" in value else value, start, pos))
+        elif part := _JS_WORD.match(text, pos):
+            pos = part.end()
+            tokens.append(("word", part[0], start, pos))
+        elif char == "/" and _starts_regex(text, tokens, pos):
+            part = _JS_REGEX.match(text, pos)
+            if not part:
+                raise ValueError("open regular expression")
+            pos = part.end()
+            tokens.append(("opaque", None, start, pos))
+        else:
+            pos += 1
+            if char == "{":
+                braces.append(char)
+            elif char == "}":
+                braces.pop()
+            tokens.append(("punct", char, start, pos))
+    return tokens
+
+
+_PIN_FIELDS = ("file", "sha256")
+
+
+def _literal_pin(entries):
+    """(file, sha256 token) when an object has exactly one literal of each."""
+    if entries and not entries[-1]:
+        entries = entries[:-1]  # trailing comma
+    fields = {}
+    for entry in entries:
+        # A spread, accessor, method or computed or escaped key can replace a
+        # field without naming it, so only plain keys keep the object readable.
+        if (not entry or entry[0][0] not in {"word", "string"} or entry[0][1] is None
+                or not (entry[0][0] == "word" if len(entry) == 1 else entry[1][:2] == ("punct", ":"))):
+            return None
+        name = entry[0][1]
+        if name.casefold() not in _PIN_FIELDS:
+            continue
+        if name not in _PIN_FIELDS or name in fields or len(entry) != 3:
+            return None
+        kind, value, _, _ = fields[name] = entry[2]
+        if kind != "string" or value is None:
+            return None
+    if len(fields) != 2 or not re.fullmatch(r"[a-f0-9]{64}", fields["sha256"][1]):
+        return None
+    return fields["file"][1], fields["sha256"]
+
+
+def _names_pin_field(entries):
+    """Whether an enclosing object could claim the checksum or the file too."""
+    return any(token[0] in {"word", "string"} and (token[1] or "").casefold() in _PIN_FIELDS
+               and (len(entry) == 1 or entry[index + 1:] and entry[index + 1][:2] == ("punct", ":"))
+               for entry in entries for index, token in enumerate(entry))
+
+
+def _fixture_pins(text):
+    """Map the offset of each bound sha256 literal to (checksum, file)."""
+    closers = {"(": ")", "[": "]", "{": "}", "${": "}"}
+    stack, objects = [("", [[]])], []
+    for token in _script_tokens(text):
+        kind, value, _, _ = token
+        opener, entries = stack[-1]
+        if kind == "punct" and value == ",":
+            entries.append([])
+        elif kind == "punct" and value in closers:
+            entries[-1].append(token)
+            stack.append((value, [[]]))
+        elif kind == "punct" and value in {")", "]", "}"}:
+            if closers.get(opener) != value:
+                raise ValueError("unbalanced source")
+            stack.pop()
+            if opener == "{":
+                objects.append((entries, tuple(stack)))
+        else:
+            entries[-1].append(token)
+    if len(stack) != 1:
+        raise ValueError("unbalanced source")
+    pins = {}
+    for entries, outer in objects:
+        pin = _literal_pin(entries)
+        if pin and not any(opener == "${" or opener == "{" and _names_pin_field(around)
+                           for opener, around in outer):
+            pins[pin[1][2] + 1] = (pin[1][1], pin[0])
+    return pins
+
+
+def _tree_text(read, tree, path):
+    """The text of one regular file, proved to be the exact bytes of its blob."""
+    entry = read("ls-tree", "-lz", "--full-tree", tree, "--", ":(literal)" + path)
+    meta, name = entry.removesuffix("\0").split("\t")
+    mode, kind, oid, size = meta.split()
+    if (name != path or mode not in {"100644", "100755"} or kind != "blob"
+            or int(size) > _PROOF_LIMIT):
+        raise ValueError("unproved file")
+    text = read("show", oid)
+    data = text.encode("utf-8")
+    # Readers decode, and can normalize line endings, replace invalid bytes or
+    # follow a local replacement object. Only the blob's own name excludes that.
+    algorithm = {40: "sha1", 64: "sha256"}[len(oid)]
+    if hashlib.new(algorithm, b"blob %d\0" % len(data) + data).hexdigest() != oid:
+        raise ValueError("unproved bytes")
+    return text
+
+
+def _fixture_prover(read):
+    """Prove one digest position from the tree that publishes it."""
+    memo = {}
+
+    def once(make, *key):
+        # A failed read proves nothing and is not worth repeating per digest.
+        if (make, *key) not in memo:
+            try:
+                memo[make, *key] = make(*key)
+            except Exception:
+                memo[make, *key] = None
+        return memo[make, *key]
+
+    def tree_of(commit):
+        # Freeze the index once so the pair is read from one state of it.
+        tree = commit or read("write-tree").strip()
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", tree):
+            raise ValueError("unknown tree")
+        return tree
+
+    def source(tree, path):
+        text = _tree_text(read, tree, path)
+        lines = text.split("\n")
+        # The patch was split with splitlines(). Any other separator would move
+        # its line numbers, and can end a comment where this parser does not.
+        if text.splitlines() != text.removesuffix("\n").split("\n"):
+            raise ValueError("ambiguous lines")
+        if path.endswith(".json"):
+            json.loads(text)
+        starts = [0]
+        for line in lines:
+            starts.append(starts[-1] + len(line) + 1)
+        return lines, starts, _fixture_pins(text)
+
+    def checksum(tree, path):
+        return hashlib.sha256(_tree_text(read, tree, path).encode("utf-8")).hexdigest()
+
+    def proved(commit, path, value, number, column):
+        if not path.endswith(_PIN_SOURCES):
+            return False
+        tree = once(tree_of, commit)
+        found = tree and once(source, tree, path)
+        if not found:
+            return False
+        lines, starts, pins = found
+        if not 1 <= number <= len(lines) or lines[number - 1] != value:
+            return False
+        digest, file = pins.get(starts[number - 1] + column - 1, (None, ""))
+        if (digest is None or not file.isprintable() or "\\" in file
+                or any(part in {"", ".", ".."} for part in file.split("/"))):
+            return False
+        return once(checksum, tree, file) == digest
+
+    return proved
+
+
 def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="github",
                 merging=(), base=None, public_base=None):
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
+    numbers = []
+    proves_fixture = _fixture_prover(read)
     in_hunk = False
     workflow = False
     path = ""
@@ -947,11 +1191,16 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
              lockfile_checksums=lockfile_kind(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         hits = [hit for hit in hits
-                if not (hit[1] == "digest" and (hit[2], hit[3]) in proven_literals)]
+                if not (hit[1] == "digest" and (
+                    (hit[2], hit[3]) in proven_literals
+                    # A reviewed release file has its own proof and no other.
+                    or path not in proofs and proves_fixture(
+                        commit, path, additions[hit[2] - 1], numbers[hit[2] - 1], hit[3])))]
         if hits:
             raise Refused("public publication refused: " + "; ".join(
                 f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
         additions.clear()
+        numbers.clear()
         proven_literals.clear()
 
     for line in patch.splitlines():
@@ -990,6 +1239,7 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
                     raise Refused("public publication refused: script lock patch mismatch")
             else:
                 additions.append(line[1:])
+                numbers.append(new_line)
                 prove_literal(line[1:], new_line)
             new_line += 1
         elif in_hunk and line.startswith(" "):
