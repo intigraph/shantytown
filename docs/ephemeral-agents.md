@@ -3506,6 +3506,7 @@ unattended = false          # keep approval prompts; omission inherits the admin
 require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
+review_handoff = false      # a finished task job asks for the review of its held draft
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
@@ -5315,6 +5316,52 @@ ready and unheld, and the next ordinary pass or a lead arms it.
 
 On Forgejo an approve never releases a draft or a hold: there is no queue that
 takes a pinned head before its checks are green. The result says that a person does it.
+
+##### A finished held draft asks for its own review
+
+The PR lifecycle producer skips drafts, and what has to wait for a review opens as a
+held draft. With `[ephemeral] review_handoff = true` (default `false`) the task job
+that published the draft asks for the review itself. There is no timer: the request
+is part of the job's recorded result, and the queue drain that runs when a job ends
+decides it.
+
+A request is recorded only when the job's own ledger record proves the publication:
+verdict `done` with `--item-outcome waits-for-merge`, and a final, verified
+publication whose item, repository, number, branch and full head agree everywhere.
+Unfinished haul members, `--no-pr` and read-only jobs record none. Switching the key
+on covers jobs that end from then on. It does not look for older drafts.
+
+Before a ticket is queued the drain reads the pull request, its verdicts and the work
+item. This can only stop the review; no text on the pull request can ask for one:
+
+| What it finds | Result |
+|---|---|
+| closed, merged, or another head | `superseded`; the newer publication has its own request |
+| not a draft, no hold label, an outside author, a fork, another branch | `declined` |
+| label `no-review` or `wip` on the pull request or item, a WIP title, a closed item | `declined` |
+| a hold of kind `order`, `window` or `decision`, or no record that st held it | `declined` |
+| a review that runs, waits or already has a verdict at this head, or a ticket that was cancelled | `covered` |
+| three review rounds used | `capped`, raised once to the administrator |
+| another task or triage job on the same item or pull request | waits, without reading the forge |
+| anything unreadable | UNKNOWN: waits 5 minutes, doubling to 4 hours |
+| 8 failed reads, or 24 hours | `expired`, raised once to the administrator |
+
+Waiting requests start no process. They are looked at again by the next drain after
+their delay, and `st agent spawn --list` shows them with the reason.
+
+The result is one ordinary review ticket. Budget, harness choice, pool size, pause,
+priority and expiry are those of every ticket, and a draining or switched-off pool
+takes none. The step has the same event id as the lifecycle's own review of that head,
+so a draft that becomes ready later is not reviewed twice. The pull request is read
+once more before the launch; a ticket whose head moved is dropped.
+
+An approve from such a review changes nothing on the pull request: draft and hold
+stay, the landing state is `held`, and the result goes to a lead, who lifts them. This
+also applies where the hold says `release: independent-review`, because nobody asked
+for this review. Reviews started by a person or the lifecycle release as described
+above. Once a person has lifted draft and hold, the ordinary landing applies.
+
+Forgejo drafts are not covered.
 
 ##### The list of held paths
 

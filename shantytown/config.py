@@ -205,6 +205,9 @@ class Ephemeral:
     # second recruiter beside Chaski's ready-work condition and launched jobs
     # nobody's condition had fired for. `recruit = true` opts back in.
     recruit: bool = False
+    # A finished task job asking for the review of the held draft it published
+    # (shantytown/review_handoff.py). Off by default: it spends budget by itself.
+    review_handoff: bool = field(default=False, kw_only=True)
     ready_capacity: dict | None = field(default=None, kw_only=True)
     ready_hauls: bool = field(default=False, kw_only=True)
     require_ready_label: str | None = field(default=None, kw_only=True)
@@ -1971,7 +1974,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "forge_hold_labels", "publication_items", "board_binding", "task_publish_first", "receipt_title_kept", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "forge_hold_labels", "publication_items", "board_binding", "task_publish_first", "receipt_title_kept", "recruit", "review_handoff", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -2037,6 +2040,9 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(recruit) is not bool:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
+    if type(tbl.get('review_handoff', False)) is not bool:
+        raise ConfigError(f'{path}: ephemeral.review_handoff must be true or false')
+    values['review_handoff'] = tbl.get('review_handoff', False)
     pool = _table(path, tbl, "pool")
     _refuse_unknown(path, "ephemeral.pool", pool, {
         "recruit_max_priority", "reserve", "ready_hauls", "ready_capacity", "require_ready_label",
