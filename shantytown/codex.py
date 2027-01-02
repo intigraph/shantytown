@@ -199,10 +199,11 @@ def settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     # objection was to an EMPTY array claiming coverage nobody could back.
     pre = hooks["PreToolUse"] = [bash_group(root)]
     if role == "worker":
+        from . import isolated_helper
         from .runtime import _hook_interpreter, mcp_guard_group, PRE_EDIT_PARENT_TIMEOUT_SECS
         # A patch can touch several files. Sending the raw command to a
         # file_path guard would leave even its first target unchecked.
-        command = shlex.join([_hook_interpreter(), "-I", "-m", "shantytown.codex_pre_edit"])
+        command = shlex.join(isolated_helper.command("shantytown.codex_pre_edit", _hook_interpreter()))
         pre.append({"matcher": "^apply_patch$", "hooks": [
             {"type": "command", "command": command, "timeout": PRE_EDIT_PARENT_TIMEOUT_SECS}
         ]})

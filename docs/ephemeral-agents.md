@@ -740,6 +740,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Unpaused live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`, whole, cut by the row wrap, or as the label's tail opening a row; a head left with no tail, such as `[Pasted text #5 +11`, counts only once the box has stood still through the whole stall wait; any other text beside it still refuses), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
+| One slow teardown           | One process at a time tears a job down. A reap pass (`st fleet tend`, `st agent spawn --reap`) and the recovery of a dead launch never wait for that process. They leave the job as it was, still counted against the cap, print `another teardown of <job> is running; left to a later pass` and go on with the other jobs. The lock ends with its owner, also after a crash, so a later pass finishes what is left. A `--stop`, a detached teardown and a slot release still wait, because they report on the finished job. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
 | Merging around the lane     | A merge job holds its repo's serialized merge lane for its whole life: one merge job per repo at a time, with `merge_spacing_minutes` between them. It merges only through `st agent spawn --merge --head SHA`. That command checks in code, against fresh forge reads, that the caller is a live merge job (review, triage and task jobs are refused) and that the PR is its own. It also checks that the head equals the verified SHA and the head the item pins, the PR is not a draft, the author is crew or an admitted release bot (never a real outside contribution), there is a non-author approval on that head (a GitHub APPROVE, or a signed Quipu verdict record from an agent other than the author agent; see [Signed verdicts](#signed-verdicts-one-github-account)) unless the exact head qualifies for the documentation-only exemption or Quipu's stored query `repo_review_mode` says that repo's review mode is `none` (a missing fact, an unknown value or an unreadable query is `non-author`: fail closed; a policy change is a graph write, never a deploy), and no outstanding change request, and every check run is green. Only then does it call `gh pr merge --match-head-commit`. The agent's own gh credentials remain the residual gap. |
 
@@ -1929,6 +1930,25 @@ one live notice attempt. Uncertain submissions are never resent. An unverified s
 queued once in a fresh pane, ahead of its priority peers. A second unverified
 submission ends terminally. The original pane never receives a second body.
 
+**Repeated composer refusals.** After two consecutive queued startups on the
+same harness refuse input before Enter because of the composer, the drain
+leaves that harness's remaining tickets in place and alerts the administrator
+once. Other harnesses continue. Automatic tickets on those harnesses cannot
+reserve a slot on the held harness ahead of a direct recovery job.
+Recruitment skips the held harness. Its pending tickets still prevent duplicate
+work but use no slots. Existing claims and running jobs still count.
+The hold survives restarts and gives no credit
+against the queue age limit. Inspect the composer and start a real job directly
+on the affected harness through normal admission. Verified startup clears the
+hold. The next drain uses the usual queue order. Clearing the hold does not
+replay failed jobs.
+
+If saving the hold or its release fails, the launcher reports `queue startup
+guard UNKNOWN` and stops the drain. It still ends an unfed pane or marks a
+verified job live. A separate marker keeps the affected harness paused if the
+ledger can still create it. Check storage and the live jobs before starting
+another job directly. A verified start with working storage clears the marker.
+
 **Pane without its own scope.** With MCP limits enabled, a launch is refused
 while its pane still shares a systemd scope. st keeps the pane and waits up to
 15 seconds for the scope. Nothing has been typed by then, so after that st
@@ -2243,7 +2263,10 @@ general and P0-only slots after all pending claims. Each queued ticket is
 checked independently against live jobs and only the claims ahead of it in
 drain order. An urgent ticket can therefore fit even when a lower-priority
 claim takes the last slot in the totals. The check also accounts for delays,
-item waits and harness and job caps. Several tickets may fit the same slot.
+item waits, harness and job caps, and startup holds. A ticket on a held
+harness stays blocked even at P0. Automatic tickets on other harnesses
+cannot count a held destination as available. If startup holds cannot be
+read, status reports capacity as UNKNOWN. Several tickets may fit the same slot.
 Launch checks still apply.
 Recruitable room also accounts for queued work and the explicit reserve.
 With ranked recruitment enabled, status breaks that total into ordinary
@@ -5020,7 +5043,9 @@ the cleanup outcome is recorded in the ledger.
 
 A source job told to merge the newest main decides with
 `<st's own interpreter> -I -m shantytown.main_check` in its worktree.
-Isolated mode keeps an older checkout from shadowing the installed helper. The
+Isolated mode keeps an older checkout from shadowing the installed helper. If that
+interpreter does not have the package installed, the command names the package's
+directory instead and stays isolated. The
 command fetches `origin/main` at that moment, with a forced refspec into
 `refs/remotes/origin/main`, and prints one line naming the exact sha it
 compared against: `MAIN CHECK origin/main=<sha> fetched=<time> head=<sha>

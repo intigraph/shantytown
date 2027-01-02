@@ -86,7 +86,7 @@ class BrokerSigner:
         name = rec["name"]
         self.identity = _identity(name)
         self.root = Path(root)
-        self.path = ephemeral._path(self.root, name).with_name(f".{name}.cap")
+        self.path = ephemeral._capability_path(self.root, name)
         self.iri = os.environ.get("SHUTTLE_ENTITY_NS", "urn:shuttle:") + "run:" + name
 
     def _binding(self, run, public):

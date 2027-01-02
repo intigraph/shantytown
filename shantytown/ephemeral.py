@@ -98,6 +98,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class TeardownBusy(Refused):
+    """Another process tears this job down now. Nothing was changed."""
+
+
 class UntrustedRecord(Refused):
     """A job's record fails its file checks, so nothing may act on what it says."""
 
@@ -2672,7 +2676,7 @@ def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
         from .investigate_alert import alert_ticket
         queued = [t for t in tickets(root) if t.get("state") == QUEUED and _order(t) < mine
                   and (t.get("not_before") or 0) <= now and not alert_ticket(t)]
-        ahead += drain_plan(queued, [*live_jobs(jobs), *ahead], **routing(policy))
+        ahead += drain_plan(queued, [*live_jobs(jobs), *ahead], **queue_routing(root, policy))
     return ahead
 
 
@@ -3058,7 +3062,7 @@ def automatic_task(ticket):
 
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
           shares: dict, job_caps: dict | None = None, priority_slots: int = 0,
-          now: float | None = None) -> list[dict]:
+          now: float | None = None, held_harnesses=()) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
     the queue and the live jobs. Automatic tasks can use either enabled lane.
     With only reserved slots free, that is the P0 tickets (room). A ticket whose item
@@ -3076,9 +3080,10 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
     def fits(t, held, limit):
         return room(held, limit, priority_slots, t) > 0
     ready = [t for t in ts if t.get("state") == QUEUED and fits(t, running, cap)
+             and t.get("harness") not in held_harnesses
              # Its item may not start. Past this time the item is asked again.
              and ((t.get("waits_on") or {}).get("until") or 0) <= now
-             and any(fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
+             and any(h not in held_harnesses and fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              # Only a cap of its own: the pool's cap was checked above, on every job.
              and (t.get("job") not in job_caps
@@ -3129,6 +3134,12 @@ def routing(policy) -> dict:
             "job_caps": {job: b["max_concurrent"]
                          for job, b in (getattr(policy, "limits", {}) or {}).items()
                          if isinstance(b, dict) and b.get("max_concurrent") is not None}}
+
+
+def queue_routing(root, policy) -> dict:
+    """A held lane cannot take automatic overflow or reserve a slot ahead of recovery."""
+    from .queue_startup import held
+    return dict(routing(policy), held_harnesses=held(root))
 
 
 def _waits_since(t: dict) -> float:
@@ -3201,12 +3212,18 @@ def reclaim_holder(jobs, queue, *, own_ticket=None) -> str:
     return ""
 
 
-def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
+def drain_candidates(root):
+    from .queue_startup import held
+    blocked = held(root)
+    return [t for t in tickets(root) if t.get("harness") not in blocked]
+
+
+def claim_next(root, *, cap: int, item_state: Callable[[str], str | None], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None, priority_slots: int = 0,
                disk_hold: str = "", host_hold: str = "", skip=(),
-               alert_ids=None, disk_reclaim: bool = False,
+               alert_ids=None, disk_reclaim: bool = False, startup=None,
                age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
     track share, rank, age; within its harness's capacity) whose item is open, if
@@ -3217,7 +3234,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     reason, which keeps a task ticket queued behind the next one. Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
     requester's --despite-blocker reason; unknown ones stay queued and are
-    skipped this pass, so a tracker hiccup does not lose work.
+    skipped this pass, so a tracker hiccup does not lose work. None pauses the
+    claim for an uncached read outside the lock. The caller must claim afresh.
 
     With disk_hold set only a --reclaim ticket may be claimed, and only when
     disk_reclaim says the floor is LOW (not LOST) and no reclaim job holds."""
@@ -3277,7 +3295,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             lines.append(drop(root, t["id"], f"queue age limit: waited {age_limit_s / 3600:g}h "
                               "without launching", now, lost=True))
     # Disabling alerts must also hold existing claims and queued tickets.
-    queue = [t for t in tickets(root) if selected(t)]
+    queue = [t for t in drain_candidates(root) if selected(t)]
     if disk_hold:
         # Claiming any other ticket would only bounce off plan()'s disk gate.
         holder = reclaim_holder(records(root), tickets(root)) if disk_reclaim else "held"
@@ -3292,14 +3310,19 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     routes = dict(cap=cap, harness_caps=harness_caps or {}, shares=shares or {},
                   job_caps=job_caps or {}, priority_slots=priority_slots)
     reserved = starting(root, jobs, now, pid_alive=pid_alive)
+    from . import queue_startup
+    routes["held_harnesses"] = queue_startup.held(root)
+    busy = set()
     for t in claimable(queue, running, reserved, now, **routes):
         # Already tried this pass: try the next ticket, never stop the drain.
-        if t["id"] in skip:
+        if t["id"] in skip or t["harness"] in busy:
             continue
         if host_hold and not host_admission.overridden(t):
             held = True
             continue
         state = item_state(t["item"])
+        if state is None:
+            return None, lines
         if state.startswith(WAITS):
             if holds_back(t):
                 from .queue_priority import HOLD_S
@@ -3317,6 +3340,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             continue
         if state != "open":
             lines.append(f"{t['id']}: item {t['item']} state unknown; kept queued")
+            continue
+        if startup is not None and not startup.enter_context(queue_startup.reserve(root, t["harness"])):
+            busy.add(t["harness"])
             continue
         claimed = dict(t, state=CLAIMED, claimed_by=os.getpid() if pid is None else pid,
                        claimed_at=now, claim_id=secrets.token_hex(16))
@@ -3665,11 +3691,17 @@ def _ticket_fit(ticket, running, caps, now):
     cap, wanted = caps["cap"], caps["priority_slots"]
     if room(running, cap, wanted, ticket) <= 0:
         return "blocked: P0 only" if len(running) < cap else "blocked: pool full"
+    held = caps["held_harnesses"]
+    if ticket.get("harness") in held:
+        return "blocked: startup hold"
     lanes = BALANCE_HARNESSES if automatic_task(ticket) else (ticket.get("harness"),)
-    if not any(room([r for r in running if r.get("harness") == lane],
-                    caps["harness_caps"].get(lane, cap), wanted, ticket) > 0
-               for lane in lanes):
+    available = {lane for lane in lanes
+                 if room([r for r in running if r.get("harness") == lane],
+                         caps["harness_caps"].get(lane, cap), wanted, ticket) > 0}
+    if not available:
         return "blocked: harness cap"
+    if available <= held:
+        return "blocked: startup hold"
     job = ticket.get("job")
     if job in caps["job_caps"] and room([r for r in running if r.get("job") == job],
                                         caps["job_caps"][job], wanted, ticket) <= 0:
@@ -3706,10 +3738,15 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
         lines.append(reason)
-    caps = routing(policy)
+    try:
+        caps = queue_routing(root, policy)
+    except (OSError, ValueError):
+        caps = routing(policy)
     ticket_lines = render_tickets(queued, now)
     if unreadable:
         lines.append("capacity UNKNOWN: incomplete local job or queue records")
+    elif "held_harnesses" not in caps:
+        lines.append("capacity UNKNOWN: unreadable startup holds")
     elif size > 0:
         claims = starting(root, jobs, now, queue=queued)
         occupied = running + claims
@@ -3723,7 +3760,8 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
                 ahead = running + claims_ahead(claims, ticket)
                 if fit := _ticket_fit(ticket, ahead, caps, now):
                     ticket_lines[i] += "  " + fit
-            lines += recruit.status_lines(root, policy, pool, jobs, queued, now)
+            lines += recruit.status_lines(root, policy, pool, jobs, queued, now,
+                                          held=caps["held_harnesses"])
     if caps["harness_caps"]:
         lines.append("per harness: " + ", ".join(
             f"{h} {sum(1 for r in running if r.get('harness') == h)}/{c}"
@@ -5784,7 +5822,8 @@ def validation_command() -> str:
 def main_check_command() -> str:
     """Keep a worktree package from shadowing the installed main check."""
     import shlex
-    return f"{shlex.quote(sys.executable)} -I -m shantytown.main_check"
+    from . import isolated_helper
+    return shlex.join(isolated_helper.command("shantytown.main_check"))
 
 
 def main_check_guidance() -> str:
@@ -7037,19 +7076,24 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
     return _run_guarded(root, name, "end", go)
 
 
-def _destroy_run(root, name):
-    from .job_broker import BrokerSigner
+def _capability_path(root, name: str) -> Path:
+    return _path(root, name).with_name(f".{name}.cap")
 
+
+def _destroy_run(root, name):
     def go():
         with run_lock(root, name):
             rec = read(root, name)
             entry = (rec or {}).get("shuttle_run") or {}
             if not rec or entry.get("destroyed"):
                 return
-            signer = BrokerSigner(root, rec)
-            if "registration" not in entry and not signer.path.exists():
+            if "registration" not in entry and not _capability_path(root, name).exists():
                 return
-            signer.destroy()
+            # The broker needs the optional signing package. A runtime without
+            # it left every ended job in ENDING, with or without a signed run.
+            # For a signed run the failure is recorded and the capability stays.
+            from .job_broker import BrokerSigner
+            BrokerSigner(root, rec).destroy()
             entry["destroyed"] = True
             _store_run(root, name, entry)
 
@@ -8058,15 +8102,50 @@ def _retire_one(root: Path, path: Path, dry_run: bool, *, directory=False) -> st
         return f"kept (settings retirement uncertain: {type(error).__name__})"
 
 
+_TEARDOWNS = ContextVar("ephemeral_teardowns_claimed", default=frozenset())
+
+
 @contextmanager
-def _teardown_lock(root, name: str):
-    """Serialize two teardowns of ONE job without holding the ledger lock."""
+def _teardown_lock(root, name: str, *, wait=True):
+    """Serialize two teardowns of ONE job without holding the ledger lock.
+
+    Inside claim_teardown() of the same job the lock is already ours: a second
+    flock on a new descriptor would wait for this very process."""
+    key = (str(ledger_dir(root).resolve()), name)
+    if key in _TEARDOWNS.get():
+        yield
+        return
     with _lock_file(root, f".teardown-{name}.lock") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise TeardownBusy(f"another teardown of {name} is running") from None
+        token = _TEARDOWNS.set(_TEARDOWNS.get() | {key})
         try:
             yield
         finally:
+            _TEARDOWNS.reset(token)
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+@contextmanager
+def claim_teardown(root, name: str):
+    """The teardown lock for a pass over many jobs: TeardownBusy, never a wait.
+
+    One detached disposal held this lock for minutes, and the fleet pass waited
+    on it with every other job and the census behind it.
+    Claim before the first step of an ending, so that a busy job is left exactly
+    as it was. The kernel frees the lock however its owner ends, so the next pass
+    finishes what a dead owner left. A caller that must see the job gone (a stop,
+    a detached teardown, a slot release) calls teardown() and waits there.
+
+    A teardown() inside deletes no files: it would do so under this lock, which
+    it never holds for that on its own. They go here once the lock is free, and
+    in a reap_pass() later still."""
+    from . import discard
+    with _teardown_lock(root, name, wait=False), discard.later():
+        yield
+    discard.finish(root, name)
 
 
 def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
@@ -8928,6 +9007,27 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     except OSError as error:
         out.append(f'launch failure receipts: retention UNKNOWN ({type(error).__name__}); retained')
     from .terminal_verification import finalized
+
+    def settle(rec, verdict, cause):
+        """What `end` said, or None when this job is not this pass's to end."""
+        with ExitStack() as held:
+            try:
+                held.enter_context(claim_teardown(root, rec["name"]))
+            except TeardownBusy as busy:
+                out.append(f"{rec['name']}: {busy}; left to a later pass")
+                return None
+            except Refused:
+                pass    # an unsafe lock file: `end` meets it too and reports this one job
+            # An owner that finished after the listing leaves the lock free.
+            try:
+                current = read(root, rec["name"])
+            except _RECORD_ERRORS:
+                pass    # spoiled since the listing: `end` refuses it and names the recovery
+            else:
+                if not isinstance(current, dict) or current.get("state") != rec["state"]:
+                    return None
+            return end(rec["name"], verdict, cause) is not False
+
     for path, rec, error in list(_hot_records(root, False)):
         if error is not None or not isinstance(rec, dict):
             continue
@@ -8940,7 +9040,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         if rec.get("state") == DONE and not finalized(rec):
             out.append(f"{name}: final terminal verification pending")
             if not dry_run:
-                end(name, None, None)
+                settle(rec, None, None)
             continue
         if rec.get("state") not in (LAUNCHING, LIVE, ENDING):
             continue
@@ -8964,10 +9064,11 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             if _pane_at_risk(root, name):
                 out.append(f"{name}: reporter separation unproven; teardown deferred")
                 continue
-            out.append(f"{name}: finishing interrupted teardown")
-            if not dry_run:
-                if end(name, None, None) is False:
-                    out.append(f'{name}: termination unproven; retained')
+            settled = True if dry_run else settle(rec, None, None)
+            if settled is not None:
+                out.append(f"{name}: finishing interrupted teardown")
+            if settled is False:
+                out.append(f'{name}: termination unproven; retained')
             continue
         launching = (rec["state"] == LAUNCHING
                      and now - rec.get("spawned_at", 0) < LAUNCH_GRACE_S)
@@ -9007,7 +9108,10 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         if not cause:
             continue
         if not dry_run:
-            if end(name, verdict, cause) is False:
+            settled = settle(rec, verdict, cause)
+            if settled is None:
+                continue
+            if not settled:
                 out.append(f'{name}: termination unproven; retained')
                 continue
         out.append(f"{name}: {cause} -> reported to {rec['administrator']}, torn down")
