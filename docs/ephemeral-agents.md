@@ -11,7 +11,8 @@ st agent log rex-123abc
 
 Anyone who may [queue that kind of job](#who-may-queue-a-job) can send one
 printable line. Jobs cannot steer other jobs. Delivery is live only, even
-with `-d`. Jobs have no durable inbox.
+with `-d`. Jobs have no durable inbox. The line can have 1000 characters with its
+sender: an input line can fold a longer text into a label that hides it.
 
 Before each key, `st` reads the pane again. If a permission prompt or picker is
 open, it types nothing more and answers `not delivered: a question is open`. If
@@ -25,8 +26,18 @@ this. In a Claude job `st` leaves that text alone, because somebody else may hav
 typed it: clear the input line in the pane, then send again. In a Codex job `st`
 may submit or clear the exact line that it typed itself, never other text.
 
-`delivered` means that `st` saw this pane take this line. Without that proof the
-answer is `delivery UNCONFIRMED`; inspect the log before you send it again.
+Directly before the submit key, `st` reads the input line again. It submits only if
+the input line holds exactly the line that it typed. A wrapped line is compared row by
+row; only spaces at a wrap cannot be compared. If somebody typed there meanwhile, or
+the text is clipped, folded into a label or not readable, `st` submits nothing and
+changes nothing. It answers `not delivered: the input line does not hold exactly this
+line` or `is not readable`, and that the line was typed but not submitted. Remove the
+line from the input line in the pane before you send it again.
+
+`delivered` means that `st` saw this pane take exactly this line as one message.
+Without that proof the answer is `delivery UNCONFIRMED`; inspect the log before you
+send it again. This is also the answer if a draft joined the line in the moment
+between the last reading and the submit key, or if the same line is already on the screen.
 Delivery to the pane does not establish that the job acted on the message.
 
 Both commands work only on [the recorded process](#the-session-process) of the

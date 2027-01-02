@@ -15447,6 +15447,7 @@ def _job_pane(a, panes, *, text=None, sender=None):
     from . import ephemeral as eph, session_process
     from .jobs import mask_secrets
     from .protocols import SubmissionObserved
+    from .tmux import JOB_LINE_MAX
     name = a.agent
     session = f"st-{name}"
     try:
@@ -15493,14 +15494,17 @@ def _job_pane(a, panes, *, text=None, sender=None):
             return OK
         if not text.strip() or not text.isprintable() or text.startswith("[from "):
             raise eph.Refused("send one printable line without a sender prefix")
+        body = attribute(text, sender)
+        if len(body) > JOB_LINE_MAX:
+            raise eph.Refused(f"the line has {len(body)} characters with its sender, the limit is {JOB_LINE_MAX}: "
+                              "put the text on the item and send a line that points to it")
         if getattr(a, "routine", False) or getattr(a, "retain_pointer", False):
             raise eph.Refused("jobs have no durable inbox")
         if a.dry_run:
             print(f"  would send one live line to {session} (no durable copy)")
             return OK
         _capture_operator_inbox(a, sender, name, text)
-        body = attribute(text, sender)
-        proof = panes.send(session, attribute(text, sender), job_line=process)
+        proof = panes.send(session, body, job_line=process)
         if not isinstance(proof, SubmissionObserved) or not proof.matches(session, body):
             raise PaneSubmissionUnverified(f"no proof that {session} took this line")
         if _looks_stranded(panes, session):
