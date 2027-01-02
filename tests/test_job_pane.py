@@ -562,6 +562,23 @@ def test_the_retry_key_needs_the_exact_line_too(monkeypatch, tmp_path):
     assert job.keys.count("Enter") == 1 and job.draft == LINE_A + " my draft"
 
 
+def test_a_draft_that_joins_right_before_the_retry_key_gets_no_key(monkeypatch, tmp_path):
+    job = Job(monkeypatch, tmp_path, "codex")
+    press = job.press
+    job.press = lambda argv: job.keys.append("Enter") if argv[-1] == "Enter" else press(argv)
+    monkeypatch.setattr(job.panes, "_refuse_in_mode", lambda pane, sent=0: (
+        "Enter" in job.keys and setattr(job, "draft", "my draft " + LINE_A)))
+    with pytest.raises(tmux.PaneSubmissionUnverified):
+        job.panes.send(JOB_PANE, LINE_A, job_line=PROCESS)
+    assert job.keys.count("Enter") == 1 and job.draft == "my draft " + LINE_A
+
+
+def test_a_sent_message_above_a_rule_is_not_the_input_line():
+    sent = f"● done\n\x1b[39m❯\x1b[0m {LINE_A}\n{RULE}\n  a panel covers the input line"
+    assert tmux._composer_rows(sent, codex=False) is None
+    assert not tmux._holds_exactly(sent, LINE_A, codex=False)
+
+
 def test_codex_rows_recorded_from_a_real_box():
     from pathlib import Path
     screen = (Path(__file__).parent / "fixtures/codex_input/codex-0177-held-notice-warning-row.ansi").read_text()

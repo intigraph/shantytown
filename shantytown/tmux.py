@@ -446,10 +446,9 @@ def _composer_rows(screen, *, codex) -> list[str] | None:
         if frame is None:
             return None
         _, body, above = frame
-        # Rows of a draft are indented. A prompt glyph that somebody typed on a
-        # later row would otherwise pass for the prompt and hide the rows above.
-        if not (body[0].startswith(ephemeral._PROMPT) and above
-                and above[-1][:1] in ephemeral._BORDER):
+        # The frame starts directly above the prompt. A prompt glyph that somebody
+        # typed on a later row would otherwise hide the rows of the draft above it.
+        if not above or above[-1][:1] not in ephemeral._BORDER:
             return None
         rows = [body[0][1:], *body[1:]]
     return _without_gutter(rows)
