@@ -737,7 +737,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. Task jobs may request a [per-job context budget](#per-job-context-budget). These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Unpaused live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; a write that was not sent, or whose outcome is uncertain, is settled later by [late delivery](#a-result-that-met-an-unreachable-board). Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, the fix round was refused, or the change request is on a [held draft](#change-requests-on-a-held-draft). A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Unpaused live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; a write that was not sent, or whose outcome is uncertain, is settled later by [late delivery](#a-result-that-met-an-unreachable-board). Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`, whole, cut by the row wrap, or as the label's tail opening a row; a head left with no tail, such as `[Pasted text #5 +11`, counts only once the box has stood still through the whole stall wait; any other text beside it still refuses), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | One slow teardown           | One process at a time tears a job down. A reap pass (`st fleet tend`, `st agent spawn --reap`) and the recovery of a dead launch never wait for that process. They leave the job as it was, still counted against the cap, print `another teardown of <job> is running; left to a later pass` and go on with the other jobs. The lock ends with its owner, also after a crash, so a later pass finishes what is left. A `--stop`, a detached teardown and a slot release still wait, because they report on the finished job. |
@@ -1518,9 +1518,9 @@ The job record is the source of truth. It starts at
 `<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours
 ago, has a recorded result and its keyed result event was delivered. The
 worktree must be gone and any mini retired. Pending final verification, item
-status writes, queued or posting verdict comments and pending review follow-up
-filings keep records hot. So does a rejection that is not on the tracker, while
-it can still hold a landing (see **Recorded reviews**).
+status writes, queued or posting verdict comments, queued held draft notices and
+pending review follow-up filings keep records hot. So does a rejection that is
+not on the tracker, while it can still hold a landing (see **Recorded reviews**).
 Pending or unknown terminal reconciliation holds a record only while the
 consumer is enabled. Otherwise the archive preserves the request as evidence.
 A job undergoing settings retirement waits until a later pass.
@@ -5423,6 +5423,29 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   does not go through st.
 - On Forgejo the repository must define a label named `hold`; an organization
   label is not found, and the pull request then stays a draft.
+
+##### Change requests on a held draft
+
+The PR lifecycle recruits no job for a draft, so a REQUEST CHANGES on one starts
+no fix round. After the verdict is bound, st reads the pull request once more. If
+it is open, a draft, under `hold` or `do-not-merge`, and still at the refused
+head, the result takes the ordinary recipient order of a job result (the live
+requester, the live item assignee, then the administrator) as one event or one
+bundle line that says `held draft, no automatic repair starts`. If the read
+proves neither answer, the notice says `draft state UNKNOWN`.
+
+A held pull request that is ready stays quiet, because the lifecycle still
+repairs it. So do a closed one and one with a newer head. The notice starts no
+job and changes no hold, draft state or merge. A requester listed in
+`paused_agents` gets it at its next stop, without a wake.
+
+With `forge_review_token_ref` set, a Forgejo review job makes no forge call of its
+own. The next reap pass after the job ended then reads the pull request and sends
+this notice. It sends nothing when the result event or the bundle line of the job
+is already recorded, no matter who is up at that time. A notice that could not be
+recorded is sent by a later pass. Until the reading is saved in the ledger, the
+lead's stop hook does not retire the event, so a lead that stops first still sees
+it.
 
 ##### An approve releases a hold that waits only for a review
 

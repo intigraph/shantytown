@@ -220,6 +220,9 @@ def keep_reason(root, rec: dict, now: float, *, over=frozenset()) -> str | None:
     if comment.get("state") in ("queued", "posting"):
         # The controller posts queued verdict comments from hot records only.
         return VERDICT_COMMENT_PENDING
+    if rec.get("held_changes") == eph.HELD_QUEUED:
+        # The controller reads the draft, and tells its owner, from hot records only.
+        return "held draft notice pending"
     from .review_followups import awaits_filing
     if awaits_filing(rec):
         # The reap pass files from hot records only. A board that was down for

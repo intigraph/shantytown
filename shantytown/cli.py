@@ -5762,7 +5762,81 @@ def _spawn_same_account(repo, pr, gh):
         return False
 
 
-def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, comment_posted=False):
+def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None, comment_posted=False,
+                           controller_reads=False, cfg=None):
+    """Make a REQUEST CHANGES binding, then record whether a held draft keeps the
+    lifecycle from repairing it (eph.lifecycle_route reads that). In that order:
+    the verdict's own hold can be what parks the draft. `controller_reads`: this
+    process may not call the forge, so _spawn_tell_queued_held_changes does.
+    `cfg`: this process is the controller, whose environment names neither the
+    forge nor the job's credential, so the deployment's configuration must.
+    Returns (notes, problem)."""
+    from . import ephemeral as eph
+    outcome = _spawn_bind_changes(rec, head, summary, gh=gh, run=run, root=root,
+                                  comment_posted=comment_posted)
+    # A repeated ending keeps the reading its first notice was sent on.
+    if root is not None and rec.get("result") is None:
+        held = (eph.HELD_QUEUED if controller_reads else
+                _spawn_held_changes(rec, head, lambda: gh or _spawn_api(rec, cfg)))
+        _spawn_record_landing(root, rec["name"], held, field="held_changes")
+    return outcome
+
+
+def _spawn_held_changes(rec, head, client):
+    """eph.HELD_DRAFT, None when the lifecycle acts on this change request, or
+    eph.HELD_UNKNOWN. Never raises.
+
+    An unread PR is told to the owner: an extra notice costs one look, a missing
+    one left three repairs waiting for a person."""
+    from . import ephemeral as eph, review_hold
+    try:
+        pr = int(rec["pr"])
+        parked = review_hold.parked_draft(client()(f"repos/{rec['repo']}/pulls/{pr}"), pr, head,
+                                          title_drafts=providers.for_record(rec).title_drafts)
+    except Exception:  # noqa: BLE001 - reporting and teardown follow
+        return eph.HELD_UNKNOWN
+    return eph.HELD_DRAFT if parked else None
+
+
+def _spawn_tell_queued_held_changes(a, cfg, panes):
+    """The held-draft reading and notice of a job that could not call the forge.
+
+    One notice per job: a failed read is itself the notice. The reading is saved
+    only once somebody is recorded as told, so a lost notice is sent by a later
+    pass and a stopped pass repeats nothing that was sent."""
+    from . import ephemeral as eph
+    events = FilesEvents(Path(a.root) / "events")
+    problems = []
+    for rec in eph.records(a.root):
+        # DONE: the job's own delivery is over and its evidence receipt is final.
+        if rec.get("held_changes") != eph.HELD_QUEUED or rec.get("state") != eph.DONE:
+            continue
+        name = rec["name"]
+        try:
+            held = _spawn_held_changes(rec, rec.get("reviewed_head") or rec.get("head"),
+                                       lambda: _spawn_api(rec, cfg))
+            # Two passes can overlap. The second finds the first one's reading here.
+            with eph.run_lock(a.root, name):
+                rec = eph.read(a.root, name) or {}
+                if rec.get("held_changes") != eph.HELD_QUEUED:
+                    continue
+                told = True
+                if held:
+                    card_of, is_up, wake = _spawn_result_route(a, panes)
+                    told, unsent = eph.deliver_untold(
+                        a.root, {**rec, "held_changes": held}, events=events, card_of=card_of,
+                        is_up=is_up, wake=wake, assignee_of=_spawn_item_assignee(a, rec))
+                    problems += [f"{name}: {p}" for p in unsent]
+                if told:
+                    _spawn_record_landing(a.root, name, held, field="held_changes")
+                # Teardown removed this lock file; do not leave a new one behind.
+                (eph.ledger_dir(a.root) / f".run-{name}.lock").unlink(missing_ok=True)
+        except Exception as error:  # noqa: BLE001 - one record never stops the pass
+            problems.append(f"{name}: held draft notice unproved ({type(error).__name__})")
+    return problems
+
+
+def _spawn_bind_changes(rec, head, summary, *, gh=None, run=None, root=None, comment_posted=False):
     """A review job's REQUEST CHANGES, made binding on the forge. Returns
     (notes, problem); never raises, because reporting and teardown follow.
 
@@ -8025,7 +8099,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
                 notes, refused = _spawn_request_changes(
-                    job, a.head, findings, root=a.root, comment_posted=bool(evidence))
+                    job, a.head, findings, root=a.root, comment_posted=bool(evidence),
+                    controller_reads=queued_comment)
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else []),
                                      *([REVIEW_COMMENT_VETO_UNKNOWN] if queued_comment else [])]).strip()
                 if refused:
@@ -13219,7 +13294,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
                         if verdict == 'request-changes':
                             if verified:
                                 notes, refused = _spawn_request_changes(
-                                    rec, result['review']['head'], summary, root=a.root)
+                                    rec, result['review']['head'], summary, root=a.root, cfg=reap_cfg)
                             else:
                                 notes, refused = _spawn_disarm_changes(rec, root=a.root)
                             summary = "\n".join([summary.rstrip(), "", *notes,
@@ -13287,6 +13362,10 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             problems.extend(_spawn_post_queued_review_comments(a, reap_cfg))
         except (eph.Refused, OSError, ValueError) as error:
             problems.append(f"queued verdict comments unproved ({type(error).__name__})")
+        try:
+            problems.extend(_spawn_tell_queued_held_changes(a, reap_cfg, panes))
+        except (eph.Refused, OSError, ValueError) as error:
+            problems.append(f"queued held draft notices unproved ({type(error).__name__})")
 
     def end(name, verdict, cause):
         try:

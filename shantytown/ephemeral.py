@@ -7348,6 +7348,8 @@ def report_head(rec: dict) -> str:
             f"attempt {rec.get('attempt', 1)}): {r['verdict'].upper()}")
     if rec.get("review_capped"):
         head += " (review cap reached, lead intervention required)"
+    if held := held_changes(rec):
+        head += f" ({held})"
     if r.get("delivered_with_residuals"):
         head += " (delivered with residuals)"
     if r["cause"] != "report":
@@ -7471,27 +7473,45 @@ def result_recipient(rec: dict, *, card_of=None, is_up=None,
 
 #: Jobs the PR lifecycle drives: a review verdict, a landing and a CI repair.
 #: Their results already act on the PR in code (an APPROVE arms the merge, a
-#: REQUEST-CHANGES dispatches the fix round, the drain recruits the next job).
+#: REQUEST-CHANGES dispatches the fix round unless the PR is a held draft, the
+#: drain recruits the next job).
 #: Leads were woken for every one of them anyway and spent turns re-verifying
 #: approvals, re-reading heads and waiting on CI that nothing asked them to do.
 LIFECYCLE_JOBS = ("review", "merge", "triage")
 #: Where a lifecycle result goes: nowhere but its record, the lead, or the
 #: administrator.
 LIFECYCLE, TO_LEAD, TO_ADMINISTRATOR = "lifecycle", "lead", "administrator"
+#: A review's `held_changes`: why the lifecycle does not act on its change
+#: request, and what the owner is told. It recruits no job for a draft, so three
+#: change requests on held drafts were filed as handled and nobody heard of them.
+#: HELD_QUEUED: a job whose process may not call the forge leaves the read, and
+#: with it the notice, to the controller's next reap pass.
+HELD_DRAFT, HELD_UNKNOWN, HELD_QUEUED = "held-draft", "UNKNOWN", "queued"
+HELD_CHANGES = {
+    HELD_DRAFT: "held draft, no automatic repair starts, owner action required",
+    HELD_UNKNOWN: "draft state UNKNOWN, check that a repair starts",
+}
+
+
+def held_changes(rec: dict) -> str:
+    """What the owner of a change request on a held draft must know, else ""."""
+    if (rec.get("result") or {}).get("verdict") != "request-changes":
+        return ""
+    return HELD_CHANGES.get(rec.get("held_changes"), "")
 
 
 def lifecycle_route(rec: dict) -> str | None:
     """How a PR-lifecycle job's result is routed; None for every other job.
 
     A lead hears only what needs its decision: the review cap is exhausted, the
-    job ended BLOCKED, the landing was refused or belongs to another host, or the
-    fix round was refused. A
+    job ended BLOCKED, the landing was refused or belongs to another host, the
+    fix round was refused, or the PR is a held draft and no fix round starts. A
     job that FAILED (crashed, timed out, never reported) is a fleet-health fact
     for the administrator, not a PR decision for a lead. Everything else is
     consumed by the lifecycle and kept on the item and in the job ledger."""
     if rec.get("job") not in LIFECYCLE_JOBS:
         return None
-    if rec.get("review_capped") or rec.get("lifecycle_refusal"):
+    if rec.get("review_capped") or rec.get("lifecycle_refusal") or held_changes(rec):
         return TO_LEAD
     # "elsewhere": a review-only host approved; nothing here lands it, so a
     # lead must hand it to the landing host or it stays open unseen. "held": an
@@ -7633,6 +7653,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         except Exception:  # Missing crew information falls back to the job's supervisor.
             to = rec["administrator"]
         why = "review cap reached, lead intervention required"
+    if held := held_changes(rec):
+        why = f"{why}; {held}" if why else held
     escalation = failed and (spawner in paused or to in paused)
     if escalation:
         origin = spawner if spawner in paused else to
@@ -8585,6 +8607,48 @@ def launch_requeued(result: dict) -> bool:
     return result.get("cause") == "launch requeued" and result.get("verdict") == "failed"
 
 
+def deliver_result(root, rec: dict, *, persist_event, comment, card_of, is_up, wake,
+                   assignee_of) -> list[str]:
+    """notify() under this deployment's pause, wake and bundle settings."""
+    from .config import load_or_default
+    cfg, _ = load_or_default(root)
+    return notify(
+        rec, persist_event=persist_event, comment=comment, card_of=card_of,
+        is_up=is_up, wake=wake, assignee_of=assignee_of,
+        paused=cfg.ephemeral.paused_agents, legacy=cfg.ephemeral.legacy_job_wakes,
+        bundle=(root, cfg.notice_bundle, (card_of, is_up, wake)) if cfg.notice_bundle.agents else None)
+
+
+def deliver_untold(root, rec: dict, *, events, wake, **route) -> tuple[bool, list[str]]:
+    """Deliver a result after its job ended, unless it was told already.
+    Returns (told, problems); raises when the delivery records are unreadable.
+
+    The records answer, never the roster: a requester that was down at the
+    ending and back at this pass looked told and was not, and one that was told
+    and then left got a second notice sent to somebody else."""
+    from . import notice_bundle
+    name = rec["name"]
+    once = _wake_once(root, name, wake) if wake is not None else None
+
+    def told():
+        return events.keyed(f"ephemeral:{name}:result") or notice_bundle.has_result(root, name)
+
+    event = told()
+    if not event:
+        problems = deliver_result(root, rec, persist_event=events.persist,
+                                  comment=lambda item, body: None, wake=once, **route)
+        # Without a problem nothing was lost: a startup incident owns the
+        # administrator's copy and leaves no record here.
+        return bool(told()) or not problems, problems
+    if event is not True and once is not None and event.to != rec["administrator"]:
+        # A pass can stop between its event and its wake. The claim inside makes
+        # this a no-op for a wake that was tried.
+        from .config import load_or_default
+        if event.to not in load_or_default(root)[0].ephemeral.paused_agents:
+            events.deliver_once(event, lambda: once(event.to, wake_text(rec)))
+    return True, []
+
+
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
@@ -8703,13 +8767,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 f"report evidence not on the item yet ({cause}); the next tick tries again"
                 if receipt.get('state') == 'not-written' else
                 f"report evidence UNKNOWN ({cause}); inspect before retrying")
-    from .config import load_or_default
-    cfg, _ = load_or_default(root)
-    problems = group_problems + evidence_problems + notify(
-        rec, persist_event=persist_event, comment=comment, card_of=card_of,
-        is_up=is_up, wake=wake, assignee_of=assignee_of,
-        paused=cfg.ephemeral.paused_agents, legacy=cfg.ephemeral.legacy_job_wakes,
-        bundle=(root, cfg.notice_bundle, (card_of, is_up, wake)) if cfg.notice_bundle.agents else None)
+    problems = group_problems + evidence_problems + deliver_result(
+        root, rec, persist_event=persist_event, comment=comment, card_of=card_of,
+        is_up=is_up, wake=wake, assignee_of=assignee_of)
     if create_evidence is None:
         from .job_evidence import requires_alert_evidence
         if requires_alert_evidence(rec):
