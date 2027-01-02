@@ -10,7 +10,7 @@ from subprocess import CompletedProcess
 import pytest
 
 from test_pr_auto_merge import HEAD
-from test_review_changes_binding import JOB, ReviewForge
+from test_review_changes_binding import JOB, ReviewForge, a_for
 
 from shantytown import cli, ephemeral as eph, pr_auto_merge, review_hold
 
@@ -99,7 +99,7 @@ def test_no_ledger_root_says_unknown_not_held():
 def test_approve_at_the_current_head_removes_only_sts_own_hold(tmp_path):
     f = ReviewForge()
     refuse(f, tmp_path)
-    notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert problem == "" and labels(f) == []
     assert any("removed the hold label st set" in n for n in notes)
     assert review_hold.read_record(tmp_path, "o/n", 7) is None
@@ -108,8 +108,8 @@ def test_approve_at_the_current_head_removes_only_sts_own_hold(tmp_path):
 def test_approve_at_a_newer_head_removes_sts_hold(tmp_path):
     f = ReviewForge()
     refuse(f, tmp_path)
-    f.info["head"]["sha"] = NEW
-    _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, NEW, gh=f.gh, run=f.run)
+    f.info["head"]["sha"] = f.node["headRefOid"] = NEW
+    _notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, NEW, gh=f.gh, run=f.run)
     assert problem == "" and labels(f) == []
 
 
@@ -117,7 +117,7 @@ def test_approve_at_an_older_head_keeps_the_hold(tmp_path):
     f = ReviewForge()
     refuse(f, tmp_path)
     f.info["head"]["sha"] = NEW
-    notes, _ = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    notes, _ = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert labels(f) == ["hold"] and any("hold kept" in n for n in notes)
 
 
@@ -128,7 +128,7 @@ def test_a_persons_hold_stays_after_approve(tmp_path):
     assert problem == "" and f.label_writes == []
     assert any("did not set" in n for n in notes)
     assert review_hold.read_record(tmp_path, "o/n", 7) is None
-    notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert (notes, problem) == ([], "") and labels(f) == ["hold"]
 
 
@@ -137,7 +137,7 @@ def test_a_hold_set_again_by_someone_else_stays_after_approve(tmp_path):
     refuse(f, tmp_path)
     # A person removed st's label and set their own: a newer labelling event.
     f.events.append({"id": 5000, "event": "labeled", "label": {"name": "hold"}})
-    notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert problem == "" and labels(f) == ["hold"]
     assert any("not st's to remove" in n for n in notes)
     assert not any(kind == "remove" for kind, _ in f.label_writes)
@@ -147,7 +147,7 @@ def test_unreadable_labels_at_approve_keep_the_hold_and_say_unknown(tmp_path):
     f = ReviewForge()
     refuse(f, tmp_path)
     f.info["labels"] = None
-    _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    _notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert problem.startswith("hold release UNKNOWN") and "the hold stays" in problem
     assert review_hold.read_record(tmp_path, "o/n", 7) is not None
 
@@ -163,7 +163,7 @@ def test_a_second_refusal_under_sts_own_hold_says_the_record_is_kept(tmp_path):
                for n in notes)
     assert review_hold.read_record(tmp_path, "o/n", 7) == first
     # The kept record still lets the approve remove st's own hold.
-    _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    _notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert problem == "" and labels(f) == []
 
 
@@ -173,7 +173,7 @@ def test_a_hold_labelled_by_another_login_is_never_released(tmp_path):
     assert review_hold.read_record(tmp_path, "o/n", 7)["actor"] == "operator"
     # Same event id st recorded, but the forge says another account made it.
     f.events[-1]["actor"] = {"login": "someone-else"}
-    notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert problem == "" and labels(f) == ["hold"]
     assert any("not st's to remove" in n for n in notes)
     assert not any(kind == "remove" for kind, _ in f.label_writes)
@@ -187,7 +187,7 @@ def test_a_labelling_by_another_login_records_no_claim(tmp_path):
     notes, _ = refuse(f, tmp_path)
     assert review_hold.read_record(tmp_path, "o/n", 7)["event"] is None
     assert any("st will not remove this hold itself" in n for n in notes)
-    notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert problem == "" and labels(f) == ["hold"]
 
 
@@ -196,7 +196,7 @@ def test_an_unreadable_own_login_at_approve_keeps_the_hold(tmp_path):
     refuse(f, tmp_path)
     real = f.gh
     f.gh = lambda path: {} if path == "user" else real(path)
-    _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    _notes, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert problem.startswith("hold release UNKNOWN") and labels(f) == ["hold"]
     assert review_hold.read_record(tmp_path, "o/n", 7) is not None
 
@@ -208,7 +208,7 @@ def test_approval_does_not_release_an_ambiguous_hold(tmp_path, change):
     refuse(f, tmp_path)
     f.info.update(change)
     for _ in range(2):
-        cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+        cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=f.gh, run=f.run)
     assert "hold" in labels(f)
     assert not any(kind == "remove" for kind, _ in f.label_writes)
 
@@ -230,6 +230,6 @@ def test_incomplete_or_replaced_label_history_never_releases(tmp_path, change):
         elif change == "duplicate-id":
             event["id"] = original["id"]
         forge.events.append(event)
-    cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=forge.gh, run=forge.run)
+    cli._spawn_release_own_hold(a_for(tmp_path), JOB, HEAD, gh=forge.gh, run=forge.run)
     assert labels(forge) == ["hold"]
     assert not any(kind == "remove" for kind, _ in forge.label_writes)

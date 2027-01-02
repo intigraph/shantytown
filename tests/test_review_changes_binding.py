@@ -7,7 +7,9 @@ saw no blocking review. Each check below is shown refusing, and each refusal
 has a control that shows the same fixture still arms or posts when it should.
 """
 from forge_fixtures import GITHUB
+from datetime import datetime, timezone
 import json
+import time
 from subprocess import CompletedProcess
 from types import SimpleNamespace
 
@@ -39,11 +41,33 @@ class ReviewForge(Forge):
         if path.startswith("repos/o/n/issues/7/events?per_page=100&page="):
             page = int(path.rsplit("=", 1)[1])
             return self.events[(page - 1) * 100:page * 100]
+        if path.startswith("repos/o/n/issues/7/comments?per_page=100&page="):
+            page = int(path.rsplit("=", 1)[1])
+            return self.issue_comments[(page - 1) * 100:page * 100]
+        if path == "repos/o/n/pulls/7":
+            return {**super().gh(path), "comments": len(self.issue_comments)}
         prefix = "repos/o/n/pulls/7/reviews/"
         if path.startswith(prefix):
             rid = int(path[len(prefix):])
             return next(r for r in self.reviews if r["id"] == rid)
         return super().gh(path)
+
+    def label_event(self, what, name):
+        """Every label write leaves one with its time, a removal by st as well."""
+        self.events.append({"id": 900 + len(self.events), "event": what, "label": {"name": name},
+                            "created_at": self.stamp(),
+                            "actor": {"login": self.login}})
+
+    @staticmethod
+    def stamp():
+        """The forge's own clock, in whole seconds. A test moves it with time.time."""
+        return datetime.fromtimestamp(int(time.time()), timezone.utc).isoformat()
+
+    def comment(self, body, at=None, **over):
+        at = at or self.stamp()
+        self.issue_comments.append({**dict(
+            id=len(self.issue_comments) + 1, body=body, user={"login": self.login},
+            author_association="MEMBER", created_at=at, updated_at=at), **over})
 
     def run(self, argv, **kw):
         if argv[:2] == ["gh", "api"] and "-X" in argv:
@@ -51,8 +75,13 @@ class ReviewForge(Forge):
             payload = json.loads(kw.get("input") or "null")
             if method == "DELETE" and path == "repos/o/n/issues/7/labels/hold":
                 self.label_writes.append(("remove", None))
+                if any(x["name"] == "hold" for x in self.info["labels"]):
+                    self.label_event("unlabeled", "hold")
                 self.info["labels"] = [x for x in self.info["labels"] if x["name"] != "hold"]
                 return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
+            if method == "POST" and path == "repos/o/n/issues/7/comments":
+                self.comment(payload["body"])
+                return CompletedProcess(argv, 0, json.dumps(self.issue_comments[-1]), "")
             if method == "POST" and path == "repos/o/n/pulls/7/reviews":
                 self.posted.append(payload)
                 if self.post_reply is not None:
@@ -67,9 +96,7 @@ class ReviewForge(Forge):
                 for name in payload["labels"]:
                     if name not in {x["name"] for x in self.info["labels"]}:
                         self.info["labels"].append({"name": name})
-                        self.events.append({"id": 900 + len(self.events), "event": "labeled",
-                                            "label": {"name": name},
-                                            "actor": {"login": self.login}})
+                        self.label_event("labeled", name)
                 return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
             if method == "PUT" and path.endswith("/dismissals"):
                 rid = int(path.split("/")[-2])
@@ -537,7 +564,7 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
                         lambda item, body: pointers.append((item, body)))
     monkeypatch.setattr(cli, "_spawn_clear_own_changes", lambda *a: ([], ""))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw: ("armed", "test"))
-    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a: ("merged", "test"))
+    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a, **kw: ("merged", "test"))
     posted = []
     monkeypatch.setattr(cli, "_spawn_disarm_changes", lambda *a, **kw: ([], ""))
     monkeypatch.setattr(cli, "_spawn_gh_write", lambda argv, payload, run:

@@ -337,7 +337,8 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
 
     `waiting`: the "Waiting for merge" comments on the items whose external
     reference is exactly `address`. `run`: the result record of `job`, the job
-    whose branch the pull request is from. The caller decides which of them
+    whose branch the pull request is from, with `at`, when st wrote it (None when
+    the board does not say). The caller decides which of them
     prove anything. Both are exact lookups, never a text search of the board.
     """
     branches = []
@@ -350,9 +351,9 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
         if job:
             branches.append(
                 f"{{ GRAPH {_iri(graph)} {{ ?r <{SCHEMA}name> {json.dumps('Ephemeral run result: ' + job)} ; "
-                f"<{SCHEMA}creator> ?a ; <{SCHEMA}isPartOf> ?i ; <{SCHEMA}description> ?text }} "
-                f'BIND("run" AS ?kind) }}')
-    rows = _query(proof, "SELECT ?kind (STR(?i) AS ?item) (STR(?a) AS ?author) ?text WHERE { "
+                f"<{SCHEMA}creator> ?a ; <{SCHEMA}isPartOf> ?i ; <{SCHEMA}description> ?text . "
+                f'OPTIONAL {{ ?r <{SCHEMA}dateCreated> ?at }} }} BIND("run" AS ?kind) }}')
+    rows = _query(proof, "SELECT ?kind (STR(?i) AS ?item) (STR(?a) AS ?author) (STR(?at) AS ?created) ?text WHERE { "
                   + " UNION ".join(branches) + " } LIMIT 200", timeout)["rows"]
     if len(rows) >= 200:
         raise ValueError("pull request record row budget reached")
@@ -362,10 +363,19 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
                 or not all(isinstance(row.get(key), str) for key in ("item", "author", "text"))
                 or not row["item"].startswith(SEEDS + "item/")):
             raise ValueError("unexpected pull request record")
-        records.append(dict(kind=row["kind"], text=row["text"],
+        records.append(dict(kind=row["kind"], text=row["text"], at=_written(row.get("created")),
                             item=unquote(row["item"].removeprefix(SEEDS + "item/")),
                             author=unquote(row["author"].removeprefix(SEEDS + "principal/"))))
     return Answer.complete_read(records, how="Seeds records of one exact pull request address")
+
+
+def _written(value) -> float | None:
+    """A creation time as a Unix time; None when the record has no usable one."""
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return at.timestamp() if at.tzinfo else None
 
 
 @declared_read_operation("review-results")

@@ -386,9 +386,12 @@ def test_policy_is_off_when_absent_or_disabled_and_strict_when_on(signed, tmp_pa
     path.chmod(0o600)
     assert load() is None
     body = {'schema': de.SCHEMA, 'enabled': True, **vars(signed.policy)}
+    assert body.pop('administrator') == ''                    # an ordinary executor is not the administrator
     path.write_text(json.dumps(body))
     assert load() == signed.policy
-    for broken in ({'extra': 'x'}, {'execution_graph': 'urn:g:items'}, {'cose_key': 'a501'}):
+    path.write_text(json.dumps({**body, 'administrator': 'chief'}))
+    assert load().administrator == 'chief'
+    for broken in ({'extra': 'x'}, {'administrator': ''}, {'administrator': ['chief']}, {'execution_graph': 'urn:g:items'}, {'cose_key': 'a501'}):
         path.write_text(json.dumps({**body, **broken}))
         with pytest.raises(ValueError):
             load()

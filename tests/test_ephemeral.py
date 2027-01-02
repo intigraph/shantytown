@@ -1133,6 +1133,8 @@ def _pr(**kw):
     return pr
 
 
+#: The label history that every landing reads; nobody ever set the hold label here.
+NO_HOLD_EVENT = "repos/o/n/issues/5/events?per_page=100&page=1"
 GOOD_REVIEW = [{"user": {"login": "rev"}, "state": "APPROVED", "commit_id": HEAD}]
 GREEN = [{"name": "ci", "status": "completed", "conclusion": "success"}]
 
@@ -1273,7 +1275,7 @@ def _timeout(*_a, **_k):
 def test_guarded_merge_reads_the_repos_review_mode_from_quipu(store, reader, merged):
     root, _panes, _launched = store
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": [],
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], NO_HOLD_EVENT: [], "repos/o/n/pulls/5/reviews?per_page=100": [],
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran, asked = [], []
 
@@ -1301,7 +1303,7 @@ def test_guarded_merge_refuses_a_review_job_and_merges_only_when_the_gate_passes
     root, _panes, _launched = store
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
     monkeypatch.setenv("SHANTY_AGENT", rec["name"])
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], NO_HOLD_EVENT: [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran = []
 
@@ -1327,7 +1329,7 @@ def test_guarded_merge_records_decisions_without_changing_outcome(
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
     info = _pr(draft=refused)
     reads = {"repos/o/n/pulls/5": info,
-             "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+             "repos/o/n/issues/5/comments?per_page=100": [], NO_HOLD_EVENT: [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
     a = cli._parse_args(["--root", str(root), "agent", "spawn", "--merge", "--head", HEAD])
@@ -3918,7 +3920,7 @@ def test_spawn_never_rewrites_an_existing_role_artifact(store, monkeypatch):
 
 def _guarded(root):
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], NO_HOLD_EVENT: [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     a = cli._parse_args(["--root", str(root), "agent", "spawn", "--merge", "--head", HEAD])
     a.root = root

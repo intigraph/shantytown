@@ -7,6 +7,7 @@ in-memory forge. The refusals share one fixture with the release they refuse, so
 each shows a no where the same call would otherwise act.
 """
 import json
+import time
 from datetime import datetime, timezone
 from subprocess import CompletedProcess
 from types import SimpleNamespace
@@ -15,13 +16,14 @@ import pytest
 
 from test_pr_auto_merge import HEAD
 from test_pr_hold import GUARD_CHANGE, HOLD_LIST, ending, existing, parse_hold  # noqa: F401
+from test_review_gate import live, record, review
 from test_review_changes_binding import (  # noqa: F401
     JOB, ReviewForge, a_for, no_identity_service, signed)
 from test_task_checkpoint import source  # noqa: F401
 from test_task_publication import repair  # noqa: F401
 
 from shantytown import cli, ephemeral as eph, hold_comment, pr_auto_merge, pr_hold, review_hold
-from shantytown import forge_lifecycle, task_publication as pub
+from shantytown import files, forge_lifecycle, review_handoff, task_publication as pub
 
 NEW = "d" * 40
 AUTHOR = "eph-task-abc123"
@@ -47,7 +49,7 @@ class DraftForge(ReviewForge):
         self.say(hold_words())
 
     def labelled(self, number, login=None):
-        return {"id": number, "event": "labeled", "label": {"name": "hold"},
+        return {"id": number, "event": "labeled", "label": {"name": "hold"}, "created_at": self.stamp(),
                 "actor": {"login": login or self.login}}
 
     def say(self, body, login=None):
@@ -151,6 +153,15 @@ def test_any_other_hold_records_no_release(ending, change):  # noqa: F811
     assert "until a person lifts the hold" in note
 
 
+@pytest.mark.parametrize("words", ["opens with hold", "opens as a draft with hold",
+                                   "Open the PR as a draft and add the label `hold`"])
+def test_any_words_that_ask_for_a_hold_outlast_the_review(words):
+    listed = pr_hold.PathReason("it changes a listed path")
+    listed.release = pr_hold.INDEPENDENT_REVIEW
+    assert pr_hold.policy(pr_hold.asked("a plain brief"), None, listed)["release"] == "independent-review"
+    assert "release" not in pr_hold.policy(pr_hold.asked(words), None, listed)
+
+
 def test_a_requested_draft_is_not_released_by_a_review():
     because = pr_hold.PathReason("it changes a, listed in b")
     because.release = pr_hold.INDEPENDENT_REVIEW
@@ -201,6 +212,49 @@ def test_the_attended_report_and_the_mailbox_take_the_same_step(tmp_path, monkey
                     (("o/n", 7, HEAD), dict(review_job=None, approval=JOB))]
 
 
+@pytest.fixture
+def land(tmp_path, monkeypatch):
+    """One approve through the landing step that every report takes, with the real arm."""
+    signed(monkeypatch, APPROVED)
+    arm = cli._spawn_auto_merge
+
+    def go(f, **over):
+        monkeypatch.setattr(cli, "_gh_json", f.gh)
+        monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: arm(
+            *a, gh=f.gh, run=f.run, quipu=object(), review_reader=lambda *a, **k: [{"mode": "non-author"}], **k))
+        return cli._spawn_land_approval(a_for(tmp_path), {**JOB, **over}, HEAD)
+    return go
+
+
+SELF = dict(recruit=dict(review_handoff.RECRUIT))
+
+
+def test_only_an_approve_that_was_asked_for_opens_the_held_draft(tmp_path, land):
+    f = DraftForge()
+    author(tmp_path)
+    state, receipt = land(f, **SELF)
+    assert state == "held" and "a person lifts them" in receipt and untouched(f) and not f.calls
+    assert land(f)[0] == "auto-merge" and f.steps == ["ready", "unhold", "arm"]
+
+
+def test_a_hold_that_returns_after_the_first_look_is_not_released_either(tmp_path, land):
+    """The first look saw neither draft nor hold, so the approve went on to the arm."""
+    f = DraftForge()
+    author(tmp_path)
+    shown, reads = f.gh, []
+
+    def gh(path):
+        answer = shown(path)
+        if path == "repos/o/n/pulls/7" and not reads:
+            reads.append(path)
+            answer.update(draft=False, labels=[])
+        return answer
+    f.gh = gh
+    with pytest.raises(eph.Refused):
+        land(f, **SELF)
+    assert reads and untouched(f) and not f.calls
+
+
 def test_a_second_approve_changes_nothing(tmp_path, approve):
     f = DraftForge(); f.after = "queue"
     author(tmp_path)
@@ -223,6 +277,7 @@ def test_a_hold_after_a_fix_is_still_released_at_the_new_head(tmp_path, approve)
     ("--hold", dict(hold=True), {}),
     ("not marked", dict(policy={"release": None}), {}),
     ("not marked", dict(policy={"sources": ["manual", "protected"], "release": None}), {}),
+    ("not marked", dict(policy={"sources": ["decision"], "release": None}), {}),
     ("no job record proves", dict(policy={"node_id": "PR_other"}), {}),
     ("no job record proves", dict(policy={"base_ref": "release"}), {}),
     ("did not open it as a draft", dict(hold_={"draft": None}), {}),
@@ -336,7 +391,8 @@ def test_the_ordinary_arm_and_a_dry_run_never_release(tmp_path, approve, monkeyp
     author(tmp_path)
     with pytest.raises(eph.Refused, match="merge hold"):
         approve(f, approval=None)
-    release = review_hold.ReviewRelease(tmp_path, JOB, HEAD, gh=f.gh, run=f.run, approved=True)
+    release = review_hold.ReviewRelease(tmp_path, JOB, HEAD, gh=f.gh, run=f.run, approved=True,
+                                        stands=lambda info: "")
     with pytest.raises(eph.Refused, match="merge hold"):
         pr_auto_merge.arm("o/n", 7, HEAD, gh=f.gh, run=f.run, verdict=APPROVED, dry_run=True,
                           review_release=release)
@@ -345,10 +401,27 @@ def test_the_ordinary_arm_and_a_dry_run_never_release(tmp_path, approve, monkeyp
 
 # --- a release that stops half way -------------------------------------------------
 
-@pytest.mark.parametrize("fault", ["ready-reply-lost", "delete-reply-lost"])
-def test_a_lost_reply_is_settled_by_the_read_back(tmp_path, approve, fault):
-    f = DraftForge(fault)
+def later(monkeypatch, seconds=hold_comment.WINDOW + 1):
+    """Move the clock behind the window of every removal notice that is on the PR now."""
+    now = time.time
+    monkeypatch.setattr(time, "time", lambda: now() + seconds)
+
+
+def test_a_lost_reply_is_settled_by_the_read_back(tmp_path, approve):
+    f = DraftForge("ready-reply-lost")
     author(tmp_path)
+    assert approve(f)[0] == "auto-merge" and f.steps == ["ready", "unhold", "arm"]
+
+
+def test_a_lost_reply_to_the_removal_waits_for_the_end_of_the_window(tmp_path, approve, monkeypatch):
+    """The label is gone, and nobody knows whether this or a later removal is still on its way."""
+    f = DraftForge("delete-reply-lost")
+    author(tmp_path)
+    for _ in range(2):
+        with pytest.raises(eph.Refused, match="may still arrive until"):
+            approve(f)
+        assert f.steps == ["ready", "unhold"] and "hold" not in f.names
+    later(monkeypatch)
     assert approve(f)[0] == "auto-merge" and f.steps == ["ready", "unhold", "arm"]
 
 
@@ -361,27 +434,34 @@ def test_a_stop_before_the_label_leaves_the_pr_held(tmp_path, approve, fault):
     assert "hold" in f.names and f.steps == ["ready"]
 
 
-def test_a_repeat_finishes_a_release_that_stopped_at_the_label(tmp_path, approve):
+def test_a_repeat_finishes_a_release_that_stopped_at_the_label(tmp_path, approve, monkeypatch):
     f = DraftForge("delete-refused")
     author(tmp_path)
     with pytest.raises(eph.Refused, match="still reads back.*hold label is on the PR again"):
         approve(f)
     assert f.info["draft"] is False and "hold" in f.names and "arm" not in f.steps
     f.fault, f.steps = None, []
-    state, receipt = approve(f)
-    assert state == "auto-merge" and f.steps == ["unhold", "arm"]
-    assert "marked the draft ready" not in receipt
+    # The first removal got no clear answer, so it can still arrive.
+    with pytest.raises(eph.Refused, match="may still arrive until"):
+        approve(f)
+    assert f.steps == ["unhold"] and "hold" not in f.names
+    later(monkeypatch)
+    assert approve(f)[0] == "auto-merge" and f.steps == ["unhold", "arm"]
 
 
-def test_a_head_that_moves_with_the_label_is_held_again(tmp_path, approve):
+def test_a_head_that_moves_with_the_label_is_held_again(tmp_path, approve, monkeypatch):
     f = DraftForge("head-moved-after-delete")
     author(tmp_path)
     with pytest.raises(eph.Refused, match="head moved.*hold label is on the PR again"):
         approve(f)
     assert "hold" in f.names and "arm" not in f.steps
     # It is a review's own hold now, so the approve of the new head removes it.
-    f.fault = None
-    note, problem = review_hold.release(tmp_path, JOB, NEW, gh=f.gh, run=f.run)
+    f.fault, f.node["headRefOid"] = None, NEW
+    # Not before the window of the first removal is over: in it the new label would look used up.
+    (note,), problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, NEW, gh=f.gh, run=f.run)
+    assert not problem and "approve again after" in note and "hold" in f.names
+    later(monkeypatch)
+    note, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, NEW, gh=f.gh, run=f.run)
     assert not problem and "hold" not in f.names, note
 
 
@@ -407,9 +487,10 @@ def test_a_persons_hold_that_lands_after_the_release_stops_the_arm(tmp_path, app
         return ""
 
     monkeypatch.setattr(cli, "_spawn_veto", lambda *a, **k: veto)
-    with pytest.raises(eph.Refused, match="has a merge hold"):
+    with pytest.raises(eph.Refused, match="it is on the pull request"):
         approve(f)
     assert f.steps == ["ready", "unhold"] and "hold" in f.names
+    assert review_hold.read_record(tmp_path, "o/n", 7) is None
 
 
 def test_a_refused_arm_after_the_release_says_what_is_left(tmp_path, approve):
@@ -438,8 +519,13 @@ def sweep(tmp_path, monkeypatch):
     notes, landed = [], []
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor=None: lambda item, body: notes.append(body))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("armed on the other forge"))
-    monkeypatch.setattr(forge_lifecycle, "land",
-                        lambda *a: landed.append(a) or ("merged", "landed at the pinned head"))
+
+    def land(*a, reviews, required, checkout, records):
+        # The first question of the real one, which test_required_review runs whole.
+        forge_lifecycle.refuse_rejected(*a, reviews)
+        landed.append(a)
+        return "merged", "landed at the pinned head"
+    monkeypatch.setattr(forge_lifecycle, "land", land)
     cfg = SimpleNamespace(ephemeral=SimpleNamespace(forge_review_token_ref="file:/none"), env={})
     return SimpleNamespace(notes=notes, landed=landed, run=lambda: cli._spawn_post_queued_review_comments(
         SimpleNamespace(root=tmp_path), cfg))
@@ -457,7 +543,7 @@ def test_a_refused_late_landing_is_reported_and_not_repeated(tmp_path, sweep, mo
     queued(tmp_path)
     calls = []
 
-    def refuse(*a):
+    def refuse(*a, **kw):
         calls.append(a)
         raise eph.Refused("forge combined status is not complete green")
     monkeypatch.setattr(forge_lifecycle, "land", refuse)
@@ -481,6 +567,50 @@ def test_a_late_comment_lands_nothing_else(tmp_path, sweep, change):
     assert not sweep.landed
 
 
+@pytest.fixture
+def recorded(tmp_path):
+    """Write one finished review of this pull request to the tracker of the sweep."""
+    tracker = files.FilesTracker(tmp_path / "items")
+    item = tracker.create("the work item").id
+    return lambda verdict, name, **over: record(
+        tracker, review(verdict, name, **{**dict(head=HEAD, repo="o/n", item=item), **over}))
+
+
+@pytest.mark.parametrize("verdict", ["request-changes", "blocked"])
+def test_a_later_recorded_rejection_stops_a_late_landing(tmp_path, sweep, recorded, verdict):
+    """The approve waited for its comment. A second review rejected the head
+    meanwhile, and only the tracker has that: the forge shows no veto."""
+    queued(tmp_path)
+    recorded("approve", JOB["name"])
+    evidence = recorded(verdict, "eph-review-ccc333")
+    (problem,) = sweep.run()
+    assert not sweep.landed and verdict.upper() in problem and f"evidence {evidence}" in sweep.notes[0]
+    assert sweep.run() == [] and not sweep.landed
+
+
+def test_an_approve_after_the_rejection_still_lands_late(tmp_path, sweep, recorded):
+    queued(tmp_path)
+    recorded("request-changes", "eph-review-ccc333")
+    recorded("request-changes", "eph-review-ddd444", head=NEW)
+    recorded("approve", JOB["name"])
+    assert sweep.run() == [] and sweep.landed == [("o/n", 7, HEAD)]
+
+
+def test_a_running_second_review_stops_a_late_landing(tmp_path, sweep, recorded):
+    queued(tmp_path)
+    recorded("approve", JOB["name"])
+    eph.write(tmp_path, live("eph-review-ccc333", head=HEAD) | dict(repo="o/n"))
+    (problem,) = sweep.run()
+    assert "review of this head not finished: eph-review-ccc333" in problem and not sweep.landed
+
+
+def test_unread_reviews_stop_a_late_landing(tmp_path, sweep, monkeypatch):
+    queued(tmp_path)
+    monkeypatch.setattr(files, "review_results", lambda *a: (_ for _ in ()).throw(OSError("store")))
+    (problem,) = sweep.run()
+    assert "UNKNOWN" in problem and "OSError: store" in problem and not sweep.landed
+
+
 @pytest.mark.parametrize("held", [dict(draft=True), dict(labels=[{"name": "hold"}])])
 def test_the_other_forge_never_releases_and_says_who_does(monkeypatch, tmp_path, held):
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -488,5 +618,6 @@ def test_the_other_forge_never_releases_and_says_who_does(monkeypatch, tmp_path,
                    head={"sha": HEAD, "repo": {"full_name": "o/n"}},
                    base={"repo": {"full_name": "o/n"}}), **held}
     with pytest.raises(eph.Refused, match="a person marks it ready and lifts the hold"):
-        forge_lifecycle.land("o/n", 7, HEAD, request=lambda path: info,
+        forge_lifecycle.land("o/n", 7, HEAD, request=lambda path: info, checkout=None, records=tmp_path,
+                             reviews=lambda *a: pytest.fail("asked"), required=lambda *a: pytest.fail("asked"),
                              run=lambda *a, **k: pytest.fail("ran the helper"))

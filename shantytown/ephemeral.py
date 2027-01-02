@@ -7357,9 +7357,36 @@ def report_head(rec: dict) -> str:
     return head
 
 
+def launch_hold(rec: dict) -> str:
+    """What the headline of a shared result says about the launch, or "".
+
+    Another host sees only that result. A --hold job that opened its own pull
+    request and then failed left no word of the hold in it, and that host merged
+    the head unreviewed. On the headline, because only st writes there. The kind
+    says what the hold waits for: an approve ends one of them, and no other."""
+    if not source_job(rec):
+        return ""
+    from .hold_release import stated_kind
+    kind = stated_kind(rec.get("hold_details"))
+    return "; launch hold: " + (("yes" + (f", kind {kind}" if kind else "")) if rec.get("hold") is True else "no")
+
+
+def review_origin(rec: dict) -> str:
+    """What the headline of a shared review result says about who wanted it, or "".
+
+    An approve of a review that st started by itself (review_handoff) ends no hold.
+    Another host could not tell it from one that somebody had asked for."""
+    from .review_handoff import dispatched
+    return f"; review asked for: {'no' if dispatched(rec) else 'yes'}" if rec.get("job") == "review" else ""
+
+
 def report_text(rec: dict) -> str:
     r = rec["result"]
-    text = report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    # The job's own words must not look like a line that st appends below: when
+    # st had none to append, the job's line was the last one and was believed.
+    summary = re.sub(r"(?m)(^|(?<=\r))(?=(?:Publication|End publication): "
+                     r"|[^\r\n]*; (?:launch hold|review asked for): )", "> ", r["summary"] or "")
+    text = report_head(rec) + launch_hold(rec) + review_origin(rec) + ("\n\n" + summary if summary else "")
     if mini := rec.get('mini_outcome'):
         text += '\n\nMini lifecycle: ' + json.dumps(mini, sort_keys=True)
     if diagnostic := rec.get('exit_diagnostics'):

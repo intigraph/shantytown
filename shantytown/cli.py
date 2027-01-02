@@ -5671,16 +5671,36 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
     return problems
 
 
-def _spawn_land_approval(a, rec, head, *, review_job=None):
-    """The landing step of one verified approve, on the forge its record names."""
-    if providers.for_record(rec).native_landing:
-        from .forge_lifecycle import land
-        return land(rec["repo"], rec["pr"], head)
+def _spawn_approving(rec, head, *, asked):
+    """The approve of a review job in the form of review_gate.recorded, before its
+    result is on the tracker."""
+    return dict(job=rec.get("name"), evidence=None, verdict="approve", head=head, asked=asked,
+                at=(rec.get("result") or {}).get("at") or time.time())
+
+
+def _spawn_land_approval(a, rec, head, *, review_job=None, late=False):
+    """The landing step of one verified approve, on the forge its record names.
+
+    `late`: the job has ended, so the tracker has its approve, or a failed write
+    that an approve must not hide."""
     from . import review_handoff
-    if kept := review_handoff.landing_held(rec, _gh_json):
+    if kept := review_handoff.landing_held(rec, lambda path: _lifecycle_api(rec)(path)):
         return "held", kept
+    # A review that st asked for by itself is an opinion on the head, and it releases
+    # nothing: not a label here, and not a hold that only a job's record still shows.
+    releases = not review_handoff.dispatched(rec)
+    if providers.for_record(rec).native_landing:
+        from . import pr_events as pe
+        from .forge_lifecycle import land
+        ev = {**rec, "head": head}
+        approving = None if late else _spawn_approving(rec, head, asked=releases)
+        return land(rec["repo"], rec["pr"], head,
+                    reviews=_landing_reviews(a, ev, _spawn_verdict_policy(a)[1], approving),
+                    required=_landing_required(a, ev, approving),
+                    checkout=_spawn_checkout({"repo": rec["repo"]}),
+                    records=pe.ledger_path(a.root).parent / "pr-risk-records")
     return _spawn_auto_merge(a, rec["repo"], rec["pr"], head, review_job=review_job,
-                             approval=None if review_handoff.dispatched(rec) else rec)
+                             approval=rec if releases else None)
 
 
 def _spawn_land_queued_approval(a, name, problems) -> str:
@@ -5713,7 +5733,9 @@ def _spawn_land_queued_approval(a, name, problems) -> str:
         problems.append(f"{name}: queued approve not landed ({type(error).__name__})")
         return ""
     try:
-        state, receipt = _spawn_land_approval(a, rec, head)
+        # The comment can be hours late. A second review that rejected this head
+        # meanwhile may stand only on the tracker.
+        state, receipt = _spawn_land_approval(a, rec, head, late=True)
         outcome = {"state": state, "head": head, "receipt": str(receipt)[:600]}
         note = str(receipt)
     except Exception as error:  # noqa: BLE001 - the outcome is recorded, never retried
@@ -5885,15 +5907,26 @@ def _spawn_disarm_changes(rec, *, gh=None, run=None, root=None, head=None):
     return notes, "; ".join(problems)
 
 
-def _spawn_release_own_hold(root, rec, head, *, gh=None, run=None):
+def _spawn_other_holds(a, rec, head, *, gh):
+    """Which hold of this PR the asked-for approve of `rec` does not release, or "".
+
+    The question of every landing (required_review), as a function of one PR read."""
+    ev = dict(forge=providers.DEFAULT, repo=rec["repo"], pr=int(rec["pr"]), head=head, item=None)
+    state = _landing_required(a, ev, _spawn_approving(rec, head, asked=True), release_only=True, api=lambda: gh,
+                              removing=True)
+    return lambda info: state(info, None)[1]
+
+
+def _spawn_release_own_hold(a, rec, head, *, gh=None, run=None):
     """An approve at the current head removes only the hold st itself set."""
     import subprocess
     from . import review_handoff, review_hold
     # A review nobody asked for lifts no hold, st's own included.
     if providers.for_record(rec).native_landing or review_handoff.dispatched(rec):
         return [], ""
-    note, problem = review_hold.release(root, rec, head, gh=gh or _gh_json,
-                                        run=run or subprocess.run)
+    gh = gh or _gh_json
+    note, problem = review_hold.release(a.root, rec, head, gh=gh, run=run or subprocess.run,
+                                        stands=_spawn_other_holds(a, rec, head, gh=gh))
     return ([note] if note else []), problem
 
 
@@ -6175,8 +6208,10 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
         with declared_read_operation("review-policy"):
             rows = (reader or named_rows)(Path(a.root), eph.REVIEW_MODE_QUERY,
                                           {"repo": repo}, limit=8, timeout=5)
-    except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a pass
+    except Exception as error:  # noqa: BLE001 - unreadable is UNKNOWN, never a pass
         rows = None
+        if detail is not None:
+            detail["unread"] = type(error).__name__
     mode = eph.review_mode_from_rows(rows)
     if mode != "none" and pr is not None and head is not None:
         from .docs_review import exact_docs_count
@@ -6326,6 +6361,18 @@ def _spawn_veto(a, repo, pr, node_id, head, *, gh, quipu=None):
     return veto
 
 
+def _spawn_released(a, repo, pr, head, *, gh, approving=None, removing=False):
+    """Raise MergeHeld while a hold in the job records or in the label history of this head stands.
+
+    The gates above read the label, and a lost label is no release. Whether the head
+    is reviewed is theirs to say; this is the other question, directly before the
+    write, through the function that the Forgejo landings ask."""
+    from .forge_lifecycle import refuse_unreviewed
+    ev = dict(forge=providers.DEFAULT, repo=repo, pr=pr, head=head, item=None)
+    refuse_unreviewed(gh(f"repos/{repo}/pulls/{pr}"),
+                      _landing_required(a, ev, approving, release_only=True, api=lambda: gh, removing=removing))
+
+
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
                       quipu=None, review_job=None, serial_read=None, serial_selected=None,
                       approval=None):
@@ -6395,8 +6442,19 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
             return None
         return exact(_tracker(a), record["item"]).priority
 
+    stands = _spawn_veto(a, repo, pr, info.get("node_id") or "", head, gh=gh, quipu=quipu)
+
+    def veto():
+        # Asked last, so that it sees what the slow gates before it left.
+        if why := stands():
+            return why
+        _spawn_released(a, repo, pr, head, gh=gh, removing=release is not None and release.planned,
+                        approving=approval and _spawn_approving(approval, head, asked=True))
+        return ""
+
     release = None if approval is None else review_hold.ReviewRelease(
         a.root, approval, head, gh=gh, run=run or subprocess.run,
+        stands=_spawn_other_holds(a, approval, head, gh=gh),
         # Not the review mode: a repository without required reviews can still
         # hold a path for one, and that hold needs its own proof of it.
         approved=isinstance(verdict, dict) and verdict.get("approved") is True)
@@ -6407,8 +6465,7 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
                               serial_read=serial_read, serial_selected=serial_selected,
                               queue_policy=None if serial_selected else cfg.ephemeral,
                               priority=priority,
-                              veto=_spawn_veto(a, repo, pr, info.get("node_id") or "", head,
-                                               gh=gh, quipu=quipu))
+                              veto=veto)
     # Queue admission already carries the same-head GraphQL entry receipt;
     # GitHub may clear the REST arm once it enqueues the PR.
     if state in {"auto-merge", "merged"}:
@@ -6538,6 +6595,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
         print(f"  {line}; already {verdict} before this job merged; "
               f"now report --verdict {verdict}")
         return OK
+    _spawn_released(a, repo, pr, head, gh=gh)
     from . import queue_jump
     from .work_item import exact
     jumped, note = False, ''
@@ -7863,7 +7921,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             state, receipt = workflow_approval.approve(
                 a.root, a.approve_workflow, a.head, actor=actor, role_of=role_of,
                 identity_mode=identity_mode, gh=_gh_json, verdict=lambda repo, pr, node, head:
-                    _spawn_verdict_approval(a, repo, pr, node, head), dry_run=a.dry_run)
+                    _spawn_verdict_approval(a, repo, pr, node, head), dry_run=a.dry_run,
+                released=lambda repo, pr, head: _spawn_released(a, repo, pr, head, gh=_gh_json))
             print("  " + receipt)
             return OK
         ticket = getattr(a, "_ticket", None)
@@ -8049,7 +8108,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                                    "error": REVIEW_COMMENT_LANDING_HELD})
             if landable:
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
-                released, unreleased = _spawn_release_own_hold(a.root, job, a.head)
+                released, unreleased = _spawn_release_own_hold(a, job, a.head)
                 cleared, uncleared = cleared + released, "; ".join(
                     p for p in (uncleared, unreleased) if p)
                 if cleared or uncleared:
@@ -11124,11 +11183,17 @@ def _drain_events(a, discovery=None) -> int:
                         _state, receipt = land_ci_green(
                             ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
                             reviews=_landing_reviews(a, ev, cfg),
+                            required=_landing_required(a, ev),
                             checkout=_spawn_checkout({"repo": ev["repo"]}),
                             records=records_dir)
                     elif providers.for_record(ev).native_landing:
                         from .forge_lifecycle import land
-                        _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
+                        _state, receipt = land(
+                            ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
+                            reviews=_landing_reviews(a, ev, cfg),
+                            required=_landing_required(a, ev),
+                            checkout=_spawn_checkout({"repo": ev["repo"]}),
+                            records=records_dir)
                     else:
                         with capture_execution() as execution:
                             _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
@@ -11189,6 +11254,8 @@ def _drain_events(a, discovery=None) -> int:
                             pe.settle(a.root, ev, pe.MERGE_HELD, time.time(), str(error))
                         counts["held"] += 1
                         print(f"  held {label}: {error}; not merged, offered again next drain")
+                        if error.person and not _drain_held_landing(a, pe, ev, str(error)):
+                            rc = CANNOT_TELL
                         continue
                     rc = CANNOT_TELL
                     if isinstance(error, LandingSettled):
@@ -11481,6 +11548,18 @@ def _drain_landing_handoffs(a, pe, heads, *, only=None) -> bool:
     waiting = handoff.pending(a.root, heads)
     if only is not None:
         waiting = [r for r in waiting if handoff.identity(r) == handoff.identity(only)]
+    return _drain_file_landings(a, pe, waiting, "refused")
+
+
+def _drain_held_landing(a, pe, ev, why) -> bool:
+    """The same item for a head whose hold only a decision ends, once per head."""
+    from . import landing_handoff as handoff
+    rec = {**ev, "outcome": pe.MERGE_HELD, "detail": why}
+    return handoff.handed_off(a.root, rec) or _drain_file_landings(a, pe, [rec], "held")
+
+
+def _drain_file_landings(a, pe, waiting, what) -> bool:
+    from . import landing_handoff as handoff
     missing = 0
     for rec in waiting:
         label = f"{rec['repo']}#{rec['pr']}@{rec['head'][:12]}"
@@ -11497,7 +11576,7 @@ def _drain_landing_handoffs(a, pe, heads, *, only=None) -> bool:
                     pe.settle(a.root, rec, handoff.MOOT, time.time(), stale)
                 continue
             if a.dry_run:
-                print(f"  would hand off refused landing {label}")
+                print(f"  would hand off {what} landing {label}")
                 continue
             cfg, _err = config.load_or_default(Path(a.root))
             owner, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
@@ -11505,15 +11584,15 @@ def _drain_landing_handoffs(a, pe, heads, *, only=None) -> bool:
                 raise RuntimeError("no administrator card on this host")
             item, how = handoff.hand_off(a.root, rec, tracker=_tracker(a), owner=owner,
                                          now=time.time(), url=info.get("html_url"))
-            print(f"  refused landing {label}: decision {item} ({how})")
+            print(f"  {what} landing {label}: decision {item} ({how})")
         except _drain_budget_exhausted():
             raise
         except Exception as error:  # noqa: BLE001 - one board fault must not end the drain
             missing += 1
-            print(f"  ⚠ refused landing {label} has NO visible decision "
+            print(f"  ⚠ {what} landing {label} has NO visible decision "
                   f"({type(error).__name__}: {str(error)[:160]})", file=sys.stderr)
     if missing:
-        print(f"  refused landings without a visible decision: {missing}", file=sys.stderr)
+        print(f"  {what} landings without a visible decision: {missing}", file=sys.stderr)
     return not missing
 
 
@@ -11879,8 +11958,10 @@ def pe_recruit_sources():
     return pe.RECRUIT_SOURCE_NAMES
 
 
-def _landing_reviews(a, ev, cfg):
-    """The recorded and running reviews that can stop a Forgejo landing."""
+def _landing_reviews(a, ev, cfg, approving=None):
+    """The recorded and running reviews that can stop a Forgejo landing.
+
+    `approving` is the approve that this landing belongs to (review_gate.recorded)."""
     from . import review_gate
 
     def objection(repo, pr, head):
@@ -11891,8 +11972,48 @@ def _landing_reviews(a, ev, cfg):
             return f"review results UNKNOWN: tracker unavailable ({type(error).__name__})", True
         peers = {name: peer for name, peer in cfg.host_peers.items() if peer.name != cfg.host_name}
         return review_gate.objection(repo, pr, head, root=a.root, tracker=tracker, peers=peers,
-                                     forge=ev.get("forge") or "github")
+                                     forge=ev.get("forge") or "github", approving=approving)
     return objection
+
+
+def _landing_required(a, ev, approving=None, *, release_only=False, api=None, removing=False):
+    """What demands a first review of this head or still holds it, with this host's readers."""
+    from . import ephemeral as eph, pr_events as pe, required_review
+
+    def mode():
+        detail = {}
+        value = _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
+                                   gh=lambda path: _lifecycle_api(ev)(path), detail=detail)
+        if value == "none":
+            return ""
+        if detail.get("unread"):
+            raise required_review.Unread(f"stored query {eph.REVIEW_MODE_QUERY}: {detail['unread']}")
+        return f"the review policy of {ev['repo']} is {value}"
+
+    def state(info, git):
+        writer = pe.job_of_branch((info.get("head") or {}).get("ref"))
+
+        def wrote(row):
+            return (row.get("job") != "review" and row.get("repo") == ev["repo"]
+                    and (row.get("name") == writer or str(row.get("pr")) == str(ev["pr"])))
+
+        def records():
+            unreadable = []
+            found = eph.records(a.root, include_archive=True, where=wrote, only=wrote, unreadable=unreadable)
+            if unreadable:
+                raise required_review.Unread("job ledger unreadable: " + ", ".join(unreadable[:3]))
+            return found
+
+        def role_of(name):
+            try:
+                card = _registry(a).get(name)
+            except LookupError:
+                return None                     # not on the crew, so no manager of it
+            return None if getattr(card, "retired", None) else card.role
+        return required_review.state(ev, info, git=git, mode=mode, records=records,
+                                     tracker=lambda: _tracker(a), approving=approving, role_of=role_of,
+                                     api=api or (lambda: _lifecycle_api(ev)), release_only=release_only, removing=removing)
+    return state
 
 
 def _rejection_over(a):
@@ -13256,7 +13377,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
                             released, unreleased = _spawn_release_own_hold(
-                                a.root, rec, result['review']['head'])
+                                a, rec, result['review']['head'])
                             cleared, uncleared = cleared + released, "; ".join(
                                 p for p in (uncleared, unreleased) if p)
                             if cleared or uncleared:

@@ -31,7 +31,11 @@ LIST = ".github/hold-paths.txt"
 #: nothing else. A repository whose list does not say so keeps a manual hold.
 RELEASE_LINE = "# release: independent-review"
 INDEPENDENT_REVIEW = "independent-review"
-_ASKED = re.compile(r"\bopens\s+with\s+hold\b", re.IGNORECASE)
+#: "opens with hold", and the ways people wrote it that the first pattern missed:
+#: "opens as a draft with hold", "open the pull request as a draft and add the label `hold`".
+_ASKED = re.compile(
+    r"\bopens?\s+(?:(?:the|this|your|its|a)\s+)?(?:(?:pull\s+request|PR)\s+)?(?:as\s+(?:a\s+)?draft\s+)?"
+    r"(?:with|and\s+(?:add|set))\s+(?:(?:the|a)\s+)?(?:label\s+)?[`\"']?hold\b", re.IGNORECASE)
 
 
 def wanted(rec):
@@ -83,9 +87,14 @@ def explanation(details, because, release=""):
     return dict(DEFAULT, reason="requires manual clearance after review")
 
 
+def asks(text):
+    """The words in this text that ask for a held pull request, as a match or None."""
+    return _ASKED.search(text)
+
+
 def asked(*texts):
     """Whether a work item or a brief says that its pull request opens with hold."""
-    return any(isinstance(text, str) and _ASKED.search(text) for text in texts)
+    return any(isinstance(text, str) and asks(text) for text in texts)
 
 
 def _matching(patterns, files):
