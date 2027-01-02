@@ -923,16 +923,23 @@ def test_a_hold_that_comes_during_the_removal_gets_the_label_back(github, fault)
     f.run, f.gh = remove, read
     result = approve_after(github)
     assert result.removed and result.held and not result.landing.armed
-    assert 'took back its removal' in result.said and 'the hold label is on the PR again' in result.said
+    assert 'not proved free of another hold' in result.said and 'the hold label is on the PR again' in result.said
     assert ('kind order' if fault != 'unread' else 'OSError: forge') in result.said
 
 
 def test_two_approves_at_once_wait_for_each_other(github, monkeypatch):
     github.put('own', complete())
     refusal(github)
-    locked, real = [], review_hold._release_lock
-    monkeypatch.setattr(review_hold, '_release_lock', lambda *a: locked.append(a) or real(*a))
-    assert approve_after(github).removed and locked
+    real, second = review_hold._release_lock, []
+
+    def lock(*args):
+        if not second:                                        # the other one is through before this one gets in
+            second.append(None)
+            second[0] = approve_after(github)
+        return real(*args)
+    monkeypatch.setattr(review_hold, '_release_lock', lock)
+    assert approve_after(github).said.strip() == '' and second[0].removed
+    assert github.fake.label_writes.count(('remove', None)) == 1
 
 
 @pytest.mark.parametrize('when', ['before', 'during'])

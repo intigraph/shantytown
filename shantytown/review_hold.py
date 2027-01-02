@@ -293,6 +293,8 @@ def release(root, rec: dict, approved: str, *, gh, stands, run=subprocess.run) -
 
 def _release(root, rec, repo, pr, approved, *, gh, stands, run):
     record = read_record(root, repo, pr)
+    if record is None:
+        return "", ""                           # another approve removed it while this one waited
     if not record or not _SHA.fullmatch(record.get("head") or ""):
         raise ValueError("st's hold record is damaged; the hold stays")
     since = calendar.timegm(time.strptime(record.get("at") or "", "%Y-%m-%dT%H:%M:%SZ"))
@@ -320,8 +322,8 @@ def _release(root, rec, repo, pr, approved, *, gh, stands, run):
     if not gone:
         raise ValueError(f"the {LABEL} label still reads back ({error or 'no error'})")
     if why:
-        return "", (f"hold: st took back its removal of the {LABEL} label on {repo}#{pr}; "
-                    f"{_rehold(root, rec, gh=gh, run=run)}. {why}")
+        return "", (f"hold: st removed its {LABEL} label on {repo}#{pr}, which is not proved free of "
+                    f"another hold; {_rehold(root, rec, gh=gh, run=run)}. {why}")
     _drop_record(root, repo, pr)
     return (f"hold: removed the {LABEL} label st set on {repo}#{pr} "
             f"(review {record.get('review')}, head {record['head'][:12]}) after an approve "
