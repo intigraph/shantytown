@@ -7,6 +7,7 @@ saw no blocking review. Each check below is shown refusing, and each refusal
 has a control that shows the same fixture still arms or posts when it should.
 """
 from forge_fixtures import GITHUB
+from datetime import datetime, timezone
 import json
 from subprocess import CompletedProcess
 from types import SimpleNamespace
@@ -45,12 +46,20 @@ class ReviewForge(Forge):
             return next(r for r in self.reviews if r["id"] == rid)
         return super().gh(path)
 
+    def label_event(self, what, name):
+        """Every label write leaves one with its time, a removal by st as well."""
+        self.events.append({"id": 900 + len(self.events), "event": what, "label": {"name": name},
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                            "actor": {"login": self.login}})
+
     def run(self, argv, **kw):
         if argv[:2] == ["gh", "api"] and "-X" in argv:
             method, path = argv[argv.index("-X") + 1], argv[argv.index("-X") + 2]
             payload = json.loads(kw.get("input") or "null")
             if method == "DELETE" and path == "repos/o/n/issues/7/labels/hold":
                 self.label_writes.append(("remove", None))
+                if any(x["name"] == "hold" for x in self.info["labels"]):
+                    self.label_event("unlabeled", "hold")
                 self.info["labels"] = [x for x in self.info["labels"] if x["name"] != "hold"]
                 return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
             if method == "POST" and path == "repos/o/n/pulls/7/reviews":
@@ -67,9 +76,7 @@ class ReviewForge(Forge):
                 for name in payload["labels"]:
                     if name not in {x["name"] for x in self.info["labels"]}:
                         self.info["labels"].append({"name": name})
-                        self.events.append({"id": 900 + len(self.events), "event": "labeled",
-                                            "label": {"name": name},
-                                            "actor": {"login": self.login}})
+                        self.label_event("labeled", name)
                 return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
             if method == "PUT" and path.endswith("/dismissals"):
                 rid = int(path.split("/")[-2])

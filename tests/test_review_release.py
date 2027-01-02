@@ -390,7 +390,8 @@ def test_the_ordinary_arm_and_a_dry_run_never_release(tmp_path, approve, monkeyp
     author(tmp_path)
     with pytest.raises(eph.Refused, match="merge hold"):
         approve(f, approval=None)
-    release = review_hold.ReviewRelease(tmp_path, JOB, HEAD, gh=f.gh, run=f.run, approved=True)
+    release = review_hold.ReviewRelease(tmp_path, JOB, HEAD, gh=f.gh, run=f.run, approved=True,
+                                        stands=lambda info: "")
     with pytest.raises(eph.Refused, match="merge hold"):
         pr_auto_merge.arm("o/n", 7, HEAD, gh=f.gh, run=f.run, verdict=APPROVED, dry_run=True,
                           review_release=release)
@@ -435,7 +436,7 @@ def test_a_head_that_moves_with_the_label_is_held_again(tmp_path, approve):
     assert "hold" in f.names and "arm" not in f.steps
     # It is a review's own hold now, so the approve of the new head removes it.
     f.fault = None
-    note, problem = review_hold.release(tmp_path, JOB, NEW, gh=f.gh, run=f.run)
+    note, problem = cli._spawn_release_own_hold(a_for(tmp_path), JOB, NEW, gh=f.gh, run=f.run)
     assert not problem and "hold" not in f.names, note
 
 

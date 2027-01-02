@@ -17,6 +17,12 @@ the hold's record says that it waits only for an independent review, the approve
 itself marks the draft ready and removes the hold, just before the arm. Approved
 drafts otherwise waited for a person who had nothing left to decide.
 
+Neither of the two removes a label that another hold of the PR still needs. The
+forge's history shows st's removal like anybody else's, so a hold whose own label
+was lost was "set and removed" by a refusal and its later approve, and the head
+landed. `stands` is the question that every landing asks (required_review.state).
+It comes directly before the removal and once more after it.
+
 Every outcome is a line for the job result. A read or write that cannot be
 proved says UNKNOWN; nothing here reports "held" without the label read back.
 """
@@ -99,7 +105,8 @@ def _held_job(root, repo, pr, since) -> str:
 
     take_over runs when the job ends, because the ledger is read-only inside a
     job's sandbox; an approve can come first. A job that ended before the
-    labelling is no claim: st found no label then, so that hold was lifted."""
+    labelling has no claim on st's label. The lost label does not say that its
+    own hold is over; release asks that question separately."""
     from . import ephemeral as eph
     from .ephemeral_archive import _ended
     for job in eph.records(root):
@@ -245,49 +252,91 @@ def place(root, rec: dict, refused: str, *, gh, run=subprocess.run, now=None) ->
                     f"the PR is NOT proved held, set the {LABEL} label by hand now")
 
 
-def release(root, rec: dict, approved: str, *, gh, run=subprocess.run) -> tuple[str, str]:
+def _not_sts(record, approved, info, current, gh):
+    """(why the label that `info` shows is not st's to remove or "", whether its record is over)."""
+    repo, pr = record["repo"], record["pr"]
+    if approved != current:
+        return (f"hold kept on {repo}#{pr}: the approve at {str(approved)[:12]} is not the "
+                f"current head {current[:12]}"), False
+    labels = _labels(info)
+    if info.get("draft") is not False or "do-not-merge" in labels:
+        return f"hold kept on {repo}#{pr}: ready status or exclusive review hold unproved", False
+    if LABEL not in labels:
+        return f"hold: the {LABEL} label st set on {repo}#{pr} is already gone", True
+    newest = _last_labelling(gh, repo, pr) if record.get("event") is not None else None
+    if (newest is None or type(record["event"]) is not int or newest[0] != record["event"]
+            or newest[1].casefold() != (record.get("actor") or "").casefold()
+            or newest[1].casefold() != _own_login(gh).casefold()):
+        return (f"hold kept on {repo}#{pr}: the {LABEL} label was set again after st's, "
+                "by another login, or st's own labelling is unproved; it is not st's to remove"), True
+    return "", False
+
+
+def release(root, rec: dict, approved: str, *, gh, stands, run=subprocess.run) -> tuple[str, str]:
     """Remove the hold st set on repo#pr, after an APPROVE at the current head.
-    Returns (note, problem). A hold st did not set, or cannot prove it set, stays."""
+    Returns (note, problem). A hold st did not set, or cannot prove it set, stays.
+
+    `stands(info)` says which other hold of this PR the approve does not release, as
+    far as `info` shows it, or "". The forge removes no label on a condition, so the
+    label is read again after that question, and the question is asked again after the
+    removal. A hold that came in between gets the label back."""
     repo, pr = rec["repo"], int(rec["pr"])
-    record = read_record(root, repo, pr)
-    if record is None:
+    if read_record(root, repo, pr) is None:
         return "", ""
     try:
-        if not record or not _SHA.fullmatch(record.get("head") or ""):
-            raise ValueError("st's hold record is damaged; the hold stays")
-        since = calendar.timegm(time.strptime(record.get("at") or "", "%Y-%m-%dT%H:%M:%SZ"))
-        if job := _held_job(root, repo, pr, since):
-            _drop_record(root, repo, pr)
-            return (f"hold kept on {repo}#{pr}: job {job} was launched with --hold and took it "
-                    "over; it is not st's to remove"), ""
-        info, current = _pr(gh, repo, pr)
-        if approved != current:
-            return (f"hold kept on {repo}#{pr}: the approve at {str(approved)[:12]} is not the "
-                    f"current head {current[:12]}"), ""
-        labels = _labels(info)
-        if info.get("draft") is not False or "do-not-merge" in labels:
-            return f"hold kept on {repo}#{pr}: ready status or exclusive review hold unproved", ""
-        if LABEL not in labels:
-            _drop_record(root, repo, pr)
-            return f"hold: the {LABEL} label st set on {repo}#{pr} is already gone", ""
-        newest = _last_labelling(gh, repo, pr) if record.get("event") is not None else None
-        if (newest is None or type(record["event"]) is not int or newest[0] != record["event"]
-                or newest[1].casefold() != (record.get("actor") or "").casefold()
-                or newest[1].casefold() != _own_login(gh).casefold()):
-            _drop_record(root, repo, pr)
-            return (f"hold kept on {repo}#{pr}: the {LABEL} label was set again after st's, "
-                    "by another login, or st's own labelling is unproved; it is not st's to remove"), ""
-        if error := _api(run, "DELETE", f"repos/{repo}/issues/{pr}/labels/{LABEL}"):
-            raise ValueError(f"the label removal was refused ({error})")
-        if LABEL in _labels(_pr(gh, repo, pr)[0]):
-            raise ValueError("the hold label still reads back")
-        _drop_record(root, repo, pr)
-        return (f"hold: removed the {LABEL} label st set on {repo}#{pr} "
-                f"(review {record.get('review')}, head {record['head'][:12]}) after an approve "
-                f"at {approved[:12]} (read back)"), ""
+        with _release_lock(root, repo, pr):
+            return _release(root, rec, repo, pr, approved, gh=gh, stands=stands, run=run)
     except Exception as error:  # noqa: BLE001 - the hold staying is the safe outcome
         return "", (f"hold release UNKNOWN on {repo}#{pr}: {type(error).__name__}: "
                     f"{str(error)[:200]}; the hold stays")
+
+
+def _release(root, rec, repo, pr, approved, *, gh, stands, run):
+    record = read_record(root, repo, pr)
+    if not record or not _SHA.fullmatch(record.get("head") or ""):
+        raise ValueError("st's hold record is damaged; the hold stays")
+    since = calendar.timegm(time.strptime(record.get("at") or "", "%Y-%m-%dT%H:%M:%SZ"))
+    if job := _held_job(root, repo, pr, since):
+        _drop_record(root, repo, pr)
+        return (f"hold kept on {repo}#{pr}: job {job} was launched with --hold and took it "
+                "over; it is not st's to remove"), ""
+    for asked in (False, True):
+        info, current = _pr(gh, repo, pr)
+        note, over = _not_sts({**record, "repo": repo, "pr": pr}, approved, info, current, gh)
+        if over:
+            _drop_record(root, repo, pr)
+        if note:
+            return note, ""
+        # The record stays: once that hold is over, a later approve can go on.
+        if not asked and (why := stands(info)):
+            return f"hold kept on {repo}#{pr}: another hold needs the {LABEL} label. {why}", ""
+    error = _api(run, "DELETE", f"repos/{repo}/issues/{pr}/labels/{LABEL}")
+    try:
+        gone = LABEL not in _labels(_pr(gh, repo, pr)[0])
+        # As the PR was before: st's own removal releases no hold that came since.
+        why = stands(info) if gone else ""
+    except Exception as failure:  # noqa: BLE001 - an unproved PR must not stay unheld
+        gone, why = True, f"{type(failure).__name__}: {str(failure)[:200]}"
+    if not gone:
+        raise ValueError(f"the {LABEL} label still reads back ({error or 'no error'})")
+    if why:
+        return "", (f"hold: st took back its removal of the {LABEL} label on {repo}#{pr}; "
+                    f"{_rehold(root, rec, gh=gh, run=run)}. {why}")
+    _drop_record(root, repo, pr)
+    return (f"hold: removed the {LABEL} label st set on {repo}#{pr} "
+            f"(review {record.get('review')}, head {record['head'][:12]}) after an approve "
+            f"at {approved[:12]} (read back)"), ""
+
+
+def _rehold(root, review, *, gh, run) -> str:
+    """Put the label back as a review's own hold, which a later approve removes."""
+    try:
+        head = _pr(gh, review["repo"], int(review["pr"]))[1]
+        _note, problem = place(root, review, head, gh=gh, run=run)
+    except Exception as error:  # noqa: BLE001 - reported, never assumed held
+        problem = type(error).__name__
+    return (f"the hold is NOT proved restored ({problem[:120]}), set the {LABEL} label by hand now"
+            if problem else f"the {LABEL} label is on the PR again")
 
 
 def _publications(root, repo, pr):
@@ -326,10 +375,10 @@ class ReviewRelease:
     A stopped release is safe to repeat: the PR is ready first and unheld last,
     and a repeat does only what is still missing."""
 
-    def __init__(self, root, review, head, *, gh, approved, run=subprocess.run):
+    def __init__(self, root, review, head, *, gh, approved, stands, run=subprocess.run):
         self.root, self.review, self.head = root, review, head
         self.repo, self.pr = review["repo"], int(review["pr"])
-        self.gh, self.run, self.approved = gh, run, approved
+        self.gh, self.run, self.approved, self.stands = gh, run, approved, stands
 
     def _check(self, info):
         """ValueError unless the hold on this PR is st's own and waits only for a review."""
@@ -404,16 +453,23 @@ class ReviewRelease:
                         raise ValueError(f"the PR did not read back as ready ({error or 'no error'})")
                     # The label may have become somebody else's in the meantime.
                     self._check(info)
+                if why := self.stands(info):
+                    raise ValueError(why)
+                info = self._fresh()
+                self._check(info)
             except Exception as error:  # noqa: BLE001 - the label is still on the PR
                 raise Refused(f"review hold release stopped on {where}: {type(error).__name__}: "
                               f"{str(error)[:200]}; the hold label was not removed") from error
             error = _api(self.run, "DELETE", f"repos/{self.repo}/issues/{self.pr}/labels/{LABEL}")
             try:
-                info = self._fresh()
-                if LABEL in _labels(info):
+                after = self._fresh()
+                if LABEL in _labels(after):
                     raise ValueError(f"the {LABEL} label still reads back ({error or 'no error'})")
-                if info.get("draft") is not False or "do-not-merge" in _labels(info):
+                if after.get("draft") is not False or "do-not-merge" in _labels(after):
                     raise ValueError("the PR became a draft or got another hold")
+                # As the PR was before: st's own removal releases no hold that came since.
+                if why := self.stands(info):
+                    raise ValueError(why)
             except Exception as failure:  # noqa: BLE001 - an unproved PR must not stay unheld
                 raise Refused(f"review hold release unproved on {where}: {type(failure).__name__}: "
                               f"{str(failure)[:200]}; {self.rehold()}") from failure
@@ -432,14 +488,7 @@ class ReviewRelease:
         return (done.stderr or done.stdout or "").strip()[:160] if done.returncode else ""
 
     def rehold(self) -> str:
-        """Put the label back as a review's own hold, which a later approve removes."""
-        try:
-            head = _pr(self.gh, self.repo, self.pr)[1]
-            _note, problem = place(self.root, self.review, head, gh=self.gh, run=self.run)
-        except Exception as error:  # noqa: BLE001 - reported, never assumed held
-            problem = type(error).__name__
-        return (f"the hold is NOT proved restored ({problem[:120]}), set the {LABEL} label by hand now"
-                if problem else f"the {LABEL} label is on the PR again")
+        return _rehold(self.root, self.review, gh=self.gh, run=self.run)
 
 
 @contextmanager

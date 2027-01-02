@@ -5901,15 +5901,25 @@ def _spawn_disarm_changes(rec, *, gh=None, run=None, root=None, head=None):
     return notes, "; ".join(problems)
 
 
-def _spawn_release_own_hold(root, rec, head, *, gh=None, run=None):
+def _spawn_other_holds(a, rec, head, *, gh):
+    """Which hold of this PR the asked-for approve of `rec` does not release, or "".
+
+    The question of every landing (required_review), as a function of one PR read."""
+    ev = dict(forge=providers.DEFAULT, repo=rec["repo"], pr=int(rec["pr"]), head=head, item=None)
+    state = _landing_required(a, ev, _spawn_approving(rec, head, asked=True), release_only=True, api=lambda: gh)
+    return lambda info: str(state(info, None)[1])
+
+
+def _spawn_release_own_hold(a, rec, head, *, gh=None, run=None):
     """An approve at the current head removes only the hold st itself set."""
     import subprocess
     from . import review_handoff, review_hold
     # A review nobody asked for lifts no hold, st's own included.
     if providers.for_record(rec).native_landing or review_handoff.dispatched(rec):
         return [], ""
-    note, problem = review_hold.release(root, rec, head, gh=gh or _gh_json,
-                                        run=run or subprocess.run)
+    gh = gh or _gh_json
+    note, problem = review_hold.release(a.root, rec, head, gh=gh, run=run or subprocess.run,
+                                        stands=_spawn_other_holds(a, rec, head, gh=gh))
     return ([note] if note else []), problem
 
 
@@ -6428,6 +6438,7 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
 
     release = None if approval is None else review_hold.ReviewRelease(
         a.root, approval, head, gh=gh, run=run or subprocess.run,
+        stands=_spawn_other_holds(a, approval, head, gh=gh),
         # Not the review mode: a repository without required reviews can still
         # hold a path for one, and that hold needs its own proof of it.
         approved=isinstance(verdict, dict) and verdict.get("approved") is True)
@@ -8020,7 +8031,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                                    "error": REVIEW_COMMENT_LANDING_HELD})
             if landable:
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
-                released, unreleased = _spawn_release_own_hold(a.root, job, a.head)
+                released, unreleased = _spawn_release_own_hold(a, job, a.head)
                 cleared, uncleared = cleared + released, "; ".join(
                     p for p in (uncleared, unreleased) if p)
                 if cleared or uncleared:
@@ -13276,7 +13287,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
                             released, unreleased = _spawn_release_own_hold(
-                                a.root, rec, result['review']['head'])
+                                a, rec, result['review']['head'])
                             cleared, uncleared = cleared + released, "; ".join(
                                 p for p in (uncleared, unreleased) if p)
                             if cleared or uncleared:

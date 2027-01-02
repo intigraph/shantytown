@@ -389,8 +389,9 @@ def _no_detached_queue_drain(monkeypatch):
 def _no_host_verdict_signers(monkeypatch, tmp_path):
     """A real /etc pin file must not turn pool unit tests into live registry reads.
     Tests of signer custody install their own explicit fixture after this."""
-    from shantytown import gate_verdict
+    from shantytown import decision_execution, gate_verdict
     monkeypatch.setattr(gate_verdict, "TRUSTED_SIGNERS_PATH", tmp_path / "no-host-signers.json")
+    monkeypatch.setattr(decision_execution, "POLICY_PATH", tmp_path / "no-host-decision-policy.json")
     # The verify single-flight lock is host-wide by design; a test must not
     # queue behind (or write metrics into) the operator's real state dir.
     monkeypatch.setattr(gate_verdict, "verify_state_dir", lambda: tmp_path / "verify-state")

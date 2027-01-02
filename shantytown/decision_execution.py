@@ -82,6 +82,10 @@ class Policy:
     revision_predicate: str
     status_predicate: str
     open_status: str
+    #: The crew name of the administrator, when root says that this key is theirs
+    #: alone. Empty for an executor of ordinary choices: then no signature here ends
+    #: a decision hold (landing_disposition).
+    administrator: str = ''
 
 
 @dataclass(frozen=True)
@@ -113,7 +117,7 @@ def load_policy(path=None, owner=None):
     fields = {k: v for k, v in value.items() if k not in ('schema', 'enabled')}
     if value.get('enabled') is not True:
         return None
-    if set(fields) != set(_TEXT_FIELDS + _IRI_FIELDS):
+    if set(fields) - {'administrator'} != set(_TEXT_FIELDS + _IRI_FIELDS):
         raise ValueError('decision executor policy fields are incomplete or unknown')
     if not all(isinstance(v, str) and v and v == v.strip() for v in fields.values()):
         raise ValueError('decision executor policy values must be nonempty text')
@@ -492,6 +496,13 @@ def _require_writer(policy):
         raise Refused('this process does not write as the admitted executor')
 
 
+def require_store(tracker, policy):
+    """Refuse unless the tracker holds the very items that the policy's receipts sign."""
+    proof = tracker.prove_store()
+    if proof.graph != policy.item_graph or (proof.quipu_url or '').rstrip('/') != policy.server.rstrip('/'):
+        raise Refused('the tracker writes to another store than the signed item')
+
+
 def execute(receipt_iri, *, policy, quipu, tracker, root, onto=None, now=_now, dry_run=False):
     """Verify, apply and record one signed choice; returns the read-back record."""
     if not dry_run:
@@ -502,9 +513,7 @@ def execute(receipt_iri, *, policy, quipu, tracker, root, onto=None, now=_now, d
         raise Refused('not a native attestation receipt IRI')
     reply = quipu.receipt(receipt_iri[len(RECEIPT):])
     choice = verify_receipt(reply, receipt_iri, policy)
-    proof = tracker.prove_store()
-    if proof.graph != policy.item_graph or (proof.quipu_url or '').rstrip('/') != policy.server.rstrip('/'):
-        raise Refused('the tracker writes to another store than the signed item')
+    require_store(tracker, policy)
     if dry_run:
         return {'receipt': choice.receipt, 'item': choice.item, 'item_revision': choice.revision,
                 'outcome': None, 'recorded': read_record(quipu, choice, policy, onto)}

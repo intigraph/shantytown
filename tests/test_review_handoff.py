@@ -630,9 +630,9 @@ def test_an_unreadable_draft_state_lands_nothing(monkeypatch):
 def test_only_an_asked_for_approve_removes_sts_own_hold(monkeypatch, tmp_path):
     asked = []
     monkeypatch.setattr(review_hold, "release", lambda root, rec, head, **k: asked.append(rec) or ("gone", ""))
-    assert cli._spawn_release_own_hold(tmp_path, _review_record(), HEAD) == ([], "")
+    assert cli._spawn_release_own_hold(SimpleNamespace(root=tmp_path), _review_record(), HEAD) == ([], "")
     assert asked == []
-    assert cli._spawn_release_own_hold(tmp_path, _review_record(recruit=None), HEAD) == (["gone"], "")
+    assert cli._spawn_release_own_hold(SimpleNamespace(root=tmp_path), _review_record(recruit=None), HEAD) == (["gone"], "")
 
 
 @pytest.mark.parametrize("bad", [dict(request_id=None), dict(request_id="d" * 64), dict(head=None),

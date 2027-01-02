@@ -241,8 +241,8 @@ def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None
     its base and head (None leaves the protected paths out, for a preview),
     `mode()` says why the repository's policy requires a review, `records()`
     gives this host's task records and `tracker()` the tracker. `api()` is the forge
-    client that reads the label history, `role_of(name)` the crew role of a comment's
-    author. `approving` is the APPROVE of the review job that is landing this head,
+    client that reads the label history, `role_of(name)` the crew role of the person
+    whom a root-owned policy names as the administrator. `approving` is the APPROVE of the review job that is landing this head,
     as in review_gate.recorded. `release_only`: the forge's own gate asks for the
     review (GitHub), and only the second question is left."""
     repo, pr, branch = ev['repo'], ev['pr'], (info.get('head') or {}).get('ref')
@@ -274,7 +274,7 @@ def state(ev, info, *, git, mode, records, tracker, api, role_of, approving=None
 
     def open_holds(asked):
         return holds and hold_release.unreleased(
-            ev, info, holds, asked=asked, api=api, role_of=role_of,
+            ev, info, holds, asked=asked, api=api, role_of=role_of, tracker=tracker,
             seen=[*seen, *(row['at'] for row in rows if row['head'] == ev['head'] and row['at'])],
             comments=lambda item: _read_item(tracker(), item)[2])
 

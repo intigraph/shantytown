@@ -12,27 +12,24 @@ Here stands the second question alone. A hold that waits for a review ends with 
 APPROVE that somebody asked for. Every other one needs a release event: the label
 was set, and removed after the newest hold, while this very head was current. The
 forge's own label history is the only evidence for that; the label being gone now
-proves nothing. A decision needs its disposition on the work item as well.
+proves nothing. A decision needs the administrator's signed disposition as well
+(landing_disposition).
 
 With a shared login the history shows that the label was removed, never by whom.
-So nothing here says so, and the same goes for the author of a comment.
+So nothing here says so. For the same reason st must never remove its own review
+label while one of these holds stands: that removal would read as a release, and
+review_hold asks here first.
 """
 from __future__ import annotations
 
-from datetime import datetime
-import re
 from typing import NamedTuple
 
-from . import ephemeral as eph, hold_comment, pr_hold
+from . import hold_comment, landing_disposition, pr_hold
 
 REVIEW, DECISION = 'review', 'decision'
 
-#: The first line of a comment on the work item. Only the whole line counts, so a
-#: quotation, a checkpoint or a report that contains it is not one.
-_DISPOSITION = re.compile(r'Landing disposition: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)@([0-9a-f]{40}) '
-                          r'(may land|withdrawn)')
-
 RELEASE = 'set the hold label once at this head and remove it again'
+UNHOLD = 'remove the hold label at this head once nothing waits for it any more'
 
 
 class Hold(NamedTuple):
@@ -112,45 +109,13 @@ def _event(head, newest, changes, seen, moves):
     return ''
 
 
-def _time(value):
-    at = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    if at.tzinfo is None:
-        raise ValueError('a time without a zone')
-    return at.timestamp()
-
-
-def _disposition(rows, repo, pr, head, newest, role_of):
-    """What is missing for a disposition of this head, or ''. `rows` are (text, row), oldest first."""
-    from . import job_names
-    missing, other = 'the work item has no disposition for this head', False
-    for text, row in rows:
-        match = _DISPOSITION.fullmatch(text.split('\n', 1)[0].rstrip())
-        if not match:
-            continue
-        author = row.get('author')
-        if (not isinstance(author, str) or re.fullmatch(job_names.ANY, author)
-                or role_of(author) not in eph.JOB_MANAGERS):
-            continue
-        if (match[1], match[2], match[3]) != (repo, str(pr), head):
-            other = True
-        elif match[4] == 'withdrawn':
-            missing = 'the disposition for this head was withdrawn'
-        else:
-            try:
-                late = _time(row.get('created_at')) > newest
-            except (AttributeError, ValueError):
-                missing = 'the disposition for this head has no usable time'
-            else:
-                missing = '' if late else 'the disposition for this head is older than the newest hold'
-    return missing + ('; there is one for another pull request or head' if missing and other else '')
-
-
-def unreleased(ev, info, holds, *, asked, seen, api, comments, role_of):
+def unreleased(ev, info, holds, *, asked, seen, api, comments, tracker, role_of):
     """None when every hold is released for this head, else Open.
 
     `asked`: a standing APPROVE of this head by a review that somebody asked for.
     `seen`: when records show this head on the pull request. `comments(item)` gives
-    the complete comments of a work item, as (text, row), oldest first."""
+    the complete comments of a work item, as (text, row), oldest first. `tracker()`
+    and `role_of` prove whose signature a disposition carries."""
     left = [hold for hold in holds if not (asked and hold.kind == REVIEW and not hold.silent)]
     if not left:
         return None
@@ -164,7 +129,7 @@ def unreleased(ev, info, holds, *, asked, seen, api, comments, role_of):
             missing.append(f'job {hold.job} has not ended' if hold.coming else
                            f'the record of job {hold.job} has no usable time')
             # No release can be proved to be newer than a record without a time.
-            steps.append('wait for its end' if hold.coming else 'decide about the merge by hand')
+            steps.append('wait for its end' if hold.coming else landing_disposition.BY_ADMINISTRATOR)
             unknown, person = True, person and not hold.coming
     try:
         changes, moves = hold_comment.release_history(api(), repo, pr, ev.get('forge') or 'github')
@@ -178,21 +143,17 @@ def unreleased(ev, info, holds, *, asked, seen, api, comments, role_of):
     except Exception as error:  # noqa: BLE001 - an unread history is UNKNOWN, never a release
         missing.append(f'the label history could not be read ({type(error).__name__}: {str(error)[:120]})')
         unknown, person = True, False
-    if missing and 'decide about the merge by hand' not in steps:
-        steps.append(RELEASE)
+    release = bool(missing)
     for item in dict.fromkeys(hold.item for hold in left if hold.kind == DECISION):
-        try:
-            if not item:
-                raise LookupError('its record names no work item')
-            why = _disposition(comments(item), repo, pr, head, newest, role_of)
-        except Exception as error:  # noqa: BLE001 - an unread disposition is none
-            why = f'the disposition could not be read ({type(error).__name__}: {str(error)[:120]})'
-            unknown, person = True, False
-        if why:
-            missing.append(why)
-            steps.append(f'let a lead or the administrator write a comment on {item or "the work item"} with '
-                         f'the first line "Landing disposition: {repo}#{pr}@{head} may land"')
+        if lacks := landing_disposition.missing(ev, item, lambda item=item: comments(item), newest,
+                                                tracker=tracker, role_of=role_of):
+            missing.append(lacks.why)
+            steps.append(lacks.action)
+            unknown, person = unknown or lacks.unknown, person and lacks.person
+    # No release event helps where only the administrator can go on.
+    if release and landing_disposition.BY_ADMINISTRATOR not in steps:
+        steps.insert(0, UNHOLD if pr_hold.labelled(info) else RELEASE)
     if not missing:
         return None
-    return Open(' and '.join(dict.fromkeys(map(str, left))), '; '.join(missing), ', then '.join(steps),
+    return Open(' and '.join(dict.fromkeys(map(str, left))), '; '.join(missing), ', then '.join(dict.fromkeys(steps)),
                 unknown, person)

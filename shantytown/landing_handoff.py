@@ -6,9 +6,12 @@ reads either, so a green PR waited days for a person who was never told. This
 module gives each such refusal one owned item on the work board. It decides
 nothing: no landing, retry or review starts from here.
 
-A head whose hold still stands in a job's record gets the same item, on either
+A head whose hold still stands in a job's record gets an item too, on either
 forge, once its label and draft are off: it is offered again at every drain, but
 only a decision moves it, and a `held` line on stderr is read by nobody either.
+That is another notice than a refusal. One ledger row once stood for both, so a
+head that was held first and then refused for good kept only the older item, which
+said that the next drain would land it.
 
 The caller holds pr_events.lock throughout.
 """
@@ -23,9 +26,10 @@ from .ask_visibility import is_ask
 from .files import FilesTracker
 from .sd import SdTracker
 
-# Ledger rows, neither of which settles an event: the refusal's item is on the
-# board, or the PR merged and there is nothing left to decide.
+# Ledger rows, none of which settles an event: the item of the refusal or of the
+# hold is on the board, or the PR merged and there is nothing left to decide.
 HANDED_OFF = "landing-handoff"
+HELD_HANDED_OFF = "landing-held-handoff"
 MOOT = "landing-handoff-moot"
 # "decision" in a label keeps the job pool off the item. It is deliberately not
 # one of the operator's ask labels: the administrator owns this decision.
@@ -39,13 +43,25 @@ def identity(rec) -> tuple:
     return rec.get("forge") or "github", rec["repo"], rec["pr"], rec["head"]
 
 
+def _notice(rec) -> str:
+    """The ledger row of this kind of notice. Each kind is filed once per head."""
+    return HELD_HANDED_OFF if rec["outcome"] == pe.MERGE_HELD else HANDED_OFF
+
+
 def key(rec) -> str:
-    return hashlib.sha256(json.dumps(identity(rec)).encode()).hexdigest()
+    held = ("held",) if _notice(rec) == HELD_HANDED_OFF else ()
+    return hashlib.sha256(json.dumps(identity(rec) + held).encode()).hexdigest()
+
+
+def _filed(root, rec, notice):
+    """The item that this head got for this kind of notice, or None."""
+    return next((r.get("detail") for r in reversed(pe._ledger(root))
+                 if r.get("outcome") == notice and identity(r) == identity(rec)), None)
 
 
 def handed_off(root, rec) -> bool:
-    """Whether this head already has its item, whatever it was filed for."""
-    return any(r.get("outcome") == HANDED_OFF and identity(r) == identity(rec) for r in pe._ledger(root))
+    """Whether this head already has its item of this kind."""
+    return _filed(root, rec, _notice(rec)) is not None
 
 
 def pending(root, heads) -> list[dict]:
@@ -94,20 +110,21 @@ def _rows(tracker, rec):
     return page
 
 
-def existing(tracker, rec) -> str | None:
+def existing(tracker, rec, older=None) -> str | None:
+    """`older` served as the other notice of this head, so it cannot be this one too."""
     mark = MARKER + key(rec)
     for row in _rows(tracker, rec):
         body = row.get("description") or ""
         if mark in body.splitlines():
             return row["id"]
-        if MARKER not in body and names(f"{row.get('title') or ''}\n{body}", rec) and is_ask(row):
+        if row["id"] != older and MARKER not in body and names(f"{row.get('title') or ''}\n{body}", rec) and is_ask(row):
             return row["id"]
     return None
 
 
-def content(rec, owner, url=None) -> tuple[str, str]:
-    """(title, description), built from the ledger row so that a replay after a
-    lost reply asks for the same item."""
+def content(rec, owner, url=None, older=None) -> tuple[str, str]:
+    """(title, description), built from the ledger rows so that a replay after a
+    lost reply asks for the same item. `older` is the item of the held notice."""
     forge, repo, pr, head = identity(rec)
     where = f"{repo}#{pr}"
     if rec["outcome"] == pe.MERGE_HELD:
@@ -121,7 +138,8 @@ def content(rec, owner, url=None) -> tuple[str, str]:
             f"Work item: {rec.get('item') or 'UNKNOWN'}",
             "",
             "OPTIONS:",
-            "A. Do what the reason names. The next drain then lands this head through every gate.",
+            "A. Do what the reason names. The next drain then asks every gate again, and lands this "
+            "head only if all of them agree. If it is refused for good, a second item says so.",
             "B. Return it for changes. A new head needs its own review and its own release.",
             "C. Close the PR.",
             "REC: A. This item approves nothing, releases nothing and overrides no gate.",
@@ -130,6 +148,8 @@ def content(rec, owner, url=None) -> tuple[str, str]:
         ])
     body = [
         f"The automatic landing of {forge} {where} ended with a refusal. It will not be retried at this head.",
+        *([f"This replaces {older}, which says that a later drain can land this head. No drain will."]
+          if older else []),
         "",
         f"Reason: {rec.get('detail') or 'UNKNOWN (the refusal recorded no detail)'}",
         f"Owner: {owner} (administrator)",
@@ -155,9 +175,10 @@ def hand_off(root, rec, *, tracker, owner, now, url=None) -> tuple[str, str]:
     nothing is recorded then, and the next drain asks again."""
     if not isinstance(tracker, (SdTracker, FilesTracker)):
         raise RuntimeError("landing handoff unsupported by selected tracker")
-    item, how = existing(tracker, rec), "existing"
+    older = _filed(root, rec, HELD_HANDED_OFF) if _notice(rec) == HANDED_OFF else None
+    item, how = existing(tracker, rec, older), "existing"
     if item is None:
-        title, body = content(rec, owner, url)
+        title, body = content(rec, owner, url, older)
         fields = dict(description=body, assignee=owner, labels=LABEL, priority=2)
         if isinstance(tracker, SdTracker):
             # Seeds derives the ID from these, so repeating a create whose reply
@@ -168,5 +189,5 @@ def hand_off(root, rec, *, tracker, owner, now, url=None) -> tuple[str, str]:
         seen = tracker.get(item)
         if seen.id != item or MARKER + key(rec) not in (seen.description or "").splitlines():
             raise RuntimeError(f"landing handoff {item} read-back UNKNOWN")
-    pe.settle(root, rec, HANDED_OFF, now, item)
+    pe.settle(root, rec, _notice(rec), now, item)
     return item, how

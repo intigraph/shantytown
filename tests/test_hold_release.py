@@ -9,12 +9,15 @@ import json
 from pathlib import Path
 import re
 import time
+from subprocess import CompletedProcess
 from types import SimpleNamespace
 
 import pytest
 
-from shantytown import (cli, ephemeral as eph, hold_comment, pr_events as pe, pr_hold,
-                        required_review, review_handoff, workflow_approval)
+import test_decision_execution as signing
+from shantytown import (cli, decision_execution as de, ephemeral as eph, gate_verdict, hold_comment,
+                        landing_disposition, landing_handoff, pr_events as pe, pr_hold, required_review,
+                        review_handoff, review_hold, workflow_approval)
 from shantytown.answer import Answer
 from shantytown.files import FilesTracker
 
@@ -389,65 +392,208 @@ def test_a_label_set_again_before_the_execute_stops_it(lane, drain, place, monke
     assert not result.merged and 'sets the hold' in result.out
 
 
-# A decision also needs its disposition on the work item.
+# A decision also needs the administrator's own signature.
 
-def line(head=SHA, what='may land', repo='owner/repo', pr=7):
-    return f'Landing disposition: {repo}#{pr}@{head} {what}'
+LINE = f'Landing disposition: forgejo owner/repo#7@{SHA} may land'
+LATE = AGAIN + 1000                                           # the deadline that each choice signs
+NO_PROOF, BY_HAND = 'who wrote a disposition cannot be verified here', landing_disposition.BY_ADMINISTRATOR
+
+
+def line(head=SHA, what='may land', repo='owner/repo', pr=7, forge='forgejo'):
+    return f'Landing disposition: {forge} {repo}#{pr}@{head} {what}'
+
+
+class Desk:
+    """A made-up administrator key, the policy that names it, and the store with the receipts."""
+
+    def __init__(self, item, path):
+        self.sign, self.cose = signing.signer()
+        self.item, self.path, self.receipts, self.reads = item, path, {}, 0
+        self.policy = signing.policy(self.cose, administrator='boss')
+        self.install()
+
+    def install(self, **over):
+        self.path.write_text(json.dumps(dict(vars(self.policy), schema=de.SCHEMA, enabled=True) | over))
+        self.path.chmod(0o600)
+
+    def choose(self, option=LINE, at=AGAIN, item=None, key=None, **reply):
+        """The executor's ruling comment for one signed choice, whose receipt the store keeps."""
+        sign, cose = key or (self.sign, self.cose)
+        item, nonce = item or self.item, f'{len(self.receipts) + 1:064x}'
+        body = json.dumps(signing.challenge(self.policy)).replace(signing.NONCE, nonce).replace(
+            signing.ITEM, self.policy.item_prefix + item)
+        body = json.loads(body) | dict(expires_at=LATE)
+        next(d for d in body['proposal']['datums'] if d['p'].endswith('optionLabel'))['o']['value'] = option
+        answer = signing.reply(sign, cose, body) | dict(receipt_iri=de.RECEIPT + nonce) | reply
+        answer['receipt']['recorded_at'] = at
+        self.receipts[nonce] = answer
+        stamp = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        return dict(author='executor', created_at=iso(at), text=de.ruling(
+            de.Choice(de.RECEIPT + nonce, item, 7, option, self.policy.actor, stamp)))
+
+    def receipt(self, nonce):
+        self.reads += 1
+        if isinstance(self.receipts[nonce], Exception):
+            raise self.receipts[nonce]
+        return self.receipts[nonce]
 
 
 @pytest.fixture
-def decided(drain, place, monkeypatch):  # noqa: F811
-    """An approved and released head whose hold waits for a decision."""
+def desk(drain, place, monkeypatch, tmp_path):  # noqa: F811
+    """An approved and released head whose hold waits for a decision, on a host with a policy."""
     place('other', held('decision'))
     approved(drain.tracker, 'asked', monkeypatch)
     drain.fake.timeline = RELEASED
-    for name, card in dict(ellie=dict(role='lead'), worker=dict(role='worker'),
-                           gone=dict(role='lead', retired=True)).items():
+    for name, card in dict(chief=dict(role='lead'), gone=dict(role='administrator', retired=True)).items():
         (drain.root / 'crew' / f'{name}.json').write_text(json.dumps(card))
+    desk = Desk(drain.item, tmp_path / 'decision-policy.json')
+    monkeypatch.setattr(de, 'POLICY_PATH', desk.path)
+    monkeypatch.setattr(de, 'POLICY_OWNER', desk.path.stat().st_uid)
+    monkeypatch.setattr(de, '_port', lambda server: desk)
+    desk.store = SimpleNamespace(graph='urn:g:items', quipu_url='https://graph.example/')
+    monkeypatch.setattr(FilesTracker, 'prove_store', lambda self: desk.store, raising=False)
     path = drain.tracker._path(drain.item)
     receipt = [dict(row, id=0) for row in json.loads(path.read_text())['comments']]
 
     def write(*rows):
-        rows = receipt + [dict(dict(id=n, author='ellie', created_at=iso(AGAIN), text=line()), **row)
+        rows = receipt + [dict(dict(id=n, author='chief', created_at=iso(AGAIN), text=LINE), **row)
                           for n, row in enumerate(rows, 1)]
         path.write_text(json.dumps(dict(json.loads(path.read_text()), comments=rows)))
         return drain.run()
-    return write
+    desk.write = write
+    return desk
 
 
-def test_a_decision_lands_after_approve_release_and_disposition(decided):
-    assert decided(dict(text=line() + '\n\nbecause the window is open')).merged
+def test_a_decision_lands_after_approve_release_and_the_administrators_signature(desk):
+    assert desk.write(desk.choose()).merged and desk.reads
 
 
 NONE, WITHDRAWN = 'has no disposition for this head', 'was withdrawn'
+OTHER, UNSIGNED = NONE + '; there is one for another pull request or head', 'the name of its author proves nothing'
+ELSE = 'is for another choice than the comment says'
+
+
+def edited(row, old, new):
+    return dict(row, text=row['text'].replace(old, new))
 
 
 @pytest.mark.parametrize('rows,why', [
-    ([], NONE),
-    ([dict(text=line(OLD))], NONE + '; there is one for another pull request or head'),
-    ([dict(text=line(pr=8))], NONE), ([dict(text=line(repo='owner/other'))], NONE),
-    ([dict(text=line(SHA[:12]))], NONE),
-    ([dict(author=WRITER)], NONE), ([dict(author='worker')], NONE), ([dict(author='gone')], NONE),
-    ([dict(author='nobody')], NONE), ([dict(author=None)], NONE),
-    ([dict(text='> ' + line())], NONE), ([dict(text='I read this:\n' + line())], NONE),
-    ([dict(text=line() + ' not')], NONE),
-    ([dict(), dict(text=line(what='withdrawn'))], WITHDRAWN),
-    ([dict(id=9, text=line(what='withdrawn')), dict(id=3)], WITHDRAWN),               # by position, not by row
-    ([dict(created_at=iso(SET))], 'is older than the newest hold'),
-    ([dict(created_at='soon')], 'has no usable time'), ([dict(created_at=None)], 'has no usable time')])
-def test_what_is_no_disposition(decided, rows, why):
-    result = decided(*rows)
-    not_landed(result, 'held ', 'kind decision) is not released', why, f'"{line()}"')
+    (lambda d: [], NONE),
+    # A name on a comment, whoever it names.
+    (lambda d: [dict(author='chief')], UNSIGNED), (lambda d: [dict(author='boss')], UNSIGNED),
+    (lambda d: [dict(author=WRITER)], UNSIGNED), (lambda d: [dict(author=None)], UNSIGNED),
+    # Text that somebody copied or changed.
+    (lambda d: [edited(d.choose(), 'Operator', '> Operator')], NONE),
+    (lambda d: [edited(d.choose(), 'Operator', 'I read this:\nOperator')], NONE),
+    (lambda d: [d.choose(item='st-999')], ELSE),
+    (lambda d: [edited(d.choose(line(OLD)), OLD, SHA)], ELSE),
+    (lambda d: [edited(d.choose('Ship it'), 'Ship it', LINE)], ELSE),
+    (lambda d: [edited(d.choose(), 'Verified actor: urn:human:operator', 'Verified actor: me')], ELSE),
+    (lambda d: [edited(d.choose(), 'Answer receipt: urn:quipu:attest:', 'Answer receipt: ')], 'is not proved'),
+    (lambda d: [edited(d.choose(), 'Answer receipt: ', 'Receipt: ')], UNSIGNED),
+    # Another key, and an answer that the store no longer stands behind.
+    (lambda d: [d.choose(key=signing.signer())], 'signed by a key this executor does not pin'),
+    (lambda d: [d.choose(key=(signing.signer()[0], d.cose))], 'signature does not verify'),
+    (lambda d: [d.choose(verified=False)], 'no verified receipt'),
+    (lambda d: [d.choose(at=LATE)], 'outside its signed deadline'),
+    # Another subject.
+    (lambda d: [d.choose(line(OLD))], OTHER), (lambda d: [d.choose(line(pr=8))], OTHER),
+    (lambda d: [d.choose(line(repo='owner/other'))], OTHER), (lambda d: [d.choose(line(forge='github'))], OTHER),
+    (lambda d: [d.choose(line(SHA[:12]))], NONE), (lambda d: [d.choose(LINE + ' not')], NONE),
+    # Too old, or taken back.
+    (lambda d: [d.choose(at=SET)], 'is older than the newest hold'),
+    (lambda d: [d.choose(), d.choose(line(what='withdrawn'), at=AGAIN + 1)], WITHDRAWN),
+    (lambda d: [d.choose(), dict(text=line(what='withdrawn'), author=WRITER)], WITHDRAWN),
+    (lambda d: [dict(text=line(what='withdrawn'), created_at='soon'), d.choose()], WITHDRAWN),
+    (lambda d: [d.choose(), dict(text=line(what='withdrawn'), created_at=iso(AGAIN + 1)), d.choose()], WITHDRAWN)])
+def test_what_is_no_disposition(desk, rows, why):
+    result = desk.write(*rows(desk))
+    not_landed(result, 'held ', 'kind decision) is not released', why, f'sign the choice "{LINE}"')
+    assert result.rc == cli.OK
 
 
-@pytest.mark.parametrize('before', [dict(text=line(what='withdrawn')), dict(created_at='soon'), dict(text=line(OLD))])
-def test_a_later_disposition_counts(decided, before):
-    assert decided(dict(), before, dict()).merged
+@pytest.mark.parametrize('before', [
+    lambda d: [dict(text=line(what='withdrawn'))], lambda d: [dict(text=line(OLD))], lambda d: [d.choose(at=SET)],
+    lambda d: [dict(author=WRITER)], lambda d: [d.choose(key=signing.signer())]])
+def test_a_later_signature_counts(desk, before):
+    assert desk.write(*before(desk), desk.choose(at=AGAIN + 1)).merged
 
 
-def test_a_disposition_does_not_replace_the_release_event(decided, drain):  # noqa: F811
+def test_a_changed_copy_does_not_hide_the_good_comment(desk):
+    good = desk.choose()
+    assert desk.write(good, edited(good, 'Item revision: 7', 'Item revision: 8')).merged
+
+
+def test_a_signature_from_the_future_ends_no_later_hold(desk, monkeypatch):
+    row = desk.choose()
+    monkeypatch.setattr(landing_disposition.time, 'time', lambda: AGAIN - 1)
+    not_landed(desk.write(row), 'has a time that is still to come')
+
+
+def test_a_hold_set_again_after_the_signature_needs_a_new_one(desk, drain):  # noqa: F811
+    drain.fake.timeline = [*RELEASED, label(13, True, AGAIN + 10), label(14, False, AGAIN + 20)]
+    not_landed(desk.write(desk.choose()), 'is older than the newest hold')
+    assert desk.write(desk.choose(), desk.choose(at=AGAIN + 11)).merged
+
+
+def test_a_signature_does_not_replace_the_release_event(desk, drain):  # noqa: F811
     drain.fake.timeline = []
-    not_landed(decided(dict()), 'the label history shows no hold')
+    not_landed(desk.write(desk.choose()), 'the label history shows no hold')
+
+
+def test_a_signature_does_not_replace_the_review(desk, drain, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(required_review.review_gate, 'recorded', lambda *a: [])
+    not_landed(desk.write(desk.choose()), 'independent review required')
+
+
+def test_an_unread_receipt_is_unknown_and_nobody_is_asked_to_decide(desk, drain):  # noqa: F811
+    row = desk.choose()
+    desk.receipts[f'{1:064x}'] = OSError('store')
+    unknown_hold(desk.write(row), 'the signed receipt could not be read (OSError: store)')
+    assert decisions(drain) == []
+
+
+def test_many_false_pointers_cost_a_few_reads(desk):
+    desk.write(*(desk.choose(key=signing.signer()) for _ in range(9)))
+    assert 0 < desk.reads <= 2 * landing_disposition._MOST
+
+
+def shared_key(desk, monkeypatch):
+    """The key that serves every agent of the host, pinned as the administrator's."""
+    desk.sign, desk.cose = signing.signer('eddsa')
+    desk.policy = signing.policy(desk.cose, administrator='boss')
+    desk.install()
+    monkeypatch.setattr(gate_verdict, 'trusted_signers', lambda: {'st-host': desk.cose[10:].hex()})
+
+
+@pytest.mark.parametrize('change,why,rc', [
+    (lambda d, m: d.path.unlink(), 'no enabled root-owned policy', cli.OK),
+    (lambda d, m: d.install(enabled=False), 'no enabled root-owned policy', cli.OK),
+    (lambda d, m: d.path.write_text('{'), 'the policy could not be used (JSONDecodeError', cli.CANNOT_TELL),
+    (lambda d, m: d.path.chmod(0o666), 'the policy could not be used (ValueError: unqualified', cli.CANNOT_TELL),
+    (lambda d, m: m.setattr(de, 'POLICY_OWNER', -1), 'the policy could not be used (ValueError: unqualified',
+     cli.CANNOT_TELL),
+    (lambda d, m: d.path.write_text(json.dumps({k: v for k, v in json.loads(d.path.read_text()).items()
+                                                if k != 'administrator'})), 'does not say that its key', cli.OK),
+    (lambda d, m: d.install(administrator='chief'), 'not the administrator now', cli.OK),
+    (lambda d, m: d.install(administrator='gone'), 'not the administrator now', cli.OK),
+    (lambda d, m: d.install(administrator='nobody'), 'not the administrator now', cli.OK),
+    (shared_key, 'also serves other agents', cli.OK),
+    (lambda d, m: (gate_verdict.TRUSTED_SIGNERS_PATH.write_text('{')), 'that the agents share could not be read',
+     cli.OK),
+    (lambda d, m: setattr(d, 'store', SimpleNamespace(graph='urn:g:else', quipu_url='https://graph.example')),
+     'another store', cli.CANNOT_TELL),
+    (lambda d, m: m.delattr(FilesTracker, 'prove_store'), 'this tracker keeps no signed choices', cli.OK)])
+def test_without_a_policy_that_binds_one_key_no_comment_counts(desk, drain, monkeypatch, change, why, rc):  # noqa: F811
+    change(desk, monkeypatch)
+    for _ in range(2):
+        result = desk.write(desk.choose(), dict(author='boss'))
+        not_landed(result, 'kind decision) is not released', NO_PROOF, why, BY_HAND)
+        assert result.rc == rc and desk.reads == 0
+        # Nothing that the line asks for may be a step that cannot help.
+        assert 'set the hold label' not in result.out and 'comment on' not in result.out
+    (text,) = decisions(drain)
+    assert BY_HAND in text
 
 
 # What a shared result says, and what a job cannot say in it.
@@ -577,8 +723,30 @@ def test_a_held_decision_is_filed_with_its_reason_and_a_preview_files_nothing(dr
     assert decisions(drain) == []
     drain.run()
     (text,) = decisions(drain)
-    assert 'kind decision) is not released' in text and line() in text and f'Head: {SHA}' in text
+    assert 'kind decision) is not released' in text and BY_HAND in text and f'Head: {SHA}' in text
     assert 'It will not be retried' not in text
+
+
+@pytest.mark.parametrize('by_hand', [False, True], ids=['own item', 'ask by hand'])
+def test_a_held_head_that_is_refused_for_good_gets_a_second_item(drain, place, monkeypatch, by_hand):  # noqa: F811
+    """The refusal once stayed in the ledger, and the old item, even closed, still promised a landing."""
+    place('own', held('order'))
+    approved(drain.tracker, 'asked', monkeypatch)
+    if by_hand:
+        drain.tracker.create('ASK operator: owner/repo #7', labels='needs-operator', description=f'head {SHA}')
+    drain.run()
+    held_item = next(r['detail'] for r in pe._ledger(drain.root) if r['outcome'] == landing_handoff.HELD_HANDED_OFF)
+    assert len(decisions(drain)) == (0 if by_hand else 1)
+    drain.tracker.update(held_item, status='closed')
+    before = decisions(drain)
+    drain.fake.timeline, drain.fake.tier = RELEASED, 3
+    for _ in range(2):                                        # one item, and no second one at the next drain
+        result = drain.run()
+        assert not result.merged and result.settled['outcome'] == pe.LANDING_REFUSED
+        (text,) = [row for row in decisions(drain) if row not in before]
+        assert 'ended with a refusal. It will not be retried' in text and 'tier 3' in text
+        assert f'This replaces {held_item}, which says that a later drain can land this head' in text
+    assert by_hand or 'If it is refused for good, a second item says so.' in before[0]
 
 
 def test_a_github_arm_that_only_a_decision_ends_is_filed_too(store, tmp_path, monkeypatch, capsys):  # noqa: F811
@@ -619,3 +787,166 @@ def test_nothing_says_who_removed_a_label(drain, place, monkeypatch):  # noqa: F
     (text,) = decisions(drain)
     assert 'the-shared-login' not in text and 'removed by' not in text
     assert 'not who did it' in (Path(__file__).parents[1] / 'docs' / 'ephemeral-agents.md').read_text()
+
+
+# st's own review label. Its removal must not read as the release of another hold.
+
+def refusal(github, **over):
+    """A review refuses the head: st sets the label, which was lost before."""
+    rec = dict(name='eph-review-fff666', job='review', repo='o/n', pr=7, head=HEAD, forge='github', **over)
+    f = github.fake
+    _notes, problem = cli._spawn_request_changes(rec, HEAD, '1. a bug', gh=f.gh, run=f.run, root=github.root)
+    assert not problem and f.info['labels'] == HELD
+    f.reviews.clear()                                         # dismissed by the approve
+
+
+def approve_after(github, late=lambda: None, **over):
+    """The two steps of an approve that somebody asked for: st's own label, then the landing."""
+    f = github.fake
+    rec = dict(name=APPROVER, job='review', repo='o/n', pr=7, head=HEAD, forge='github', **over)
+    late()
+    notes, problem = cli._spawn_release_own_hold(a_for(github.root), rec, HEAD, gh=f.gh, run=f.run)
+    return SimpleNamespace(said=' '.join([*notes, problem]), landing=github.go(True),
+                           held=f.info['labels'] == HELD, removed=('remove', None) in f.label_writes)
+
+
+DETAILS['window'] = dict(kind='window', reason='waits for its window', until='2099-01-01')
+
+
+@HOSTS
+@pytest.mark.parametrize('kind', ['order', 'window', 'decision', None])
+def test_sts_own_label_stays_while_another_hold_stands(github, monkeypatch, kind, host):
+    github.put(host, held(kind))
+    refusal(github)
+    result = approve_after(github)
+    assert result.held and not result.removed and not result.landing.armed, result
+    assert f'another hold needs the hold label. o/n#7 at {HEAD[:12]}: the hold of job {WRITER}' in result.said
+    assert (f'kind {kind}' if kind else 'its kind is not stated') in result.said
+    assert (BY_HAND if kind == 'decision' else 'remove the hold label at this head once') in result.said
+    # Nor does a later event find a release in the history.
+    approved(github.tracker, 'asked', monkeypatch, repo='o/n', head=HEAD, forge='github')
+    assert not github.go(False).armed
+    if kind != 'decision':                                    # a person ends it, and the head lands
+        github.fake.info['labels'] = []
+        github.fake.label_event('unlabeled', 'hold')
+        assert github.go(False).armed
+
+
+def unread_ledger(github, monkeypatch):
+    github.put('own', held('order'))
+    eph.record_path(github.root, WRITER).write_text('{')
+
+
+def unread_tracker(github, monkeypatch):
+    monkeypatch.setattr(FilesTracker, 'pull_request_records', lambda *a: (_ for _ in ()).throw(OSError('board')),
+                        raising=False)
+
+
+def broken_result(github, monkeypatch):
+    rec = held('order')
+    github.put('other', rec)
+    row = dict(kind='run', author=WRITER, item=github.item, at=2.0, text=eph.report_text(rec).replace('{', '{{'))
+    monkeypatch.setattr(FilesTracker, 'pull_request_records', lambda *a: Answer.complete_read([row], how='test'),
+                        raising=False)
+
+
+@pytest.mark.parametrize('broken,why', [
+    (lambda g, m: None, f'no record of job {WRITER}'), (unread_ledger, 'job ledger unreadable'),
+    (unread_tracker, 'OSError: board'), (broken_result, 'broken')],
+    ids=['unknown', 'ledger', 'tracker', 'shared'])
+def test_sts_own_label_stays_while_a_record_is_unknown(github, monkeypatch, broken, why):
+    broken(github, monkeypatch)
+    refusal(github)
+    result = approve_after(github)
+    assert result.held and not result.removed and not result.landing.armed
+    assert 'another hold needs the hold label' in result.said and why in result.said
+
+
+@HOSTS
+@pytest.mark.parametrize('rec', [held('review'), complete()], ids=['review hold', 'no hold'])
+def test_sts_own_label_goes_as_before_when_nothing_else_stands(github, rec, host):
+    github.put(host, rec)
+    refusal(github)
+    result = approve_after(github)
+    assert result.removed and not result.held and result.landing.armed, result
+    assert 'removed the hold label st set' in result.said
+    assert [(e['event'], bool(e['created_at'])) for e in github.fake.events] == [('labeled', True), ('unlabeled', True)]
+
+
+def test_sts_own_label_goes_on_the_branch_of_a_person(github):
+    github.fake.info['head']['ref'] = 'topic'
+    refusal(github)
+    result = approve_after(github)
+    assert result.removed and result.landing.armed
+
+
+def test_a_label_that_changes_during_the_question_is_not_removed(github, monkeypatch):
+    """Somebody takes st's label away and sets their own while the records are read."""
+    github.put('own', complete())
+    refusal(github)
+    f, ask = github.fake, cli._spawn_other_holds
+
+    def slow(*args, **kw):
+        question = ask(*args, **kw)
+
+        def once(info):
+            f.label_event('unlabeled', 'hold')
+            f.label_event('labeled', 'hold')
+            return question(info)
+        return once
+    monkeypatch.setattr(cli, '_spawn_other_holds', slow)
+    result = approve_after(github)
+    assert result.held and not result.removed and "not st's to remove" in result.said
+
+
+@pytest.mark.parametrize('fault', ['hold', 'unread', 'reply lost'])
+def test_a_hold_that_comes_during_the_removal_gets_the_label_back(github, fault):
+    """The forge has no conditional removal, so the question is asked once more after it."""
+    github.put('own', complete())
+    refusal(github)
+    f, run, gh, after = github.fake, github.fake.run, github.fake.gh, []
+
+    def remove(argv, **kw):
+        done = run(argv, **kw)
+        if 'DELETE' in argv:
+            after.append(argv)
+            if fault != 'unread':
+                # Older than the removal, so the history alone would read as its release.
+                github.put('own', held('order'))
+        return CompletedProcess(argv, 1, '', 'lost') if 'DELETE' in argv and fault == 'reply lost' else done
+
+    def read(path):
+        if fault == 'unread' and len(after) == 1 and path.endswith('/pulls/7'):
+            after.append(path)
+            raise OSError('forge')
+        return gh(path)
+    f.run, f.gh = remove, read
+    result = approve_after(github)
+    assert result.removed and result.held and not result.landing.armed
+    assert 'took back its removal' in result.said and 'the hold label is on the PR again' in result.said
+    assert ('kind order' if fault != 'unread' else 'OSError: forge') in result.said
+
+
+def test_two_approves_at_once_wait_for_each_other(github, monkeypatch):
+    github.put('own', complete())
+    refusal(github)
+    locked, real = [], review_hold._release_lock
+    monkeypatch.setattr(review_hold, '_release_lock', lambda *a: locked.append(a) or real(*a))
+    assert approve_after(github).removed and locked
+
+
+@pytest.mark.parametrize('when', ['before', 'during'])
+def test_the_release_of_a_held_draft_asks_again_too(tmp_path, when):
+    from test_review_release import JOB, DraftForge, author
+    f, asked = DraftForge(), []
+    author(tmp_path)
+
+    def stands(info):
+        asked.append([row['name'] for row in info['labels']])
+        late = 'unhold' in f.steps
+        return 'the hold of job x (kind order) is not released' if late is (when == 'during') else ''
+    release = review_hold.ReviewRelease(tmp_path, JOB, HEAD, gh=f.gh, run=f.run, approved=True, stands=stands)
+    with pytest.raises(eph.Refused, match='kind order'):
+        release.perform()
+    assert 'hold' in f.names and ('unhold' in f.steps) is (when == 'during')
+    assert all('hold' in names for names in asked)            # asked as the PR was before the removal

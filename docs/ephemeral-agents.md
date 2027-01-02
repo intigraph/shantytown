@@ -2919,9 +2919,11 @@ incomplete, the original stays open.
   hands off earlier refusals that have no item, if the PR is still open at that
   head. A failed board write or an unreadable PR makes the drain exit 2 and is
   tried again; the landing never is. The item approves nothing. A head that is held
-  only because a hold in a job's record was not released gets the same item once,
+  only because a hold in a job's record was not released gets an item too, once,
   on both forges, as soon as its label and draft are off. That landing stays on
-  offer and goes on when the named action is done. This needs the
+  offer and goes on when the named action is done. If such a head is later refused
+  for good, the refusal gets its own item, also when the first one is closed, and
+  says which item it replaces. This needs the
   Seeds or files tracker; `--dry-run` only prints it. `landing-unknown` heads are
   not covered.
 - **Operator merge holds** stop both Forgejo landing paths. A file named `ALL`
@@ -5411,7 +5413,9 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   hold over: st drops its record of the review hold when the job ends, and an
   approve before that finds the `--hold` job in the ledger. In both cases the
   label stays after the approve and no merge is armed. If st's record is
-  unreadable, the hold also stays and the result says so. A person lifts it.
+  unreadable, the hold also stays and the result says so. A person lifts it. A
+  `--hold` job that had ended before the review keeps the label too, unless its hold
+  waits only for that review (see [Reviewed is not released](#reviewed-is-not-released)).
 - The job gets no command to set or remove a label. Its prompt says that st does
   it.
 - If `st repo pr` runs under a job name that has no ledger record, st cannot tell
@@ -5468,7 +5472,7 @@ publication or its end publication), also when the label and the draft are gone:
 |---|---|
 | no hold | nothing is needed |
 | kind `review` (plain `--hold`, or words on the item such as "opens with hold"), or a list of held paths with `release: independent-review` | an approve of a review that somebody asked for, or a release event |
-| kind `decision` | a release event **and** a disposition on the work item |
+| kind `decision` | a release event **and** the administrator's signed disposition |
 | every other kind, a list without that line, or a kind that is not stated | a release event |
 | it does not say whether there was a hold, or there is no record of the job | a release event |
 
@@ -5484,26 +5488,59 @@ publication or its end publication), also when the label and the draft are gone:
   first line of a shared review result says `review asked for: yes` or `no`. A result
   that does not say it, from an older st, releases nothing either.
 - **A release replaces no review**, and no approve replaces a disposition.
-- **A disposition** is a comment on the work item of the job that had the hold. Its
-  first line is exactly this, with the full head:
+- **A removal by st is no release.** After a REQUEST CHANGES st sets its own hold label
+  on GitHub, and an asked-for approve removes it. st keeps the label while a record of
+  the pull request shows another hold which that approve does not release, or while a
+  record is unknown or unreadable. That includes a hold that was released before the
+  refusal, because a label set again is a new hold. The result names the hold that keeps
+  the label. Remove it by hand once that hold may end. st asks directly before the removal, reads the
+  label again, and asks once more after it: a hold that came in between gets the label
+  back. The same applies when an approve opens a draft that waited only for its review.
+- **Only the administrator ends a decision hold, and only with a signature.** The author
+  name on a comment proves nothing, because the writer chooses it. Where all agents
+  share one Unix user and one signing key, that key proves the host and not the person.
+  So these never count: a comment without a signed receipt, whoever its author seems to
+  be; a lead or a job; a copied, quoted or changed text; any key but the one key that
+  the policy gives to the administrator; that key too, if it is also one of the host's
+  pinned signer keys.
+
+  The proof is a native signed receipt, checked as in
+  [Executing signed decisions](decision-execution.md). The root-owned
+  `/etc/shantytown/decision-executor.json` must be enabled and must name the crew
+  member with the role `administrator` in its field `administrator`. The administrator
+  signs this option on a decision card of the work item, and the executor writes the
+  comment that points to the receipt:
 
   ```text
-  Landing disposition: OWNER/REPO#NUMBER@HEAD may land
+  Landing disposition: FORGE OWNER/REPO#NUMBER@HEAD may land
   ```
 
-  The same line with `withdrawn` in place of `may land` takes it back; the newest one
-  for the head counts. It must be newer than the newest hold, and the author recorded
-  on the comment must have the crew role `lead` or `administrator`. A job's comment,
-  a quotation, a checkpoint and a report are none.
+  `FORGE` is `github` or `forgejo`, and `HEAD` is the full head. The signature covers
+  the work item and this whole line. The receipt must be newer than the newest hold, a
+  label set again included. A comment that starts with the same line and `withdrawn` in
+  place of `may land` takes back every older receipt. It needs no proof, because it can
+  only hold.
+
+  **Without such a policy no comment ends a decision hold.** That is the ordinary state
+  of a host. The held line then says that the author cannot be verified there. The
+  administrator decides, and uses the normal reviewed merge path directly: no gate,
+  review or check is skipped on that path. st installs no policy and no key.
 
 A held line names the pull request, the head, the job, what is missing and the one
 action that helps. For an old record that is: have the head reviewed, then set the hold
 label once at that head and remove it again. No record becomes "no hold" by its age.
 
-**What this does not prove.** With one shared forge login the history shows *that* the
-label was removed, not who did it. The same holds for the author of a comment, as far as
-the tracker does not check it. So st says neither. The hold of a job that repaired
-another job's branch is seen only on the host that ran it.
+**What this does not prove.**
+
+- With one shared forge login the history shows *that* the label was removed,
+  not who did it. So st does not say who.
+- The time of a signed disposition is the one that the store named in the policy
+  recorded. The signature covers only the deadline before which it was recorded.
+- A forge cannot remove a label on a condition. Between st's last question and its
+  removal, and until st has put a label back, another host can see the pull request
+  without the label. If st stops in exactly that moment, the label stays off.
+- The hold of a job that repaired another job's branch is seen only on the host that
+  ran it.
 
 ##### A finished held draft asks for its own review
 
