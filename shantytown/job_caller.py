@@ -190,9 +190,9 @@ def drain_refusal(root, *, source=None) -> str:
 # other agents past this check because nothing asked the question of it.
 
 SPAWN_REFUSED = ("ephemeral", "drain", "recruit", "drain_events", "pool", "stop",
-                 "release_slot", "clear_apply", "retry", "requeue", "reap")
+                 "release_slot", "clear_apply", "deliver_result", "retry", "requeue", "reap")
 #: Reads, and what a job of some kind runs as its own work.
-SPAWN_ALLOWED = ("list", "startup_failures", "draft_jobs", "live_jobs", "report", "publish",
+SPAWN_ALLOWED = ("list", "undelivered_results", "startup_failures", "draft_jobs", "live_jobs", "report", "publish",
                  "read", "approve_workflow", "close_superseded", "merge", "recruitment_request",
                  "recruitment_prepare", "agent_types", "run_apply")
 

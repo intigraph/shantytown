@@ -335,9 +335,13 @@ def _comment(rec, first, ref):
     body = [first]
     if ref and ref not in first:
         body.append(f"Pull request: {ref}")
-    evidence = (rec.get("report_evidence") or {}).get("item")
-    if evidence:
-        body.append(f"Evidence: {evidence}")
+    receipt = rec.get("report_evidence") or {}
+    if receipt.get("item"):
+        body.append(f"Evidence: {receipt['item']}")
+    elif receipt.get("state") != "posted":
+        # An item was closed as complete with neither a result nor a link, and
+        # nothing on it said where the result was.
+        body.append(f"Result text: only in the job ledger of {rec['name']}.")
     return "\n".join([*body, marker(rec)])
 
 
@@ -494,6 +498,7 @@ def _settle(root, rec, tracker):
 
 
 def _binding(root, rec, tracker):
+    from .job_evidence import title
     from .publication_binding import board_notes
 
     settings, error = config.load_or_default(root)
@@ -519,7 +524,7 @@ def _binding(root, rec, tracker):
         row = _read(tracker, item)
         if (row.get("id") != item or row.get("status") != "closed"
                 or row.get("created_by") != rec["name"] or document["publisher_job"] != rec["name"]
-                or row.get("title") != f"Ephemeral run result: {rec['name']}"):
+                or row.get("title") != title(rec)):
             raise RuntimeError("closed publisher result unproven")
         return row
 
