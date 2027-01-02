@@ -189,7 +189,8 @@ def test_new_refusal_does_not_replace_undelivered_evidence(tmp_path):
     push = Mock(return_value='worker')
     notifier = notify.CycleBlockedNotifier(tmp_path, None, None, push=push)
     assert notifier.deliver_withdrawn(requests) == ['worker']
-    assert len(requests.refusal_notifications()) == 1
+    # Both are kept until the pane accepts; the one message then covers both.
+    assert requests.refusal_notifications() == {}
     assert requests.pending()['worker']['checkpoint'] == 'third'
     assert push.call_count == 1
     assert 'same reason' in push.call_args.args[-1]
