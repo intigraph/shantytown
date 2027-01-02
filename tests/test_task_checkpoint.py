@@ -2560,3 +2560,19 @@ def test_private_summary_follows_the_original_body_before_signature(source, monk
     assert final.startswith(BODY) and SUMMARY in final
     assert final.count('Bead:') == final.count('Sent by') == 1
     assert final.endswith("`eph-task-abc123`")
+
+
+@pytest.mark.parametrize('refused', [False, True])
+def test_title_outcome_needs_an_allowed_description(source, monkeypatch, publication_tool, refused):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', title=FEAT)
+    eph.write(root, rec)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    job = dict(rec, spawned_at=99) if refused else rec
+    outcome = {}
+    if refused:
+        with pytest.raises(eph.Refused, match='operator'):
+            checkpoint.update_metadata(job, receipt, FEAT, BODY, api=api, root=root, outcome=outcome)
+        assert not writes and not publication_tool and outcome == {}
+    else:
+        checkpoint.update_metadata(job, receipt, FEAT, BODY, api=api, root=root, outcome=outcome)
+        assert outcome == {'title_kept': False} and writes[0][1]['body'].endswith("`eph-task-abc123`")

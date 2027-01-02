@@ -1424,6 +1424,9 @@ def test_queued_hold_uses_job_and_keeps_marker(tmp_path, held, publication_tool,
         assert not hold_comment.retry(tmp_path, lambda _: nullcontext(fake))
     row, = fake.comments
     assert row["body"].splitlines()[0] == pending["body"]
+    # A checked comment must still leave the proof that lets an approve end the hold.
+    saved = eph.read(tmp_path, rec["name"])["end_publication"]["hold"]
+    assert saved["event"] == 1 and saved["comment"] == "verified" and "pending" not in saved
     if rec["forge"] == GITHUB:
         request, = publication_tool
         assert request["agent"] == rec["name"] and row["body"].endswith("`eph-task-abc123`")

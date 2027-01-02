@@ -1443,3 +1443,24 @@ def test_an_emitted_outcome_reaches_the_ledger(title_cli, monkeypatch):
                                      api=title_cli.api) == 'publication recorded'
     assert eph.read(title_cli.root, title_cli.rec['name'])['publication'] == receipt
     assert receipt['title_kept'] is True
+
+
+@pytest.mark.parametrize('allowed', [True, False])
+def test_the_command_checks_the_description_and_reports_the_title(
+        title_cli, publication_tool, monkeypatch, allowed):
+    """A dropped ledger root refused every edit; a dropped outcome hid the title result."""
+    if not allowed:
+        from types import SimpleNamespace
+        from shantytown import github_publication
+        monkeypatch.setattr(github_publication, 'subprocess', SimpleNamespace(
+            run=lambda *a, **k: SimpleNamespace(returncode=1, stdout=b''), PIPE=-1, DEVNULL=-3))
+    printed, receipt = title_cli.go('--pr-title', WANT, body='new body')
+    assert receipt['verified'] is True
+    if allowed:
+        edit, = publication_tool
+        assert edit['operation'] == 'pull.edit' and receipt['title_kept'] is True
+        assert title_cli.info['body'].startswith('new body\n')
+        assert title_cli.info['body'].endswith(f"agent `{edit['agent']}`")
+    else:
+        assert 'operator' in printed['metadata_refused'] and 'title_kept' not in receipt
+        assert title_cli.info['body'] == 'old' and title_cli.info['title'] == REAL

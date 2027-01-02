@@ -140,6 +140,29 @@ def test_a_listed_path_records_that_only_a_review_is_awaited(ending):  # noqa: F
     assert "until an independent review approves its current head" in note
 
 
+def test_a_checked_hold_comment_keeps_the_review_release(ending, publication_tool):  # noqa: F811
+    fake, _, rec = ending(hold=False, listed=HOLD_LIST, files=GUARD_CHANGE)
+    saved = rec["publication"]
+    assert [row["operation"] for row in publication_tool] == ["pull.create", "comment.create"]
+    assert {row["agent"] for row in publication_tool} == {rec["name"]}
+    assert fake.comments[0]["body"].endswith(f"agent `{rec['name']}`")
+    assert saved["hold"]["release"] == saved["hold_policy"]["release"] == pr_hold.INDEPENDENT_REVIEW
+    assert saved["hold"]["event"] == 1 and "pending" not in saved["hold"]
+
+
+def test_a_refused_hold_comment_leaves_no_proof_for_a_release(ending, publication_tool, monkeypatch):  # noqa: F811
+    from shantytown import github_publication
+
+    def refuse(*args, **kwargs):
+        raise github_publication.Refused("no")
+
+    monkeypatch.setattr(github_publication, "comment", refuse)
+    fake, _, rec = ending(hold=False, listed=HOLD_LIST, files=GUARD_CHANGE)
+    saved = rec["publication"]["hold"]
+    assert not fake.comments and fake.pull["draft"] and "hold" in fake.names
+    assert saved["pending"] and "event" not in saved
+
+
 @pytest.mark.parametrize("change", [
     dict(hold=True),
     dict(listed=HOLD_LIST.replace(pr_hold.RELEASE_LINE, "# no such line")),
@@ -474,3 +497,13 @@ def test_the_other_forge_never_releases_and_says_who_does(monkeypatch, tmp_path,
     with pytest.raises(eph.Refused, match="a person marks it ready and lifts the hold"):
         forge_lifecycle.land("o/n", 7, HEAD, request=lambda path: info,
                              run=lambda *a, **k: pytest.fail("ran the helper"))
+
+
+def test_a_signed_hold_comment_still_releases(tmp_path, approve):
+    """The signature follows the hold-v1 line and must not read as another reason."""
+    from shantytown.github_publication import _MARKER
+    author(tmp_path)
+    f = DraftForge()
+    f.issue_comments[-1]["body"] += f"\n\n{_MARKER}`{AUTHOR}`"
+    approve(f)
+    assert f.steps == ["ready", "unhold", "arm"]
