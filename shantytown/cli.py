@@ -13188,7 +13188,11 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
                             _spawn_record_landing(a.root, rec["name"], landing)
                             summary += "\n\n" + landing["notes"]
                         if verified and rec.get("review_scope"):
-                            review_followups.consume(a.root, rec, spec, result, lambda: _tracker(a))
+                            filing = review_followups.consume(
+                                a.root, rec, spec, result, lambda: _tracker(a))
+                            if filing:
+                                _spawn_record_landing(a.root, rec["name"], filing,
+                                                      field="followup_filing")
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
@@ -13249,6 +13253,11 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
         except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
             problems.append(f"item status retry unproved ({type(error).__name__})")
+        try:
+            from . import review_followups
+            lines += review_followups.file_pending(a.root, lambda: _tracker(a))
+        except Exception as error:  # noqa: BLE001 — optional filing must never stop the reap
+            lines.append(f"review follow-up filing unproved ({type(error).__name__})")
         try:
             from . import hold_comment
             problems += hold_comment.retry(a.root, lambda rec: eph.publication_request(a.root, rec, reap_cfg))
