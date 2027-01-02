@@ -1,4 +1,5 @@
 """The suite keeps out of /tmp/stj-*, and the cleanup of old ones spares live jobs."""
+import getpass
 import importlib.util
 import os
 import subprocess
@@ -28,6 +29,11 @@ conftest = load("conftest_under_test", REPO / "tests" / "conftest.py")
 OLD = 48 * 3600
 
 
+def nested_env(**over):
+    """For a pytest started here. A plugin of the outer run is not on its path."""
+    return dict(os.environ, PYTHONPATH=str(REPO), PYTEST_PLUGINS="", **over)
+
+
 def test_the_suite_never_uses_the_real_names_and_leaves_no_root(tmp_path):
     """A real leaking test under this suite's conftest, in its own pytest process."""
     rec = dict(name="eph-task-mine", workspace=str(tmp_path / "ws"))
@@ -43,11 +49,45 @@ def test_the_suite_never_uses_the_real_names_and_leaves_no_root(tmp_path):
             Path({str(tmp_path / "used")!r}).write_text(str(path))
     """))
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path / "test_inner.py")],
-                         cwd=tmp_path, env=dict(os.environ, PYTHONPATH=str(REPO)), capture_output=True, text=True)
+                         cwd=tmp_path, env=nested_env(), capture_output=True, text=True)
     assert out.returncode == 0, out.stdout + out.stderr
     used = Path((tmp_path / "used").read_text())
     assert used.parent != Path("/tmp") and used.parent.parent == Path("/tmp")
     assert not used.parent.exists()
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_a_nested_pytest_deletes_earlier_runs_only_without_the_guard(tmp_path, guarded):
+    """A suite run whose test starts a pytest, on a host with four earlier runs.
+
+    Without the guard the nested one deletes the oldest, however long that takes."""
+    runs = tmp_path / "host" / f"pytest-of-{getpass.getuser()}"
+    for i in range(4):
+        (runs / f"pytest-{i}").mkdir(parents=True)
+        (runs / f"pytest-{i}" / "kept").write_text("an earlier run")
+    runs.chmod(0o700)
+    suite = tmp_path / "suite"
+    (suite / "nested").mkdir(parents=True)
+    if guarded:
+        (suite / "conftest.py").write_text((REPO / "tests" / "conftest.py").read_text())
+    (suite / "nested" / "pytest.ini").write_text("[pytest]\n")
+    (suite / "nested" / "test_nested.py").write_text("def test_uses_a_temp_dir(tmp_path): pass\n")
+    (suite / "test_outer.py").write_text(textwrap.dedent("""
+        import subprocess, sys
+        from pathlib import Path
+        def test_starts_a_pytest():
+            nested = Path(__file__).parent / "nested"
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--noconftest",
+                            "-c", str(nested / "pytest.ini"), str(nested)], cwd=nested, check=True)
+    """))
+    # A folder of its own, so that what disappears was deleted by the nested one.
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                          f"--basetemp={tmp_path / 'own'}", str(suite / "test_outer.py")],
+                         cwd=suite, env=nested_env(PYTEST_DEBUG_TEMPROOT=str(tmp_path / "host")),
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout + out.stderr
+    left = {i for i in range(4) if (runs / f"pytest-{i}" / "kept").exists()}
+    assert left == ({0, 1, 2, 3} if guarded else {2, 3})
 
 
 @pytest.fixture
