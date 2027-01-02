@@ -1161,20 +1161,22 @@ class SdTracker(BrTracker):
             return Answer.capped(list(rows.values()), how=how,
                                  caveat=f"deferral candidates unreadable: {error}")
 
-    def label_rows(self, label) -> list[dict]:
-        """Every item with this label, closed and deferred ones included; raises unless complete."""
+    def label_rows(self, label) -> Answer[list[dict]]:
+        """Every item with this label, closed and deferred ones included; raises when unreadable."""
+        how = "sd list --label --all --deferred, --limit 0"
         result = self._bd("list", f"--label={label}", "--all", "--deferred", "--limit", "0", "--json")
         if result.returncode:
             raise RuntimeError(_failure_reason(result))
         payload = json.loads(result.stdout)
         rows = payload.get("issues") if isinstance(payload, dict) else None
-        if (not isinstance(rows, list) or payload.get("has_more") is not False
-                or payload.get("total") != len(rows)):
-            raise ValueError("label listing did not prove completeness")
+        if not isinstance(rows, list):
+            raise ValueError("label listing returned no issues")
         if any(not isinstance(row, dict) or not row.get("id") or label not in (row.get("labels") or ())
                for row in rows):
             raise ValueError("label listing returned an invalid issue")
-        return rows
+        if payload.get("has_more") is not False or payload.get("total") != len(rows):
+            return Answer.capped(rows, how=how, caveat="label listing did not prove completeness")
+        return Answer.complete_read(rows, how=how)
 
     def open_children(self, parents) -> Answer[dict[str, int]]:
         """Only a complete projection can corroborate the closure candidates."""

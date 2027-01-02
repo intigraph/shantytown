@@ -408,7 +408,7 @@ def test_the_option_belongs_to_the_list(tmp_path, capsys):
     ({"issues": [{"id": "a", "labels": []}], "total": 1, "has_more": False}, False),
     ([], False),
 ])
-def test_seeds_lists_closed_items_too_and_refuses_a_partial_answer(payload, ok):
+def test_seeds_lists_closed_items_too_and_refuses_a_partial_answer(tmp_path, payload, ok):
     calls = []
 
     class Fake(SdTracker):
@@ -419,8 +419,8 @@ def test_seeds_lists_closed_items_too_and_refuses_a_partial_answer(payload, ok):
             calls.append(args)
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
     if ok:
-        assert Fake().label_rows(LABEL) == payload["issues"]
+        assert ub._labelled(Fake(), LABEL) == payload["issues"]
     else:
-        with pytest.raises(ValueError):
-            Fake().label_rows(LABEL)
+        with pytest.raises(ub.Unreadable, match="UNKNOWN"):
+            ub.evaluate(tmp_path, Fake(), LABEL)
     assert {"--all", "--deferred", f"--label={LABEL}"} <= set(calls[0])

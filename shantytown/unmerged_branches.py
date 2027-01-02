@@ -152,7 +152,7 @@ def _labelled(tracker, label) -> list[dict]:
     """Every item with this label, closed ones too; raises when the answer is not whole."""
     from .ask_visibility import label_names
     if hasattr(tracker, "label_rows"):
-        return tracker.label_rows(label)
+        return tracker.label_rows(label).exact()
     # The files tracker. Its public methods are a contract that this does not widen.
     rows = [dict(json.loads(path.read_text()), id=path.stem) for path in sorted(tracker.root.glob("*.json"))]
     return [dict(row, revision=row.get("revision", 1)) for row in rows
