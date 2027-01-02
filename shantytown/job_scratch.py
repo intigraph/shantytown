@@ -303,12 +303,14 @@ def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list
         return "scratch_reap" if mode == "remove" or job_tmp.claude_folder(rec) else "scratch_list"
 
     def due(rec):
-        if mode == "off" and not job_tmp.claude_folder(rec):
-            return False
         last = rec.get(key(rec)) or {}
         return (rec.get("state") == eph.DONE and not last.get("settled")
                 and now >= due_at(rec) and now - (last.get("at") or 0) >= RETRY_S)
-    ready = [r for r in eph.records(root, ended=True) if due(r)]
+    # Off, only placed jobs matter, and a damaged record is not news: the pass that reads
+    # ended jobs reports it. Each record is read again, and checked, before its folder goes.
+    found = (eph.records(root, only=job_tmp.claude_folder) if mode == "off"
+             else eph.records(root, ended=True))
+    ready = [r for r in found if due(r)]
     ready.sort(key=lambda r: ((r.get(key(r)) or {}).get("at") or 0, r.get("torn_down_at") or 0))
     out = []
     for rec in ready:

@@ -381,6 +381,20 @@ def test_the_record_decides_after_the_setting_is_gone(tmp_path, disk, monkeypatc
     assert list(disk.iterdir()) == [unknown]     # a folder that no record names stays
 
 
+def test_off_pass_is_silent_about_records_it_has_no_business_with(tmp_path, disk, monkeypatch, capsys):
+    """The pass that reads ended jobs reports a damaged record; a second line for it is noise."""
+    for name in (NAME, "eph-task-bbbbbb"):
+        rec = reserve(tmp_path, disk, name=name)
+        finish(tmp_path, rec, "failed")
+        teardown(tmp_path, rec, monkeypatch)
+    eph.record_path(tmp_path, NAME).write_text("{")
+    capsys.readouterr()
+    (row,) = sweep(tmp_path, later=js.KEEP_S + 60)
+    assert row["name"] == "eph-task-bbbbbb" and row["result"] == "removed"
+    assert capsys.readouterr() == ("", "")
+    assert len(list(disk.glob("stj-*"))) == 1       # the unreadable record keeps its folder
+
+
 # --- the number -----------------------------------------------------------------
 
 def test_measurement_is_bounded_and_never_replaced(tmp_path, disk, monkeypatch):
