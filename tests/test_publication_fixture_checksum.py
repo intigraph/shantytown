@@ -231,6 +231,26 @@ def test_git_settings_do_not_join_separate_hunks(repo):
     repo.check("digest at 1:14")
 
 
+def test_git_settings_do_not_hide_files_outside_the_folder(repo):
+    """diff.relative drops every path above the folder that the reader runs in."""
+    repo.git("config", "diff.relative", "true")
+    both_new(repo, "pin.ts", PAIR.replace(digest(NEW), FOREIGN), **{"vendor/lib/data.json": NEW})
+    repo.check("digest at 3:12", read=lambda *args: p.git(repo.root / "vendor/lib", *args))
+
+
+def test_git_settings_do_not_add_the_text_of_a_submodule(repo):
+    """Only the commit name of a submodule is published here, not its files."""
+    (repo.root / "sub").mkdir()
+    sub = Repo(repo.root / "sub")
+    repo.git("-c", "advice.addEmbeddedRepo=false", "add", "--", "sub")
+    repo.commit("link")
+    repo.git("config", "diff.submodule", "diff")
+    sub.add("note.txt", FOREIGN + "\n")
+    sub.commit("note")
+    repo.git("add", "--", "sub")
+    repo.check()
+
+
 def test_git_settings_do_not_skip_a_root_commit(repo):
     """A branch whose first parent line starts anew adds a root to the range."""
     base = repo.git("rev-parse", "HEAD")
