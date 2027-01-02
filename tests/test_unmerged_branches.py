@@ -332,6 +332,15 @@ def test_an_unchanged_item_is_read_once_and_the_reads_are_bounded(tmp_path, boar
     assert sorted(reads)[0] == "it-1" and len(reads) == 3       # both sweeps and the list between
 
 
+@pytest.mark.parametrize("saved", ["{", "[]", "{}", '{"label": "%s", "branches": [{"item": "it-1"}, 3]}' % LABEL])
+def test_a_damaged_judgement_is_replaced_by_the_next_pass(tmp_path, board, saved):
+    waiting(tmp_path, board)
+    sweep(tmp_path, board)
+    ub._latest(tmp_path).write_text(saved)
+    assert sweep(tmp_path, board) == []
+    assert 'branch_items{host="h"} 1\n' in ub.metrics(tmp_path, "h", now=LATER)
+
+
 def test_the_newest_branch_of_an_item_is_listed(tmp_path, board):
     waiting(tmp_path, board)
     newer = dict(BRANCH, branch=f"wt/{OTHER}", head="c" * 40)

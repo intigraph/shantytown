@@ -109,7 +109,7 @@ def _stamp(text) -> float | None:
 def _pull_requests(root, items) -> dict[str, list[tuple]]:
     """item -> [(job, pull request, started, published)] from this host's ledger.
 
-    Times are 0 when unknown, and `published` also when the ending pushed to none."""
+    `published` is when the job ended, or 0 if its ending published to no pull request."""
     from .job_item_status import pull_request
     found = {}
     if not items:
@@ -148,10 +148,15 @@ def _recorded(row, seen) -> str:
     return ""
 
 
-def _saved(root) -> dict:
+def _kept(root, label) -> dict[str, dict]:
+    """item -> row of the last judgement. A damaged file costs new reads, not the pass:
+    only a pass that ends writes a good one in its place."""
+    keys = {"item", "revision", "error", "branch", "head", "job", "old", "at"}
     try:
-        return json.loads(_latest(root).read_text())
-    except (OSError, ValueError):
+        saved = json.loads(_latest(root).read_text())
+        rows = saved["branches"] if saved["label"] == label else []
+        return {row["item"]: row for row in rows if keys <= row.keys()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
 
 
@@ -167,9 +172,7 @@ def evaluate(root, tracker, label, *, now=None, clock=time.monotonic) -> dict:
         listed = tracker.label_rows(label)
     except Exception as error:  # noqa: BLE001 - whatever failed, no count is known
         raise Unreadable(f"items with label {label} UNKNOWN ({_cause(error)})") from error
-    saved = _saved(root)
-    kept = {row["item"]: row for row in saved.get("branches", ())} if saved.get("label") == label else {}
-    until, reads, rows = clock() + PASS_BUDGET_S, 0, []
+    kept, until, reads, rows = _kept(root, label), clock() + PASS_BUDGET_S, 0, []
     # Random order, so that one slow or refused read does not hide the same items each time.
     for raw in random.sample(listed, len(listed)):
         row = {"item": raw["id"], "status": raw.get("status") or "open", "priority": raw.get("priority"),
