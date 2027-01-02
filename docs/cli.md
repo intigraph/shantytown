@@ -79,6 +79,8 @@ st agent                      one agent
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
   spawn --run-apply  # inside an apply job only: its one recorded request, once
+  spawn --undelivered-results [--json]  # read only: ended jobs whose result is not proven on their item
+  spawn --deliver-result NAME [--dry-run]  # put one ended job's recorded result on its open item
   spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
         [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold [--hold-kind KIND --hold-reason SENTENCE --hold-until END]] [--allow-root REASON]

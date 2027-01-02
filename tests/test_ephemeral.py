@@ -841,6 +841,17 @@ def store(tmp_path, monkeypatch, one_commit_checkout):
             return root / "config.toml"
 
     monkeypatch.setattr(cli, "_runtime", lambda a, p: Runtime())
+    read_item = cli._spawn_item_context
+
+    def read_queued_item(a, item):
+        # Many tests only declare that a queued item is open. Its launch reads the
+        # item itself and keeps the ticket when nothing is there, so it must exist.
+        if getattr(a, "_ticket", None):
+            tracker = cli._spawn_reader(a)
+            if isinstance(tracker, cli.FilesTracker) and not tracker._path(item).is_file():
+                tracker.update(item, title="work", status="open")
+        return read_item(a, item)
+    monkeypatch.setattr(cli, "_spawn_item_context", read_queued_item)
     monkeypatch.delenv("SHANTY_AGENT", raising=False)
     monkeypatch.setenv("GT_ROOT", str(tmp_path / "gt"))
     return root, panes, launched
@@ -4881,6 +4892,7 @@ def test_spawn_accepts_forgejo_checkout_remote(store, tmp_path, remote):
 @pytest.mark.parametrize('explicit', [False, True])
 def test_queue_pins_resolved_forgejo_checkout(store, monkeypatch, tmp_path, explicit):
     root, _, launched = store
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://git.example')
     monkeypatch.setattr(cli, '_spawn_item_state', lambda a, i: 'open')
     monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
     assert _task(root, 'it-1') == cli.OK

@@ -435,6 +435,15 @@ class FilesTracker:
 # _PLATE_RANK is re-exported here because this module's readers refer to it.
 
 
+def run_results(tracker: FilesTracker, title: str):
+    """Every item of exactly this title, under any parent."""
+    from .answer import Answer
+    rows = [(path.stem, json.loads(path.read_text())) for path in sorted(tracker.root.glob("*.json"))]
+    return Answer.complete_read(
+        [dict(id=name, parent=row.get("parent"), status=row.get("status", "open"), text=row.get("description"))
+         for name, row in rows if row.get("title") == title], how="files tracker")
+
+
 def review_results(tracker: FilesTracker, repo: str, pr: int):
     """Recorded review results of one pull request, oldest first (review_gate).
 

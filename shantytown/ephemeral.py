@@ -7269,6 +7269,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
+            from .job_evidence import request_delivery
+            request_delivery(rec)
             if failed_start and not (duplicate and cause == "launch refused"):
                 from . import startup_alert
                 startup_alert.stage_job(root, rec)
@@ -7349,8 +7351,12 @@ def wake_text(rec: dict) -> str:
     from .job_evidence import requires_alert_evidence
     receipt = rec.get("report_evidence") or {}
     pointer = f"{report_head(rec)} for {rec['item']}."
-    if receipt.get("item") and (receipt.get("state") == "posted" or not requires_alert_evidence(rec)):
+    alert = requires_alert_evidence(rec)
+    if receipt.get("item") and (receipt.get("state") == "posted" or not alert):
         return f"{pointer} Read the result on evidence item {receipt['item']}."
+    if receipt or alert:
+        # Its reader was sent to an item that said nothing about the result.
+        return f"{pointer} The result is not proven on the item. Read it in the job ledger of {rec['name']}."
     return f"{pointer} Read the result on the item."
 
 
@@ -7515,7 +7521,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         except ValueError:
             # A pointer too large for delivery must not also prevent teardown.
             text = "Result evidence UNKNOWN. Inspect the job ledger."
-    elif rec.get('report_evidence'):
+    elif receipt.get('state') == 'not-written':
+        text = f"Result evidence is not on item {rec['item']} yet; until then inspect the job ledger."
+    elif receipt:
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
         text = report_text(rec)
@@ -8621,8 +8629,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         except Exception as error:
             rec = read(root, name)
             # A repeat ending must still name the first write's recorded cause.
-            cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
-            evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
+            receipt = rec.get('report_evidence') or {}
+            cause = receipt.get('error') or failure_class(error)
+            evidence_problems.append(
+                f"report evidence not on the item yet ({cause}); the next tick tries again"
+                if receipt.get('state') == 'not-written' else
+                f"report evidence UNKNOWN ({cause}); inspect before retrying")
     from .config import load_or_default
     cfg, _ = load_or_default(root)
     problems = group_problems + evidence_problems + notify(

@@ -372,7 +372,7 @@ the reaper pushed one tree's commits to a public repository.
 
 | Command | Refused inside a job |
 |---|---|
-| `st agent spawn` | `--ephemeral`, `--retry`, `--stop`, `--drain`, `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply`, a `--pool` change |
+| `st agent spawn` | `--ephemeral`, `--retry`, `--stop`, `--drain`, `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply`, `--deliver-result`, a `--pool` change |
 | `st agent stop`, `cycle`, `answer` | for another agent, also one that only `SHANTY_AGENT` names |
 | `st agent input` | `--clear` and `--dismiss` for another agent |
 | `st agent harness`, `account` | with `--now`, which restarts the agent |
@@ -737,7 +737,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. Task jobs may request a [per-job context budget](#per-job-context-budget). These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Unpaused live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Unpaused live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; a write that was not sent, or whose outcome is uncertain, is settled later by [late delivery](#a-result-that-met-an-unreachable-board). Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`, whole, cut by the row wrap, or as the label's tail opening a row; a head left with no tail, such as `[Pasted text #5 +11`, counts only once the box has stood still through the whole stall wait; any other text beside it still refuses), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -1299,6 +1299,55 @@ A protected job sends its statement through the job mailbox. Install the mailbox
 helper of this version before such a job uses `--item-outcome`; an older helper
 refuses the extra field, and the job can then report without it.
 
+### A result that met an unreachable board
+
+A job reports once. Its result is in the job ledger before the first board call.
+The evidence receipt `report_evidence` in that ledger says what the board has:
+
+| State | Meaning |
+|---|---|
+| `posted` | the evidence item and the comment that links it are proven |
+| `not-written` | a read before the create failed, or the board refused the create: nothing was sent |
+| `created` | the evidence item is proven; its link was not sent |
+| `creating`, `posting`, `unknown` | a write was sent, or may have been, and was not answered |
+
+The reap that `st fleet tend` runs settles every state except `posted`, at most ten
+jobs and about 60 seconds in one pass, the longest waiting first. It reads the
+item first. It takes over a closed child item titled `Ephemeral run result: <job>`,
+and creates one only when a complete read shows none. It adds the comment only when
+no comment names that child. An unanswered write can still land, so its absence counts
+only after five minutes. When the item shows something that st cannot judge, or
+after seven days, the reap leaves the job to a person. Like the report itself, it also
+writes to an item that is closed by then. Alert jobs are excluded: their evidence is
+never written a second time.
+
+Until then the comment that settles the item says `Result text: only in the job
+ledger of <job>.`, and the notice to the recipient names the ledger too.
+
+Only a job that ends under a version with this feature is delivered by itself. For
+older jobs there are two commands:
+
+```console
+st agent spawn --undelivered-results [--json]
+st agent spawn --deliver-result eph-task-1a2b3c [--dry-run]
+```
+
+The first only reads. It lists every ended job whose receipt is not `posted`,
+archived jobs too, with its item, whether that item is open or closed, the verdict
+and one answer: `child` (the evidence item is there), `comment` (a comment has the
+text, or its start), `missing` (a complete read shows neither) or `UNKNOWN`. A failed or
+incomplete read is always `UNKNOWN`. Exit 2 means that at least one answer is `UNKNOWN`.
+
+The second is for the administrator or a lead and takes one job. It reads again and
+makes only the writes that are missing. It writes nothing to a closed item, nothing when a
+comment already has the text, and nothing when the answer is `UNKNOWN`; it says why.
+Repeating it changes nothing. There is no option for all jobs, because a result that
+somebody posted in other words cannot be recognized.
+
+A queued task whose item or comments cannot be read at its launch stays in the
+queue. Only the item may say that its pull request opens with hold, or which pull
+request the job must work on.
+
 ## Lifecycle
 
 ### Review report to enqueue Action (default OFF)
@@ -1478,10 +1527,10 @@ Later workspace cleanup receipts go to that child as well.
 The files and Seeds trackers support this operation. Seeds requires atomic
 `sd create --status closed --reason ...`. Unsupported trackers leave
 delivery UNKNOWN without creating open work.
-The ledger records the write before sending it; repeated endings reuse its
-receipt, and uncertain writes remain UNKNOWN without automatic resend.
-Teardown still runs;
-an operator must inspect the recorded write before recovery.
+The ledger records the write before sending it, and repeated endings reuse its
+receipt. An uncertain write is never sent again blindly: see
+[late delivery](#a-result-that-met-an-unreachable-board). For an alert job an
+operator must inspect the recorded write before recovery. Teardown still runs.
 Legacy guarded merge attempts append `merge_gate_decisions` to that record,
 with the allowed/refused decision, exact refusal reason, repository, PR, head
 and timestamp. These observations use the atomic ledger writer; a recording
@@ -1745,7 +1794,8 @@ the job record without waking the requester. Dropped tickets still send a
 notice. The controller saves the result event before sending a live pointer.
 Only confirmed delivery marks that recipient's event delivered. Failed or
 uncertain sends leave it pending for the next stop, including across restarts.
-The live pointer names the evidence item when available. The stop hook
+The live pointer names the evidence item when available, and the job ledger
+when the result is not proven on the item. The stop hook
 handles unlocked events first and waits up to 0.8 seconds total for live
 sends. It delivers any still unconfirmed results itself, so a late send
 can duplicate a result.
