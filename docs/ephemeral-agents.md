@@ -741,6 +741,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`, whole, cut by the row wrap, or as the label's tail opening a row; a head left with no tail, such as `[Pasted text #5 +11`, counts only once the box has stood still through the whole stall wait; any other text beside it still refuses), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | One slow teardown           | One process at a time tears a job down. A reap pass (`st fleet tend`, `st agent spawn --reap`) and the recovery of a dead launch never wait for that process. They leave the job as it was, still counted against the cap, print `another teardown of <job> is running; left to a later pass` and go on with the other jobs. The lock ends with its owner, also after a crash, so a later pass finishes what is left. A `--stop`, a detached teardown and a slot release still wait, because they report on the finished job. |
+| One unusable teardown lock  | When the lock path of one job is a link, a directory, another special file or not writable, its teardown is refused. The path is never followed, changed or removed. The reap pass prints the job as `termination unproven; lane retained (UNKNOWN, ...)` with the reason and the full path, goes on with the other jobs and ends with "cannot tell". The job keeps its slot, and each later pass tries again. An administrator looks at the path and clears it; the next pass then finishes the teardown. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
 | Merging around the lane     | A merge job holds its repo's serialized merge lane for its whole life: one merge job per repo at a time, with `merge_spacing_minutes` between them. It merges only through `st agent spawn --merge --head SHA`. That command checks in code, against fresh forge reads, that the caller is a live merge job (review, triage and task jobs are refused) and that the PR is its own. It also checks that the head equals the verified SHA and the head the item pins, the PR is not a draft, the author is crew or an admitted release bot (never a real outside contribution), there is a non-author approval on that head (a GitHub APPROVE, or a signed Quipu verdict record from an agent other than the author agent; see [Signed verdicts](#signed-verdicts-one-github-account)) unless the exact head qualifies for the documentation-only exemption or Quipu's stored query `repo_review_mode` says that repo's review mode is `none` (a missing fact, an unknown value or an unreadable query is `non-author`: fail closed; a policy change is a graph write, never a deploy), and no outstanding change request, and every check run is green. Only then does it call `gh pr merge --match-head-commit`. The agent's own gh credentials remain the residual gap. |
 
@@ -1512,9 +1513,9 @@ The job record is the source of truth. It starts at
 `<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours
 ago, has a recorded result and its keyed result event was delivered. The
 worktree must be gone and any mini retired. Pending final verification, item
-status writes and queued or posting verdict comments keep records hot. So does a
-rejection that is not on the tracker, while it can still hold a landing (see
-**Recorded reviews**).
+status writes, queued or posting verdict comments and pending review follow-up
+filings keep records hot. So does a rejection that is not on the tracker, while
+it can still hold a landing (see **Recorded reviews**).
 Pending or unknown terminal reconciliation holds a record only while the
 consumer is enabled. Otherwise the archive preserves the request as evidence.
 A job undergoing settings retirement waits until a later pass.
@@ -6851,14 +6852,34 @@ They stay in the report and are never filed. Only blockers go into the repair
 prompt. Reviewers open no items. A format refusal saves nothing. Correct the
 errors and send the report again. Older jobs retain their original report format.
 
-Only the two explicit low-risk tags opt in to filing. Direct reviews keep
-follow-ups in the private report for manual handling.
+Only the two explicit low-risk tags opt in to filing. The source item of the
+review must exist on the board. Otherwise nothing is filed and the follow-ups
+stay in the private report for manual handling.
 
-After a verified isolated review, the controller files each distinct tagged
+After a review has ended, the controller files each distinct tagged
 finding as an independent, unassigned Seeds task in Later. It records the
 source item, repository, PR and reviewed head in the description. Another
 review of the same finding on that PR reuses the original filing even if
-the head or line number changed. Filing has no effect on landing.
+the head or line number changed. Filing has no effect on the verdict or on
+landing.
+
+An isolated review files when the controller reads its signed result, and
+waits for the reap pass if the board cannot be read then. An attended review
+ends in its own report command, which files nothing: it leaves a request on the
+job's record, and the next reap pass files it. The record's
+`followup_filing.state` says what happened:
+
+| State | Meaning |
+|---|---|
+| `pending` | Requested. The next reap pass files it. It stays here, and its record out of the archive, while the board cannot be read. |
+| `filed` | Every distinct tagged finding has its task in Later. |
+| `refused` | Nothing was sent: the report does not match the review bound at launch, the board has no such source item, or the tracker is not Seeds. |
+| `unproved` | At least one filing is uncertain. A person reconciles it; st does not try again. |
+
+A review that ended before st recorded such requests has no state and is never
+filed. To list every review with tagged follow-ups and no proved filing, run
+`python -m shantytown.review_followups STATE_ROOT`. It only reads. Its output
+holds private review text.
 
 If a write or its readback is uncertain, inspect pending rows in the private
 `review-followups.sqlite3` under the state root. Check the saved item ID or
@@ -6866,6 +6887,8 @@ search Seeds for the title marker and compare the full description before
 acting. The controller creates a blocked task because `sd create` cannot set
 a lane. After verifying the task, it opens it in Later with one update guarded
 by the observed revision. A crash or refusal can leave a blocked task pending.
-Replay only reads back the result. During manual reconciliation, verify the
-task and set both status and lane in one revision-guarded update. Never open
-the task separately.
+st reads the source item before it saves a row, so a board that is down at that
+point delays the filing. A board that fails during the creation can leave a row
+without an item. Replay only reads back the result. During manual
+reconciliation, verify the task and set both status and lane in one
+revision-guarded update. Never open the task separately.

@@ -12665,7 +12665,7 @@ def _spawn_recover_launches(a) -> list[str]:
                              f"is back in the queue as {ticket['id']}")
         except (eph.Refused, OSError, ValueError) as error:
             # Another pass owns it, or its end is unproved: the record stays.
-            lines.append(f"{name}: launcher died; not settled yet ({str(error)[:160]})")
+            lines.append(f"{name}: launcher died; not settled yet ({str(error)[:400]})")
     return lines
 
 
@@ -13143,7 +13143,8 @@ def _spawn_claimed(root, recs, busy, problems):
         except eph.TeardownBusy as error:
             busy.append(f"{rec['name']}: {error}; left to a later pass")
         except (eph.Refused, OSError) as error:
-            problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
+            problems.append(f"{rec['name']}: mailbox/lifecycle unproved "
+                            f"(UNKNOWN, {type(error).__name__}: {error})")
 
 
 def _spawn_reap_say(lines) -> None:
@@ -13261,7 +13262,11 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
                             _spawn_record_landing(a.root, rec["name"], landing)
                             summary += "\n\n" + landing["notes"]
                         if verified and rec.get("review_scope"):
-                            review_followups.consume(a.root, rec, spec, result, lambda: _tracker(a))
+                            filing = review_followups.consume(
+                                a.root, rec, spec, result, lambda: _tracker(a))
+                            if filing:
+                                _spawn_record_landing(a.root, rec["name"], filing,
+                                                      field="followup_filing")
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
@@ -13287,9 +13292,11 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
         try:
             _spawn_end(a, name, verdict, f"ended by st ({cause})" if cause else "", cause,
                        detached=False)
-        except eph.Refused as error:
-            why = str(error) if isinstance(error, eph.UntrustedRecord) else type(error).__name__
-            problems.append(f'{name}: termination unproven; lane retained ({why})')
+        except (eph.Refused, OSError) as error:
+            # OSError too: one teardown lock that cannot be opened ended the whole
+            # pass here. The record stays, so the next pass tries this job again.
+            problems.append(f'{name}: termination unproven; lane retained '
+                            f'(UNKNOWN, {type(error).__name__}: {error})')
             return False
     def prompting(pane):
         try:
@@ -13327,6 +13334,11 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
         except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
             problems.append(f"item status retry unproved ({type(error).__name__})")
+        try:
+            from . import review_followups
+            lines += review_followups.file_pending(a.root, lambda: _tracker(a))
+        except Exception as error:  # noqa: BLE001 — optional filing must never stop the reap
+            lines.append(f"review follow-up filing unproved ({type(error).__name__})")
         try:
             from . import hold_comment
             problems += hold_comment.retry(a.root, lambda rec: eph.publication_request(a.root, rec, reap_cfg))
