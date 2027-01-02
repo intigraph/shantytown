@@ -381,6 +381,21 @@ def check_job(root, record, *, reserve=False):
     _private_record(root, episode_key(identity) + '.job.json', expected, reserve)
 
 
+def check_ending(root, record):
+    """Before a recovery, a reap or a teardown acts on a launch by its name.
+
+    Its launcher may have left exactly because the record was not its own any
+    more. Then nobody knows whose pane has that name, so a person has to look."""
+    from .ephemeral import Refused
+    if not alert_ticket(record):
+        return
+    try:
+        check_job(root, record)
+    except (Refused, KeyError, TypeError) as exc:
+        raise Refused(f"alert job {record.get('name')} does not match its reservation; "
+                      "nothing was stopped or removed") from exc
+
+
 def check_board(root, record, tracker):
     """Every board write for an alert job must reach the board proven at admission."""
     from .ephemeral import Refused

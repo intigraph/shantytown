@@ -513,6 +513,11 @@ def test_alert_changes_during_admission(codex_store, monkeypatch, phase, change)
         investigate_alert.check_job(root, job)
 
 
+def _replace_job(root, job):
+    """Another process writes the record. eph.write() here would be the launcher's own."""
+    eph._path(root, job['name']).write_text(json.dumps(job))
+
+
 def test_alert_binding_changed_in_setup_refuses_start(codex_store, monkeypatch):
     root, panes, launched, _, _ = codex_store
     ns, _, _, _ = _queued_alert_spawn(codex_store, monkeypatch)
@@ -520,13 +525,14 @@ def test_alert_binding_changed_in_setup_refuses_start(codex_store, monkeypatch):
 
     def rebind(a, card, panes, session):
         job = eph.read(root, card.name)
-        eph.write(root, job | dict(alert_graph='other-board'))
+        _replace_job(root, job | dict(alert_graph='other-board'))
 
     monkeypatch.setattr(cli, '_weigh_job', rebind)
     assert cli._cmd_spawn(ns) == cli.REFUSED
     job, = eph.records(root)
     assert job['state'] == eph.LAUNCHING and job['alert_graph'] == 'other-board'
-    assert not launched and not panes.exists(f"st-{job['name']}")
+    # Whose pane has that name now is unknown, so nothing stops it.
+    assert not launched and panes.exists(f"st-{job['name']}")
 
 
 def _adopt_alert_roster(root, monkeypatch):
@@ -559,7 +565,7 @@ def test_alert_final_read_failure(codex_store, monkeypatch, failure):
             if failure == 'expired':
                 ns._admission = fleet_governor.Admission(process=object(), deadline=0)
             elif failure == 'rebound':
-                eph.write(root, job | dict(alert_graph='other-board'))
+                _replace_job(root, job | dict(alert_graph='other-board'))
             elif failure == 'fence':
                 fence, = (root / 'alert-intents').glob('*.job.json')
                 fences.append((fence, fence.read_bytes()))
@@ -582,7 +588,9 @@ def test_alert_final_read_failure(codex_store, monkeypatch, failure):
         (fence, original), = fences
         assert fence.read_bytes() == b'{}'
         fence.write_bytes(original)
-    assert not launched and not panes.exists(setup.pop())
+    session = setup.pop()
+    # Only a launch that still holds its own record may stop the pane by name.
+    assert not launched and panes.exists(session) == (failure != 'expired')
     assert ns._admission is None and ns._admission_release is None
     investigate_alert.check_job(root, job)
     if failure == 'expired':
@@ -603,6 +611,7 @@ def test_alert_final_read_failure(codex_store, monkeypatch, failure):
         eph._path(root, job['name']).write_text(json.dumps(job))
         cli._spawn_end(ns, job['name'], 'failed', 'recovered', 'launch refused',
                        detached=False, drain=False)
+        assert not panes.exists(session)
     _retry_alert(root, ns, job)
     assert not launched
     investigate_alert.check_job(root, job)

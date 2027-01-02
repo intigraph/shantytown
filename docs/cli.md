@@ -141,8 +141,17 @@ st agent                      one agent
                               immediately before runtime start. After the final owner read,
                               verify the saved job against the original binding and episode
                               reservation again. Changed or unknown eligibility stops launch
-                              and any new pane is torn down. An unreadable or rebound job
-                              record is left intact for recovery. The episode
+                              and any new pane is torn down. From the reservation on, every
+                              read and write of the job record is checked under the ledger
+                              lock against the reserved binding, ticket claim and state. A
+                              missing, unreadable or rebound record is refused for good:
+                              nothing more is written, stopped, killed or sent, and the
+                              record and any new pane are left for a person. A refusal after
+                              runtime start returns "could not tell". Later cleanup passes
+                              also leave a launching or ending alert job alone when its record does
+                              not match its reservation, and keep its evidence and slot until
+                              its pane is gone. This does not detect a pane replaced under the
+                              same name while the record is unchanged. The episode
                               stays reserved even if launch fails or the controller crashes.
                               A queued alert is dropped, releasing its intent, when its item
                               closes or goes missing or no replay passes a recheck for 24h.

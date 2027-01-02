@@ -7058,8 +7058,10 @@ def _spawn_clear_assignee(a, rec):
 
 
 def _spawn_kill_session(panes, session, *, root=None):
-    from . import job_caller
+    from . import ephemeral as eph, job_caller
     job_caller.require(root, f"kill {session}", owner=session.removeprefix("st-"))
+    if root is not None:
+        eph.check_custody(root, session.removeprefix("st-"))
     try:
         from . import codex_daemon
         codex_daemon.stop_owned(session.removeprefix("st-"))
@@ -7096,7 +7098,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
         if detached:
             eph.detached_teardown(a.root, n)
         else:
-            eph.teardown(a.root, n, kill_session=kill, session_exists=getattr(panes, "job_alive", None))
+            eph.teardown(a.root, n, kill_session=kill,
+                         session_exists=getattr(panes, "job_alive", None) or getattr(panes, "exists", None))
     # Before the run, the result, the report and the teardown: all of them act on it.
     rec = eph.read_for_ending(a.root, name)
     if rec is None:
@@ -7593,6 +7596,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         return refusal("  refused: --max-context-k requires --ephemeral --job task")
     reservation = None
     expected_launch = None
+    custody = None
 
     def check_launch():
         # A replacement can also be LAUNCHING. Compare the last persisted
@@ -8233,7 +8237,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(f"  ⚠ {p}", file=sys.stderr)
             print(f"  stopped {a.stop}; worktree {rec.get('workspace_teardown', '?')}")
             return OK
-        from . import investigate_alert
+        from . import investigate_alert, launch_custody
         alert_bound = ticket is not None and investigate_alert.alert_ticket(ticket)
         retry_of, attempt = None, (ticket or {}).get("attempt", 1)
         census = None
@@ -9331,7 +9335,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Governor admission can outlast the alert. Don't consume the
             # episode's permanent reservation on stale evidence.
             check_alert_intent()
-            investigate_alert.check_job(a.root, rec, reserve=True)
+            # From here to the end of this spawn every read and write of this
+            # job's record is checked against the binding reserved now.
+            custody = a._launcher_lock.enter_context(launch_custody.hold(a.root, expected_launch))
+            custody.reserve(expected_launch)
         if uid_launch:
             # Staged by the operator under the target UID. Never copy the
             # controller's credentials or equip it with the crew's MCP kit.
@@ -9361,6 +9368,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         finally:
             if rec.get('mini'):
                 save_launch()
+        eph.check_custody(a.root, rec["name"])
         # Attended jobs get their exact per-job allowlist (aegis-e579 B).
         # Git destinations already have a receipt if this step fails.
         eph.write_attended_settings(rec, unattended=unattended)
@@ -9430,6 +9438,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Publish before any harness starts. Never borrow the dispatcher's
         # session; an unknown job session stays explicitly unscoped.
         snapshot = getattr(a, "_spawn_item_snapshot", None)
+        eph.check_custody(a.root, rec["name"])
         plate_publish.publish_id(
             a.root, rec["name"], rec["item"], session=rec.get("session"),
             source="spawn", revision=getattr(snapshot, "revision", None),
@@ -9447,12 +9456,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             files.root.mkdir(parents=True, exist_ok=True)
             (files.root / f"{rec['name']}.json").write_text(
                 json.dumps(eph.card_for(rec, unattended=unattended), indent=2))
-        if alert_bound:
-            # Settings preparation reloads the ledger. Keep the binding we
-            # actually reserved independent of any later version on disk.
-            alert_binding = {key: rec[key] for key in (
-                "name", "request_id", "ticket", "ticket_claim", "harness", "item",
-                "alert_event", "alert_drainer", "alert_graph")}
         card = files.get(rec["name"])
         if not rec.get("uid_binding"):
             try:
@@ -9473,11 +9476,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 settings = _runtime(a, panes).settings_path(card)
                 if not settings:
                     raise eph.Refused("no codex settings resolved for the job card")
-                trust_config = eph.trust_codex_workspace(rec, settings)
+                # One lock for both writes: resolving the settings took time, and
+                # trust recorded for a replaced job would outlive the refusal.
                 with eph.lock(a.root):
+                    eph.check_custody(a.root, rec["name"])
+                    trust_config = eph.trust_codex_workspace(rec, settings)
                     rec = eph.read(a.root, rec["name"])
                     rec["codex_trust_config"] = trust_config
                     eph.write(a.root, rec)
+            except eph.CustodyRefused:
+                raise
             except (eph.Refused, OSError) as e:
                 rc = _launch_refused(a, f"codex trust not recorded: {e}")
                 _spawn_end(a, rec["name"], "failed", a._startup_failure,
@@ -9502,39 +9510,22 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
                 return rc
-        alert_job_uncertain = False
         if alert_bound:
-            def check_alert_job(name):
-                nonlocal alert_job_uncertain
-                alert_job_uncertain = True
-                try:
-                    current = eph.read(a.root, alert_binding["name"])
-                except (OSError, ValueError) as exc:
-                    raise eph.Refused("alert launch record unreadable") from exc
-                if (name != alert_binding["name"] or not isinstance(current, dict)
-                        or current.get("state") != eph.LAUNCHING
-                        or any(current.get(k) != v for k, v in alert_binding.items())):
-                    raise eph.Refused("alert launch binding changed")
-                investigate_alert.check_job(a.root, current)
-                alert_job_uncertain = False
-
             def recheck_alert(name):
-                check_alert_job(name)
+                if name != custody.name:
+                    raise eph.Refused("alert launch card names another job")
+                custody.check()
                 # Even a refused tracker read can outlast our ownership.
                 try:
                     check_alert_intent()
                 finally:
-                    check_alert_job(name)
+                    custody.check()
 
-            try:
-                recheck_alert(card.name)
-            except eph.Refused as exc:
-                if alert_job_uncertain:
-                    return _launch_refused(a, exc)
-                raise
+            recheck_alert(card.name)
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
         a._recheck_alert = recheck_alert if alert_bound else None
+        a._alert_custody = custody
         # Only a direct spawn reports its busy requeue as the one "queued"
         # outcome; a ticket the drain launched keeps its "refused:" line.
         a._admission_requeues = ticket is None and "terminal_scope" not in rec
@@ -9542,14 +9533,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rc = _launch(a, card, panes, _runtime(a, panes))
         finally:
             a._bound_launch = None
-            a._recheck_alert = None
+            a._recheck_alert = a._alert_custody = None
             a._job_memory = None
             a._admission_requeues = False
-        if alert_job_uncertain:
-            # Delivery receipts and teardown both write by name. Only the
-            # empty pane created by this launch is ours to clean up.
-            _spawn_kill_session(panes, card.pane, root=a.root)
-            return rc
+        # A launch that swallowed a refusal must not go on to its receipts.
+        eph.check_custody(a.root, rec["name"])
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         # A guard write cannot undo delivery or leave an unfed pane running.
@@ -9626,6 +9614,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # would require signing a failed run for every busy lock.
         eph.run_begin(a.root, rec["name"])
         eph.mark_live(a.root, rec["name"])
+        eph.check_custody(a.root, rec["name"])
         spawn_attempt.disposition("launched")
         if problem := _spawn_item_status(a, rec["name"],
                                          snapshot=getattr(a, "_spawn_item_snapshot", None)):
@@ -9650,7 +9639,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 released = (eph.read(a.root, name) == reservation
                             and eph.unreserve(a.root, name)
                             and eph.read(a.root, name) is None)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, eph.CustodyRefused) as exc:
             raise Exhausted(f"reservation cleanup unknown for {name}") from exc
         if not released:
             raise Exhausted(f"reservation release unproved for {name}") from error
@@ -9660,6 +9649,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     except eph.Refused as e:
         if getattr(a, "_ticket", None) is not None:
             a._ticket_refused = str(e)
+        if custody is not None:
+            return _spawn_custody_refused(a, e, custody)
         # Ownership was persisted before worktree creation. Even a refusal
         # before card creation must settle that receipt and release its slot.
         owned = locals().get("rec")
@@ -9703,6 +9694,26 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                              if same else "")
                 a._ticket_held_lane = e.lane
         return rc
+
+
+def _spawn_custody_refused(a, error, custody) -> int:
+    """End a refused alert launch: clean up what is proved to be its own, or
+    touch nothing. Its reservation stays either way, so the alert never reruns."""
+    from . import ephemeral as eph
+    rc = _launch_refused(a, error)
+    try:
+        custody.check()
+        with eph.lock(a.root):
+            # Nothing was created yet: only the admission record goes.
+            bare = eph.unreserve(a.root, custody.name)
+        if not bare and custody.state == eph.LAUNCHING:
+            _spawn_end(a, custody.name, "failed", a._startup_failure, "launch refused",
+                       detached=False, drain=False)
+    except eph.Refused as retained:
+        if str(retained) != str(error):
+            print(f"  retained: {retained}", file=sys.stderr)
+    # After the start a refusal says nothing about what the job has done.
+    return CANNOT_TELL if custody.attempted else rc
 
 
 def _spawn_keeps(ticket) -> bool:
@@ -12611,13 +12622,14 @@ def _spawn_recover_launches(a) -> list[str]:
 
     Before this the job kept its slot until the launch grace ran out and then
     ended FAILED, so a client killed in mid-launch lost work that never ran."""
-    from . import ephemeral as eph
+    from . import ephemeral as eph, investigate_alert
     lines = []
     for rec in eph.abandoned_launches(a.root):
         name, panes = rec["name"], _panes(a)
         delivered = rec.get("turns") or (rec.get("delivery") or {}).get("state") == "verified"
         try:
             with eph.claim_teardown(a.root, name):
+                investigate_alert.check_ending(a.root, rec)
                 if delivered and getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
                     # The agent has its job. Requeueing would do the work twice.
                     eph.run_begin(a.root, name)
@@ -12767,11 +12779,17 @@ def _spawn_after_crash(a, ticket, crash, *, updated) -> None:
 
     A fresh process that loads the same code would crash the same way at once,
     so the ticket waits first, and the others pass. After an update it need not."""
-    from . import drain_log, ephemeral as eph
+    from . import drain_log, ephemeral as eph, investigate_alert
     now = time.time()
     due = None if updated else now + eph.HOLD_RETRY_S
     with eph.lock(a.root):
         job = eph.claim_record(ticket, eph.live(a.root))
+        try:
+            if job is not None:
+                investigate_alert.check_ending(a.root, job)
+        except eph.Refused as error:
+            print(f"  queue: {ticket['id']}: {crash}; {error}", file=sys.stderr)
+            return
         if job is not None and job["state"] == eph.LAUNCHING and job.get("relaunch"):
             # The crash left a reservation that holds this request. The next
             # process queues it again or ends it as failed; dropping the ticket
@@ -14265,6 +14283,7 @@ def _deliver_job_startup(a, card, panes, session) -> bool:
     A launcher that dies after this left a working agent behind. The record is
     what tells that agent from one that never received its job."""
     from . import ephemeral as eph
+    eph.check_custody(a.root, card.name)
     delivered = bool(_deliver_startup_inbox(a, card, panes, session))
     if delivered and eph.is_ephemeral_name(card.name):
         eph.record_delivery(a.root, card.name, True, time.time())
@@ -14289,6 +14308,9 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     load-bearing, and a second launcher would have to re-earn all four.
     """
     _check_admission(a)
+    from . import ephemeral as eph
+    # The locks above took their time, and the daemon repair below stops by name.
+    eph.check_custody(a.root, card.name)
     administrator = _administrator_launch(a, card)
     if administrator:
         print(f"  administrator {card.name}: routine governor launch restrictions "
@@ -14478,6 +14500,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             bound_haul.start(a.root, bound_job, tracker)
         # Admission can expire while the tracker is answering.
         _check_admission(a)
+    eph.check_custody(a.root, card.name)
     try:
         if reuse_session:
             panes.respawn(session, cwd=card.workspace)
@@ -14516,6 +14539,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 # launch wait is over, so replace the pane once.
                 # Nothing has been typed yet, so no job can run twice.
                 print(f"  {exc}; retrying once in a fresh pane", file=sys.stderr)
+                eph.check_custody(a.root, card.name)
                 panes.respawn(session, cwd=card.workspace)
                 session_process.record(a.root, card.name, panes, session)
                 mcp_limits.prepare_launch(a.root, card.name, panes, session)
@@ -14529,7 +14553,6 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             f"MCP containment preparation failed: {detail}", _LAUNCH_REFUSAL_LEDGER_MAX)
         print(f"  could not tell: pane created but {a._startup_failure}", file=sys.stderr)
         return CANNOT_TELL
-    from . import ephemeral as eph
     if eph.is_ephemeral_name(card.name):
         from . import offload
         try:
@@ -14564,6 +14587,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 # admission handler requeues the ticket and stops the drain.
                 admission_error = exc
         if admission_error is None:
+            if recheck:
+                a._alert_custody.attempted = True
             if pin_settings:
                 runtime.start(card, session, launch=launch)
             else:
@@ -14571,6 +14596,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     if admission_error is not None:
         raise admission_error
     _release_admission(a, card)
+    eph.check_custody(a.root, card.name)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
     # records which bytes that was, so a later rewrite of the file is DETECTABLE

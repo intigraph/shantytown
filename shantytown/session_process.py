@@ -61,7 +61,10 @@ def read(pid, *, platform: str | None = None, proc: Path = Path("/proc"),
 
 
 def record(root, name: str, panes, session: str) -> None:
-    """Name the shell of the job's new pane in its record. Never raises.
+    """Name the shell of the job's new pane in its record.
+
+    Raises only CustodyRefused: the record is not proved to be this alert
+    launch's own, so the pane's name proves nothing either and the launch ends.
 
     Called for every pane the launcher makes, before anything is typed into it.
     When the process cannot be read the field is REMOVED, so a relaunch never
@@ -91,6 +94,8 @@ def record(root, name: str, panes, session: str) -> None:
             if value is not None:
                 rec[FIELD] = value
             eph.write(root, rec)
+    except eph.CustodyRefused:
+        raise
     except Exception as error:  # noqa: BLE001 -- must never stop a launch
         why = f"record not written: {type(error).__name__}: {error}"
     if why:

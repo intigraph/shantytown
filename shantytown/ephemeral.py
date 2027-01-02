@@ -36,7 +36,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -104,6 +104,13 @@ class TeardownBusy(Refused):
 
 class UntrustedRecord(Refused):
     """A job's record fails its file checks, so nothing may act on what it says."""
+
+
+class CustodyRefused(Refused):
+    """The record by this name is not proved to be the launch's own any more.
+
+    Unlike other refusals it permits no cleanup: the record, the pane and the
+    reservation may belong to somebody else now. See launch_custody.py."""
 
 
 class DuplicateRefused(Refused):
@@ -723,6 +730,22 @@ def abandoned_ticket(root, rec: dict) -> dict | None:
                 last_reason=rec.get("launch_crash") or "launcher died before the job started")
 
 
+#: The custody of the alert launch this context is making (launch_custody.py).
+_CUSTODY: ContextVar = ContextVar("ephemeral_launch_custody", default=None)
+
+
+def _custody(root, name):
+    held = _CUSTODY.get()
+    return held if held is not None and held.covers(root, name) else None
+
+
+def check_custody(root, name: str) -> None:
+    """Before an effect that finds its target by name. Only an alert launch in
+    this context has anything to prove; every other caller passes."""
+    if held := _custody(root, name):
+        held.check()
+
+
 def _named(rec, name: str) -> bool:
     return isinstance(rec, dict) and rec.get("name") == name
 
@@ -732,6 +755,8 @@ def read(root, name: str, *, trusted: bool = False) -> dict | None:
 
     `trusted` also refuses a record that names another job: an ending acts on
     the name and the folders in it, and those would be the other job's."""
+    if held := _custody(root, name):
+        return held.read()
     rec = _read_by_name(root, name, trusted=trusted)
     if trusted and rec is not None and not _named(rec, name):
         raise Refused("ledger record names another job")
@@ -762,7 +787,9 @@ def read_for_ending(root, name: str) -> dict | None:
     mode says nothing about the content, so a person has to look at it."""
     path = record_path(root, name)
     try:
-        return read(root, name, trusted=True)
+        rec = read(root, name, trusted=True)
+    except CustodyRefused:
+        raise
     except _RECORD_ERRORS:
         raise UntrustedRecord(
             f"ledger record of {name} is not trusted (owner, mode, link count, file type or job name); "
@@ -770,6 +797,12 @@ def read_for_ending(root, name: str) -> dict | None:
             f"{path} with the job's item, pane and worktree, makes it a regular file with one "
             "link, owned by the controller, mode 0600, and repeats the command. Correcting the "
             "mode does not prove the content") from None
+    if rec is not None and rec.get("state") in (LAUNCHING, ENDING):
+        # The launcher may be gone, and with it what it knew. The reservation
+        # still says which record the episode started with.
+        from .investigate_alert import check_ending
+        check_ending(root, rec)
+    return rec
 
 
 def reserved_name_refusal(root, name) -> str:
@@ -869,6 +902,12 @@ def ledger_entries(directory, *, since: float | None = None, on_error=None,
 
 
 def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = False) -> None:
+    held = _custody(root, rec["name"])
+    with held.writing(rec) if held else nullcontext():
+        _write(root, rec, _run_update=_run_update, _apply_update=_apply_update)
+
+
+def _write(root, rec: dict, *, _run_update: bool, _apply_update: bool) -> None:
     # Run helpers own this field. Codex trust setup used to erase it with a
     # pre-start snapshot; later stale snapshots can also regress signed steps.
     p = record_path(root, rec["name"])
@@ -1144,6 +1183,8 @@ def unreserve(root, name: str) -> bool:
     if rec is None or rec.get("state") != LAUNCHING or rec.get("workspace") or rec.get("mini"):
         return False
     _path(root, name).unlink(missing_ok=True)
+    if held := _custody(root, name):
+        held.release()
     return True
 
 
@@ -7006,6 +7047,8 @@ def _run_guarded(root, name: str, op: str, fn) -> dict | None:
     """
     try:
         return fn()
+    except CustodyRefused:
+        raise       # not this job's run, and no error to record on the record
     except Exception as error:  # noqa: BLE001 - a run must never block a job
         why = f"{op} failed: {type(error).__name__}: {error}"[:300]
         try:
@@ -7030,6 +7073,7 @@ def run_begin(root, name: str, signer_for=None) -> dict | None:
             if (rec is None or rec.get("state") in (ENDING, DONE)
                     or (rec.get("shuttle_run") or {}).get("state")):
                 return None                 # one run per job: never start twice
+            check_custody(root, name)
             signer = signer_for(rec) if signer_for else job_runs.run_signer(root, rec)
             entry = job_runs.begin(rec, signer)
             try:
@@ -8390,19 +8434,36 @@ def _teardown(root, name: str, *, kill_session, git, now, requeue, session_exist
         except (job_launch.IdentityError, OSError, subprocess.SubprocessError) as error:
             raise Refused('job UID termination unproven; lane retained: ' + type(error).__name__) from None
     card = Path(root) / "crew" / f"{name}.json"
+    from .investigate_alert import alert_ticket
     from .roster_events import mutation
+    alert, lost = alert_ticket(rec), None
     with mutation(root):
-        card.unlink(missing_ok=True)
+        try:
+            with lock(root) if _custody(root, name) else nullcontext():
+                check_custody(root, name)
+                card.unlink(missing_ok=True)
+        except CustodyRefused as error:
+            lost = error        # raised here it would leave the roster journal open
+    if lost:
+        raise lost
     # st's own per-agent runtime state (the published plate) under crew/<name>/.
-    if "terminal_scope" not in rec:
+    if "terminal_scope" not in rec and not alert:
         shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
     try:
         with _part("processes"):
             kill_session(f"st-{name}")
+    except CustodyRefused:
+        raise
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
     if "terminal_scope" in rec and (session_exists is None or session_exists(f"st-{name}") is not False):
         raise Refused("scoped job termination unproven; evidence retained")
+    if alert:
+        # The episode never runs twice, so this record is all that says what
+        # became of it. It ends only once its pane is seen to be gone.
+        if session_exists is None or session_exists(f"st-{name}") is not False:
+            raise Refused("alert job termination unproven; evidence and slot retained")
+        shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
     if requeue is not None and (session_exists is None or session_exists(f"st-{name}")):
         raise Refused("failed launch teardown is unproved; no replacement queued")
     # The report ends the run from inside the job's pane, after the result is
@@ -8517,6 +8578,8 @@ def _teardown(root, name: str, *, kill_session, git, now, requeue, session_exist
                     write(root, rec)
                 else:
                     _path(root, name).unlink()
+                    if held := _custody(root, name):
+                        held.release()
                 requeue = None
                 review_target_path(root, name).unlink(missing_ok=True)
             from . import pool_refill
