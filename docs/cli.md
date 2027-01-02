@@ -372,6 +372,12 @@ Refusal notices include exact inspection and push commands. The outbox path
 that tend calls throttles repeated same-reason deliveries to thirty minutes.
 A throttled event stays in that outbox until delivered; failed delivery still
 retries on the next tick. Delivery never re-schedules a terminal cycle.
+Equal refusals of one agent that wait in the outbox become one message, the
+newest. A refusal from before the agent's current launch is dropped with one log
+line, because the process it describes is gone; when the launch time cannot be
+read, it is delivered. For a restart that st filed itself, the notice says that
+st wanted it and why, and that the agent need not submit a new request. Only a
+missing durable handoff still asks for one, because only the agent can write it.
 
 Automatic tend/haul selection, resumes, reassignment and deferral release skip
 frozen items, even after their defer time passes, and report `held: <label>`
