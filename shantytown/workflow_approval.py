@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
-from . import ephemeral as eph, pr_auto_merge as auto, pr_events, queue_jump
+from . import ephemeral as eph, github_publication, pr_auto_merge as auto, pr_events, queue_jump
 from .actor_identity import IdentityError
 from .recruiter import check_checks
 
@@ -115,6 +115,11 @@ def ready(repo, pr, head, *, gh, verdict):
     return info, node, branch
 
 
+def _send_comment(run, repo, pr, body):
+    return run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '--input', '-'],
+               input=json.dumps({'body': body}), capture_output=True, text=True, timeout=60)
+
+
 def approve(root, value, head, *, actor, role_of, gh, verdict,
             run=subprocess.run, dry_run=False, identity_mode="verified"):
     """The CLI resolves identity; this lane always requires a named manager."""
@@ -125,9 +130,13 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
     ledger = eph.ledger_dir(root) / 'workflow-approvals.jsonl'
     # Share the ordinary admission lock so simultaneous approvals reconcile.
     with queue_jump.lock(root, repo):
-        _, node, branch = ready(repo, pr, head, gh=gh, verdict=verdict)
         records = [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
         prior = [r for r in records if r.get('repo') == repo and r.get('pr') == pr and r.get('head') == head]
+        if not any(r['outcome'] in ('commenting', 'commented') for r in prior):
+            # Only a replay needs no new notice. Anything else would arm a merge
+            # that this host could then never announce.
+            github_publication.require_policy(identity_mode)
+        _, node, branch = ready(repo, pr, head, gh=gh, verdict=verdict)
         def record(outcome, **fields):
             with ledger.open('a') as stream:
                 stream.write(json.dumps(dict(repo=repo, pr=pr, head=head, actor=actor,
@@ -147,6 +156,11 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
             return state, receipt
         if any(r['outcome'] == 'commenting' for r in prior):
             raise eph.Refused('approval armed; previous public comment delivery unproved; no retry')
+        # A refused notice must leave admission untouched and safe to retry.
+        approval = ('approved (unverified caller identity)' if identity_mode == 'compat-unverified'
+                    else 'approved')
+        body = github_publication.comment(
+            gh, repo, pr, f'workflow change {approval} for the merge queue at {head}', claimed=actor)
         if not prior:
             # Persist intent before the effect; an uncertain reply never grants a retry.
             record('approving')
@@ -158,11 +172,7 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
                      repo=repo, pr=pr, head=head, job='auto-merge', item=None)
         pr_events.settle(root, event, 'admitted', time.time(), receipt)
         record('commenting')
-        approval = ('approved (unverified caller identity)' if identity_mode == 'compat-unverified'
-                    else 'approved')
-        comment = run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '-f',
-                       f'body=workflow change {approval} for the merge queue at {head}'],
-                      capture_output=True, text=True, timeout=60)
+        comment = _send_comment(run, repo, pr, body)
         if comment.returncode:
             raise eph.Refused('approval armed and recorded; public comment delivery unproved')
         record('commented')
@@ -197,10 +207,10 @@ def awaiting(root, repo, pr, head, *, gh, verdict, run=subprocess.run, dry_run=F
                         classification='workflow-change', at=time.time(), outcome=outcome)) + '\n')
                     stream.flush()
                     os.fsync(stream.fileno())
+            body = github_publication.comment(gh, repo, pr, receipt)
             # A lost comment reply must not produce another public comment.
             record('commenting')
-            result = run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '-f',
-                          'body=' + receipt], capture_output=True, text=True, timeout=60)
+            result = _send_comment(run, repo, pr, body)
             if result.returncode:
                 raise eph.Refused('awaiting-approval comment delivery unproved; no retry')
             record('commented')

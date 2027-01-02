@@ -878,7 +878,7 @@ def run(*args, **kwargs):
 
 def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
          create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False, hold_details=None,
-         hold_paths=False, queue_hold=False, progress, ending_public=None):
+         hold_paths=False, queue_hold=False, job=None, claimed=None, progress, ending_public=None):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -1071,9 +1071,16 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     opens_draft = draft or hold
     if providers.for_client(api).title_drafts and opens_draft and not title.startswith("WIP:"):
         title = "WIP: " + title
+    from . import github_publication
+    try:
+        final_body = github_publication.approved(
+            api, repo, "pull.create", f"{first_candidate['head_ref']}@{final_candidate['head']}->{base}",
+            body + appendix, forge=forge, job=job, repository_id=repository_id, claimed=claimed)
+    except github_publication.Refused as error:
+        raise Refused(str(error)) from None
     progress.update(sent=True, hold=hold)
     try:
-        result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
+        result = api(f"repos/{repo}/pulls", {"title": title, "body": final_body,
                                             "head": first_candidate["head_ref"],
                                             "base": base, "draft": opens_draft})
     except (Refused, OSError, subprocess.SubprocessError) as error:
@@ -1116,14 +1123,14 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         else:
             release = (review.get("hold_policy") or {}).get("release", "")
             review["hold"] = pr_hold.settle_new(
-                api, repo, result["number"], forge=forge, because=because, release=release,
+                api, repo, result["number"], forge=forge, because=because, release=release, job=job,
                 details=pr_hold.explanation(hold_details, because, release))
         held_note = "; " + pr_hold.line(review["hold"])
         if review["hold"]["draft"] is not None:
             review["draft"] = review["hold"]["draft"]
     try:
         lineage_receipts = pr_lineage.retire(api, patch_api, repo, lineage, result,
-                                            bead, first_candidate)
+                                            bead, first_candidate, job=job)
     except (pr_lineage.LineageError, Refused, OSError, subprocess.SubprocessError) as error:
         raise Indeterminate(f"successor #{result['number']} exists; predecessor retirement "
                             "unverified; inspect lineage before retrying" + held_note) from error

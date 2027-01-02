@@ -2536,3 +2536,43 @@ def test_public_repair_removes_legacy_values_inside_unclosed_fence(source, monke
         source, monkeypatch, 'github', draft=False, title=FEAT, body=body)
     checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes == [('patch', {'body': prose})]
+
+
+def test_approved_metadata_readback_and_repeat(source, monkeypatch, publication_tool):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    eph.write(root, rec)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    body = BODY
+    for _ in range(2):
+        checkpoint.update_metadata(rec, receipt, None, body, api=api, root=root)
+        body = writes[-1][1]['body']
+        assert body.count("Sent by") == 1 and body.endswith("`eph-task-abc123`")
+    assert [doc['operation'] for doc in publication_tool] == ['pull.edit'] * 2
+
+
+def test_private_summary_follows_the_original_body_before_signature(source, monkeypatch, publication_tool):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', visibility='private')
+    eph.write(root, rec)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    checkpoint.update_metadata(rec, receipt, None, BODY, api=api, root=root)
+    checkpoint.finalize(rec, receipt, checkpoint.WIP_TITLE, SUMMARY, api=api, root=root, public=False)
+    final = api(f"repos/{rec['repo']}/pulls/7")['body']
+    assert final.startswith(BODY) and SUMMARY in final
+    assert final.count('Bead:') == final.count('Sent by') == 1
+    assert final.endswith("`eph-task-abc123`")
+
+
+@pytest.mark.parametrize('refused', [False, True])
+def test_title_outcome_needs_an_allowed_description(source, monkeypatch, publication_tool, refused):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', title=FEAT)
+    eph.write(root, rec)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    job = dict(rec, spawned_at=99) if refused else rec
+    outcome = {}
+    if refused:
+        with pytest.raises(eph.Refused, match='operator'):
+            checkpoint.update_metadata(job, receipt, FEAT, BODY, api=api, root=root, outcome=outcome)
+        assert not writes and not publication_tool and outcome == {}
+    else:
+        checkpoint.update_metadata(job, receipt, FEAT, BODY, api=api, root=root, outcome=outcome)
+        assert outcome == {'title_kept': False} and writes[0][1]['body'].endswith("`eph-task-abc123`")

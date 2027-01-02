@@ -48,8 +48,12 @@ before another write. Changed heads, primary markers, owners, reasons or board
 identity hold the pending action. There is no mass import or unregistered action.
 
 Pending journals record attempts separately for the comment and PR state writes,
-before each external call. An absent read after an attempt holds across restart;
-a positive read can permit the next unattempted action or complete reconciliation.
+before each external call. The comment attempt is recorded after its text is
+approved, so a refused text leaves no attempt: its PR is neither drafted nor
+closed, the next pass asks again, and the other bindings of the pass still run.
+The pass then ends as refused and lists the PR under `refused_notices`. An absent
+read after an attempt holds across restart; a positive read can permit the next
+unattempted action or complete reconciliation.
 Older pending journals without action records hold until positive completion or
 explicit owner resolution. An absent outcome never authorizes another write.
 

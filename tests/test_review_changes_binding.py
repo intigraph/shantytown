@@ -74,6 +74,7 @@ class ReviewForge(Forge):
             if method == "PUT" and path.endswith("/dismissals"):
                 rid = int(path.split("/")[-2])
                 self.dismissed.append(rid)
+                self.dismissal = payload
                 review = next(r for r in self.reviews if r["id"] == rid)
                 review["state"] = "DISMISSED"
                 return CompletedProcess(argv, 0, json.dumps(review), "")
@@ -535,7 +536,7 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
                         lambda job, body: items.append((job["item"], body)) or "fixture-456")
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda *a, **kw:
                         lambda item, body: pointers.append((item, body)))
-    monkeypatch.setattr(cli, "_spawn_clear_own_changes", lambda *a: ([], ""))
+    monkeypatch.setattr(cli, "_spawn_clear_own_changes", lambda *a, **kw: ([], ""))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw: ("armed", "test"))
     monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a: ("merged", "test"))
     posted = []
@@ -679,3 +680,183 @@ def test_direct_interleaved_blockers_keep_their_own_receipts(tmp_path, monkeypat
         assert send(finding, "edited")[0] == f"https://example.test/{finding}"
     assert len(bodies) == 2
     assert all("Private" not in body for body in bodies)
+
+
+def test_bound_review_publication(tmp_path, monkeypatch, publication_tool):
+    job = dict(JOB, forge="github")
+    eph.write(tmp_path, job)
+    eph.bind_review_target(tmp_path, job)
+    f = ReviewForge()
+    def gh(path):
+        if path == "repos/o/n":
+            return dict(id=17, full_name="o/n")
+        return f.gh(path)
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    sent = []
+    def post(rec, verdict, head, body):
+        sent.append(body)
+        return "https://example.test/comment", "posted"
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", post)
+    cli._spawn_direct_review_comment(tmp_path, job, "request-changes", HEAD, "report")
+    cli._spawn_request_changes(job, HEAD, "report", root=tmp_path, gh=gh, run=f.run)
+    assert [doc["operation"] for doc in publication_tool] == ["comment.create", "review.create"]
+    assert sent[0].endswith("`eph-review-abc123`")
+    assert f.posted[0]["body"].startswith(cli._CHANGES_REVIEW_MARK)
+    assert f.posted[0]["body"].endswith("`eph-review-abc123`")
+    with pytest.raises(eph.Refused):
+        cli._spawn_direct_review_comment(tmp_path, job, "approve", OLD, "report")
+    assert len(sent) == 1
+
+    f.reviews[0]["commit_id"] = OLD
+    notes, problem = cli._spawn_clear_own_changes(job, HEAD, root=tmp_path, gh=gh, run=f.run)
+    assert notes and not problem
+    message = f"superseded by an independent review job's APPROVE at {HEAD}"
+    assert publication_tool[-1] == dict(
+        operation="review.dismiss", target=f"pulls/7/reviews/100/dismissals@{HEAD}",
+        repository="o/n", repository_id=17, agent=job["name"], body=message)
+    assert f.dismissal == dict(event="DISMISS", message=(
+        message + "\n\n-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) "
+        f"agent `{job['name']}`"))
+
+
+@pytest.mark.parametrize("rid", [None, True, 0, -1, "7", "1/other", 1.5])
+def test_invalid_dismissal_id_stops_before_write(rid):
+    f = ReviewForge()
+    f.reviews.append(dict(id=rid, state="CHANGES_REQUESTED", commit_id=OLD,
+                          body=cli._CHANGES_REVIEW_MARK))
+    notes, problem = cli._spawn_clear_own_changes(JOB, HEAD, gh=f.gh, run=pytest.fail)
+    assert not notes and "invalid review ID" in problem
+
+
+def test_dismissal_requires_bound_approval(tmp_path, publication_tool):
+    job = dict(JOB, forge="github")
+    eph.write(tmp_path, job)
+    eph.bind_review_target(tmp_path, dict(job, head=OLD))
+    f = ReviewForge()
+    f.reviews.append(dict(id=7, state="CHANGES_REQUESTED", commit_id=OLD,
+                          body=cli._CHANGES_REVIEW_MARK))
+    notes, problem = cli._spawn_clear_own_changes(job, HEAD, root=tmp_path, gh=f.gh, run=pytest.fail)
+    assert not notes and "publication refused" in problem and not publication_tool
+
+
+NEW = "c" * 40
+
+
+@pytest.fixture
+def verdict(tmp_path, monkeypatch, publication_tool):
+    """Report one verdict of a review launched at HEAD, offline."""
+    from types import SimpleNamespace
+    state = SimpleNamespace(current=NEW, sent=[], reads=[], requests=publication_tool,
+                            job=dict(JOB, forge="github", harness="claude"), number=7)
+
+    def gh(path):
+        state.reads.append(path)
+        if path == "repos/o/n":
+            return dict(id=17, full_name="o/n")
+        assert path == "repos/o/n/pulls/7"
+        return dict(number=state.number, state="open", head=dict(sha=state.current),
+                    base=dict(repo=dict(full_name="o/n")))
+
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda rec, verdict, head, body:
+                        state.sent.append(body) or ("https://example.test/comment", "posted"))
+
+    def launch(*, bound=True, head=HEAD, **changes):
+        state.job.update(changes)
+        eph.write(tmp_path, state.job)
+        if bound:
+            eph.bind_review_target(tmp_path, dict(state.job, head=head))
+
+    def report(head, verdict="approve", **claimed):
+        return cli._spawn_direct_review_comment(
+            tmp_path, dict(state.job, **claimed), verdict, head, "report")
+
+    state.launch, state.report = launch, report
+    state.target = lambda: eph.review_target(tmp_path, state.job["name"])
+    return state
+
+
+def test_attended_verdict_at_its_launch_head_needs_no_second_read(verdict):
+    verdict.launch()
+    verdict.report(HEAD)
+    assert len(verdict.sent) == 1 and verdict.reads == ["repos/o/n"]
+
+
+@pytest.mark.parametrize("outcome", ["approve", "request-changes"])
+def test_attended_verdict_follows_the_pull_request_to_its_current_head(verdict, outcome):
+    verdict.launch()
+    verdict.report(NEW, outcome)
+    body, = verdict.sent
+    assert f"at head {NEW}" in body and HEAD not in body
+    assert verdict.target()["head"] == HEAD  # the launch binding is history, not rewritten
+
+
+@pytest.mark.parametrize("launched", ["no target", "no head"])
+def test_attended_report_binds_an_unbound_target(verdict, launched):
+    verdict.launch(bound=launched == "no head", head=None)
+    verdict.report(NEW)
+    assert len(verdict.sent) == 1 and verdict.target()["head"] == NEW
+    # From here on the binding holds like one written at launch.
+    verdict.current = OLD
+    with pytest.raises(eph.Refused, match="current head"):
+        verdict.report("d" * 40)
+    assert len(verdict.sent) == 1
+
+
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("head", [OLD, None, "", NEW[:12], NEW.upper()])
+def test_attended_verdict_refuses_a_head_that_is_not_current(verdict, bound, head):
+    verdict.launch(bound=bound)
+    with pytest.raises(eph.Refused):
+        verdict.report(head)
+    assert not verdict.sent and not verdict.requests
+    if not bound:
+        with pytest.raises(eph.Refused, match="no pull request was bound"):
+            verdict.target()
+
+
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("fault", ["record", "answer", "base", "no-pr", "target"])
+def test_attended_verdict_refuses_another_pull_request(tmp_path, verdict, monkeypatch, bound, fault):
+    if fault == "target" and not bound:
+        pytest.skip("needs a target")
+    verdict.launch(bound=bound)
+    claimed = {}
+    if fault == "record":
+        claimed = dict(pr=8)
+    elif fault == "answer":
+        verdict.number = 8
+    elif fault == "base":
+        gh = cli._gh_json
+        monkeypatch.setattr(cli, "_gh_json", lambda path: dict(
+            gh(path), base=dict(repo=dict(full_name="other/n"))) if "pulls" in path else gh(path))
+    elif fault == "no-pr":
+        eph.write(tmp_path, {k: v for k, v in verdict.job.items() if k != "pr"})
+    else:
+        eph.bind_review_target(tmp_path, dict(verdict.job, pr=8))
+    with pytest.raises(eph.Refused):
+        verdict.report(NEW, **claimed)
+    assert not verdict.sent and not verdict.requests
+
+
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("kind", [dict(uid_binding={"uid": 1}), dict(harness="agy")])
+def test_unattended_verdict_stays_at_its_launch_head(verdict, bound, kind):
+    verdict.launch(bound=bound, **kind)
+    with pytest.raises(eph.Refused):
+        verdict.report(NEW)
+    assert not verdict.sent and not verdict.requests
+    if bound:
+        verdict.report(HEAD)
+        assert len(verdict.sent) == 1
+
+
+def test_attended_binding_change_request_at_the_newer_head(tmp_path, verdict):
+    verdict.launch()
+    f = ReviewForge()
+    f.info["head"]["sha"] = NEW
+    f.info.update(number=7)
+    f.info["base"]["repo"] = dict(full_name="o/n")
+    gh = lambda path: dict(id=17, full_name="o/n") if path == "repos/o/n" else f.gh(path)
+    cli._spawn_request_changes(verdict.job, NEW, "report", root=tmp_path, gh=gh, run=f.run)
+    assert f"at head {NEW}" in f.posted[0]["body"] and f.posted[0]["commit_id"] == NEW

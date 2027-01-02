@@ -308,7 +308,7 @@ def advanced_by_own_publish(rec, lease, current, *, git=_git):
     return not git('-C', workspace, 'merge-base', '--is-ancestor', lease['head'], moved).returncode
 
 
-def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
+def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None, root=None):
     """Publish the tested commit to this existing PR's actual in-repo head ref.
 
     A lost reply is UNKNOWN and is never retried here. The caller must inspect
@@ -453,7 +453,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
             if state != "unarmed":
                 raise eph.Refused("publication disarm is unproved: " + state)
         if held:
-            comment = hold_comment.explain(gh, repo, pr, comment, forge=forge)
+            comment = hold_comment.explain(gh, repo, pr, comment, forge=forge, job=(root, rec))
             if outcome is not None:
                 outcome["hold"] = {"set": False, "reason": "publication failed", **comment}
             # A failed comment is retryable, but the label may have vanished during it.

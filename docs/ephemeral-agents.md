@@ -6372,6 +6372,11 @@ records mark this as `identity_mode=compat-unverified` (compat-mode, unverified)
 while authenticated approvals carry `identity_mode=verified`. Compatibility approval
 comments say `approved (unverified caller identity)` without naming the caller.
 Anonymous shells, workers and ephemeral jobs are refused in both modes.
+With Yupana installed, this command and the waiting notice above need the identity
+policy: Yupana signs each public comment with a proven agent name, and compatibility
+mode proves none. Without the policy, the command refuses before it reads the PR or
+arms anything. The waiting notice is not posted, its event stays pending, and other
+events continue. Without Yupana, compatibility mode works as described here.
 It independently verifies the open, internal, non-draft PR, its complete changed
 files (including rename sources), exact head, absence of `hold` or `do-not-merge`,
 and a satisfied non-author signed review verdict for that head. Review policy

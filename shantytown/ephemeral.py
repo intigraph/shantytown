@@ -1109,12 +1109,18 @@ def bind_review_target(root, rec: dict) -> None:
         raise Refused(f"the review target is not bound ({type(error).__name__})") from None
 
 
-def review_target(root, name: str) -> dict:
-    """The pull request the job was launched on. Refused without a whole one."""
+class ReviewUnbound(Refused):
+    """No review target was written for this job, unlike an unreadable or wrong one."""
+
+
+def review_target(root, name: str, *, pinned: bool = True) -> dict:
+    """The pull request the job was launched on. Refused without a whole one.
+
+    pinned=False also returns a target whose head could not be read at launch."""
     try:
         target = _read_record(root, review_target_path(root, name), trusted=True)
     except FileNotFoundError:
-        raise Refused("no pull request was bound at launch") from None
+        raise ReviewUnbound("no pull request was bound at launch") from None
     except _RECORD_ERRORS as error:
         raise Refused(f"the target bound at launch is unreadable ({type(error).__name__})") from None
     if (not isinstance(target, dict) or target.get("name") != name
@@ -1122,6 +1128,8 @@ def review_target(root, name: str) -> dict:
             or not isinstance(target.get("repo"), str) or not _REPO.fullmatch(target["repo"])
             or type(target.get("pr")) is not int or target["pr"] < 1):
         raise Refused("the target bound at launch is malformed")
+    if not pinned and target.get("head") is None:
+        return {**target, "head": None}
     if not isinstance(target.get("head"), str) or not _SHA.fullmatch(target["head"]):
         raise Refused("no head was bound at launch")
     return target
@@ -6031,6 +6039,11 @@ def prompt(rec: dict) -> str:
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
+    if rec["job"] == "review" and providers.for_record(rec).github_publication and not attended_review(rec):
+        from . import github_publication
+        if github_publication.installed():
+            # Legacy reports require a comment URL and cannot delegate the post.
+            raise Refused("GitHub reviews with Yupana require a controller-posted verdict")
     job_prompt = (_PROTECTED_TRIAGE if rec["job"] == "triage" and rec.get("uid_binding")
                   else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
@@ -7730,7 +7743,7 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     return ahead.returncode != 0 or ahead.stdout.strip() not in ("0", "")
 
 
-def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None,
+def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None, root=None,
                        expected: str | None = None) -> str:
     """Source jobs ending blocked/failed recover committed work before reporting.
 
@@ -7745,7 +7758,7 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
     if rec.get("read_only"):
         return ""
     if rec.get("job") == "triage":
-        return _publish_stranded_triage(rec, git=git, gh=gh)
+        return _publish_stranded_triage(rec, git=git, gh=gh, root=root)
     ws, name = rec.get("workspace"), rec.get("name")
     if rec.get("job") != "task" or not ws or not name or not Path(ws).is_dir():
         return ""
@@ -7798,7 +7811,7 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
     return f"pushed {branch} to origin at {sha}; remote SHA verified"
 
 
-def _publish_stranded_triage(rec, *, git, gh):
+def _publish_stranded_triage(rec, *, git, gh, root):
     """Recover PR repairs through their lease, never a substitute job branch.
 
     Publication owns the write guards; uncertain replies survive teardown
@@ -7827,7 +7840,7 @@ def _publish_stranded_triage(rec, *, git, gh):
             return (f"triage commit {sha} NOT published: "
                     "not a descendant of the leased PR head; work is local-only")
         from . import task_publication
-        receipt = task_publication.publish(rec, sha, gh=gh, git=git)
+        receipt = task_publication.publish(rec, sha, gh=gh, git=git, root=root)
     except Refused as exc:
         reason = str(exc)
         if "UNKNOWN" in reason or "unacknowledged" in reason:

@@ -859,3 +859,39 @@ def test_overlap_body_budget(candidate, public, size, count):
         submit()
     assert len(attempts) == len(forge.writes) == 1
     assert forge.comments == []
+
+
+def test_publication_checks_complete_creation_text(candidate, publication_tool):
+    forge = Forge()
+    create(forge)
+    request, = publication_tool
+    assert request["repository_id"] == 123 and request["repository"] == REPO
+    assert request["operation"] == "pull.create" and HEAD in request["target"]
+    assert "Overlap preflight:" in request["body"]
+    assert forge.writes[0]["body"] == request["body"].rstrip() + (
+        "\n\n-- 🤖🏠 Sent by [Shantytown](https://github.com/intigraph/shantytown) agent `writer`")
+
+
+def test_refusal_precedes_create_attempt(candidate, publication_tool, monkeypatch):
+    from shantytown import actor_identity
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: None)
+    forge = Forge()
+    with pytest.raises(p.Refused, match="operator") as error:
+        create(forge)
+    assert error.value.create_sent is False and not forge.writes and not publication_tool
+
+
+def test_job_creation_ignores_controller_and_rejects_changed_binding(
+        candidate, publication_tool, tmp_path, monkeypatch):
+    from shantytown import ephemeral as eph
+    monkeypatch.setenv("SHANTY_AGENT", "controller")
+    job = dict(name="eph-task-abc123", job="task", forge="github", repo=REPO,
+               item="project-new", state=eph.LIVE, spawned_at=1)
+    eph.write(tmp_path, job)
+    forge = Forge()
+    create(forge, job=(tmp_path, job))
+    assert forge.writes[0]["body"].endswith("`eph-task-abc123`")
+    eph.write(tmp_path, dict(job, spawned_at=2))
+    with pytest.raises(p.Refused, match="operator"):
+        create(forge, job=(tmp_path, job))
+    assert len(publication_tool) == len(forge.writes) == 1
