@@ -212,6 +212,10 @@ def keep_reason(root, rec: dict, now: float, *, over=frozenset()) -> str | None:
     from .job_evidence import delivery_pending
     if delivery_pending(rec):
         return "result evidence not delivered"
+    from . import review_handoff
+    if review_handoff.open_(rec) and review_handoff.enabled(root):
+        # The drain decides it from the hot directory only.
+        return "review handoff pending"
     comment = rec.get("review_comment") if isinstance(rec.get("review_comment"), dict) else {}
     if comment.get("state") in ("queued", "posting"):
         # The controller posts queued verdict comments from hot records only.

@@ -976,6 +976,14 @@ and context window. Launch checks the current group again before starting.
 Turning the option off prevents queued grouped events from starting. Running
 hauls retain their usual handoff and yield rules.
 
+`[ephemeral] review_handoff` defaults to `false`. When it is `true`, a task job that
+finishes with a held draft pull request queues one independent review of that exact
+head. Draft and hold stay until a person lifts them. It does not pick up drafts
+published before the switch. Install a version that knows the key on every host that
+reads the file first: an older one refuses a file with an unknown key. Before going
+back to an older version, remove the key and cancel the tickets it queued. See
+[A finished held draft asks for its own review](ephemeral-agents.md#a-finished-held-draft-asks-for-its-own-review).
+
 With `[ephemeral]` recruiting enabled (`recruit = true`), set
 `require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
 refill to explicit tasks carrying that exact, case-sensitive label. The value
@@ -1129,6 +1137,20 @@ when its exact position in the committed post-image is the expected argument
 of that complete assertion. Unreadable post-images grant no exception. These
 exceptions do not apply to commit messages or PR metadata; other assignments,
 prose, comments and configured denylist matches still refuse.
+A change to only the `sha256` value of an object that also names its `file` is
+admitted when the published tree proves the pair: the index for a commit in
+progress, and each commit's own tree for a range, never the working directory.
+This covers `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts` and `.json` sources. The
+object must have exactly one `file` and one `sha256` field, both plain string
+literals, with no spread, computed or escaped key, and no enclosing object may
+name either field. `file` is a plain path from the repository root to one regular
+file of at most 1 MiB of UTF-8 text with LF endings whose exact bytes have that
+SHA-256. A link, a missing or untracked file, another checksum, an unreadable tree
+or source that cannot be read without doubt grants no exception. Only that one
+digest position is admitted; every other finding on the line still refuses. A
+merge in progress is judged by its merged index, and a renamed file by its new
+path. In a range a later commit cannot prove an earlier one: change the fixture in
+the same commit as its checksum, or before it.
 Added lines in a file under a directory named `tests` (at any depth, such as
 `tests/vectors.json` or `crates/core/tests/vectors.rs`) may carry 64-hex values,
 so shared SHA-256 test vectors can publish. The same value in any other file, a
