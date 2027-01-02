@@ -205,7 +205,9 @@ not retried by this wait. The ordinary submission guards still run afterward.
 
 When `SHANTY_RULES_QUERY` names the deployment's process-rule query, human
 `st anchor` output includes the current role's responsibility summaries.
-Session-start uses that same anchor render. `st fleet roles show` reads all role
+Session-start uses that same anchor render. A job with a [rule set of its
+kind](ephemeral-agents.md#process-rules-in-the-job-prompt) shows that set instead.
+`st fleet roles show` reads all role
 scopes once and lists their summaries, including additive roles such as reviewer.
 An unavailable, empty, capped or malformed read prints `UNKNOWN`; the program
 never substitutes a built-in responsibility text.

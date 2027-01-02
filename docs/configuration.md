@@ -754,7 +754,9 @@ is none. See [Other hosts](ephemeral-agents.md#other-hosts).
 `[ephemeral.process_rules]` maps a job kind (`task`, `review`, `merge`, `triage`,
 `apply`) to the absolute identifier of its rule set in the graph. `st` then reads that
 set once per start through `SHANTY_RULES_QUERY` and prints it in the job prompt. The
-default is none: nothing is read and the prompt is unchanged. See
+default is none: nothing is read and the prompt is unchanged. An older `st` refuses the
+whole configuration file over this table: install the new version on every host before
+you add it, and remove it before you go back. See
 [Process rules in the job prompt](ephemeral-agents.md#process-rules-in-the-job-prompt).
 
 ### Agent names

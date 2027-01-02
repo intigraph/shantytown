@@ -5113,13 +5113,34 @@ limits, holds, permissions, read-only mode and the packet of the job come first.
 `st` does not judge what a sentence says, so whoever writes the sets decides what
 jobs read; no sentence changes what `st` enforces.
 
-The job asks nothing itself. When its prompt carries a set, its session-start anchor
-leaves out the role responsibilities and the instruction to query the general rules.
+The job asks nothing itself. When its prompt carries a set, the anchor of its first
+session start says so and leaves out the role responsibilities and the instruction to
+query the general rules. After a compact, a clear or a resume the prompt may be
+shortened or gone. So at every session start that is not reported as `startup`, the
+anchor prints the 12 sentences again, below the same ranking sentence. `st anchor` run
+by hand shows them too. They come from the job record, not from the server, and only if
+the record is the job's own and still holds the whole set for its kind. In every other
+case the anchor is the ordinary one, with the responsibilities and the query. A change
+of the table reaches only jobs that start after it.
 
 A kind without an entry reads and prints nothing. So do jobs with a fixed prompt of
 their own: alert triage from a frozen input and external thread drafts. A preview
-(`--dry-run`) makes the same one read. To switch it off, remove the table; an `st`
-older than this setting refuses a configuration that contains it.
+(`--dry-run`) makes the same one read. To switch it off, remove the table.
+
+**Install first, then set the table.** An `st` older than this setting does not know
+the key and refuses the whole configuration file, not only this table: commands that
+need the configuration, such as starting a job, stop with an error, and hooks go on
+with the built-in defaults instead of your settings. So:
+
+1. Install a version with this setting on every host that uses this root or shares its
+   configuration.
+2. Restart every long-lived `st` process that started on the older version.
+3. Add `[ephemeral.process_rules]`.
+
+**Going back to an older st.** Reverse the order: remove the table on every host first,
+then install the older version. Jobs that still run keep the set in their prompt and
+their record. The older version ignores it in the record, so their next session start
+shows the ordinary anchor.
 
 ### Publishing an existing-PR task repair
 
