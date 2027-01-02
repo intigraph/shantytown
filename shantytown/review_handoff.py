@@ -225,8 +225,10 @@ def _gate(root, b) -> str:
             continue
         for row in (job.get("publication"), job.get("end_publication")):
             held = held or ((row or {}).get("hold") or {}).get("set") is True
-        # A job that still runs is left to _working.
-        if _published(job) == b["head"] and not eph._is_live(job):
+        # A job without a result still runs and is left to _working. One with a result
+        # counts before its teardown too: the publishing job itself is often still ENDING
+        # when another ending drains, and its own order hold was once overlooked then.
+        if _published(job) == b["head"] and not (eph._is_live(job) and job.get("result") is None):
             kinds.add((job.get("hold_details") or hold_comment.DEFAULT).get("kind")
                       if job.get("hold") is True else "")
             undated = undated or type(job.get("ended_at")) not in (int, float)

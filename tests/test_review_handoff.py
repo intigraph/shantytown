@@ -68,8 +68,10 @@ def settings(root, on=True, agents=2, extra=""):
 
 
 def publish(root, name=AUTHOR, head=HEAD, *, verdict="done", said="waits-for-merge", cause="report",
-            change=lambda rec: None, hold=True, now=None, pr=7, branch="wt/author", **fields):
-    """A task job that ends as st records it: the ending's publication, then the result."""
+            change=lambda rec: None, hold=True, now=None, pr=7, branch="wt/author", torn_down=True, **fields):
+    """A task job that ends as st records it: the ending's publication, then the result.
+
+    Not `torn_down`, it stays ENDING: the result is there, its pane may still be up."""
     now = now or time.time()
     bound = dict(repo="o/n", pr=pr, branch=branch, head=head)
     rec = _rec(root, name=name, item="it-1", repo="o/n", now=now, state=eph.LIVE)
@@ -82,8 +84,9 @@ def publish(root, name=AUTHOR, head=HEAD, *, verdict="done", said="waits-for-mer
     eph.write(root, rec)
     eph.record_result(root, name, verdict, "finished", cause, now)
     rec = eph.read(root, name)
-    rec["state"] = eph.DONE
-    eph.write(root, rec)
+    if torn_down:
+        rec["state"] = eph.DONE
+        eph.write(root, rec)
     return rec
 
 
@@ -407,6 +410,62 @@ def test_a_job_without_an_end_time_leaves_the_newest_unknown(town):
     publish(town.root)
     left = drain(town)
     assert left["state"] == rh.DECLINED and "no end time" in left["reason"]
+
+
+@pytest.mark.parametrize("comment", [None, "review"])
+@pytest.mark.parametrize("kind", sorted(rh.OTHER_GATES))
+def test_the_hold_of_the_publishing_job_counts_before_its_teardown(town, kind, comment):
+    """Any other ending starts a drain, so one can run while this job is still ENDING.
+    Its own record was left out then, and a review was queued against its hold."""
+    publish(town.root, torn_down=False, **_kind(kind))
+    assert eph.read(town.root, AUTHOR)["state"] == eph.ENDING
+    town.forge.comments = [_comment(comment)] if comment else []
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and f"({kind})" in left["reason"]
+    eph.write(town.root, dict(eph.read(town.root, AUTHOR), state=eph.DONE))
+    drain(town)
+    assert reviews(town.root) == [] and town.launched == [] and _untouched(town)
+
+
+@pytest.mark.parametrize("old", [None, "order", "decision"])
+@pytest.mark.parametrize("new", ["review", "decision", None])
+def test_a_review_asked_for_before_the_teardown_is_queued_once(town, old, new):
+    publish(town.root, OPENER, OLD, **_kind(old))
+    publish(town.root, torn_down=False, **_kind(new))
+    assert drain(town)["state"] == rh.ADMITTED
+    eph.write(town.root, dict(eph.read(town.root, AUTHOR), state=eph.DONE))
+    drain(town)
+    (job,) = reviews(town.root)
+    assert job["head"] == HEAD and len(town.launched) == 1 and _untouched(town)
+
+
+@pytest.mark.parametrize("first,second", [("order", "review"), ("review", "order"), ("window", None)])
+def test_an_ending_job_makes_the_newest_one_as_unclear_as_a_finished_one(town, first, second):
+    publish(town.root, OPENER, **_kind(first))
+    eph.write(town.root, {k: v for k, v in eph.read(town.root, OPENER).items() if k != rh.FIELD})
+    publish(town.root, torn_down=False, **_kind(second))
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and "different holds" in left["reason"]
+    assert reviews(town.root) == []
+
+
+def test_an_ending_job_without_an_end_time_leaves_the_newest_unknown(town):
+    rec = publish(town.root, torn_down=False)
+    eph.write(town.root, {k: v for k, v in rec.items() if k != "ended_at"})
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and "no end time" in left["reason"]
+
+
+def test_a_job_that_has_no_result_yet_is_waited_for_and_does_not_decide(town):
+    """Its publication is not its last word: the head can still move."""
+    publish(town.root)
+    rec = publish(town.root, FIXER, torn_down=False, **_kind("order"))
+    rec.pop(rh.FIELD)
+    for state in (eph.LIVE, eph.ENDING):
+        eph.write(town.root, dict(rec, state=state, result=None))
+        assert rh._gate(town.root, rh.binding(eph.read(town.root, AUTHOR))) == ""
+        left = drain(town)
+        assert left["state"] == rh.PENDING and left["attempts"] == 0 and reviews(town.root) == []
 
 
 @pytest.mark.parametrize("text", ["{", "[]"])
