@@ -5039,7 +5039,9 @@ the cleanup outcome is recorded in the ledger.
 
 A source job told to merge the newest main decides with
 `<st's own interpreter> -I -m shantytown.main_check` in its worktree.
-Isolated mode keeps an older checkout from shadowing the installed helper. The
+Isolated mode keeps an older checkout from shadowing the installed helper. If that
+interpreter does not have the package installed, the command names the package's
+directory instead and stays isolated. The
 command fetches `origin/main` at that moment, with a forced refspec into
 `refs/remotes/origin/main`, and prints one line naming the exact sha it
 compared against: `MAIN CHECK origin/main=<sha> fetched=<time> head=<sha>

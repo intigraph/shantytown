@@ -39,6 +39,7 @@ every chapter; this page routes by task.
 | Measure review rounds and rework from a local snapshot | [Offline review outcomes](review-outcomes.md) |
 | Name the Quipu entities a job relied on in its report | [Entities used](design/entities-used.md) |
 | Give unattended jobs their own account on a Mac | [macOS protected job account](macos-job-account.md) |
+| Build and verify the protected job controller for Linux | [Protected job controller artifact](job-controller.md) |
 | Resolve pinned job definitions and plan the Quipu cutover | [Job definition registry](job-definition-registry.md) |
 | Inspect templates, bindings and grant observations | [Observe-only job grants](grants.md) |
 | Declare a routine or react to an event | [Jobs](jobs.md), [workflows](workflows.md), [one occurrence](single-occurrence-jobs.md) |
