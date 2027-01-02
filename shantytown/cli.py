@@ -8360,7 +8360,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           else None))
         from . import review_handoff
         if review_handoff.dispatched(ticket):
-            review_handoff.recheck(req, _gh_json)
+            from .work_item import exact
+            review_handoff.recheck(req, _gh_json, lambda item: exact(_tracker(a), item))
             pr_recruit = {"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
         if pr_recruit is not None:
             # A Chaski PR-event job (fh6 attribution ruling): the record names

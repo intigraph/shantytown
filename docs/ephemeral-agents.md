@@ -5398,7 +5398,7 @@ item. This can only stop the review; no text on the pull request can ask for one
 | three review rounds used | `capped`, raised once to the administrator |
 | another task or triage job on the same item or pull request | waits, without reading the forge |
 | anything unreadable | UNKNOWN: waits 5 minutes, doubling to 4 hours |
-| 8 failed reads, or 24 hours | `expired`, raised once to the administrator |
+| 8 failed reads, or 24 hours | `expired`, raised once to the administrator; `superseded` and quiet if one last read proves that the pull request is closed or its head moved |
 
 Waiting requests start no process. They are looked at again by the next drain after
 their delay, and `st agent spawn --list` shows them with the reason.
@@ -5406,8 +5406,18 @@ their delay, and `st agent spawn --list` shows them with the reason.
 The result is one ordinary review ticket. Budget, harness choice, pool size, pause,
 priority and expiry are those of every ticket, and a draining or switched-off pool
 takes none. The step has the same event id as the lifecycle's own review of that head,
-so a draft that becomes ready later is not reviewed twice. The pull request is read
-once more before the launch; a ticket whose head moved is dropped.
+so a draft that becomes ready later is not reviewed twice.
+
+A ticket can wait for hours, so each launch from the queue reads the pull request and
+the work item again:
+
+- It drops the ticket if the pull request is closed, its head moved, either side now
+  has a `no-review` or `wip` label, the title starts with WIP, or the item is closed.
+- If one of these facts cannot be read, the ticket stays queued and is tried again
+  later. Nothing launches on a guess.
+- Removing the mark later does not ask again for the same head. Start the review by
+  hand, or use `st agent spawn --requeue TICKET`. Both are requests by a person, so
+  the marks do not stop them and their approve releases holds as usual.
 
 An approve from such a review changes nothing on the pull request: draft and hold
 stay, the landing state is `held`, and the result goes to a lead, who lifts them. This
@@ -5416,6 +5426,24 @@ for this review. Reviews started by a person or the lifecycle release as describ
 above. Once a person has lifted draft and hold, the ordinary landing applies.
 
 Forgejo drafts are not covered.
+
+**Going back to an older st.** A version without this feature does not know that a
+ticket or a running review came from it. It treats the approve as one somebody asked
+for, and that can release a hold marked `release: independent-review` and arm the
+merge. It also refuses the whole configuration over the unknown key. So, on every
+host, before you install the older version:
+
+1. Run `st agent spawn --pool drain`, so that nothing new is queued or launched.
+2. Remove `review_handoff` from the configuration.
+3. Find what is left. `<root>` is the state root:
+   `grep -ls st:held-draft-published <root>/ephemeral/queue/q-*.json <root>/ephemeral/eph-review-*.json`
+4. Cancel each ticket it names with `st agent spawn --stop q-...`. Let each review job
+   that still runs finish, or end it with `st agent spawn --stop NAME`. Ended jobs
+   stay in the list and need nothing.
+5. Install the older version, then run `st agent spawn --pool resume`.
+
+Requests that still waited on a job's record are ignored by the older version. No
+label or draft has to be changed.
 
 ##### The list of held paths
 

@@ -396,14 +396,17 @@ def test_the_round_cap_stops_it_and_tells_the_administrator_once(town):
 
 # ---------------------------------------------------------------- unknown is not a yes
 
-@pytest.mark.parametrize("what", ["pulls/7", "/reviews", "/comments", "item", "draft", "labels", "sha"])
+@pytest.mark.parametrize("what", ["pulls/7", "/reviews", "/comments", "item", "item labels", "draft", "labels",
+                                  "title", "sha"])
 def test_an_unreadable_fact_waits_and_is_asked_again(town, what):
     publish(town.root)
     good = json.loads(json.dumps(town.forge.pull))
     if what == "item":
         town.item.status = "offline"
-    elif what == "draft":
-        town.forge.pull["draft"] = None
+    elif what == "item labels":
+        town.item.labels = None
+    elif what in ("draft", "title"):
+        town.forge.pull[what] = None
     elif what == "labels":
         town.forge.pull["labels"] = [{"id": 1}]
     elif what == "sha":
@@ -417,7 +420,7 @@ def test_an_unreadable_fact_waits_and_is_asked_again(town, what):
     drain(town)
     assert len(town.forge.calls) == asked, "asked again before its delay was over"
     # The same handoff goes through once the fact can be read.
-    town.forge.fail, town.forge.pull, town.item.status = (), good, "open"
+    town.forge.fail, town.forge.pull, town.item.status, town.item.labels = (), good, "open", []
     rec = eph.read(town.root, AUTHOR)
     rec[rh.FIELD]["not_before"] = 0
     eph.write(town.root, rec)
@@ -432,9 +435,30 @@ def test_the_attempts_end_and_the_administrator_hears_it_once(town, spent):
     eph.write(town.root, rec)
     assert drain(town)["state"] == rh.EXPIRED
     drain(town)
-    assert reviews(town.root) == [] and town.forge.calls == []
+    assert reviews(town.root) == [] and town.forge.calls == ["repos/o/n/pulls/7"]
     ((outcome, text, key),) = town.said
     assert outcome == "review-handoff-expired" and "o/n#7" in text and EID in key
+
+
+@pytest.mark.parametrize("change,state", [
+    (dict(head=dict(ref="wt/author", sha=NEW, repo={"full_name": "o/n"})), rh.SUPERSEDED),
+    (dict(state="closed"), rh.SUPERSEDED),
+    # Not proved to be over: somebody has to hear that no review came.
+    (dict(head=dict(ref="wt/author", sha=NEW[:12], repo={"full_name": "o/n"})), rh.EXPIRED),
+    (dict(state=None), rh.EXPIRED),
+    (None, rh.EXPIRED),
+], ids=str)
+def test_an_end_is_quiet_only_when_the_head_is_proved_superseded(town, change, state):
+    publish(town.root)
+    rec = eph.read(town.root, AUTHOR)
+    rec[rh.FIELD]["since"] = 1.0
+    eph.write(town.root, rec)
+    if change is None:
+        town.forge.fail = ("pulls/7",)
+    else:
+        town.forge.pull.update(change)
+    assert drain(town)["state"] == state
+    assert len(town.said) == (state == rh.EXPIRED) and reviews(town.root) == []
 
 
 def test_an_end_that_nobody_could_be_told_about_stays_open(town, monkeypatch):
@@ -446,13 +470,91 @@ def test_an_end_that_nobody_could_be_told_about_stays_open(town, monkeypatch):
     assert drain(town)["state"] == rh.PENDING
 
 
-@pytest.mark.parametrize("moved", ["head", "closed", "unreadable"])
-def test_a_ticket_whose_head_moved_in_the_queue_does_not_launch(town, moved):
+def _fill(town):
     settings(town.root, agents=1)
     _rec(town.root, name=BUSY, item="it-9", state=eph.LIVE)
+
+
+def _free(town):
+    eph.write(town.root, dict(eph.read(town.root, BUSY), state=eph.DONE))
+
+
+def _queued(town):
+    """The handoff's ticket waits for a slot, and then the slot is free."""
+    _fill(town)
     publish(town.root)
     drain(town)
-    eph.write(town.root, dict(eph.read(town.root, BUSY), state=eph.DONE))
+    (ticket,) = eph.tickets(town.root)
+    assert rh.dispatched(ticket) and town.launched == []
+    _free(town)
+    return ticket
+
+
+#: What a person can set, on either side, to say that nobody should review it now.
+MARKS = [("pull", dict(labels=[{"name": "hold"}, {"name": "No-Review"}])),
+         ("pull", dict(labels=[{"name": "hold"}, {"name": "wip"}])),
+         ("pull", dict(title="WIP: finish the change")), ("pull", dict(title=" [wip] finish the change")),
+         ("item", dict(labels=["no-review"])), ("item", dict(labels=["WIP"])), ("item", dict(status="closed"))]
+
+
+@pytest.mark.parametrize("where,mark", MARKS, ids=str)
+def test_a_mark_set_while_the_ticket_waits_stops_the_launch(town, where, mark):
+    _queued(town)
+    (town.forge.pull if where == "pull" else vars(town.item)).update(mark)
+    before = json.dumps(town.forge.pull)
+    drain(town)
+    assert town.launched == [] and reviews(town.root) == []
+    drain(town)          # and the dropped ticket does not come back
+    assert town.launched == [] and reviews(town.root) == []
+    assert json.dumps(town.forge.pull) == before
+
+
+@pytest.mark.parametrize("where,facts", [
+    ("pull", dict(title=None)), ("pull", dict(title=7)), ("pull", dict(labels=None)),
+    ("pull", dict(labels=[{"id": 1}])), ("pull", dict(draft=None)), ("pull", dict(number=8)),
+    ("pull", dict(state=None)), ("item", dict(labels=None)), ("item", dict(labels="no-review")),
+    ("item", dict(labels=[None])), ("item", dict(status=None)), ("item", dict(status="offline")),
+], ids=str)
+def test_a_mark_that_cannot_be_read_at_launch_keeps_the_ticket(town, where, facts):
+    ticket = _queued(town)
+    source = town.forge.pull if where == "pull" else vars(town.item)
+    good = dict(source)
+    source.update(facts)
+    drain(town)
+    (kept,) = eph.tickets(town.root)
+    assert kept["id"] == ticket["id"] and "UNKNOWN" in kept["held"] and town.launched == []
+    # The same ticket launches once the fact can be read again.
+    source.update(good)
+    eph._put(town.root, {k: v for k, v in kept.items() if k != "not_before"})
+    drain(town)
+    assert len(town.launched) == 1 and eph.tickets(town.root) == []
+
+
+def test_an_unmarked_ticket_launches_from_the_queue(town):
+    _queued(town)
+    town.forge.pull.update(title="fix(queue): count WIP items", labels=[{"name": "hold"}, {"name": "wip-limit"}])
+    town.item.labels = ["repo:o/n"]
+    drain(town)
+    (job,) = reviews(town.root)
+    assert [card.name for card in town.launched] == [job["name"]] and rh.dispatched(job)
+
+
+def test_a_review_that_a_person_queued_ignores_the_marks(town):
+    """The marks stop st from asking by itself. A person who asks has decided."""
+    _fill(town)
+    assert _st(town.root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
+               "--repo", "o/n", "--pr", "7", "--head", HEAD) == cli.OK
+    assert len(eph.tickets(town.root)) == 1
+    _free(town)
+    town.forge.pull["title"] = "WIP: finish the change"
+    town.item.labels = ["no-review"]
+    drain(town)
+    assert len(town.launched) == 1
+
+
+@pytest.mark.parametrize("moved", ["head", "closed", "unreadable"])
+def test_a_ticket_whose_head_moved_in_the_queue_does_not_launch(town, moved):
+    _queued(town)
     if moved == "head":
         town.forge.pull["head"]["sha"] = NEW
     elif moved == "closed":

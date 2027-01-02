@@ -188,17 +188,46 @@ def _names(rows) -> set:
     return {row["name"].casefold() for row in rows}
 
 
-def judge(info, b) -> tuple[str, str]:
-    """("", "") while the forge still shows the held draft that the job published."""
+def _over(info, pr, head_sha) -> str:
+    """Why the forge shows that this head no longer waits for a review, or ''.
+
+    Raises Unread for a row that does not prove it either way."""
     head, base = (info.get(key) if isinstance(info, dict) else None for key in ("head", "base"))
-    if (not isinstance(head, dict) or not isinstance(base, dict) or info.get("number") != b["pr"]
+    if (not isinstance(head, dict) or not isinstance(base, dict) or info.get("number") != pr
             or info.get("state") not in ("open", "closed") or type(info.get("draft")) is not bool
             or not isinstance(head.get("sha"), str) or not eph._SHA.fullmatch(head["sha"])):
         raise Unread("pull request state unreadable")
     if info["state"] != "open" or info.get("merged") is True:
-        return SUPERSEDED, "the pull request is closed or merged"
-    if head["sha"] != b["head"]:
-        return SUPERSEDED, f"the head moved to {head['sha'][:12]}"
+        return "the pull request is closed or merged"
+    return f"the head moved to {head['sha'][:12]}" if head["sha"] != head_sha else ""
+
+
+def _marked(info) -> str:
+    """Why the pull request itself says that nobody should review it now, or ''."""
+    if not isinstance(info.get("title"), str):
+        raise Unread("title unreadable")
+    marked = _names(info.get("labels")) & NO_REVIEW or _WIP.match(info["title"])
+    return "it is marked as unfinished or as needing no review" if marked else ""
+
+
+def _item_says_no(item) -> str:
+    """Why the work item says that nobody should review it now, or ''."""
+    status, labels = getattr(item, "status", None), getattr(item, "labels", None)
+    if (not isinstance(status, str) or not status or not isinstance(labels, (list, tuple))
+            or not all(isinstance(label, str) for label in labels)):
+        raise Unread("work item status or labels unreadable")
+    if status.lower() in eph.CLOSED_STATUSES:
+        return "the work item is closed"
+    if {label.casefold() for label in labels} & NO_REVIEW:
+        return "the work item says that it needs no review now"
+    return ""
+
+
+def judge(info, b) -> tuple[str, str]:
+    """("", "") while the forge still shows the held draft that the job published."""
+    if why := _over(info, b["pr"], b["head"]):
+        return SUPERSEDED, why
+    head, base = info["head"], info["base"]
     if (any((side.get("repo") or {}).get("full_name") != b["repo"] for side in (head, base))
             or head.get("ref") != b["branch"] or info.get("author_association") not in eph.INSIDE):
         return DECLINED, "not proved to be an internal pull request on the published branch"
@@ -207,8 +236,8 @@ def judge(info, b) -> tuple[str, str]:
         return DECLINED, "it is not a draft; the ordinary lifecycle reviews it"
     if not labels & HOLDS:
         return DECLINED, "the draft carries no hold"
-    if labels & NO_REVIEW or _WIP.match(str(info.get("title") or "")):
-        return DECLINED, "it is marked as unfinished or as needing no review"
+    if why := _marked(info):
+        return DECLINED, why
     return "", ""
 
 
@@ -300,6 +329,15 @@ def _one(root, rec, *, gh, item_of, enqueue, tell, hold, now) -> str:
         return settle(outcome, why)
 
     if _expired(state, now):
+        # A head that is proved to be gone ends quietly, as it does before the limit.
+        # The notice used to ask for a review of it by hand. Anything less than that
+        # proof still reaches the administrator.
+        try:
+            over = _over(gh(f"repos/{b['repo']}/pulls/{b['pr']}"), b["pr"], b["head"])
+        except Exception:  # noqa: BLE001 - UNKNOWN is no proof
+            over = ""
+        if over:
+            return settle(SUPERSEDED, over)
         return stop(EXPIRED, state.get("reason") or "other work held the pull request or its item")
     if hold:
         return f"pending {label}: {hold}"
@@ -318,11 +356,8 @@ def _one(root, rec, *, gh, item_of, enqueue, tell, hold, now) -> str:
                 return settle(outcome, why)
             if verdict := _reviewed(gh, b):
                 return settle(COVERED, verdict)
-            item = item_of(b["item"])
-            if str(getattr(item, "status", "") or "").lower() in eph.CLOSED_STATUSES:
-                return settle(DECLINED, "the work item is closed")
-            if {str(x).casefold() for x in getattr(item, "labels", None) or ()} & NO_REVIEW:
-                return settle(DECLINED, "the work item says that it needs no review now")
+            if why := _item_says_no(item_of(b["item"])):
+                return settle(DECLINED, why)
             with eph.lock(root):
                 # Again, in the lock that also covers the write: the reads took time.
                 holder, mine = _held_by(root, b, ev["event_id"])
@@ -343,18 +378,20 @@ def _one(root, rec, *, gh, item_of, enqueue, tell, hold, now) -> str:
     return settle(ADMITTED, holder or "queued")
 
 
-def recheck(req, gh) -> None:
-    """Before a queued handoff launches: the queue can outlast the head it is for."""
+def recheck(req, gh, item_of) -> None:
+    """Before a queued handoff launches: the queue can outlast every fact it rests on.
+
+    A no-review or WIP mark set while the ticket waited was once ignored here, and
+    the review started against it. A draft that became ready, or a hold somebody
+    lifted, stops nothing: the lifecycle counts this head as asked for."""
     try:
         info = gh(f"repos/{req.repo}/pulls/{req.pr}")
-        head = (info.get("head") or {}).get("sha")
-        if info.get("state") not in ("open", "closed") or not eph._SHA.fullmatch(head or ""):
-            raise Unread("pull request state unreadable")
+        why = _over(info, req.pr, req.head) or _marked(info) or _item_says_no(item_of(req.item))
     except Exception as error:  # noqa: BLE001 - UNKNOWN keeps the ticket
-        raise eph.Passing(f"review head UNKNOWN ({type(error).__name__})") from None
-    if info["state"] != "open" or head != req.head:
-        raise eph.Refused(f"{req.repo}#{req.pr} is closed or its head moved from {req.head[:12]}; "
-                          "a new publication asks for its own review")
+        raise eph.Passing(f"review of a held draft UNKNOWN ({type(error).__name__}: "
+                          f"{str(error)[:120]})") from None
+    if why:
+        raise eph.Refused(f"{req.repo}#{req.pr}@{req.head[:12]} gets no automatic review: {why}")
 
 
 def landing_held(rec, gh) -> str:
