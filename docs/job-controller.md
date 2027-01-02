@@ -29,7 +29,8 @@ The runtime comes from Tambo's job runtime builder. This build reads a directory
 
 - `manifest.json`: exactly `version` (1), `platform` (`linux`) and `files`, a map
   from relative name to SHA-256. It names every other file, and nothing else is
-  in the directory. Links and special files refuse.
+  in the directory. Links and special files refuse. So do more than 4096 files,
+  the limit of the installer, which does not count the manifest itself.
 - `launcher`: the bytes of `scripts/st-job-launcher` at the same Shantytown commit.
 - `runtime/app/shantytown/`: every tracked file of the package at that commit,
   unchanged, and nothing else under `runtime/app/`.
@@ -42,8 +43,11 @@ The installer puts `runtime/` at `/opt/shantytown-job-launcher`, keeps the
 manifest bytes there as `.artifact.json`, and installs the launcher at
 `/usr/local/libexec/st-job-launcher`. The controller reads those three places.
 
-The runtime may leave out `cryptography`. `st` starts without it, but the
-features that verify signatures do not work. A controller that needs them needs a
+The runtime may leave out `cryptography`. `st` starts without it, and a job with no
+signed run ends normally, but the features that verify signatures do not work. A job
+that must have a signed run gets none and never borrows another key. If such a run
+exists already, teardown records that it could not destroy the run's capability,
+keeps the capability file and does not mark it destroyed. A controller that needs them needs a
 runtime that ships it in the standard library directory, because `-S` keeps
 `site-packages` off the import path.
 
@@ -99,8 +103,9 @@ All of this happens before it imports any application code, except the last row.
 uses the agent name from the environment. The controller has no such fallback.
 It also replaces inherited `PYTHON*` settings, so helpers that `st` starts with
 the same interpreter load the pinned application and not the current directory.
-A helper started with `-I` ignores those settings. It does not find the
-application, and fails.
+A helper that `st` starts with `-I` ignores those settings. Its command names the
+application directory instead, which comes last on the import path, so neither the
+current directory nor the environment can supply the module.
 
 The controller adds these gates in front of `st`. It replaces none: the launcher
 still checks the catalog, the digest and the caller's UID for every operation,

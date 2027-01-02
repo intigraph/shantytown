@@ -34,6 +34,9 @@ MACHINES = {'x86_64': 62, 'aarch64': 183}  # ELF e_machine
 MAX_FILE = 256 * 1024 * 1024
 MAX_TOTAL = 1024 * 1024 * 1024
 MAX_ENTRIES = 8192
+# The installer refuses a manifest with more files, so a controller bound to one
+# could be built and never installed.
+MAX_FILES = 4096
 STATEMENT = 'controller.statement.json'
 
 
@@ -134,7 +137,9 @@ def check_runtime(root, pin, architecture, app):
          and type(manifest['version']) is int and manifest['version'] == 1
          and manifest['platform'] == 'linux', 'Linux runtime manifest v1 required')
     files = manifest['files']
-    need(isinstance(files, dict) and all(
+    need(isinstance(files, dict), 'runtime manifest files required')
+    need(len(files) <= MAX_FILES, f'runtime has more than {MAX_FILES} files')
+    need(all(
         re.fullmatch('[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*', name)
         and not {'.', '..'} & set(name.split('/'))
         and isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)

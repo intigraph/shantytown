@@ -206,6 +206,26 @@ def test_an_unbounded_or_redirected_runtime_refuses(own, tmp_path, monkeypatch, 
         jc.build(*arguments(own), tmp_path / 'out')
 
 
+@pytest.mark.parametrize('count,admitted', [(4096, True), (4097, False)])
+def test_the_build_has_the_file_limit_of_the_installer(own, tmp_path, count, admitted):
+    """A controller for a larger runtime could be built and never installed."""
+    folder = own.runtime / 'runtime/lib/python3.12/filler'
+    folder.mkdir()
+    held = len(json.loads((own.runtime / 'manifest.json').read_bytes())['files'])
+    for number in range(count - held):
+        (folder / f'{number}.py').touch()
+    own.pin = seal(own.runtime)
+    assert len(json.loads((own.runtime / 'manifest.json').read_bytes())['files']) == count
+    if admitted:
+        artifact = tmp_path / 'out'
+        pin = jc.build(*arguments(own), artifact)['observed_controller_sha256']
+        assert jc.verify(*arguments(own), artifact, pin)['rebuilt'] is True
+    else:
+        with pytest.raises(jc.Refused, match='more than 4096 files'):
+            jc.build(*arguments(own), tmp_path / 'out')
+        assert not (tmp_path / 'out').exists()
+
+
 @pytest.mark.parametrize('pin', ['', '0' * 64, 'A' * 64])
 def test_a_wrong_runtime_pin_refuses(inputs, tmp_path, pin):
     with pytest.raises(jc.Refused, match='pin|SHA256'):
