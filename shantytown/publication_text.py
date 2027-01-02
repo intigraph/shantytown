@@ -991,31 +991,35 @@ def _names_pin_field(entries):
 def _fixture_pins(text):
     """Map the offset of each bound sha256 literal to (checksum, file)."""
     closers = {"(": ")", "[": "]", "{": "}", "${": "}"}
-    stack, objects = [("", [[]])], []
+    # Each group is (opener, entries, parent index), listed parents first.
+    groups, stack = [("", [[]], None)], [0]
     for token in _script_tokens(text):
         kind, value, _, _ = token
-        opener, entries = stack[-1]
+        opener, entries, _ = groups[stack[-1]]
         if kind == "punct" and value == ",":
             entries.append([])
         elif kind == "punct" and value in closers:
             entries[-1].append(token)
-            stack.append((value, [[]]))
+            groups.append((value, [[]], stack[-1]))
+            stack.append(len(groups) - 1)
         elif kind == "punct" and value in {")", "]", "}"}:
             if closers.get(opener) != value:
                 raise ValueError("unbalanced source")
             stack.pop()
-            if opener == "{":
-                objects.append((entries, tuple(stack)))
         else:
             entries[-1].append(token)
     if len(stack) != 1:
         raise ValueError("unbalanced source")
     pins = {}
-    for entries, outer in objects:
-        pin = _literal_pin(entries)
-        if pin and not any(opener == "${" or opener == "{" and _names_pin_field(around)
-                           for opener, around in outer):
+    # Carry the doubt down from parent to child. Asking every ancestor again for
+    # each object made a deeply nested source take quadratic time and memory.
+    claimed = []
+    for opener, entries, parent in groups:
+        doubt = parent is not None and claimed[parent]
+        pin = _literal_pin(entries) if opener == "{" and not doubt else None
+        if pin:
             pins[pin[1][2] + 1] = (pin[1][1], pin[0])
+        claimed.append(doubt or opener == "${" or opener == "{" and _names_pin_field(entries))
     return pins
 
 

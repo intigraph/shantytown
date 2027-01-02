@@ -356,6 +356,12 @@ def test_patch_line_must_be_the_post_image_line(repo):
         guard.staged(moved, "update", public=True)
 
 
+@pytest.mark.timeout(60)
+def test_deeply_nested_source_is_read_in_one_pass():
+    """Keeping every ancestor of every object needed gigabytes for this text."""
+    assert guard._fixture_pins("{a:" * 100_000 + "1" + "}" * 100_000) == {}
+
+
 def test_foreign_digest_cannot_borrow_a_proved_position(repo):
     """The patch and the tree can disagree if the index moves between reads."""
     repo.pinned()
