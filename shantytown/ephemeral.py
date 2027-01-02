@@ -3798,22 +3798,32 @@ def overdue(root, ttl_minutes: int, now: float) -> list[dict]:
             and now - (t.get("enqueued_at") or now) > ttl_minutes * 60]
 
 
-def overdue_text(t: dict, ttl_minutes: int, now: float) -> str:
+def overdue_text(t: dict, ttl_minutes: int, now: float,
+                 age_limit_hours: int | None = None) -> str:
+    """`age_limit_hours` is the CONFIGURED limit that drops a ticket (0 = never).
+    The notice named only the TTL, which drops nothing, and was read as an expiry:
+    tickets that would still have launched were cancelled on it. None, a caller
+    that did not read the setting, names no limit rather than the default."""
+    from .investigate_alert import alert_ticket    # its own recheck limit drops it
+    limit = ("" if age_limit_hours is None or alert_ticket(t) else
+             f"It is dropped after {age_limit_hours}h in the queue, pauses not counted "
+             "(queue_age_limit_hours). " if age_limit_hours else
+             "No queue age limit is set, so its age never drops it. ")
     age = int((now - (t.get("enqueued_at") or now)) // 60)
     return (f"Ephemeral queue ticket {t['id']} ({t['job']} on {t['item']}, requested by "
             f"{t.get('requester')}) has waited {age}m, past the {ttl_minutes}m queue TTL. "
-            "It is still queued. `st agent spawn --pool status` shows why nothing "
+            f"It is still queued. {limit}`st agent spawn --pool status` shows why nothing "
             f"launched; `st agent spawn --stop {t['id']}` cancels it.")
 
 
 def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float, *,
-                   persist_event, comment) -> list[str]:
+                   persist_event, comment, age_limit_hours: int | None = None) -> list[str]:
     """Tell the administrator and the item about each overdue ticket. Marked
     reported only when a leg landed: with both legs down it stays unmarked, so
     the next sweep tries again instead of going quiet. Caller holds lock()."""
     lines = []
     for t in overdue(root, ttl_minutes, now):
-        text, landed, problems = overdue_text(t, ttl_minutes, now), 0, []
+        text, landed, problems = overdue_text(t, ttl_minutes, now, age_limit_hours), 0, []
         if administrator:
             try:
                 persist_event(to=administrator, frm=t["id"], reason="ephemeral-queue-ttl",

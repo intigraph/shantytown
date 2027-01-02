@@ -542,6 +542,35 @@ items stay off the job list. A paused, draining or disabled pool, or zero
 capacity across all task harnesses, also suppresses job advice. The stop
 itself still arrives once.
 
+An idle worker with an empty plate leaves the administrator's list only when its
+own lead was told of it, answered since and is proven alive. Told means that the
+lead's stop hook printed a block that says the worker stopped, is idle and has no
+open item. An event that still waits for the lead, or a hook that died before it
+printed, does not count. Answered means that the lead's model worked after that
+block: a later turn ended, or a tool call came back in a turn that still runs. A
+turn that an API error ended runs no stop hook, so it is not an answer. The
+record holds for the worker's newest stop, for the same launch of the lead and
+for 30 minutes; then the worker is listed again.
+
+Proven alive means all of the following:
+
+- The lead's pane runs Claude Code or Codex, shows an empty input box and carries
+  the `drain` hook.
+- The lead is busy, or the last thing above the input box is something the program
+  answered. A prompt without an answer, a warning, a cleared session and a shape
+  that is not known prove nothing.
+- No error is on the screen. Codex marks each error with `■`, whatever it says. An
+  expired login, a usage limit, an API error and a reconnect count as well.
+- The lead has no failed stop on record and, for Claude Code, the running settings
+  carry the `StopFailure` hook that writes that record.
+- The lead has no hold, pending cycle or quiet time.
+
+Anything else, or anything that cannot be read, leaves the worker on the list, and
+so does a worker that is not itself proven idle in the same way. The
+administrator's hook names the workers it left out on stderr. This changes the
+administrator's list only: every stop is delivered as before, a lead's own block is
+unchanged, and a worker whose stop reached the administrator stays on that list.
+
 An administrator can run
 `python -m shantytown.stop_event leave-on-lane HOLDER ITEM` from their pane
 to silence the current suggestion on this host. The decision applies to the

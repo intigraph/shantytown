@@ -3241,7 +3241,8 @@ sweep: a stop event to the administrator (`ephemeral-queue-ttl`) and a comment
 on its item. It is marked `OVERDUE` on `--list` and **stays queued**, because a
 TTL makes a stuck queue visible and never throws work away. If neither report
 leg lands, the ticket stays unmarked and the next sweep tries again, so a
-breach is never silent.
+breach is never silent. The report also names the configured queue age limit
+below, the one that does drop a ticket, or says that none is set.
 
 **Queue age limit.** `[ephemeral] queue_age_limit_hours` (default 168, 7 days;
 `0` = never). A ticket that waited that long is dropped at the next drain. Time

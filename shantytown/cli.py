@@ -13296,6 +13296,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
             with eph.lock(a.root):
                 lines += eph.report_overdue(
                     a.root, admin, ttl, time.time(),
+                    age_limit_hours=cfg.ephemeral.queue_age_limit_hours,
                     persist_event=FilesEvents(Path(a.root) / "events").persist,
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap
