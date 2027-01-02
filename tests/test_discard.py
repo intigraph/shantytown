@@ -5,6 +5,7 @@ restarted no crashed crew session meanwhile. The folder now leaves its place in 
 rename, and its files go later, in bounded time, over as many passes as it takes."""
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -325,22 +326,42 @@ def test_the_reap_ends_every_job_without_deleting_a_file_and_later_passes_delete
     assert not list(fleet.root.parent.rglob(discard.PREFIX + "*"))
 
 
-def test_a_teardown_outside_a_pass_still_deletes_the_files_itself(fleet, capsys):
-    rec = fleet.job(NAMES[0])
-    held = []
-    real = discard.drain
+@pytest.fixture
+def deletions(fleet, monkeypatch):
+    """(lock free, job state) at each deletion a teardown starts.
 
-    def drain(root, **kw):
-        with eph._lock_file(root, f".teardown-{rec['name']}.lock") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)    # raises while it is held
-        held.append(eph.read(root, rec["name"])["state"])
-        return real(root, **kw)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(discard, "drain", drain)
-        eph.teardown(fleet.root, rec["name"], kill_session=lambda _s: None)
-    assert held == [eph.DONE]                               # slot free, lock free, then the files
+    Recorded, never raised: finish() turns an error into a line of text, so a probe
+    that raised under the held lock was lost and only the later, good call counted."""
+    seen, real = [], discard.drain
+
+    def drain(root, *, owner, **kw):
+        with eph._lock_file(root, f".teardown-{owner}.lock") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                free = True
+            except BlockingIOError:
+                free = False
+        seen.append((free, eph.read(root, owner)["state"]))
+        return real(root, owner=owner, **kw)
+    monkeypatch.setattr(discard, "drain", drain)
+    return seen
+
+
+def test_a_teardown_outside_a_pass_still_deletes_the_files_itself(fleet, deletions, capsys):
+    rec = fleet.job(NAMES[0])
+    eph.teardown(fleet.root, rec["name"], kill_session=lambda _s: None)
+    assert deletions == [(True, eph.DONE)]                  # slot free, lock free, then the files
     assert receipts(fleet.root) == [] and not list(fleet.root.parent.rglob(discard.PREFIX + "*"))
     assert "tend teardown=" not in capsys.readouterr().err
+
+
+def test_a_teardown_that_does_not_wait_is_seen_deleting_under_its_lock(
+        fleet, deletions, monkeypatch):
+    """The check above can fail: without later() the files go while the lock is held."""
+    rec = fleet.job(NAMES[0])
+    monkeypatch.setattr(discard, "later", contextlib.nullcontext)
+    eph.teardown(fleet.root, rec["name"], kill_session=lambda _s: None)
+    assert (False, eph.ENDING) in deletions
 
 
 @pytest.mark.parametrize("at", range(4))
