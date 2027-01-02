@@ -214,10 +214,13 @@ def is_receipt(kind, labels) -> bool:
 
     Type `ops` AND a label the deployment lists in `[haul] receipt_labels`. Both
     are needed: a label alone must not hide a task somebody filed about the
-    producer. The producer may read a receipt back as evidence (status, revision,
-    labels), so closing, deferring or relabelling it is not a way to get it out
-    of the ready count; the reader has to know it. Measured: a lead was
-    reported as stalled on 33 "ready" items, and all 33 were receipts.
+    producer. The type alone already keeps an item out of ready work
+    (is_ops_record); this names the receipts among those, for the log line, and
+    still holds when that rule is rolled back. The producer may read a receipt
+    back as evidence (status, revision, labels), so closing, deferring or
+    relabelling it is not a way to get it out of the ready count; the reader has
+    to know it. Measured: a lead was reported as stalled on 33 "ready" items,
+    and all 33 were receipts.
     """
     if kind not in OPS_RECORD_TYPES:
         return False        # before the config read, which ordinary work never needs
@@ -283,8 +286,10 @@ def is_unfeedable(title, labels, kind="") -> bool:
     Same single-predicate discipline as is_message and is_decision, and shared
     with them by `dispatchable` so the three cannot drift apart.
 
-    `kind` is the row's item_type(). Only is_receipt needs it; a caller that has
-    no type gets the answer from title and labels alone.
+    `kind` is the row's item_type(). An operations record may carry no label, so
+    a caller that has no type gets the answer from title and labels alone. While
+    each caller had to add is_ops_record itself, the stop haul did not, and fed
+    items that hauls() skipped and `st go` refused.
 
     NOT included, deliberately:
       * `gt:escalation` — sattler asked for it and it is a NO-OP today: measured
@@ -302,7 +307,7 @@ def is_unfeedable(title, labels, kind="") -> bool:
         return True
     low = {operator_policy.normalize_label(lbl or "") for lbl in (labels or [])}
     return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | operator_policy.current().needs_labels | _RECORD_LABELS))
-            or is_ops_label_set(low) or is_receipt(kind, low))
+            or is_ops_record({"issue_type": kind, "labels": low}) or is_receipt(kind, low))
 
 
 def is_blocked(status) -> bool:

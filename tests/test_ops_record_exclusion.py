@@ -48,8 +48,8 @@ def test_label_path_reaches_the_feed_predicate(monkeypatch):
     assert is_unfeedable("Recurring alarm: disk", ["recurring-alarm"])
 
 
-# A row typed ops with no producer label: is_unfeedable reads labels only, so
-# these paths once let it through while the label path was already excluded.
+# A row typed ops with no producer label: is_unfeedable once read labels only,
+# so these paths let it through while the label path was already excluded.
 TYPE_ONLY = dict(id="x-ops", title="anything", labels=[], issue_type="ops", status="open", priority=1)
 
 

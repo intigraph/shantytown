@@ -573,7 +573,7 @@ PROOF_BUDGET = ("push read UNKNOWN [reason=proof_budget]: push read UNKNOWN: rea
                 "proof budget (bound 6168 ms, cap 5000 ms); no primary polling fallback")
 
 
-def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4, seeds=False):
+def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4, seeds=False, config_extra=""):
     """One pass over the real tracker reader. Each reply answers one tracker
     child: a refusal text, or rows. Returns the census, the children run, the
     waits and the pass's elapsed seconds, all on a fake clock."""
@@ -583,7 +583,7 @@ def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4, seeds=False):
     from shantytown.sd import SdTracker
     tmp_path.mkdir(exist_ok=True)
     cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n'
-                % (tmp_path / "out" / "v.json"))
+                % (tmp_path / "out" / "v.json") + config_extra)
     (tmp_path / "dispatch-receipts").mkdir()
     clock, children, waits, replies = [0.0], [], [], list(replies)
 
@@ -624,6 +624,63 @@ def test_a_ready_read_refused_once_still_gives_a_full_census(tmp_path, monkeypat
     data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, PROOF_BUDGET, READY)
     assert data["complete"] is True and data["ready_p0"] == 1
     assert children == ["ready", "ready"] and waits == [cv.REFUSED_WAIT_S]
+
+
+def _ready_row(n, **extra):
+    return dict(dict(id=f"r-{n}", title=f"run {n}", assignee="lead-a", status="open",
+                     priority=2, issue_type="ops", labels=["example-receipt"]), **extra)
+
+
+def _idle_for_an_hour(root, *ids):
+    """What the pass an hour ago, less one clock gap, left behind."""
+    (root / "velocity").mkdir(parents=True)
+    (root / "velocity" / "idle.json").write_text(json.dumps({"lead-a": NOW - 3600}))
+    (root / "velocity" / "work.json").write_text(json.dumps({
+        "timestamp": NOW - 300, "repos": {}, "leads": {
+            "lead-a": {"until": 0, "starts": dict.fromkeys(ids, NOW - 3600), "count": len(ids)}}}))
+
+
+@pytest.mark.parametrize("seeds", [False, True], ids=["br", "sd"])
+@pytest.mark.parametrize("rollback", ["1", "0"])
+@pytest.mark.parametrize("work", [[], [_ready_row(9, id="w-1", issue_type="task")]],
+                         ids=["only-receipts", "beside-real-work"])
+def test_receipts_are_no_ready_work_of_a_lead(tmp_path, monkeypatch, seeds, rollback, work):
+    """A lead holding three receipts was published as idle beside ready work.
+
+    The rows come through the census's own tracker read: another reader may
+    already leave them out, and a test on that one passes in any case.
+    """
+    monkeypatch.setenv("SHANTY_ROOT", str(tmp_path))
+    # With the record rule rolled back, the configured label decides alone.
+    monkeypatch.setenv("ST_OPS_RECORD_EXCLUSION", rollback)
+    monkeypatch.setattr(cv.time, "time", lambda: NOW)
+    rows = [_ready_row(n) for n in (1, 2, 3)] + work
+    _idle_for_an_hour(tmp_path, *(row["id"] for row in rows))
+    data, children, _, _ = _refused_reads(
+        tmp_path, monkeypatch, rows, seeds=seeds,
+        config_extra='[haul]\nreceipt_labels = ["example-receipt"]\n')
+    assert data["complete"] is True and children == ["ready"]
+    assert data["idle_with_ready_seconds"] == {"lead-a": 3600 if work else 0}
+    assert data["lead_work"]["lead-a"]["items"] == [
+        {"state": "runnable", "since": NOW - 3600} for _ in work]
+
+
+@pytest.mark.parametrize("extra", [
+    dict(labels=[]), dict(labels=None), dict(labels=["blocked:human"], issue_type="task"),
+    dict(labels=["anchor"], issue_type="task"),
+], ids=["type-only", "null-labels", "human-only", "anchor"])
+def test_a_lead_is_not_idle_beside_an_item_nobody_can_be_handed(extra):
+    row = _ready_row(1, **extra)
+    assert cv.lead_observations(["lead-a"], [row], [], set(), [])["lead-a"].ready == 0
+
+
+def test_a_lead_item_that_runs_or_waits_keeps_its_state(tmp_path):
+    # These states explain a wait, so the shared rule must not erase them.
+    rows = [_ready_row(1), _ready_row(2, issue_type="task", labels=["handoff"]),
+            _ready_row(3, issue_type="task", labels=["desk"])]
+    live = [dict(item="r-3")]
+    details, _ = cv.lead_work(tmp_path, ["lead-a"], rows, live, NOW, {})
+    assert details["lead-a"]["items"] == [{"state": "handed_off"}, {"state": "running"}]
 
 
 # The shapes the census tells apart. No reader may drop, add or reorder one.
