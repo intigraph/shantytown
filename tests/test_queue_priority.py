@@ -887,7 +887,7 @@ def test_the_end_of_a_dream_drain_starts_the_held_ticket(board, monkeypatch):
 
     def kick(kicked):
         # A drain reads the saved state and may outlive this pass.
-        with (root / "weekly-retro.json.lock").open("a") as held:
+        with (root / "weekly-retro.lock").open("r+") as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         seen.append((kicked, fleet.state()["drains"]))
         return _st(kicked, "--drain") == cli.OK
@@ -922,6 +922,20 @@ def test_a_dream_drain_kicks_only_for_an_end_it_saved(board, monkeypatch, saves)
     monkeypatch.setattr(sprint_boundary, "_save", save)
     assert fleet.tick(102, codex=1) == []
     assert fleet.state()["drains"] == {} and len(board.kicks) == 1
+
+
+def test_a_dream_drain_state_lost_during_the_pass_does_not_kick(board, monkeypatch):
+    from shantytown import sprint_boundary
+    fleet, save = _draining_board(board), sprint_boundary._save
+
+    def torn(path, data):
+        save(path, data)
+        if path.name == sprint_boundary.STATE_FILE:
+            path.write_text("{")
+
+    monkeypatch.setattr(sprint_boundary, "_save", torn)
+    fleet.tick(101, codex=1)
+    assert not board.kicks      # an unreadable file proves no end
 
 
 @pytest.mark.parametrize("case", ["unknown", "below the line before reset", "next window", "corrupt"])
