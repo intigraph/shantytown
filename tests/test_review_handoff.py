@@ -68,8 +68,10 @@ def settings(root, on=True, agents=2, extra=""):
 
 
 def publish(root, name=AUTHOR, head=HEAD, *, verdict="done", said="waits-for-merge", cause="report",
-            change=lambda rec: None, hold=True, now=None, pr=7, branch="wt/author", **fields):
-    """A task job that ends as st records it: the ending's publication, then the result."""
+            change=lambda rec: None, hold=True, now=None, pr=7, branch="wt/author", torn_down=True, **fields):
+    """A task job that ends as st records it: the ending's publication, then the result.
+
+    Not `torn_down`, it stays ENDING: the result is there, its pane may still be up."""
     now = now or time.time()
     bound = dict(repo="o/n", pr=pr, branch=branch, head=head)
     rec = _rec(root, name=name, item="it-1", repo="o/n", now=now, state=eph.LIVE)
@@ -82,8 +84,9 @@ def publish(root, name=AUTHOR, head=HEAD, *, verdict="done", said="waits-for-mer
     eph.write(root, rec)
     eph.record_result(root, name, verdict, "finished", cause, now)
     rec = eph.read(root, name)
-    rec["state"] = eph.DONE
-    eph.write(root, rec)
+    if torn_down:
+        rec["state"] = eph.DONE
+        eph.write(root, rec)
     return rec
 
 
@@ -193,7 +196,7 @@ def _name(fields):
 
 
 @pytest.mark.parametrize("fields", [
-    dict(verdict="blocked"), dict(verdict="failed"), dict(said="part"), dict(cause="timeout"),
+    dict(verdict="blocked"), dict(verdict="failed"), dict(cause="timeout"),
     dict(read_only=True), dict(no_pr=True),
     dict(change=_set("end_publication.draft", True)),        # an unfinished member of a haul
     dict(change=_set("end_publication.final", False)),
@@ -215,7 +218,73 @@ def test_an_ending_that_does_not_prove_the_publication_asks_for_nothing(town, fi
     publish(town.root, **fields)
     drain(town)
     assert reviews(town.root) == [] and town.forge.calls == []
-    assert rh.FIELD not in eph.read(town.root, AUTHOR)
+    rec = eph.read(town.root, AUTHOR)
+    # A done job whose draft stays held says why; the others ended without one.
+    told = rec["result"]["verdict"] == "done" and rec["end_publication"]["state"] == "published"
+    assert (rec.get(rh.FIELD) or {}).get("state") == (rh.DECLINED if told else None)
+    assert not told or rec[rh.FIELD]["reason"]
+
+
+@pytest.mark.parametrize("said", ["part", "completes", "waits-for-merge", None])
+def test_what_the_job_says_about_its_item_does_not_stop_the_review(town, said):
+    """`part` says that the item has more to do, nothing about the pull request."""
+    change = (lambda rec: rec.pop("item_statement")) if said is None else (lambda rec: None)
+    before = publish(town.root, said=said, change=change)
+    assert drain(town)["state"] == rh.ADMITTED
+    drain(town)
+    (job,) = reviews(town.root)
+    assert job["head"] == HEAD and town.item.status == "open"
+    after = eph.read(town.root, AUTHOR)
+    assert (after.get("item_statement"), after.get("item_status")) == (
+        before.get("item_statement"), before.get("item_status"))
+
+
+def _no_pull_request(rec):
+    rec.update(pr=None, publication=None, publication_binding=None,
+               end_publication=dict(state="pushed", head=HEAD, branch="wt/author"))
+
+
+@pytest.mark.parametrize("said", ["part", "completes"])
+def test_a_job_without_a_pull_request_asks_for_nothing_and_says_nothing(town, said):
+    publish(town.root, said=said, change=_no_pull_request)
+    drain(town)
+    assert reviews(town.root) == [] and rh.FIELD not in eph.read(town.root, AUTHOR)
+
+
+def test_a_job_that_delivered_with_open_points_gets_no_review_and_the_record_says_so(town):
+    publish(town.root, AUTHOR, said="part", state=eph.LIVE)
+    rec = eph.read(town.root, AUTHOR)
+    rec.pop(rh.FIELD)
+    rec.update(result=None, state=eph.LIVE)
+    eph.write(town.root, rec)
+    eph.record_result(town.root, AUTHOR, "done", "finished", "report", time.time(), residuals=True)
+    assert drain(town)["state"] == rh.DECLINED and reviews(town.root) == []
+    assert "open points" in eph.read(town.root, AUTHOR)[rh.FIELD]["reason"]
+
+
+@pytest.mark.parametrize("held,told", [({}, False), ({"draft_kept": True}, True),
+                                       ({"hold": {"set": False}}, False), ({"hold": {"set": True}}, True)],
+                         ids=str)
+def test_only_a_draft_that_stays_held_is_worth_a_word(town, held, told):
+    def change(rec):
+        rec["forge"] = "forgejo"
+        rec["end_publication"].pop("hold")
+        rec["end_publication"].update(held)
+    publish(town.root, change=change)
+    got = eph.read(town.root, AUTHOR).get(rh.FIELD)
+    assert (got or {}).get("reason") == ("drafts on this forge are not covered" if told else None)
+
+
+def test_the_list_shows_a_declined_handoff_once_and_for_a_day(town):
+    rec = publish(town.root, change=_set("end_publication.final", False))
+    def shown(after):
+        return [row for row in eph.render([rec], time.time() + after) if "no automatic review" in row]
+    (row,) = shown(0)
+    assert AUTHOR in row and "not a finished one" in row
+    assert shown(rh.TTL_S + 60) == []
+    # A record from before the time was kept with it.
+    rec[rh.FIELD].pop("at")
+    assert shown(0) == []
 
 
 def test_switched_off_records_nothing_and_a_later_switch_on_backfills_nothing(town):
@@ -230,9 +299,10 @@ def test_switched_off_records_nothing_and_a_later_switch_on_backfills_nothing(to
 def test_a_handoff_that_cannot_be_recorded_never_loses_the_result(town, monkeypatch):
     def broken(rec):
         raise OSError("disk")
-    monkeypatch.setattr(rh, "binding", broken)
+    monkeypatch.setattr(rh, "_proof", broken)
     rec = publish(town.root)
     assert rec["result"]["verdict"] == "done" and rec[rh.FIELD]["state"] == rh.DECLINED
+    assert any("not recorded (OSError)" in row for row in eph.render([rec], time.time()))
 
 
 # ---------------------------------------------------------------- the live state can only stop it
@@ -275,11 +345,207 @@ def test_a_hold_that_waits_for_something_else_is_respected(town, kind):
     assert drain(town)["state"] == rh.DECLINED and reviews(town.root) == []
 
 
+def _kind(kind):
+    """The fields of a job that was launched with this hold, None for none of its own."""
+    return {} if kind is None else dict(
+        change=_set("hold", True), hold_details=dict(kind=kind, reason="waits", until="o/n#3"))
+
+
+def _comment(kind, at="2027-01-01T00:00:00Z", association="MEMBER", **over):
+    until = {"decision": True} if kind == "decision" else {"pr": "o/n#3"}
+    body = "hold-v1 " + json.dumps(dict(owner="lead", kind=kind, reason="waits", until=until))
+    return dict(id=1, body=body, author_association=association, created_at=at, user={"login": "m"}) | over
+
+
+def _untouched(town):
+    return town.forge.pull["draft"] is True and town.forge.pull["labels"] == [{"name": "hold"}]
+
+
 def test_a_repair_cannot_drop_the_order_hold_of_the_job_that_opened_the_draft(town):
-    publish(town.root, OPENER, OLD, change=_set("hold", True),
-            hold_details=dict(kind="order", reason="waits", until="o/n#3"))
+    """The repair writes no hold comment of its own, so the first one still stands."""
+    publish(town.root, OPENER, OLD, **_kind("order"))
     publish(town.root, hold=False)
+    town.forge.comments = [_comment("order")]
     assert drain(town)["state"] == rh.DECLINED and reviews(town.root) == []
+
+
+@pytest.mark.parametrize("old", ["order", "window", "decision"])
+@pytest.mark.parametrize("new", ["review", "decision", "security", None])
+def test_the_hold_of_an_earlier_round_does_not_stop_the_review_of_a_repair(town, old, new):
+    publish(town.root, OPENER, OLD, **_kind(old))
+    publish(town.root, **_kind(new))
+    assert drain(town)["state"] == rh.ADMITTED
+    drain(town)
+    (job,) = reviews(town.root)
+    assert job["head"] == HEAD and len(town.launched) == 1 and _untouched(town)
+
+
+@pytest.mark.parametrize("new", ["order", "window"])
+def test_the_hold_of_the_newest_job_decides_over_an_older_review_hold(town, new):
+    publish(town.root, OPENER, OLD, **_kind("review"))
+    publish(town.root, **_kind(new))
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and new in left["reason"] and reviews(town.root) == []
+
+
+@pytest.mark.parametrize("first,second,state", [
+    ("order", "review", rh.DECLINED), ("review", "order", rh.DECLINED), ("window", None, rh.DECLINED),
+    ("order", "window", rh.DECLINED), ("order", "order", rh.DECLINED),
+    # Whichever is the newest, the answer is the same.
+    ("review", "review", rh.ADMITTED), ("decision", "review", rh.ADMITTED)])
+def test_two_jobs_for_one_head_decide_only_when_they_agree(town, first, second, state):
+    publish(town.root, OPENER, **_kind(first))
+    eph.write(town.root, {k: v for k, v in eph.read(town.root, OPENER).items() if k != rh.FIELD})
+    publish(town.root, **_kind(second))
+    left = drain(town)
+    assert left["state"] == state and len(reviews(town.root)) == (state == rh.ADMITTED)
+    if first != second and state == rh.DECLINED:
+        assert "different holds" in left["reason"]
+
+
+def test_a_job_without_an_end_time_leaves_the_newest_unknown(town):
+    publish(town.root, OPENER)
+    rec = eph.read(town.root, OPENER)
+    eph.write(town.root, {k: v for k, v in rec.items() if k not in (rh.FIELD, "ended_at")})
+    publish(town.root)
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and "no end time" in left["reason"]
+
+
+@pytest.mark.parametrize("comment", [None, "review"])
+@pytest.mark.parametrize("kind", sorted(rh.OTHER_GATES))
+def test_the_hold_of_the_publishing_job_counts_before_its_teardown(town, kind, comment):
+    """Any other ending starts a drain, so one can run while this job is still ENDING.
+    Its own record was left out then, and a review was queued against its hold."""
+    publish(town.root, torn_down=False, **_kind(kind))
+    assert eph.read(town.root, AUTHOR)["state"] == eph.ENDING
+    town.forge.comments = [_comment(comment)] if comment else []
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and f"({kind})" in left["reason"]
+    eph.write(town.root, dict(eph.read(town.root, AUTHOR), state=eph.DONE))
+    drain(town)
+    assert reviews(town.root) == [] and town.launched == [] and _untouched(town)
+
+
+@pytest.mark.parametrize("old", [None, "order", "decision"])
+@pytest.mark.parametrize("new", ["review", "decision", None])
+def test_a_review_asked_for_before_the_teardown_is_queued_once(town, old, new):
+    publish(town.root, OPENER, OLD, **_kind(old))
+    publish(town.root, torn_down=False, **_kind(new))
+    assert drain(town)["state"] == rh.ADMITTED
+    eph.write(town.root, dict(eph.read(town.root, AUTHOR), state=eph.DONE))
+    drain(town)
+    (job,) = reviews(town.root)
+    assert job["head"] == HEAD and len(town.launched) == 1 and _untouched(town)
+
+
+@pytest.mark.parametrize("first,second", [("order", "review"), ("review", "order"), ("window", None)])
+def test_an_ending_job_makes_the_newest_one_as_unclear_as_a_finished_one(town, first, second):
+    publish(town.root, OPENER, **_kind(first))
+    eph.write(town.root, {k: v for k, v in eph.read(town.root, OPENER).items() if k != rh.FIELD})
+    publish(town.root, torn_down=False, **_kind(second))
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and "different holds" in left["reason"]
+    assert reviews(town.root) == []
+
+
+def test_an_ending_job_without_an_end_time_leaves_the_newest_unknown(town):
+    rec = publish(town.root, torn_down=False)
+    eph.write(town.root, {k: v for k, v in rec.items() if k != "ended_at"})
+    left = drain(town)
+    assert left["state"] == rh.DECLINED and "no end time" in left["reason"]
+
+
+def test_a_job_that_has_no_result_yet_is_waited_for_and_does_not_decide(town):
+    """Its publication is not its last word: the head can still move."""
+    publish(town.root)
+    rec = publish(town.root, FIXER, torn_down=False, **_kind("order"))
+    rec.pop(rh.FIELD)
+    for state in (eph.LIVE, eph.ENDING):
+        eph.write(town.root, dict(rec, state=state, result=None))
+        assert rh._gate(town.root, rh.binding(eph.read(town.root, AUTHOR))) == ""
+        left = drain(town)
+        assert left["state"] == rh.PENDING and left["attempts"] == 0 and reviews(town.root) == []
+
+
+@pytest.mark.parametrize("text", ["{", "[]"])
+@pytest.mark.parametrize("name,state", [(OPENER, rh.DECLINED), (OTHER, rh.ADMITTED)])
+def test_an_unreadable_task_record_leaves_the_newest_unknown(town, text, name, state):
+    """A damaged record of a review cannot be the job that published the head."""
+    publish(town.root)
+    (eph.ledger_dir(town.root) / f"{name}.json").write_text(text)
+    left = drain(town)
+    assert left["state"] == state
+    assert state == rh.ADMITTED or "could not be read" in left["reason"]
+
+
+@pytest.mark.parametrize("kind", [None, "later", ["order"]], ids=str)
+def test_a_hold_whose_kind_cannot_be_read_never_gets_a_review(town, kind):
+    publish(town.root, change=_set("hold", True), hold_details=dict(kind=kind))
+    drain(town)
+    assert reviews(town.root) == []
+
+
+def _archive(root, name):
+    rec = dict(eph.read(root, name), ended_at=time.time() - 90 * 86400)
+    path = eph.ledger_dir(root) / f"{name}.json"
+    month = time.strftime("%Y-%m", time.gmtime(rec["ended_at"]))
+    target = ephemeral_archive.archive_dir(root) / month
+    target.mkdir(parents=True, exist_ok=True)
+    with ephemeral_archive.index_path(root).open("a") as index:
+        index.write(json.dumps({**{k: rec.get(k) for k in ephemeral_archive.INDEX_KEYS}, "month": month}) + "\n")
+    (target / path.name).write_text(json.dumps(rec))
+    path.unlink()
+    return target / path.name
+
+
+@pytest.mark.parametrize("head,state", [(OLD, rh.ADMITTED), (HEAD, rh.DECLINED)])
+def test_an_archived_job_counts_only_for_the_head_it_published(town, head, state):
+    publish(town.root, OPENER, head, **_kind("order"))
+    _archive(town.root, OPENER)
+    publish(town.root)
+    assert drain(town)["state"] == state
+
+
+def test_an_archived_record_proves_that_st_held_it_and_a_damaged_one_declines(town):
+    publish(town.root, OPENER, OLD)
+    path = _archive(town.root, OPENER)
+    publish(town.root, hold=False)
+    before = eph.read(town.root, AUTHOR)
+    good = path.read_text()
+    path.write_text(good[:40])
+    assert "could not be read" in drain(town)["reason"]
+    path.write_text(good)
+    eph.write(town.root, before)
+    assert drain(town)["state"] == rh.ADMITTED
+
+
+def test_the_hold_of_another_pull_request_does_not_count(town):
+    publish(town.root, OPENER, pr=8, branch="wt/b", **_kind("order"))
+    publish(town.root)
+    assert drain(town)["state"] == rh.ADMITTED
+
+
+@pytest.mark.parametrize("comments,state", [
+    ([_comment("order")], rh.DECLINED), ([_comment("window")], rh.DECLINED),
+    ([_comment("decision")], rh.ADMITTED), ([_comment("security")], rh.ADMITTED),
+    ([_comment("order"), _comment("review", "2027-01-01T00:01:00Z", id=2)], rh.ADMITTED),
+    ([_comment("review"), _comment("order", "2027-01-01T00:01:00Z", id=2)], rh.DECLINED),
+    ([_comment("order", association="NONE")], rh.ADMITTED),
+    ([_comment("order", body='say hold-v1 {"kind":"order"}')], rh.ADMITTED),
+    ([_comment("order", body="hold-v1")], rh.PENDING),
+    ([_comment("order", body='hold-v1 {"kind":"ord')], rh.PENDING),
+    ([_comment("order", body='hold-v1 ["order"]')], rh.PENDING),
+    ([_comment("later")], rh.PENDING),
+    ([_comment("order", "yesterday")], rh.PENDING),
+], ids=lambda value: value if isinstance(value, str) else "+".join(row["body"][:60] for row in value))
+def test_the_newest_hold_comment_of_an_insider_counts(town, comments, state):
+    publish(town.root)
+    town.forge.comments = comments
+    left = drain(town)
+    assert left["state"] == state and len(reviews(town.root)) == (state == rh.ADMITTED)
+    assert state != rh.PENDING or "UNKNOWN" in left["reason"]
+    assert _untouched(town)
 
 
 def test_a_repair_of_a_held_draft_is_reviewed_at_its_new_head(town):
@@ -292,7 +558,8 @@ def test_a_repair_of_a_held_draft_is_reviewed_at_its_new_head(town):
     assert eph.read(town.root, OPENER)[rh.FIELD]["state"] == rh.SUPERSEDED
 
 
-@pytest.mark.parametrize("change", [dict(status="closed"), dict(labels=["no-review"]), dict(labels=["WIP"])],
+@pytest.mark.parametrize("change", [dict(status="closed"), dict(labels=["no-review"]), dict(labels=["WIP"]),
+                                    dict(labels=["Hold"]), dict(labels=["do-not-merge"])],
                          ids=str)
 def test_the_work_item_can_decline_a_review(town, change):
     publish(town.root)
@@ -528,6 +795,16 @@ def test_a_mark_that_cannot_be_read_at_launch_keeps_the_ticket(town, where, fact
     eph._put(town.root, {k: v for k, v in kept.items() if k != "not_before"})
     drain(town)
     assert len(town.launched) == 1 and eph.tickets(town.root) == []
+
+
+@pytest.mark.parametrize("labels,launches", [([{"name": "hold"}], 0), ([], 1)], ids=["held", "lifted"])
+def test_an_order_hold_written_while_the_ticket_waits_stops_the_launch(town, labels, launches):
+    """A comment about a hold that somebody lifted since stops nothing."""
+    _queued(town)
+    town.forge.comments = [_comment("order")]
+    town.forge.pull["labels"] = labels
+    drain(town)
+    assert len(town.launched) == len(reviews(town.root)) == launches
 
 
 def test_an_unmarked_ticket_launches_from_the_queue(town):

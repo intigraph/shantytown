@@ -9232,7 +9232,7 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
     # Not cut to `recent`: a write that keeps failing outlives the newest jobs.
     from .job_item_status import line as status_line
     from .review_handoff import line as handoff_line
-    lines += [text for r in recs for text in (status_line(r), handoff_line(r)) if text]
+    lines += [text for r in recs for text in (status_line(r), handoff_line(r, now)) if text]
     return lines
 
 
