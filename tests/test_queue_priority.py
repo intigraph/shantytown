@@ -1015,3 +1015,72 @@ def test_a_failed_kick_after_a_dream_drain_is_reported(board, monkeypatch):
     (line,) = fleet.tick(101, codex=1)
     assert "queue" in line and "OSError" in line
     assert fleet.state()["drains"] == {}
+
+
+DAMAGED = pytest.mark.parametrize("damaged", ["", "{", "[]", '{"drains": []}'])
+
+
+def _damaged_sprint_state(board, damaged, *, weekly):
+    root = board.root
+    _configure_dream_drain(root)
+    if weekly:
+        with (root / "shantytown.toml").open("a") as toml:
+            toml.write('weekly = true\npodcast_to = "audio"\n')
+    (root / "dream-sprint.json").write_text(damaged)
+
+
+@DAMAGED
+@pytest.mark.parametrize("level", [0, 2])
+def test_a_weekly_owner_starts_a_job_with_a_damaged_sprint_state(board, damaged, level):
+    """A weekly drain never holds the pool, yet every launch read its state
+    first: one damaged file stopped all jobs, P0 included."""
+    root = board.root
+    _damaged_sprint_state(board, damaged, weekly=True)
+    _stop_running(root)
+    board.put("candidate", level)
+    assert _st(root, *TASK, "candidate", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    assert job["item"] == "candidate" and board.launched[0].name == job["name"]
+    assert not eph.tickets(root)
+    # A replacement asks the same question before it ends the original.
+    assert _st(root, "--retry", job["name"]) == cli.OK
+    (replacement,) = eph.live(root)
+    assert replacement["retry_of"] == job["name"]
+
+
+def _queued_p1_and_p0(board):
+    for item, level in (("next", 1), ("urgent", 0)):
+        board.put(item, level)
+        assert _st(board.root, *TASK, item, "--harness", "codex") == cli.OK
+    assert _order(board.root) == [("urgent", 0), ("next", 1)]
+    _stop_running(board.root)
+
+
+@DAMAGED
+def test_a_weekly_owner_drains_its_queue_with_a_damaged_sprint_state(board, damaged):
+    root = board.root
+    _queued_p1_and_p0(board)
+    (_, waiting) = eph.tickets(root)
+    _damaged_sprint_state(board, damaged, weekly=True)
+    assert _st(root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == ["urgent"]
+    (left,) = eph.tickets(root)
+    assert (left["id"], left["item"], left["priority"]) == (waiting["id"], "next", 1)
+    _stop_running(root)
+    assert _st(root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == ["next"] and not eph.tickets(root)
+
+
+@DAMAGED
+def test_a_local_drain_starts_nothing_it_cannot_judge(board, damaged):
+    """Without weekly the same file decides who may start, so damage still holds."""
+    root = board.root
+    _queued_p1_and_p0(board)
+    before = [t["id"] for t in eph.tickets(root)]
+    _damaged_sprint_state(board, damaged, weekly=False)
+    _st(root, "--drain")
+    assert not eph.live(root) and [t["id"] for t in eph.tickets(root)] == before
+    board.put("direct", 0)
+    with pytest.raises((ValueError, AttributeError)):
+        _st(root, *TASK, "direct", "--harness", "codex")
+    assert not eph.live(root) and [t["id"] for t in eph.tickets(root)] == before

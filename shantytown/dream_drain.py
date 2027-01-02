@@ -12,19 +12,26 @@ def active(root):
         return None, {}
     from .config import load
     policy = load(Path(root)).dream.sprint
+    return policy, _drains(root, policy)
+
+
+def _drains(root, policy):
     if not policy.enabled or not policy.drain_pct:
-        return policy, {}
+        return {}
     drains = sprint._read(Path(root) / sprint.STATE_FILE).get("drains", {})
-    return policy, {h: d for h, d in drains.items() if h in policy.drain_pct}
+    return {h: d for h, d in drains.items() if h in policy.drain_pct}
 
 
 def pool_limit(root, harness):
     if root is None or not (Path(root) / sprint.STATE_FILE).exists():
         return None
-    policy, drains = active(root)
-    if not policy.weekly and harness in drains:
-        return policy.priority_max
-    return None
+    from .config import load
+    policy = load(Path(root)).dream.sprint
+    # A weekly drain never holds the pool. Reading its state first let one
+    # damaged file stop every launch on that host, P0 included.
+    if policy.weekly:
+        return None
+    return policy.priority_max if harness in _drains(root, policy) else None
 
 
 def limit(root, card, *, snapshot=None):
