@@ -248,6 +248,11 @@ def _open(state, reason) -> dict:
             if w["reason"] == reason and not w.get("closed")}
 
 
+def _settled(wait) -> bool:
+    """Nothing is left to say of it. A drop is, until its requester was told."""
+    return bool(wait.get("done")) and (wait["done"] != DROPPED or bool(wait.get("told_drop")))
+
+
 def _owe(state, key, to, now, text, *, source, item) -> None:
     state["owed"][f"queue-wait:{key}:{to}"] = {"to": to, "text": text, "at": now,
                                                "from": source, "item": item}
@@ -337,7 +342,7 @@ def _close(state, reason, now, limits, to) -> None:
                           and len(still) < max(limits.many, 1)):
             return None
         for wait in group.values():
-            if wait.get("done"):
+            if _settled(wait):
                 wait["closed"] = True
         return still
 
@@ -367,7 +372,7 @@ def _close(state, reason, now, limits, to) -> None:
             if not still:
                 del told[name]
     for wait in rows.values():
-        if wait.get("done") and not wait.get("told"):
+        if _settled(wait) and (not wait.get("told") or wait["told"] not in told):
             wait["closed"] = True       # it moved before anybody heard of it
 
 

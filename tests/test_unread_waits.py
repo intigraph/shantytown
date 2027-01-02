@@ -351,6 +351,23 @@ def test_the_requester_is_warned_a_day_before_the_drop_and_told_of_it(world):
     assert world.heard() == {"ann": 3}
 
 
+def test_a_drop_whose_record_cannot_be_read_yet_is_told_later(world):
+    world.shut = True
+    [ticket] = world.order()
+    world.run(10 * MIN)
+    world.now = NOW + 7 * DAY + MIN
+    world.drain()
+    kept = eph.kept_path(world.root, ticket)
+    text = kept.read_text()
+    kept.write_text("{")
+    world.tend()
+    assert world.heard() == {}
+    kept.write_text(text)
+    world.tend()
+    world.tend()
+    assert world.heard("job dropped after") == world.heard() == {"ann": 1}
+
+
 def test_twenty_jobs_of_one_person_are_one_warning_and_one_drop_notice(world):
     world.shut = True
     world.order(20)
