@@ -796,10 +796,10 @@ def test_retry_ledger_clears_only_after_success(tmp_path, monkeypatch, reason):
     pending = {"through": datetime.now(timezone.utc).isoformat()}
     rec = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE,
                end_publication={"hold": {"set": True, "pending": pending, "reason": reason}})
-    monkeypatch.setattr(hold_comment, "retry_one", lambda *a: 1 / 0)
+    monkeypatch.setattr(hold_comment, "retry_one", lambda *a, **k: 1 / 0)
     assert hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
     assert eph.read(tmp_path, rec["name"])["end_publication"]["hold"]["pending"] == pending
-    monkeypatch.setattr(hold_comment, "retry_one", lambda *a: "verified")
+    monkeypatch.setattr(hold_comment, "retry_one", lambda *a, **k: "verified")
     assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
     expected = {"set": True, "comment": "verified"}
     if reason == "head unreadable":

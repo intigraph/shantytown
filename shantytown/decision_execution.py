@@ -7,10 +7,13 @@ it checks the signature itself, applies the choice to the exact item revision
 it was signed against, and writes one execution record that says succeeded,
 failed or refused-stale-revision.
 
-Off unless a root-owned policy pins the signer key, graphs and writer. An
-uncertain step raises `Unproven` and records nothing: a missing record reads as
-unknown, while a guessed one would read as fact. Running again is safe, because
-the ruling comment carries the receipt and is looked for before any write.
+Off unless a root-owned policy pins the signer key, graphs and writer. Only a
+process whose key-derived identity is that writer may execute; a declared name
+such as SHANTY_AGENT is never enough.
+
+An uncertain step raises `Unproven` and records nothing: a missing record reads
+as unknown, while a guessed one would read as fact. Running again is safe,
+because the ruling comment carries the receipt and is looked for before any write.
 """
 from __future__ import annotations
 
@@ -469,8 +472,31 @@ def _now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def _require_writer(policy):
+    """Refuse unless this process is proven to be the policy's writer.
+
+    This accepted SHANTY_AGENT where no identity policy was installed, so any
+    process that exported the writer's name could apply a signed choice.
+    """
+    from .actor_identity import IdentityError, authenticated_actor
+    try:
+        actor = authenticated_actor()
+    except IdentityError as error:
+        raise Refused(f'the executor identity is not proven: {error}') from error
+    if actor is None:
+        raise Refused('the executor identity is not proven: this host has no protected '
+                      'identity policy, and a declared agent name is not proof')
+    if actor != policy.writer:
+        # The ruling would land under another name, and every later run
+        # would then have to call that comment contradictory.
+        raise Refused('this process does not write as the admitted executor')
+
+
 def execute(receipt_iri, *, policy, quipu, tracker, root, onto=None, now=_now, dry_run=False):
     """Verify, apply and record one signed choice; returns the read-back record."""
+    if not dry_run:
+        # Here and not in `main`, so that no caller can reach a write without it.
+        _require_writer(policy)
     onto = ontology_base(root) if onto is None else onto
     if not _HEX64.fullmatch(str(receipt_iri)[len(RECEIPT):]):
         raise Refused('not a native attestation receipt IRI')
@@ -524,13 +550,6 @@ def main(argv=None, *, tracker=None, quipu=None):
             from .deployment import deployment_default
             from .sd import br_like_tracker
             tracker = br_like_tracker(lambda key: deployment_default(args.root, key), 'seeds')
-        if args.execute:
-            from .actor_identity import authenticated_actor
-            actor = authenticated_actor() or os.environ.get('SHANTY_AGENT', '').strip()
-            if actor != policy.writer:
-                # The ruling would land under another name, and every later run
-                # would then have to call that comment contradictory.
-                raise Refused('this process does not write as the admitted executor')
         result = execute(args.receipt, policy=policy, quipu=quipu or _port(policy.server),
                          tracker=tracker, root=args.root, dry_run=not args.execute)
     except Refused as error:

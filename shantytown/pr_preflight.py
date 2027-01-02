@@ -497,6 +497,11 @@ def verify_origin(checkout, repo, api):
     # unknown mapping into an owner-name heuristic (aegis-udp).
     data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
     helper = data / "aegis-exec-src/scripts/lib/stack_repos.py"
+    from .deployment_values import fleet_script
+    try:
+        helper = fleet_script("scripts/lib/stack_repos.py", helper)
+    except ValueError as error:
+        raise Refused(f"{error}; {fix}") from error
     try:
         mapping = subprocess.run([sys.executable, str(helper), "canonical", origin],
                                  capture_output=True, text=True, timeout=5)
@@ -1037,7 +1042,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         from . import pr_hold
         because = pr_hold.path_reason(lambda *args: git(checkout, *args),
                                       final_candidate["base"], final_candidate["files"])
-        review["hold_policy"] = pr_hold.policy(hold, hold_details, because)
+        review["hold_policy"] = pr_hold.policy(hold, hold_details, because, draft=draft)
         hold = hold or bool(because)
     # GitHub lacks an atomic expected-head create API. Reconcile the result; do
     # not turn a lost response or raced head into a blind retry/new duplicate.
@@ -1116,8 +1121,10 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
             review["hold"] = {"set": False, "draft": pr_hold.forgejo_draft(result), "controller": "queued",
                               **({"because": because} if because else {})}
         else:
-            review["hold"] = pr_hold.settle_new(api, repo, result["number"], forge=forge,
-                                                because=because, job=job, details=pr_hold.explanation(hold_details, because))
+            release = (review.get("hold_policy") or {}).get("release", "")
+            review["hold"] = pr_hold.settle_new(
+                api, repo, result["number"], forge=forge, because=because, release=release, job=job,
+                details=pr_hold.explanation(hold_details, because, release))
         held_note = "; " + pr_hold.line(review["hold"])
         if review["hold"]["draft"] is not None:
             review["draft"] = review["hold"]["draft"]

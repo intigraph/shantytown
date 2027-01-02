@@ -506,7 +506,7 @@ def _sanitize(api, repo, forge, fields, *, public=None):
     return values, public, sorted({kind for _, kind in removed})
 
 
-def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=False):
+def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=False, outcome=None):
     """Set the job's own PR title and/or body after a verified publication.
 
     Task jobs may not run `gh pr edit` or `gh api` (exec policy), yet the task
@@ -519,7 +519,13 @@ def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=F
 
     An existing PR title is replaced only with scope_change declared and a type
     at least as significant (kept_title); otherwise the title is kept and the
-    receipt says why, while the body still updates."""
+    receipt says why, while the body still updates.
+
+    `outcome`, when given, receives title_kept: True when the PR kept its title,
+    False when it carries the requested one. It stays empty when no title was
+    asked for and when the update is refused. A title that redaction changed can
+    still be kept out (True), but it never gives False: the PR would then carry
+    a title nobody asked for."""
     from . import read_only_job, task_publication
     read_only_job.refuse_publication(rec)
     if title is None and body is None:
@@ -530,6 +536,7 @@ def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=F
         raise eph.Refused('PR body must be nonempty and at most 60000 bytes')
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
     fields = [(name, value) for name, value in (('PR title', title), ('PR body', body)) if value is not None]
+    requested = title
     values, public, redacted = _sanitize(api, repo, forge, fields)
     title, body = values.get('PR title'), values.get('PR body')
     patch = {}
@@ -550,6 +557,11 @@ def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=F
         receipt = {**receipt, 'head': current['head']}
 
     kept = None
+
+    def settle():
+        if outcome is not None and requested is not None and (kept or title == requested):
+            outcome['title_kept'] = bool(kept)
+
     was_draft = _is_draft(info, forge)
     if 'title' in patch:
         wanted = kept_title(info.get('title'), patch['title'], scope_change=scope_change)
@@ -569,6 +581,7 @@ def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=F
             else:
                 patch['title'] = wanted
     if not patch:
+        settle()
         return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
     if 'body' in patch:
         patch['body'] = _approved_edit(api, rec, root, pr, patch['body'])
@@ -581,6 +594,7 @@ def update_metadata(rec, receipt, title, body, *, api, root=None, scope_change=F
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
     if was_draft and not _still_draft(info, forge):
         raise eph.Refused('PR draft state lost on metadata update; re-draft the PR by hand')
+    settle()
     marker = {}
     if 'body' in patch:
         try:
@@ -685,6 +699,13 @@ def finalize(rec, receipt, title, body, *, api, public=None, root=None):
     if (info.get('title') != title or _still_draft(info, forge) != parked
             or 'body' in patch and (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
+    # The DONE row replaces the one that recorded the job's own title request.
+    # Keep that outcome only for this PR at this head, and only when this ending
+    # did not write another title over it.
+    from .publication_receipt import same_target
+    prior = rec.get('publication') or {}
+    if 'title' not in patch and type(prior.get('title_kept')) is bool and same_target(prior, receipt):
+        receipt = {**receipt, 'title_kept': prior['title_kept']}
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
             **({'body_kept': body_kept} if body_kept else {}),
             **({'draft_kept': 'existing draft kept; a person un-drafts it'} if parked else {})}

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import ephemeral as eph
 from .sd import HaulRefused
-from .work_item import opaque_id
+from .work_item import opaque_id, show_with_comments
 
 
 def command(tracker, verb, item, *args):
@@ -17,7 +17,7 @@ def command(tracker, verb, item, *args):
         raise eph.Refused(f"sd haul {verb} unavailable or refused for {item}: {error}") from error
 
 
-def resolve(tracker, request, policy, *, expected=None):
+def resolve(tracker, request, policy, *, expected=None, manual_snapshot=None):
     from .job_context import acceptance_field
     data = command(tracker, "show", request.item)
     try:
@@ -47,10 +47,13 @@ def resolve(tracker, request, policy, *, expected=None):
         req = replace(request, harness=harness, max_context_k=window, bound_members=ids)
         eph.context_budget(req, policy, harness)
         rows, shown = [], {}
+        revisions = [manual_snapshot.revision] if manual_snapshot is not None else []
         for index, key in enumerate(ids):
-            item, raw = tracker.show_with_comments(key)
+            item, raw = show_with_comments(tracker, key)
             if item.id != key or raw["id"] != key or item.issue_type == "haul":
                 raise eph.Refused(f"unproved bound haul member {key}")
+            if manual_snapshot is not None:
+                revisions.append(item.revision)
             if expected is not None:
                 revision = expected[index]["revision"]
                 if type(item.revision) is not int or item.revision != revision:
@@ -68,6 +71,10 @@ def resolve(tracker, request, policy, *, expected=None):
                              title=item.title, description=item.description or "",
                              acceptance=acceptance_field(raw),
                              dependencies=deps))
+        if revisions:
+            if any(type(r) is not int or r < 1 for r in revisions):
+                raise eph.Refused("bound haul revisions unproved")
+            req = replace(req, haul_revisions=tuple(revisions))
         # The raw rows stay outside the group, which is saved in the job ledger.
         return req, first, dict(plan=plan, members=rows), shown
     except eph.Refused:
@@ -405,7 +412,7 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
         try:
             if begin:
                 base = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
-                item, _ = tracker.show_with_comments(key)
+                item, _ = show_with_comments(tracker, key)
                 if item.id != key or item.status in eph.CLOSED_STATUSES:
                     raise eph.MemberNotSaved(f"member {key} is closed or changed")
                 fields = {"if_revision": item.revision} if item.revision else {}

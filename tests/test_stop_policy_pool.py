@@ -635,7 +635,7 @@ def test_bound_haul_refill_counts_one_ticket(tmp_path, holders, planned, general
     assert plan == ([ticket] if planned else [])
     pool = stop_pool.read(tmp_path, cfg, None, now=now)
     assert (pool.queued, pool.planned, pool.ordinary, pool.p0) == (1, planned, general, general + reserve)
-    line = stop_pool.refill_line(tmp_path, cfg, now)
+    line = stop_pool.refill_line(tmp_path, cfg, now).line
     assert f"{len(holders) + planned}/3 slots used or planned" in line
     assert f"{general} general, {reserve} P0-only" in line
     assert f"{successors} locally eligible successors, short by {3 - successors}" in line

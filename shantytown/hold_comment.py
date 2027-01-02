@@ -260,17 +260,20 @@ def retry(root, request):
                 state = current["end_publication"]["hold"]
                 if state.get("pending") != pending:
                     continue
+                evidence = {}
                 if expired(current, pending):
                     result = "expired"
                 else:
                     with request(current) as api:
-                        result = retry_one(api, current, pending, (root, current))
+                        result = retry_one(api, current, pending, (root, current), evidence=evidence)
                 with eph.lock(root):
                     current = eph.read(root, name)
                     state = current["end_publication"]["hold"]
                     if state.get("pending") == pending:
                         del state["pending"]
                         state["comment"] = result
+                        # Without the event no approve can prove that st owns the label.
+                        state.update(evidence)
                         state.pop("comment_reason", None)
                         # Older records shared this field with label and disarm failures.
                         if state.get("reason", "").startswith("hold-v1 comment"):

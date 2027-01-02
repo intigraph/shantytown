@@ -136,7 +136,10 @@ def test_a_claim_lost_twice_comments_once_on_the_item(quiet, monkeypatch):  # no
     for _ in range(2):
         _st(root, "--drain")
     ((item, body),) = comments
-    assert item == "it-1" and "claimer died before launch 2 times" in body
+    (gone,) = eph.dropped(root, time.time())
+    assert "claimer died before launch 2 times" in gone["reason"]
+    assert item == "it-1" and "startup failed" in body and "claimer died" not in body
+    assert f"--requeue {ticket['id']}" in body
 
 
 # --- UNKNOWN is reported, never requeued ----------------------------------------------
@@ -201,6 +204,9 @@ def test_a_grant_with_no_ticket_and_no_record_is_reported_once(quiet, monkeypatc
         eph.settle(root, ticket["id"])
     for _ in range(2):
         assert _st(root, "--reap") == cli.OK
+    from shantytown.events import FilesEvents
+    incident, = FilesEvents(root / "events").pending("boss")
+    assert incident.reason == "ephemeral-launch-lost" and "grant only" in incident.detail
     ((item, body),) = comments
     assert item == "it-1" and "UNKNOWN" in body and not launched and eph.tickets(root) == []
     capsys.readouterr()

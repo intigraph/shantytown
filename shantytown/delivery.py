@@ -460,13 +460,7 @@ def _orphan(custody, dead, *, card, box, messages, readable):
         custody.save(record)
 
 
-def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
-    """One bounded existing-tend observation; no agent is woken to poll mail."""
-    from . import triage
-    from .events import FilesEvents
-    from .tier import route_stop, deployment_catalog
-    from .tmux import _codex_owned_input, _codex_submission_busy
-    now = time.time() if now is None else now
+def _unread(box, card):
     try:
         read = getattr(box, 'supervision_unread', box.unread)
         rows = read(card.name)
@@ -476,6 +470,79 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
         # A failed inbox read must not disable the independent local alert.
         # The empty working list below is NOT an empty-inbox observation.
         messages, readable, partial = [], False, False
+    return messages, readable, partial
+
+
+def observe_administrator(root, reg, card, panes, box, *, down):
+    """Observe backlog without exercising Codex recovery on a missing or other runtime."""
+    from .job_first import pool
+    if reg is None or getattr(card, 'role', None) != 'administrator' or not pool(root):
+        return
+    messages, readable, _ = _unread(box, card)
+    socket = getattr(panes, 'socket', None)
+    with Custody(root, card.pane, socket) as custody:
+        pending = [r for r in custody.records() if r['state'] not in TERMINAL]
+    _backlog_watch(root, reg, card, panes, socket, '', time.time(), pending,
+                   messages, readable, down=down)
+
+
+def _pool_backups(root, reg, card, panes):
+    """Gate delegation grants no authority to receive pool notifications."""
+    from . import config, deployment, tier, traits
+    cfg, error = config.load_or_default(root)
+    if (error or not cfg.ephemeral.declared or cfg.ephemeral.max_agents <= 0
+            or not cfg.notice_bundle.agents or card.retired):
+        return []
+    try:
+        if tier.local_administrator(reg, root) != card.name:
+            return []
+    except LookupError:
+        return []
+    host = deployment.local_host(root)
+    local = [a for a in reg.all().exact() if not a.retired and a.host in (None, host)]
+    live = panes.live_agent_panes()
+    catalog = cfg.catalog()
+    backups = []
+    for name in dict.fromkeys(cfg.notice_bundle.agents):
+        matches = [a for a in local if a.name == name]
+        if name == card.name or len(matches) != 1:
+            continue
+        lead = matches[0]
+        pane = live.get(lead.pane)
+        if (lead.role != 'lead' or not traits.receives_stops(lead, catalog)
+                or not pane or pane == live.get(card.pane)
+                or any(a.name != name and live.get(a.pane) == pane for a in local)):
+            continue
+        backups.append(name)
+    return backups
+
+
+def _page_backup(root, reg, card, panes, custody, watch):
+    # Never feed a failed wake back into its own custody. A stop event
+    # survives a down backup and cannot itself grow the inbox backlog.
+    from .events import FilesEvents
+    backups = _pool_backups(root, reg, card, panes)
+    if not backups:
+        return
+    events = FilesEvents(Path(root) / 'events')
+    event = events.persist(
+        backups[0], card.name, 'delivery-stalled', False,
+        key=f'delivery-stalled:{card.name}:{watch["since"]}:backup',
+        detail='Pool administrator delivery is unconfirmed. Check pool '
+               'supervision and administrator availability. Original retained.')
+    if event.delivered:
+        watch['backup_received'] = True
+        custody.save(watch)
+    elif event.to not in backups:
+        events.redirect_pending(event, backups)
+
+
+def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
+    """One bounded existing-tend observation; no agent is woken to poll mail."""
+    from . import triage
+    from .tmux import _codex_owned_input, _codex_submission_busy
+    now = time.time() if now is None else now
+    messages, readable, partial = _unread(box, card)
     socket = getattr(panes, 'socket', None)
     pending = []
     complete = readable
@@ -609,11 +676,21 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
             pending.remove(record)
         break
 
+    stranded = False
     if reg is not None:
         # An unreadable inbox is not an empty one: let a blocked composer page.
         backlog = bool(pending) or bool(messages) or not readable
-        _stranded_watch(root, reg, card, panes, socket, screen, observed, now,
-                        backlog=backlog)
+        stranded = _stranded_watch(root, reg, card, panes, socket, screen, observed, now,
+                                   backlog=backlog)
+    _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
+                   messages, readable, stranded=stranded)
+
+
+def _backlog_watch(root, reg, card, panes, socket, screen, now, pending,
+                   messages, readable, *, down=False, stranded=False):
+    from . import triage
+    from .events import FilesEvents
+    from .tier import route_stop, deployment_catalog
 
     # Age means observed unresolved, not an invented creation timestamp for a
     # legacy inbox row. A continuous backlog retains its first observation even
@@ -623,9 +700,14 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
         path = custody.root / (name + '.json')
         if path.is_symlink():
             raise OSError('delivery observation is a symlink')
-        if readable and not pending and not messages:
-            path.unlink(missing_ok=True)
-            return
+        admin = getattr(card, 'role', None) == 'administrator'
+        startup_only = readable and not pending and not messages
+        if startup_only:
+            from .job_first import pool
+            from .startup_alert import unresolved
+            if not admin or not pool(root) or not unresolved(root, card.name):
+                path.unlink(missing_ok=True)
+                return
         first = min([now] + [r['created'] for r in pending])
         watch = json.loads(path.read_text()) if path.exists() else dict(id=name, since=first)
         state = triage.input_state(screen)
@@ -643,13 +725,23 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
         idle_queue = idle and bool(_codex_queue(screen))
         absolute = now - watch['since'] >= MAX_PENDING_SECONDS
         idle_expired = idle and now - watch['idle_since'] >= STALL_SECONDS
-        if watch.get('alerted') or not (idle_queue or absolute or idle_expired) or reg is None:
+        if reg is None:
+            return
+        if watch.get('alerted'):
+            # A missing route can recover without a new backlog. Old watches
+            # also predate the independent alert and must be eligible once.
+            if admin and not watch.get('backup_received'):
+                _page_backup(root, reg, card, panes, custody, watch)
+            return
+        if not (idle_queue or absolute or idle_expired or down or (admin and stranded)):
             return
         catalog = deployment_catalog(root)
         recipient = route_stop(reg, card.name, catalog=catalog).to
         observation = ('cannot-tell' if state in (triage.INPUT_ABSENT, triage.INPUT_UNKNOWN)
                        else 'busy' if busy else 'idle' if idle else 'occupied')
-        reason = ('idle Codex queue remains unsubmitted' if idle_queue else
+        reason = ('administrator pane unavailable' if down else
+                  'stranded delivery' if stranded else
+                  'idle Codex queue remains unsubmitted' if idle_queue else
                   'absolute pending ceiling' if absolute else 'idle grace expired')
         # The continuous backlog can predate every body still in custody.
         ages = []
@@ -658,7 +750,8 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
             if created:
                 age = max(0, int(now - min(created)))
                 ages.append(f'{state_name}={len(created)} (oldest {age}s); ')
-        detail = (f'{card.name}: undelivered inbox/custody: {reason}; '
+        source = 'startup notice' if startup_only else 'inbox/custody'
+        detail = (f'{card.name}: undelivered {source}: {reason}; '
                   f'observed unresolved for {int(now - watch["since"])}s; box={state}; '
                   f'busy={busy}; observation={observation}; retained={len(pending)}; '
                   f'{"".join(ages)}unread={len(messages) if readable else "UNKNOWN"}. '
@@ -669,6 +762,10 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
             key=f'delivery-stalled:{card.name}:{watch["since"]}')
         watch['alerted'] = True
         custody.save(watch)
+        if recipient == card.name:
+            if admin:
+                _page_backup(root, reg, card, panes, custody, watch)
+            return
     # One incident wake on the normal coordinator path, not a poll that wakes
     # the stalled agent to check its mail. A queued/failed wake retains the
     # durable event and never burns another send on the next tend pass.
@@ -773,7 +870,7 @@ def _stranded_watch(root, reg, card, panes, socket, screen, records, now, *, bac
         else:
             custody.save(watch)
     if not alerts:
-        return
+        return False
     catalog = deployment_catalog(root)
     recipient = route_stop(reg, card.name, catalog=catalog).to
     for key, summary in alerts:
@@ -781,8 +878,11 @@ def _stranded_watch(root, reg, card, panes, socket, screen, records, now, *, bac
                   f'`st agent input {card.name} --show`. No foreign draft was cleared.')
         FilesEvents(Path(root) / 'events').persist(
             recipient, card.name, 'delivery-stalled', False, detail=detail, key=key)
+        if recipient == card.name:
+            continue
         try:
             from .notify import wake_recipient
             wake_recipient(reg, panes, card.name, detail, catalog=catalog)
         except Exception:
             pass
+    return True

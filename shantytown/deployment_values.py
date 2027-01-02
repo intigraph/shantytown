@@ -4,12 +4,23 @@ Aliases are read at the boundary, so neutral values always take precedence.
 """
 import logging
 import os
+from pathlib import Path
 import re
 import sys
 
 
 def deprecated(old, new):
     logging.getLogger(__name__).warning("%s is deprecated; use %s", old, new)
+
+
+_deprecated_noticed = set()
+
+
+def deprecated_once(old, new):
+    """deprecated(), said once per process: a drain reads these values in a loop."""
+    if old not in _deprecated_noticed:
+        _deprecated_noticed.add(old)
+        deprecated(old, new)
 
 
 FORGE_KEYS = {
@@ -33,6 +44,33 @@ def ontology_base(root=None):
     from .deployment import deployment_default
     return (deployment_default(root or os.environ.get('SHANTY_ROOT'), 'SHANTY_ONTO_NS')
             or 'http://shantytown.example/ontology/')
+
+
+FLEET_SCRIPTS_ENV = 'SHANTY_FLEET_SCRIPTS'
+
+
+def fleet_script(name, former):
+    """Path of one helper in the deployment's own script checkout.
+
+    SHANTY_FLEET_SCRIPTS names the checkout. While it is unset, `former` (the
+    caller's built-in path) is used as before, whether or not the helper is
+    there: each caller already refuses a missing one in its own words.
+    A setting that does not lead to the helper raises ValueError. Falling back
+    then would run an old copy of a policy the operator believes was replaced.
+    """
+    from .deployment import deployment_default
+    declared = deployment_default(os.environ.get('SHANTY_ROOT'), FLEET_SCRIPTS_ENV)
+    if declared is None:
+        # os.path, not Path: Path.is_file raises on a folder it may not search.
+        if os.path.isfile(former):
+            folder = former.parents[len(Path(name).parts) - 1]
+            deprecated_once(f'the built-in script folder {folder}', FLEET_SCRIPTS_ENV)
+        return former
+    path = Path(declared) / name
+    if not path.is_absolute() or not os.path.isfile(path):
+        raise ValueError(f'{FLEET_SCRIPTS_ENV} must be the absolute path of a folder '
+                         f'that holds {name}')
+    return path
 
 
 _METRIC_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')

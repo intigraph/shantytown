@@ -65,10 +65,18 @@ def _open(name, directory):
 def append(root, data: bytes, *, limit: int = LIMIT) -> None:
     """Append under a lock that every drain of this root shares, so two of them
     never rotate at once or write into a segment that was just replaced."""
+    append_segment(root, data, name=NAME, wait=LOCK_WAIT_S, limit=limit)
+
+
+def append_segment(root, data, *, name, wait, limit=LIMIT):
     from .ephemeral import _ledger_directory, _lock_file, ledger_dir
     data = data[-limit:]
-    with _lock_file(root, ".queue-drain-log.lock") as lock:
-        end = time.monotonic() + LOCK_WAIT_S
+    if Path(name).name != name or name in ("", ".", ".."):
+        raise ValueError("invalid log name")
+    old = name + ".1"
+    lock_name = ".queue-drain-log.lock" if name == NAME else f".{name}.lock"
+    with _lock_file(root, lock_name) as lock:
+        end = time.monotonic() + wait
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -78,21 +86,21 @@ def append(root, data: bytes, *, limit: int = LIMIT) -> None:
                     raise
                 time.sleep(0.01)
         with _ledger_directory(root, ledger_dir(root), create=True) as directory:
-            fd = _open(NAME, directory)
+            fd = _open(name, directory)
             try:
                 size = os.fstat(fd).st_size
                 if size and size + len(data) > limit:
                     # Never rotate over a file that is not ours to replace.
-                    os.close(_open(OLD, directory))
+                    os.close(_open(old, directory))
                     if size > limit:
                         # Written under a larger limit: keep only its tail.
                         tail = os.pread(fd, limit, size - limit)
                         os.ftruncate(fd, 0)
                         _write(fd, tail)
-                    os.rename(NAME, OLD, src_dir_fd=directory, dst_dir_fd=directory)
+                    os.rename(name, old, src_dir_fd=directory, dst_dir_fd=directory)
                     os.close(fd)
                     fd = -1
-                    fd = _open(NAME, directory)
+                    fd = _open(name, directory)
                 _write(fd, data)
             finally:
                 if fd >= 0:

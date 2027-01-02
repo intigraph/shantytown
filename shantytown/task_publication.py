@@ -143,8 +143,49 @@ def pr_owned(info, item, *, job_names=(), job_prs=()):
     return isinstance(head, str) and head.startswith('wt/') and head[3:] in set(job_names)
 
 
+def merged_link_context(root, repo, item, info, comments, host):
+    """Explain a refusal only. A haul PR body may also name unfinished members."""
+    from . import bound_haul, job_context, publication_binding
+    head = info.get("head") or {}
+    branch = head.get("ref")
+    if info["state"] != "closed" or not isinstance(branch, str) or not branch.startswith("wt/"):
+        return None
+    name = branch[3:]
+    if not eph.name_fits(name, "task"):
+        return None
+    rec = eph.read(root, name) or {}
+    if (not publication_binding._final(rec, name, repo, info["number"], branch)
+            or head.get("sha") != rec["publication"]["head"]
+            or (head.get("repo") or {}).get("full_name") != repo):
+        return None
+    group = rec.get("bound_haul")
+    if not group:
+        return "current item's publication" if rec.get("item") == item else None
+    members = [m for m in group["members"] if m["id"] == item]
+    if len(members) != 1 or group.get("undelivered"):
+        return None
+    member, = members
+    outcomes = [m["outcome"] for m in group["actuals"]["members"] if m["id"] == item]
+    if outcomes != [member.get("outcome", "not-started")]:
+        return None
+    if member.get("outcome") == "done":
+        return "current Haul member's publication"
+    if (group.get("handoff") != "yield" or (rec.get("result") or {}).get("verdict") != "yielded"
+            or "base" in member or "outcome" in member or "commit" in member
+            or not bound_haul.completed(rec)
+            or info["number"] not in pr_links(repo, rec["publication"]["url"], host)):
+        return None
+    for row in comments:
+        if row.get("text") != member.get("checkpoint_comment"):
+            continue
+        proven = job_context._proven_checkpoint(root, item, row)
+        if proven and proven[0] == rec:
+            return "yielded Haul checkpoint for prior members, current member unstarted at yield"
+    return None
+
+
 def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False,
-              owned=None, on_unowned=None):
+              owned=None, on_unowned=None, merged_context=None):
     """Resolve explicit PR links, never bare issue numbers or nearest matches.
 
     A link to a PR in another repository or forge is not this job's PR, so it
@@ -171,7 +212,13 @@ def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False,
                 or info.get('state') not in ('open', 'closed')):
             raise eph.Refused('linked PR identity/state unproved')
         if info.get('merged') is True and not despite_landed:
-            refuse_landed_pr(repo, number, 'already merged')
+            context = "current item ownership unconfirmed"
+            if merged_context:
+                try:
+                    context = merged_context(info) or context
+                except Exception:  # A diagnostic read must never displace the merge refusal.
+                    pass
+            refuse_landed_pr(repo, number, f"already merged ({context}). Verify remaining work on main")
         if info['state'] == 'open':
             if owned is not None and not owned(info):
                 if on_unowned is not None:
@@ -391,7 +438,8 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None, 
                                   "set the hold label by hand")
             refused.needs_hold = True
             raise refused from error
-        comment = hold_comment.prepare(pr_hold.explanation(rec.get("hold_details"), because), interval)
+        comment = hold_comment.prepare(pr_hold.explanation(
+            rec.get("hold_details"), because, policy.get("release", "")), interval)
         outcome = rec.get("end_publication")
         if outcome is not None:
             # Finalization can fail even after the push and its read-back succeeded.

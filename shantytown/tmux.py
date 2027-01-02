@@ -483,6 +483,21 @@ class Tmux:
             return False
         return any(pane in line.split() for line in r.stdout.splitlines())
 
+    def live_agent_panes(self) -> dict[str, str]:
+        """Resolve unique live targets so session aliases cannot page the same pane."""
+        result = subprocess.run(self._cmd('list-panes', '-a', '-F',
+            '#{pane_id}\t#{session_name}\t#{pane_dead}\t#{pane_current_command}'),
+            capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            return {}
+        targets = {}
+        for line in result.stdout.splitlines():
+            pane, session, dead, command = line.split('\t')
+            live = dead == '0' and command in {'claude', 'codex', 'node'}
+            for target in (pane, session):
+                targets[target] = pane if live and target not in targets else None
+        return {name: pane for name, pane in targets.items() if pane}
+
     def owner_state(self, pane: str) -> str:
         """Checked process census for release policy; exists() hides read errors."""
         if not pane:

@@ -11,6 +11,12 @@ from shantytown import cli, ephemeral as eph, forge_lifecycle as lifecycle, job_
 
 SHA = 'a' * 40
 
+
+def no_objection(repo, pr, head):
+    """No recorded or running review; tests/test_review_gate.py covers the rest."""
+    return '', False
+
+
 @pytest.fixture(autouse=True)
 def holds(tmp_path, monkeypatch):
     """Every landing here reads this empty hold directory, never the host's."""
@@ -582,7 +588,8 @@ class Lane:
     def land(self, **kw):
         return lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=self.checkout,
                                        records=self.records, request=paged(self.request), run=self.run,
-                                       environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'}, **kw)
+                                       environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
+                                       **dict(dict(reviews=no_objection), **kw))
 
     def helper_calls(self):
         return [c[2:] for c in self.calls if c[0] != 'git']
@@ -669,7 +676,7 @@ def test_ci_green_lane_refuses_a_foreign_checkout_before_classify(tmp_path, orig
 
 def test_ci_green_lane_missing_checkout_stays_pending(tmp_path):
     with pytest.raises(eph.Refused, match='local checkout') as error:
-        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path,
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path, reviews=no_objection,
                                 request=paged(Lane(tmp_path).request), environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
                                 run=lambda *a, **k: pytest.fail('helper ran'))
     assert not isinstance(error.value, lifecycle.LandingSettled)
@@ -709,7 +716,7 @@ def test_drain_settles_ci_green_landing_once(store, monkeypatch, tmp_path, outco
 def test_ci_green_lane_refuses_an_unconfigured_author_before_any_read(tmp_path, author):
     environ = {} if author is None else {'SHANTY_LANDING_AUTHOR': author}
     with pytest.raises(eph.Refused, match='SHANTY_LANDING_AUTHOR') as error:
-        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
                                 request=lambda path: pytest.fail('forge read'),
                                 run=lambda *a, **k: pytest.fail('helper ran'), environ=environ)
     assert not isinstance(error.value, lifecycle.LandingSettled)  # pending until configured
@@ -844,7 +851,7 @@ def test_hold_stops_both_landings_before_any_read(holds, tmp_path, lane, kind, d
         if lane == 'native':
             lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=no_run, dry_run=dry_run)
         else:
-            lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+            lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
                                     request=paged(request), run=no_run, dry_run=dry_run,
                                     environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'})
     assert not isinstance(error.value, lifecycle.LandingSettled) and not error.value.unreadable
