@@ -195,12 +195,13 @@ def _checkpoint(rec, row, raw) -> None:
 
 
 def _released(tracker, rec, granted) -> None:
-    """The board shows the same haul handed off by the same job, with the member in it."""
+    """The board shows the same haul yielded by the same job, with the member in it."""
     data = tracker.haul("show", granted["haul"])
     _need(isinstance(data, dict) and data.get("id") == granted["haul"] and data.get("job") == rec["name"]
-          and data.get("state") == "handed-off" and data.get("repository") == rec["repo"]
+          and data.get("state") == "handed-off" and data.get("reason") == "yield"
+          and data.get("repository") == rec["repo"]
           and granted["member"] in [m.get("id") for m in data.get("members") or ()],
-          "the board does not show that haul as handed off")
+          "the board does not show that haul as yielded by that job")
 
 
 def _unclaimed(item, granted, now) -> None:

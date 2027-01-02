@@ -1013,7 +1013,7 @@ it, and queues a ticket only when all of this is proved:
 
 | Fact | Evidence |
 |---|---|
-| the haul yielded and its finish was acknowledged | the job's ledger record, and `sd haul show` with the same job and state `handed-off` |
+| the haul yielded and its finish was acknowledged | the job's ledger record, and `sd haul show` with the same job, state `handed-off` and reason `yield` |
 | the job released its slot | its record is torn down |
 | the finished work is published and held | the verified publication, its binding and the ending name one repository, pull request, branch and full head, and the hold was read back |
 | the member never started | the haul's record and its reported actuals |

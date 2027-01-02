@@ -26,7 +26,7 @@ class Board:
 
     def __init__(self):
         self.calls, self.fail = [], ()
-        self.data = dict(id="it-h", job=HAUL, state="handed-off", repository="o/n",
+        self.data = dict(id="it-h", job=HAUL, state="handed-off", reason="yield", repository="o/n",
                          members=[dict(id=key, position=n) for n, key in enumerate(("it-a", "it-b", "it-c"), 1)])
         self.items = {key: WorkItem(key, title="Title " + key, priority=3, revision=4, issue_type="bug",
                                     description="Description " + key) for key in ("it-b", "it-c")}
@@ -296,7 +296,7 @@ def test_a_higher_item_without_a_ticket_is_proved_by_its_task_job(town):
     assert len(drain(town)) == 1
 
 
-@pytest.mark.parametrize("data", [dict(state="running"), dict(state="ready"), dict(job=OTHER), dict(job=None),
+@pytest.mark.parametrize("data", [dict(state="running"), dict(state="ready"), dict(job=OTHER), dict(job=None), dict(reason="context"),
                                   dict(id="it-z"), dict(repository="o/other"), dict(members=[])])
 def test_the_board_must_still_show_the_same_released_haul(town, data):
     town.board.data.update(data)
