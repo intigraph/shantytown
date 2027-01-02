@@ -7239,9 +7239,15 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                     try:
                         _, optional = review_scope.groups(summary, verdict=verdict, tagged_followups=True)
                     except ValueError:
-                        pass  # An unreadable count must never prevent recording the verdict.
+                        # An unreadable count must never prevent recording the verdict.
+                        rec.setdefault("followup_filing", {
+                            "state": "unproved", "reason": "the recorded report cannot be parsed"})
                     else:
                         rec["result"]["optional_followups"] = len(optional)
+                        if optional:
+                            # The only request to file them (review_followups). An
+                            # isolated review already carries its outcome here.
+                            rec.setdefault("followup_filing", {"state": "pending"})
             if rec.get("job") == "review" and verdict == "request-changes":
                 from . import pr_events as pe
                 target = pe.scope(rec)

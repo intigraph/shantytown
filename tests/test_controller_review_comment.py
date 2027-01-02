@@ -306,6 +306,29 @@ def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt
     assert stored["review_comment"]["state"] == "posted" and stored["reviewed_head"] == HEAD
 
 
+@pytest.mark.parametrize("verdict", ["approve", "request-changes"])
+@pytest.mark.parametrize("bound", [True, False])
+def test_an_isolated_review_keeps_its_followup_outcome(tmp_path, monkeypatch, quiet_items, verdict, bound):
+    from shantytown import job_launch, review_scope
+    from tests.test_review_followups import Board, LINE
+    reap = Reap(tmp_path, monkeypatch, verdict)
+    reap.rec = _job(tmp_path, state=eph.LIVE, uid_binding={"uid": 1, "sha256": "s"}, head=HEAD,
+                    item="task-1", review_scope="Save safely", tagged_followups=True)
+    blocker = "" if verdict == "approve" else "1. Save loses data | Reproduced\n"
+    reap.result["summary"] = (f"{'APPROVE' if verdict == 'approve' else 'REQUEST CHANGES'}\n"
+                              f"{review_scope.IN}\n{blocker}{review_scope.OUT}\n{LINE}")
+    target = dict(job="review", item="task-1" if bound else "task-2",
+                  repo="example/project", pr=7, head=HEAD)
+    monkeypatch.setattr(job_launch, "load", lambda name: (
+        {"uid": 1, "principal": name, "request": target, "review": target}, "s"))
+    board = Board()
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    assert reap.run()[2] == verdict
+    filing = eph.read(tmp_path, reap.rec["name"])["followup_filing"]
+    assert filing["state"] == ("filed" if bound else "refused")
+    assert len(board.creates) == bound
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_unconfirmed_comment_replay_preserves_landing(tmp_path, monkeypatch, quiet_items, lost):
     reap = Reap(tmp_path, monkeypatch, "approve")
