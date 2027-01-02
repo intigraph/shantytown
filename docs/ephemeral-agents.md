@@ -2736,7 +2736,8 @@ incomplete, the original stays open.
   that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
-- **Classifier currency.** Before `classify`, the drain checks that the
+- **Classifier currency.** Before `classify`, and in every Forgejo landing again
+  before the execute (see **Last look**), the landing step checks that the
   execution copy of `pr-risk.py`, the scripts it loads, `scripts/lib` and its
   configuration match `main` of `origin`, have no local changes, and that `main`
   was fetched in the last two hours. The commit and the age of `main` come from
@@ -2797,8 +2798,13 @@ incomplete, the original stays open.
     other heads do not count. Whether the head needs a first review is the next
     question.
 
-  An APPROVE whose comment was posted late asks the same question once, before its
-  landing step.
+  The landing that follows a review job's own APPROVE asks the same question, also
+  when its comment was posted late. The job's result is not on the tracker yet when
+  it lands at once, so that APPROVE counts from the time of the landing: it lifts an
+  older rejection of the head and is the review that can be required. A later
+  rejection, one of unknown age, another unfinished review or an unreadable record
+  stops that one try. The result names the reason, and the next event for the head
+  can land it.
 
   Nothing is settled while held, and the next drain asks again. This needs the
   Seeds server or the files tracker; another tracker cannot list results, which
@@ -2839,10 +2845,7 @@ incomplete, the original stays open.
   drain exits 2. Repair that read, or let a review job approve the head. When
   everything was read and nothing requires a review, the head lands as before.
 
-  After the dry run the drain also reads the pull request again. A moved head, a
-  draft or a hold label stops the merge. If the base moved, its new list of
-  protected paths is fetched first. A `--dry-run` drain fetches nothing, so it
-  cannot see protected paths, and says so.
+  A `--dry-run` drain fetches nothing, so it cannot see protected paths, and says so.
 
   **Every Forgejo event that can land a head** asks about the recorded reviews and
   the required review: `ci-green`, `review-satisfied`, `green-and-approved`, and a
@@ -2850,6 +2853,12 @@ incomplete, the original stays open.
   The last three run no `classify` and no dry run. They ask before anything else
   and again right before the execute, and they fetch the base and head only when no
   recorded APPROVE proves the review.
+- **Last look.** Every Forgejo landing, by an event or by an APPROVE, asks all of
+  this again right before it runs the execute, in this order: classifier currency,
+  the recorded reviews, the pull request (a moved head, a draft or a hold label
+  stops it), the required review, then the pull request and the operator hold files
+  once more. If the base moved, its new list of protected paths is fetched first.
+  The holds come last because the other reads take time in which one can be set.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,

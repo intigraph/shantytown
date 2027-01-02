@@ -496,3 +496,139 @@ def test_a_preview_reports_the_missing_review_and_writes_nothing(drain):
     result = drain.run('--dry-run')
     not_landed(result, 'independent review required')
     assert drain.fake.calls == [] and result.spawned == []
+
+
+# Every way into the two landing functions. What changes after the first look must
+# still stop the execute, whichever gate sees it and whoever asked for the landing.
+
+LANES = ('ci-green', *NATIVE, 'approve', 'late-approve')
+APPROVER = 'eph-review-eee555'
+
+
+@pytest.fixture
+def lane(drain, monkeypatch, tmp_path, holds):  # noqa: F811
+    """Land through one entry point, with `late` done after the whole first look."""
+    def start(name, late=lambda: None):
+        ends = name in ('approve', 'late-approve')
+        helper, seen = cli._landing_required, []
+
+        def first_look(*args):
+            ask = helper(*args)
+
+            def state(info, git):
+                answer = ask(info, git)
+                if not seen:
+                    seen.append(info)
+                    late()
+                return answer
+            return state
+        if name == 'ci-green':                                # minutes of work follow its first look
+            during_classify(drain, late)
+        else:
+            monkeypatch.setattr(cli, '_landing_required', first_look)
+        if not ends:
+            drain.offer(name)
+            result = drain.run()
+            return SimpleNamespace(merged=result.merged, out=result.out, settled=result.settled)
+        rec = dict(job(APPROVER, job='review', item=drain.item, state=eph.LIVE if name == 'approve' else eph.DONE,
+                       result=None if name == 'approve' else dict(verdict='approve', cause='report', at=2.0)))
+        args = SimpleNamespace(root=drain.root)
+        if name == 'approve':
+            eph.write(drain.root, rec)
+            try:
+                out = str(cli._spawn_land_approval(args, rec, SHA, review_job=rec))
+            except Exception as error:  # noqa: BLE001 - as its callers do
+                out = cli._spawn_landing_failure(error)
+        else:
+            record(drain.tracker, dict(rec, result=dict(rec['result'], summary='fine')))
+            eph.write(drain.root, dict(
+                rec, landing=dict(state='unproved', head=SHA, error=cli.REVIEW_COMMENT_LANDING_HELD),
+                review_comment=dict(state='posted', verdict='approve', head=SHA, at=2.0)))
+            eph.bind_review_target(drain.root, dict(name=APPROVER, forge='forgejo', repo='owner/repo', pr=7, head=SHA))
+            out = cli._spawn_land_queued_approval(args, APPROVER, [])
+        return SimpleNamespace(merged=any('--execute' in c for c in drain.fake.calls), out=out, settled=None)
+    return start
+
+
+@pytest.mark.parametrize('name', LANES)
+def test_every_lane_lands_a_head_that_nothing_stops(lane, name):
+    result = lane(name)
+    assert result.merged, result.out
+
+
+@pytest.mark.parametrize('name', LANES)
+@pytest.mark.parametrize('kind', ['label', 'file'])
+def test_a_late_hold_stops_every_lane(lane, drain, holds, name, kind):  # noqa: F811
+    result = lane(name, (holds / 'forgejo-owner-repo').touch if kind == 'file'
+                  else lambda: drain.fake.changed.update(labels=[dict(name='hold')]))
+    assert not result.merged and result.settled is None
+    assert ('merge hold forgejo-owner-repo present' if kind == 'file' else 'carries a hold') in result.out
+
+
+@pytest.mark.parametrize('name', LANES)
+def test_a_late_rejection_stops_every_lane(lane, drain, name):
+    result = lane(name, lambda: record(drain.tracker, review('request-changes')))
+    assert not result.merged and result.settled is None and 'REQUEST-CHANGES at this head' in result.out
+
+
+@pytest.mark.parametrize('name', LANES)
+def test_an_unreviewed_new_head_stops_every_lane(lane, drain, name):
+    """The head moved and nobody has read the new one; an APPROVE of the old one is no review of it."""
+    moved = dict(head=dict(sha=OLD, repo=dict(full_name='owner/repo')))
+    result = lane(name, lambda: drain.fake.changed.update(moved))
+    assert not result.merged and result.settled is None and 'PR/head/hold binding unproved' in result.out
+
+
+@pytest.mark.parametrize('name', ('ci-green', *NATIVE))
+def test_a_late_demand_for_a_review_stops_every_event(lane, drain, name):
+    result = lane(name, lambda: drain.say(ORDER))
+    assert not result.merged and 'independent review required' in result.out
+
+
+@pytest.mark.parametrize('name', LANES)
+def test_a_classifier_that_pauses_late_stops_every_lane(lane, drain, monkeypatch, name):
+    """Currency was proved once, before minutes of classifying, and by one lane only."""
+    result = lane(name, lambda: monkeypatch.setattr(
+        lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN: behind main')))
+    assert not result.merged and result.settled is None
+    assert 'classifier-currency: UNKNOWN: behind main' in result.out
+    assert 'seconds{reason="classifier-currency"} 0' not in lifecycle.landing_metrics(drain.root)
+
+
+@pytest.mark.parametrize('kind', ['label', 'file'])
+def test_a_hold_set_during_the_last_review_reads_stops_the_execute(drain, holds, kind):  # noqa: F811
+    """The reads of the last look take time too: the hold is read after all of them."""
+    drain.offer('review-satisfied')
+    asked, real = [], drain.fake.run
+
+    def run(argv, **kwargs):
+        if argv[0] == 'git' and argv[3] == 'diff':
+            asked.append(argv)
+            if len(asked) == 2:
+                if kind == 'file':
+                    (holds / 'ALL').touch()
+                else:
+                    drain.fake.changed.update(labels=[dict(name='hold')])
+        return real(argv, **kwargs)
+    drain.fake.run = run
+    not_landed(drain.run(), 'hold')
+    assert len(asked) == 2
+
+
+def test_an_approve_does_not_need_itself_on_the_tracker_first(lane, drain):
+    """The landing runs before the job's own result is written. It lifts an older
+    rejection as the recorded one will, and it is the review that was asked for."""
+    drain.say(ORDER)
+    record(drain.tracker, review('request-changes'))
+    assert lane('approve').merged
+
+
+@pytest.mark.parametrize('fault', ['running', 'unread'])
+def test_an_approve_waits_for_other_reviews(lane, drain, monkeypatch, fault):
+    if fault == 'running':
+        eph.write(drain.root, job('eph-review-fff666', job='review', state=eph.LIVE, result=None))
+    else:
+        monkeypatch.setattr('shantytown.files.review_results', lambda *a: (_ for _ in ()).throw(OSError('store')))
+    result = lane('approve')
+    assert not result.merged
+    assert ('not finished: eph-review-fff666' if fault == 'running' else 'UNKNOWN (OSError: store)') in result.out

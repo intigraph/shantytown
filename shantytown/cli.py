@@ -5665,11 +5665,22 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
     return problems
 
 
-def _spawn_land_approval(a, rec, head, *, review_job=None):
-    """The landing step of one verified approve, on the forge its record names."""
+def _spawn_land_approval(a, rec, head, *, review_job=None, late=False):
+    """The landing step of one verified approve, on the forge its record names.
+
+    `late`: the job has ended, so the tracker has its approve, or a failed write
+    that an approve must not hide."""
     if providers.for_record(rec).native_landing:
+        from . import pr_events as pe
         from .forge_lifecycle import land
-        return land(rec["repo"], rec["pr"], head)
+        ev = {**rec, "head": head}
+        approving = None if late else dict(job=rec["name"], evidence=None, verdict="approve", head=head,
+                                           at=time.time())
+        return land(rec["repo"], rec["pr"], head,
+                    reviews=_landing_reviews(a, ev, _spawn_verdict_policy(a)[1], approving),
+                    required=_landing_required(a, ev, approving),
+                    checkout=_spawn_checkout({"repo": rec["repo"]}),
+                    records=pe.ledger_path(a.root).parent / "pr-risk-records")
     return _spawn_auto_merge(a, rec["repo"], rec["pr"], head, review_job=review_job, approval=rec)
 
 
@@ -5703,13 +5714,9 @@ def _spawn_land_queued_approval(a, name, problems) -> str:
         problems.append(f"{name}: queued approve not landed ({type(error).__name__})")
         return ""
     try:
-        if providers.for_record(rec).native_landing:
-            # The comment can be hours late. A second review that rejected this head
-            # meanwhile may stand only on the tracker, and `land` reads the forge.
-            from .forge_lifecycle import refuse_rejected
-            refuse_rejected(rec["repo"], rec["pr"], head,
-                            _landing_reviews(a, rec, _spawn_verdict_policy(a)[1]))
-        state, receipt = _spawn_land_approval(a, rec, head)
+        # The comment can be hours late. A second review that rejected this head
+        # meanwhile may stand only on the tracker.
+        state, receipt = _spawn_land_approval(a, rec, head, late=True)
         outcome = {"state": state, "head": head, "receipt": str(receipt)[:600]}
         note = str(receipt)
     except Exception as error:  # noqa: BLE001 - the outcome is recorded, never retried
@@ -10987,7 +10994,8 @@ def _drain_events(a, discovery=None) -> int:
                             ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
                             reviews=_landing_reviews(a, ev, cfg),
                             required=_landing_required(a, ev),
-                            checkout=_spawn_checkout({"repo": ev["repo"]}))
+                            checkout=_spawn_checkout({"repo": ev["repo"]}),
+                            records=records_dir)
                     else:
                         with capture_execution() as execution:
                             _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
@@ -11732,8 +11740,10 @@ def pe_recruit_sources():
     return pe.RECRUIT_SOURCE_NAMES
 
 
-def _landing_reviews(a, ev, cfg):
-    """The recorded and running reviews that can stop a Forgejo landing."""
+def _landing_reviews(a, ev, cfg, approving=None):
+    """The recorded and running reviews that can stop a Forgejo landing.
+
+    `approving` is the approve that this landing belongs to (review_gate.recorded)."""
     from . import review_gate
 
     def objection(repo, pr, head):
@@ -11744,11 +11754,11 @@ def _landing_reviews(a, ev, cfg):
             return f"review results UNKNOWN: tracker unavailable ({type(error).__name__})", True
         peers = {name: peer for name, peer in cfg.host_peers.items() if peer.name != cfg.host_name}
         return review_gate.objection(repo, pr, head, root=a.root, tracker=tracker, peers=peers,
-                                     forge=ev.get("forge") or "github")
+                                     forge=ev.get("forge") or "github", approving=approving)
     return objection
 
 
-def _landing_required(a, ev):
+def _landing_required(a, ev, approving=None):
     """What demands a first review of a Forgejo head, with this host's readers."""
     from . import ephemeral as eph, pr_events as pe, required_review
 
@@ -11776,7 +11786,7 @@ def _landing_required(a, ev):
                 raise required_review.Unread("job ledger unreadable: " + ", ".join(unreadable[:3]))
             return found
         return required_review.state(ev, info, git=git, mode=mode, records=records,
-                                     tracker=lambda: _tracker(a))
+                                     tracker=lambda: _tracker(a), approving=approving)
     return state
 
 

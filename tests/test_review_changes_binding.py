@@ -537,7 +537,7 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
                         lambda item, body: pointers.append((item, body)))
     monkeypatch.setattr(cli, "_spawn_clear_own_changes", lambda *a: ([], ""))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw: ("armed", "test"))
-    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a: ("merged", "test"))
+    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a, **kw: ("merged", "test"))
     posted = []
     monkeypatch.setattr(cli, "_spawn_disarm_changes", lambda *a, **kw: ([], ""))
     monkeypatch.setattr(cli, "_spawn_gh_write", lambda argv, payload, run:

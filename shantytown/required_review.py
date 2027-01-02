@@ -125,17 +125,19 @@ def _item(tracker, item):
     return ''
 
 
-def state(ev, info, *, git, mode, records, tracker):
+def state(ev, info, *, git, mode, records, tracker, approving=None):
     """('', '') when this head may land, else (REQUIRED or UNKNOWN, why).
 
     `info` is the forge's pull request, `git` runs git in a checkout that has
     its base and head (None leaves the protected paths out, for a preview),
     `mode()` says why the repository's policy requires a review, `records()`
-    gives this host's task records and `tracker()` the tracker."""
+    gives this host's task records and `tracker()` the tracker. `approving` is the
+    APPROVE of the review job that is landing this head, as in review_gate.recorded."""
     repo, pr, branch = ev['repo'], ev['pr'], (info.get('head') or {}).get('ref')
     writer = pr_events.job_of_branch(branch)
     try:
-        proven, note = approval(review_gate.recorded(tracker(), repo, pr), ev['head'], writer)
+        proven, note = approval(review_gate.recorded(tracker(), repo, pr, approving),
+                                ev['head'], writer)
     except Exception as error:  # noqa: BLE001 - an unread review is not a missing one
         proven, note = None, f'recorded reviews ({_why(error)})'
     if proven:

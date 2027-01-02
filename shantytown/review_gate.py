@@ -48,8 +48,13 @@ def result(repo, pr, evidence, author, text, comments, at=None):
     return dict(job=job, evidence=evidence, verdict=verdict, head=next(iter(heads), None), at=at)
 
 
-def recorded(tracker, repo, pr):
-    """Every review result of this pull request, oldest first; raises when unread."""
+def recorded(tracker, repo, pr, approving=None):
+    """Every review result of this pull request, oldest first; raises when unread.
+
+    `approving` is the APPROVE of a job that is landing it now, in the same form.
+    The job's result is written after that landing, so the tracker does not have it
+    yet. It takes its place by time: a result that came later, or one of unknown
+    age, stays newer. The job's own recorded result replaces it."""
     from . import files
     if isinstance(tracker, files.FilesTracker):
         answer = files.review_results(tracker, repo, pr)
@@ -58,7 +63,11 @@ def recorded(tracker, repo, pr):
         answer = read(repo, pr) if read else None
     if answer is None:
         raise ValueError('this tracker cannot list review results')
-    return answer.exact()
+    rows = answer.exact()
+    if approving is None or any(row['job'] == approving['job'] for row in rows):
+        return rows
+    older = [row for row in rows if row['at'] and row['at'] <= approving['at']]
+    return [*older, approving, *(row for row in rows if row not in older)]
 
 
 def running(root, peers, repo, pr, forge):
@@ -106,12 +115,14 @@ def over(rec, *, api, tracker):
     return ''
 
 
-def objection(repo, pr, head, *, root, tracker, peers, forge):
-    """('', False) when nothing recorded stops this head, else (why, unknown)."""
+def objection(repo, pr, head, *, root, tracker, peers, forge, approving=None):
+    """('', False) when nothing recorded stops this head, else (why, unknown).
+
+    `approving` is as in `recorded`."""
     try:
         # Jobs first: one that ends between the two reads then shows its result.
         jobs, unknown = running(root, peers, repo, pr, forge)
-        results = recorded(tracker, repo, pr)
+        results = recorded(tracker, repo, pr, approving)
     except Exception as error:  # noqa: BLE001 - an unread record is UNKNOWN, never "no review"
         return f'review results of {repo}#{pr} UNKNOWN ({type(error).__name__}: {str(error)[:160]})', True
     newest = unbound = None

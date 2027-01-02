@@ -449,8 +449,13 @@ def sweep(tmp_path, monkeypatch):
     notes, landed = [], []
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor=None: lambda item, body: notes.append(body))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("armed on the other forge"))
-    monkeypatch.setattr(forge_lifecycle, "land",
-                        lambda *a: landed.append(a) or ("merged", "landed at the pinned head"))
+
+    def land(*a, reviews, required, checkout, records):
+        # The first question of the real one, which test_required_review runs whole.
+        forge_lifecycle.refuse_rejected(*a, reviews)
+        landed.append(a)
+        return "merged", "landed at the pinned head"
+    monkeypatch.setattr(forge_lifecycle, "land", land)
     cfg = SimpleNamespace(ephemeral=SimpleNamespace(forge_review_token_ref="file:/none"), env={})
     return SimpleNamespace(notes=notes, landed=landed, run=lambda: cli._spawn_post_queued_review_comments(
         SimpleNamespace(root=tmp_path), cfg))
@@ -468,7 +473,7 @@ def test_a_refused_late_landing_is_reported_and_not_repeated(tmp_path, sweep, mo
     queued(tmp_path)
     calls = []
 
-    def refuse(*a):
+    def refuse(*a, **kw):
         calls.append(a)
         raise eph.Refused("forge combined status is not complete green")
     monkeypatch.setattr(forge_lifecycle, "land", refuse)
@@ -543,5 +548,6 @@ def test_the_other_forge_never_releases_and_says_who_does(monkeypatch, tmp_path,
                    head={"sha": HEAD, "repo": {"full_name": "o/n"}},
                    base={"repo": {"full_name": "o/n"}}), **held}
     with pytest.raises(eph.Refused, match="a person marks it ready and lifts the hold"):
-        forge_lifecycle.land("o/n", 7, HEAD, request=lambda path: info,
+        forge_lifecycle.land("o/n", 7, HEAD, request=lambda path: info, checkout=None, records=tmp_path,
+                             reviews=lambda *a: pytest.fail("asked"), required=lambda *a: pytest.fail("asked"),
                              run=lambda *a, **k: pytest.fail("ran the helper"))
