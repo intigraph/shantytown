@@ -179,7 +179,32 @@ any harness drains, only an administrator can promote an item into that range
 with `st work item update`. The update records the actor in a tracker comment.
 This guard trusts `SHANTY_AGENT` and prevents accidental promotions, since
 agents sharing a system user can deliberately claim another identity.
-Ephemeral jobs retain their own admission rules.
+On the weekly retro host, ephemeral jobs retain their own admission rules.
+
+A second host can drain its local crew and job pool without owning the retro.
+For example, use this table on a host that should start only P0 and P1 items
+when Codex reaches 80% weekly usage.
+
+```toml
+[dream.sprint]
+enabled = true
+drain_pct = { codex = 80 }
+keep = ["coordinator"]
+priority_max = 1
+drain_notice_hours = 3
+```
+
+With `weekly` omitted or false and a nonempty `drain_pct`, local tend checks
+usage even on a host with no standing agents. Jobs on a draining harness
+finish their current work. New launches need a known item priority at or
+below `priority_max`. Raising queue priority alone cannot qualify an item.
+A refused retry leaves the running job in place. A retry admitted before the
+drain starts still replaces its job if the drain starts meanwhile. When a
+drain ends, tend starts the spawn queue once, and every other hold and limit
+still applies. An offline
+administrator card can receive results even when no standing agents are running.
+This mode starts no sprint, retro or podcast. Both `retro` and
+`retro_wait_minutes` require `weekly = true`.
 
 Each contributor named in `retro` writes a nonempty Markdown file at the
 path in their notice under the state root's `dream-parts/` directory before

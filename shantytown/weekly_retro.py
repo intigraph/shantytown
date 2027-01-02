@@ -185,15 +185,40 @@ def sweep(root, cfg, reg, governors, tracker, inbox, panes, log, *, now=None, re
     now = time.time() if now is None else now
     path = Path(root) / sprint.STATE_FILE
     alerts = []
+    ended = set()
+
+    def drains(unread):
+        # _check reports a broken state file; here it only proves no end.
+        try:
+            return set(sprint._read(path).get("drains", {}))
+        except Exception:
+            return unread
 
     try:
         with sprint._locked(path.with_name("weekly-retro.json")):
-            _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
-                   path, alerts)
+            # A weekly owner's drain never holds its job pool.
+            before = set() if cfg.dream.sprint.weekly else drains(set())
+            try:
+                _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
+                       path, alerts)
+            finally:
+                # Ask the file, not the pass: a later error can follow a saved
+                # end, and no other pass would see that drain end again.
+                ended = before - drains(before)
     except Exception as error:
         message = f"check or alert delivery failed ({type(error).__name__}), inspect receipts"
         log(f"Weekly retro ALERT: {message}")
         alerts.append(message)
+    if ended:
+        # An idle host has no job end to start the tickets this drain held. The
+        # normal queue drain still applies every other hold and limit.
+        from . import ephemeral
+        try:
+            ephemeral.kick_drain(root)
+        except Exception as error:
+            message = f"queue not started after the dream drain ended ({type(error).__name__})"
+            log(f"Weekly retro ALERT: {message}")
+            alerts.append(message)
     return alerts
 
 
@@ -202,6 +227,10 @@ def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
     policy = cfg.dream.sprint
     stopped = FilesStops(Path(root) / "stopped").all().exact()
     cards = {c.name: c for c in reg.all().exact() if c.name not in stopped}
+    if not policy.weekly:
+        from .deployment import local_host
+        host = local_host(root)
+        cards = {n: c for n, c in cards.items() if not getattr(c, "host", None) or c.host == host}
     admin = next((c.name for c in cards.values() if c.role == "administrator"),
                  policy.podcast_to if policy.podcast_to in cards else policy.administrator)
 
@@ -229,7 +258,16 @@ def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
         state["checked"] = now
         readings = _readings(cfg, governors, now, alert)
         accepted = {}
-        event = observe(state, readings, policy, now, accepted=accepted)
+        if policy.weekly:
+            event = observe(state, readings, policy, now, accepted=accepted)
+        else:
+            # Keep replay protection without accumulating spend for a future retro.
+            event = None
+            previous = state.setdefault("usage", {})
+            for name, (harness, reading) in readings.items():
+                at, _ = _sample(previous, name, reading, now)
+                if at is not None:
+                    accepted[name] = harness, previous[name]
         if policy.drain_pct or "drains" in state:
             from . import dream_drain
             dream_drain.update(root, policy, state, accepted, cards, stopped, panes,
@@ -237,6 +275,8 @@ def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
             if event and not dream_drain.ready(root, policy, state, event, now):
                 event = None
         save()
+        if not policy.weekly:
+            return  # A previous weekly configuration may have left reports to follow up.
         if state.get("pending"):
             alert("pending tracker receipt, reconcile before another start")
         elif event:

@@ -8866,7 +8866,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                   "clears, or --despite-host REASON")
             # Settled here: a second refusal after the original ends would lose the work.
             host_exempt = True
+        drain_settled = False
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
+            eph.check_dream_drain(a.root, eph.harness_for(req, policy),
+                                  item_priority=_spawn_item_level(a, req.item))
+            # This one answer covers the whole replacement. A tend pass can start
+            # a drain while the original ends. Asking again then refused the
+            # retry, which cannot queue, and the work was lost.
+            drain_settled = True
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
                        "retried", detached=False, drain=False)
@@ -9053,9 +9060,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                recruiter_scope=recruiter_scope, ticket=ticket,
                                pressure="" if host_exempt else pressure.refusal,
                                ahead=ahead, priority=a._launch_place["priority"],
+                               item_priority=a._launch_place.get("item_priority", _spawn_item_level(a, req.item)),
+                               drain_settled=drain_settled,
                                reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
-                if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
+                if ticket is not None and (isinstance(over, eph.TicketWait) or auto):
                     # The free lane may exclude this priority but admit the
                     # next ticket. The drain skips this claim for this pass.
                     _spawn_give_back(a.root, ticket, not_before=getattr(over, "not_before", None))
@@ -26659,6 +26668,16 @@ def _tend_once(a, quiet: bool = False) -> int:
                 a.root, cfg, reg, governors, _tracker(a), _inbox(a), panes, _log,
                 remote=lambda name: _retro_remote_recipient(a, name)),
                 must_run=True)
+        elif (getattr(sprint, "drain_pct", None) and sprint.enabled and not sprint.weekly):
+            from . import weekly_retro
+
+            def local_drain():
+                # A peer's usage cannot authorize a stop on this host.
+                local_cfg, local = _local_governors(a) if cfg.host_peers else (cfg, governors)
+                return weekly_retro.sweep(a.root, local_cfg, reg, local, _tracker(a),
+                                          _inbox(a), panes, _log)
+
+            _sweep("dream-drain", local_drain, must_run=True)
 
         def _withdraw_refused_cycles():
             records = cycle_mod.Requests(a.root).withdraw_refused()

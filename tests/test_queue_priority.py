@@ -732,3 +732,362 @@ def test_retry_relaunch_uses_the_item_or_first_member_read_time(bound):
     ticket = cli._spawn_relaunch_ticket(args, {"harness": "codex", "attempt": 2}, req, "boss", None)
     assert ticket["priority"] == (1 if bound else 2)
     assert ticket["item_priority_at"] == NOW
+
+
+def _configure_dream_drain(root):
+    with (root / "shantytown.toml").open("a") as config:
+        config.write("""
+[dream.sprint]
+enabled = true
+drain_pct = { codex = 80 }
+priority_max = 1
+""")
+
+
+@pytest.mark.parametrize("level", [1, 2, None])
+def test_dream_drain_with_offline_administrator(board, level):
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    if level is not None:
+        board.put("candidate", level)
+    flags = ("--priority", "0", *WHY) if level is None else ()
+    assert _st(root, *TASK, "candidate", "--harness", "codex", *flags) == cli.OK
+    if level == 1:
+        (job,) = eph.live(root)
+        assert job["administrator"] == "boss"
+        assert board.launched[0].name == job["name"]
+    else:
+        assert not board.launched
+        assert _order(root) == [("candidate", 0 if level is None else level)]
+
+
+def test_dream_drain_refuses_retry_before_ending_live_job(board, capsys):
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    board.put("routine", 2)
+    assert _st(root, *TASK, "routine", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    assert _st(root, "--retry", job["name"]) == cli.REFUSED
+    assert "dream drain" in capsys.readouterr().err
+    assert eph.live(root) == [job]
+    assert not eph.tickets(root)
+
+
+@pytest.mark.parametrize("moment", ["before the original ends", "after the original ends"])
+def test_dream_drain_that_starts_during_a_replacement_keeps_the_retry(
+        board, monkeypatch, capsys, moment):
+    """The original ended, then planning read the new drain and refused its
+    replacement. A retry cannot queue, so the work was lost."""
+    from concurrent.futures import ThreadPoolExecutor
+    from test_weekly_retro import make_fleet
+    from shantytown import dream_drain
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    board.put("routine", 2)
+    assert _st(root, *TASK, "routine", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    fleet, end, swept = make_fleet(root), cli._spawn_end, []
+    for card in fleet.reg.all().exact():
+        card.harness = "claude"
+
+    def sweep():
+        # The real sweep with its own locks, joined here so the order is fixed.
+        with ThreadPoolExecutor(1) as tend:
+            swept.append(tend.submit(fleet.tick, codex=90).result(timeout=30))
+        assert swept == [[]] and dream_drain.pool_limit(root, "codex") == 1
+
+    def racing_end(a, name, *args, **kwargs):
+        first = name == job["name"] and not swept
+        if first and moment.startswith("before"):
+            sweep()
+        ended = end(a, name, *args, **kwargs)
+        if first and moment.startswith("after"):
+            sweep()
+        return ended
+
+    monkeypatch.setattr(cli, "_spawn_end", racing_end)
+    assert dream_drain.pool_limit(root, "codex") is None
+    assert _st(root, "--retry", job["name"]) == cli.OK, capsys.readouterr().err
+    (replacement,) = eph.live(root)
+    assert (replacement["item"], replacement["retry_of"]) == ("routine", job["name"])
+    assert eph.read(root, job["name"])["state"] == eph.DONE
+    # The decision covers that one replacement. The next launch meets the drain.
+    assert _st(root, "--retry", replacement["name"]) == cli.REFUSED
+    assert "dream drain" in capsys.readouterr().err
+    assert eph.live(root) == [replacement]
+    _stop_running(root)
+    board.put("other", 2)
+    assert _st(root, *TASK, "other", "--harness", "codex") == cli.OK
+    assert not eph.live(root) and _order(root) == [("other", 2)]
+
+
+@pytest.mark.parametrize("level, finished, rc", [
+    (1, False, cli.OK), (1, True, cli.OK), (2, True, cli.REFUSED)])
+def test_retry_during_a_dream_drain_follows_the_item_level(board, capsys, level, finished, rc):
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    board.put("candidate", level)
+    assert _st(root, *TASK, "candidate", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    if finished:
+        # Nothing is replaced here, so planning alone decides.
+        _stop_running(root)
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    assert _st(root, "--retry", job["name"]) == rc
+    assert [r["retry_of"] for r in eph.live(root)] == ([job["name"]] if rc == cli.OK else [])
+    assert ("dream drain" in capsys.readouterr().err) == (rc == cli.REFUSED)
+
+
+def test_dream_drain_passes_over_raised_routine_item_for_eligible_job(board):
+    root = board.root
+    _configure_dream_drain(root)
+    board.put("routine", 2)
+    board.put("urgent", 1)
+    assert _st(root, *TASK, "routine", "--harness", "codex", "--priority", "0", *WHY) == cli.OK
+    assert _st(root, *TASK, "urgent", "--harness", "codex") == cli.OK
+    assert _order(root) == [("routine", 0), ("urgent", 1)]
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    _stop_running(root)
+    assert _st(root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == ["urgent"]
+    assert _order(root) == [("routine", 0)]
+
+
+def _draining_board(board, *, harnesses=("codex",), extra=""):
+    """A real sweep that started a drain, and one routine ticket it holds per harness."""
+    from test_weekly_retro import make_fleet
+    from test_weekly_retro import NOW as START
+    from shantytown.governor import Reading
+    root = board.root
+    _configure_dream_drain(root)
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text().replace(
+        "{ codex = 80 }", "{ codex = 80, claude = 80 }") + extra)
+    _stop_running(root)
+    fleet = make_fleet(root)
+    for card in fleet.reg.all().exact():
+        card.pane = None
+    usage = {{"claude": "base"}.get(h, h): Reading(pct=90, at=START, reset_at=START + 100)
+             for h in harnesses}
+    assert fleet.tick(**usage) == []
+    assert set(fleet.state()["drains"]) == set(harnesses)
+    for h in harnesses:
+        board.put(f"routine-{h}", 2)
+        assert _st(root, *TASK, f"routine-{h}", "--harness", h) == cli.OK
+    assert not eph.live(root) and len(eph.tickets(root)) == len(harnesses)
+    board.kicks.clear()
+    return fleet
+
+
+def test_the_end_of_a_dream_drain_starts_the_held_ticket(board, monkeypatch):
+    """Nothing else announces the end of a drain: on an idle host no job ends,
+    so the ticket waited in a free slot until an unrelated spawn."""
+    import fcntl
+    root, fleet = board.root, _draining_board(board)
+    seen = []
+
+    def kick(kicked):
+        # A drain reads the saved state and may outlive this pass.
+        with (root / "weekly-retro.lock").open("r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        seen.append((kicked, fleet.state()["drains"]))
+        return _st(kicked, "--drain") == cli.OK
+
+    monkeypatch.setattr(eph, "kick_drain", kick)
+    assert fleet.tick(50, codex=91) == [] and not seen      # the same drain goes on
+    assert fleet.tick(101, codex=1) == []
+    assert seen == [(root, {})]
+    assert [r["item"] for r in eph.live(root)] == ["routine-codex"]
+    assert not eph.tickets(root)
+    assert fleet.tick(102, codex=1) == [] and len(seen) == 1  # once per ended drain
+
+
+@pytest.mark.parametrize("saves", [0, 1])
+def test_a_dream_drain_kicks_only_for_an_end_it_saved(board, monkeypatch, saves):
+    from shantytown import sprint_boundary
+    fleet, save, done = _draining_board(board), sprint_boundary._save, []
+
+    def failing(path, data):
+        if path.name == sprint_boundary.STATE_FILE:
+            if len(done) == saves:
+                raise OSError("disk full")
+            done.append(path)
+        save(path, data)
+
+    monkeypatch.setattr(sprint_boundary, "_save", failing)
+    assert any("check failed (OSError)" in line for line in fleet.tick(101, codex=1))
+    # A later error must not hide an end that is already on disk: no later
+    # pass sees that transition again.
+    assert ("codex" in fleet.state()["drains"]) == (saves == 0)
+    assert len(board.kicks) == saves
+    monkeypatch.setattr(sprint_boundary, "_save", save)
+    assert fleet.tick(102, codex=1) == []
+    assert fleet.state()["drains"] == {} and len(board.kicks) == 1
+
+
+def test_a_dream_drain_state_lost_during_the_pass_does_not_kick(board, monkeypatch):
+    from shantytown import sprint_boundary
+    fleet, save = _draining_board(board), sprint_boundary._save
+
+    def torn(path, data):
+        save(path, data)
+        if path.name == sprint_boundary.STATE_FILE:
+            path.write_text("{")
+
+    monkeypatch.setattr(sprint_boundary, "_save", torn)
+    fleet.tick(101, codex=1)
+    assert not board.kicks      # an unreadable file proves no end
+
+
+@pytest.mark.parametrize("case", ["unknown", "below the line before reset", "next window", "corrupt"])
+def test_a_dream_drain_that_goes_on_does_not_kick(board, case):
+    from test_weekly_retro import NOW as START, WEEK
+    from shantytown.governor import Reading
+    fleet = _draining_board(board)
+    if case == "unknown":
+        fleet.tick(101)
+    elif case == "next window":
+        # It ends and starts again within one pass, so nothing may launch.
+        fleet.tick(101, codex=Reading(pct=85, at=START + 101, reset_at=START + WEEK))
+        assert fleet.state()["drains"]["codex"]["since"] == START + 101
+    elif case == "corrupt":
+        (board.root / "dream-sprint.json").write_text("{")
+        (line,) = fleet.tick(101, codex=1)
+        # The administrator still hears about the broken file.
+        assert any(line in m.body for m in fleet.box.unread("ops"))
+    else:
+        fleet.tick(50, codex=1)
+    assert not board.kicks
+
+
+def test_a_weekly_owner_does_not_kick_when_its_dream_drain_ends(board):
+    # Its pool was never held by the drain.
+    fleet = _draining_board(board)
+    path = board.root / "shantytown.toml"
+    path.write_text(path.read_text() + 'weekly = true\npodcast_to = "audio"\n')
+    from test_weekly_retro import make_fleet
+    weekly = make_fleet(board.root)
+    for card in weekly.reg.all().exact():
+        card.pane = None
+    weekly.tick(101, codex=1)
+    assert fleet.state()["drains"] == {} and not board.kicks
+
+
+def test_the_end_of_one_dream_drain_leaves_the_other_harness_held(board, monkeypatch):
+    fleet = _draining_board(board, harnesses=("codex", "claude"))
+    monkeypatch.setattr(eph, "kick_drain", lambda root: _st(root, "--drain") == cli.OK)
+    assert fleet.tick(50, codex=91, base=91) == []
+    assert fleet.tick(101, codex=1) == []
+    assert set(fleet.state()["drains"]) == {"claude"}
+    assert [r["item"] for r in eph.live(board.root)] == ["routine-codex"]
+    assert _order(board.root) == [("routine-claude", 2)]
+
+
+@pytest.mark.parametrize("hold", ["paused", "cap", "disk"])
+def test_the_kick_after_a_dream_drain_keeps_the_other_holds(board, monkeypatch, hold):
+    from shantytown import disk
+    root, fleet = board.root, _draining_board(board)
+    if hold == "paused":
+        assert _st(root, "--pool", "pause") == cli.OK
+    elif hold == "cap":
+        _rec(root, item="busy", priority=2, harness="claude")
+    else:
+        monkeypatch.setattr(disk, "read", lambda *a, **k: disk.Reading(
+            disk.LOW, path="/", free_gb=1, floor_gb=10))
+    before, ran = eph.live(root), []
+
+    def kick(kicked):
+        ran.append(_st(kicked, "--drain"))
+        return True
+
+    monkeypatch.setattr(eph, "kick_drain", kick)
+    assert fleet.tick(101, codex=1) == [] and fleet.state()["drains"] == {}
+    assert ran == [cli.OK]
+    assert eph.live(root) == before and _order(root) == [("routine-codex", 2)]
+
+
+def test_a_failed_kick_after_a_dream_drain_is_reported(board, monkeypatch):
+    fleet = _draining_board(board)
+
+    def broken(root):
+        raise OSError("no process")
+
+    monkeypatch.setattr(eph, "kick_drain", broken)
+    (line,) = fleet.tick(101, codex=1)
+    assert "queue" in line and "OSError" in line
+    assert fleet.state()["drains"] == {}
+
+
+DAMAGED = pytest.mark.parametrize("damaged", ["", "{", "[]", '{"drains": []}'])
+
+
+def _damaged_sprint_state(board, damaged, *, weekly):
+    root = board.root
+    _configure_dream_drain(root)
+    if weekly:
+        with (root / "shantytown.toml").open("a") as toml:
+            toml.write('weekly = true\npodcast_to = "audio"\n')
+    (root / "dream-sprint.json").write_text(damaged)
+
+
+@DAMAGED
+@pytest.mark.parametrize("level", [0, 2])
+def test_a_weekly_owner_starts_a_job_with_a_damaged_sprint_state(board, damaged, level):
+    """A weekly drain never holds the pool, yet every launch read its state
+    first: one damaged file stopped all jobs, P0 included."""
+    root = board.root
+    _damaged_sprint_state(board, damaged, weekly=True)
+    _stop_running(root)
+    board.put("candidate", level)
+    assert _st(root, *TASK, "candidate", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    assert job["item"] == "candidate" and board.launched[0].name == job["name"]
+    assert not eph.tickets(root)
+    # A replacement asks the same question before it ends the original.
+    assert _st(root, "--retry", job["name"]) == cli.OK
+    (replacement,) = eph.live(root)
+    assert replacement["retry_of"] == job["name"]
+
+
+def _queued_p1_and_p0(board):
+    for item, level in (("next", 1), ("urgent", 0)):
+        board.put(item, level)
+        assert _st(board.root, *TASK, item, "--harness", "codex") == cli.OK
+    assert _order(board.root) == [("urgent", 0), ("next", 1)]
+    _stop_running(board.root)
+
+
+@DAMAGED
+def test_a_weekly_owner_drains_its_queue_with_a_damaged_sprint_state(board, damaged):
+    root = board.root
+    _queued_p1_and_p0(board)
+    (_, waiting) = eph.tickets(root)
+    _damaged_sprint_state(board, damaged, weekly=True)
+    assert _st(root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == ["urgent"]
+    (left,) = eph.tickets(root)
+    assert (left["id"], left["item"], left["priority"]) == (waiting["id"], "next", 1)
+    _stop_running(root)
+    assert _st(root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == ["next"] and not eph.tickets(root)
+
+
+@DAMAGED
+def test_a_local_drain_starts_nothing_it_cannot_judge(board, damaged):
+    """Without weekly the same file decides who may start, so damage still holds."""
+    root = board.root
+    _queued_p1_and_p0(board)
+    before = [t["id"] for t in eph.tickets(root)]
+    _damaged_sprint_state(board, damaged, weekly=False)
+    _st(root, "--drain")
+    assert not eph.live(root) and [t["id"] for t in eph.tickets(root)] == before
+    board.put("direct", 0)
+    with pytest.raises((ValueError, AttributeError)):
+        _st(root, *TASK, "direct", "--harness", "codex")
+    assert not eph.live(root) and [t["id"] for t in eph.tickets(root)] == before
