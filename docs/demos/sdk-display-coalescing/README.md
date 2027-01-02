@@ -35,7 +35,7 @@ base_export=$(mktemp -d)
 git archive ddfc3b53113a92b660f1528e99ee9a0332f52f50 | tar -x -C "$base_export"
 mkdir -p "$base_export/docs/demos/sdk-display-coalescing"
 cp docs/demos/sdk-display-coalescing/demo.py "$base_export/docs/demos/sdk-display-coalescing/"
-cp tests/test_sd_stale_singleflight.py "$base_export/tests/"
+cp tests/test_sd_stale_singleflight.py tests/singleflight_cohort.py "$base_export/tests/"
 DEMO_BASE_ROOT="$base_export" bash docs/demos/sdk-display-coalescing/record.sh
 ```
 

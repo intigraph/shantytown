@@ -215,7 +215,7 @@ def test_real_shell_wrapper_always_launches(tmp_path, monkeypatch, state):
     assert 'SHANTY_FORGE_TOKEN' not in captured
     assert 'SHANTY_FORGE_TOKEN_FILE' not in captured
     assert not any(k.startswith('SHANTY_FORGEJO_') for k in captured)
-    if state not in ('github', 'no-reference'):
+    if state not in (GITHUB, 'no-reference'):
         assert captured['SHANTY_FORGE_AUTH_ERROR'] == '1'
     else:
         assert 'SHANTY_FORGE_AUTH_ERROR' not in captured
@@ -345,7 +345,7 @@ def test_runtime_resolves_before_isolation(tmp_path, monkeypatch, host, repo, pr
     import subprocess
     import sys
     from shantytown import actor_identity, isolated_launch, job_launch, ephemeral
-    from shantytown import memory_lifecycle, job_tools
+    from shantytown import job_tools
     from shantytown.runtime import ClaudeRuntime
     from shantytown.tmux import NullPanes
 
@@ -362,7 +362,6 @@ def test_runtime_resolves_before_isolation(tmp_path, monkeypatch, host, repo, pr
     monkeypatch.setattr(ephemeral, 'read', lambda *a: rec)
     monkeypatch.setattr(job_launch, 'for_card', lambda *a: None)
     monkeypatch.setattr(account_auth, 'settings_path', lambda *a, prepare=False: '/example/settings')
-    monkeypatch.setattr(memory_lifecycle, 'prepare_launch', lambda *a: a[-1])
     monkeypatch.setattr(job_tools, 'prepare_settings', lambda *a: a[-1])
     monkeypatch.setattr(account_auth, 'wrap', lambda card, launch, root: launch)
     inner = shlex.join([sys.executable, '-c',

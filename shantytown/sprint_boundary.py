@@ -36,6 +36,50 @@ COMPILE_LABEL = "sprint-compile"
 # Anything closer than this to the recorded reset is the same sprint.
 RESET_JITTER_S = 3600
 DIGEST_CAP = 50
+# The compiler may work without a checkout of this repository, so the item carries
+# the template itself. docs/dream.md shows the same text and a test compares them.
+PR_FEEDBACK_TEMPLATE = """\
+## PR feedback review
+Sprint: START to END. Previous report: LINK or none found.
+Evidence: SOURCE, HOST, read / partial / unknown (one entry per source).
+
+### Coverage
+| Repository | Forge | Lane | Coverage | PRs reviewed | PRs challenged | Heads challenged | Duplicate receipts |
+|---|---|---|---|---|---|---|---|
+
+### Comments
+| Repository | Forge | Required hold notes | Review chatter |
+|---|---|---|---|
+
+### Recurring findings
+| Rank | Finding class | Distinct PRs | Repositories | Example links | Earliest prevention step | Regression evidence | Owner | Work item (existing or new) |
+|---|---|---|---|---|---|---|---|---|
+
+### Previous sprint actions
+| Work item | Owner | State | Finding class: PRs before, PRs now | Merges | Escaped regressions |
+|---|---|---|---|---|---|
+"""
+PR_FEEDBACK_RULES = """\
+Review the PR reviews from this sprint and include the completed template below in the report.
+- Give every managed repository a coverage row, in every lane and on every forge, including
+  repositories with no PRs. Coverage is `read`, `partial`, `unknown` or `no PRs`. Use `no PRs`
+  only when a complete read found none. Write `unknown` for a count you could not read, never 0.
+- Count each PR once and each challenged head once, however many reviews it received. A head is
+  challenged when a review requests changes on it. Repeated verdicts or comments for the same
+  head are duplicate receipts.
+- Count notes that policy requires to place or release a hold apart from other review chatter.
+- A finding class recurs when it appears on two or more distinct PRs. For each one, link examples
+  and name the earliest step that could have prevented it, such as the brief, a local check, a
+  test or CI. Cite regression evidence or write `unknown`. Name one owner and link a ranked work
+  item, reusing an existing one before creating another.
+- Compare the previous sprint's actions with this sprint's evidence: whether each was completed,
+  whether its finding class came back, and which merges led to escaped regressions.
+- Where available, run `python -m shantytown.review_outcomes SNAPSHOT` on a local copy of the
+  state root. Its rows are anonymous and cover the whole snapshot, so they cannot supply
+  repository coverage or sprint counts. Its `null` means unknown, and `post_merge_ci_red` is a
+  signal, not proof of cause.
+- Use records that already exist. Do not add polling, PR comments, gates or automatic writes.
+  Paraphrase findings and link to them. Do not copy raw private text."""
 
 
 def _key(window: str, reset: float) -> str:
@@ -214,8 +258,13 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None, participan
             listing += "\n" + "\n".join(event["parts"])
         instructions = ""
         if policy.weekly:
+            emitted = state.get("emitted") or [None]
+            previous = state.get("items", {}).get(emitted[-1], {}).get("compile")
             instructions = (
-                " Collect and verify all lane reports before closing. Cover high-level epics, "
+                f"\n\n{PR_FEEDBACK_RULES}\n"
+                f"- Previous report item: {previous or 'none recorded here, so search for one'}.\n\n"
+                f"{PR_FEEDBACK_TEMPLATE}\n"
+                "Collect and verify all lane reports before closing. Cover high-level epics, "
                 "overall process, ephemeral agent outcomes and tracking, Quipu stack usage, "
                 "what worked, what failed and corrective actions. Include Grafana graphs and "
                 "durable links to the archived graphs and underlying data for week-over-week "

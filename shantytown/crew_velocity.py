@@ -58,31 +58,45 @@ class BudgetSpent(Unknown):
 
 def lane_rows(eph_records: Iterable[dict], harness_caps: dict[str, int], *,
               host_cap: int, governor_room: dict[str, int | None],
-              paused: bool = False) -> dict[str, dict]:
-    """Live ephemeral jobs and the slots the governor currently allows, per lane.
+              paused: bool = False, priority_slots: int = 0,
+              shared_governor_room: int | None = None) -> dict[str, dict]:
+    """Ordinary slot holders and their capacity, additive for the v1 writer.
 
-    Persistent agents are excluded from the numerator by construction (only
-    ephemeral ledger records are counted) and from the denominator by
-    `governor_room`, which is the governor ceiling minus the persistent agents
-    already charged to that lane. The allowance is the strictest of the harness
-    cap, the host cap and that room: a lane the governor has held cannot be
-    reported as having idle slots, or a deliberate hold would read as a lull.
+    Governor room already excludes persistent agents. P0 consumes governor
+    room immediately, but occupies reserved slots first under each pool cap.
+    Keep negative dispatch room in the calculation so a cap reduction can
+    show more live jobs than allowed.
     """
-    live = {lane: 0 for lane in harness_caps}
-    for rec in eph_records:
+    from . import ephemeral as eph
+
+    jobs = list(eph_records)
+    by_lane = {lane: [] for lane in harness_caps}
+    for rec in jobs:
         lane = rec.get("harness")
-        if lane not in live:
+        if lane not in by_lane:
             raise Unknown(f"live job {rec.get('name')!r} runs on an undeclared lane {lane!r}")
-        live[lane] += 1
+        by_lane[lane].append(rec)
+
+    def counts(holders, cap, room):
+        live = sum(not eph.urgent(job) for job in holders)
+        allowed = live + eph.room(holders, cap, priority_slots)
+        if room is not None:
+            allowed = min(allowed, room - (len(holders) - live))
+        return {"live_eph": live, "allowed": 0 if paused else max(0, allowed)}
+
     rows = {}
     for lane, cap in sorted(harness_caps.items()):
         if lane not in governor_room:
             raise Unknown(f"no governor reading for lane {lane}")
-        room = governor_room[lane]
-        allowed = 0 if paused else min(cap, host_cap)
-        if room is not None:
-            allowed = min(allowed, max(0, room))
-        rows[lane] = {"live_eph": live[lane], "allowed": max(0, allowed)}
+        rows[lane] = counts(by_lane[lane], cap, governor_room[lane])
+
+    pool = counts(jobs, host_cap, shared_governor_room)
+    if pool["allowed"] < sum(row["allowed"] for row in rows.values()):
+        # Fungible slots have no owner. Assigning them to individual
+        # harnesses would advertise a lane limit dispatch never imposed.
+        if len(rows) == 1:
+            return {next(iter(rows)): pool}
+        return {"shared": pool}
     return rows
 
 
@@ -818,6 +832,7 @@ class Sources:
     check_budget: Callable = lambda: None
     live_jobs: list | None = None
     repo_work: Callable | None = None
+    refill_demand: Callable | None = None  # (ready rows, cutoff) -> recruiter's view
 
 
 # A failed census names where it stopped and a short code from fixed sets,
@@ -956,6 +971,16 @@ def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
             row.pop("work", None)
 
 
+def _refill_evidence(sources, rows, stamp) -> dict:
+    """The recruiter's view of the same ready rows, or a stated UNKNOWN.
+
+    It never makes the census partial: the raw ready counts stay in force."""
+    try:
+        return sources.refill_demand(rows, stamp)
+    except Exception as exc:  # noqa: BLE001 — no count survives a failed read
+        return {"complete": False, "timestamp": stamp, "reason": reason_code(exc)}
+
+
 def tend_callback(root: Path, census_path: Path, sources: Sources, *,
                   writer: str | None = None, now: float | None = None,
                   run=subprocess.run,
@@ -1000,6 +1025,9 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         if sources.live_jobs is not None or sources.repo_work:
             _work_evidence(idle_path.with_name("work.json"), sources, data, inventory,
                            rows, observed, stamp)
+        if sources.refill_demand is not None:
+            # After the work evidence, whose open PR listing it reuses.
+            data["refill_demand"] = _refill_evidence(sources, rows, stamp)
         sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
         why = str(exc) if isinstance(exc, Unknown) else f"{step}: {_cause(exc)}"

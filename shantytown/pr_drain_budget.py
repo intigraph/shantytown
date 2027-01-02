@@ -149,7 +149,9 @@ def _landing(row, requests, repo):
             or any(not isinstance(x, dict) or not isinstance(x.get("name"), str) for x in labels)):
         return False
     if any(x["name"].casefold() in {"hold", "do-not-merge"} for x in labels):
-        return bool(row.get("auto_merge"))  # armed under a hold: disarm it
+        # Queue admission clears REST auto_merge. Give a previously admitted
+        # head a turn to check GraphQL even when the listing looks unarmed.
+        return bool(row.get("auto_merge")) or requests[key] == "admitted"
     # A settled arm that is gone again, for example after a hold came and went.
     return requests[key] is None or (
         requests[key] == "admitted" and "auto_merge" in row and row["auto_merge"] is None)

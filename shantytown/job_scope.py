@@ -16,6 +16,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import select
 import signal
 import time
 from contextlib import contextmanager
@@ -32,6 +33,11 @@ SETTLE_S = 1.0
 TERM_WAIT_S = 10.0
 KILL_WAIT_S = 2.0
 POLL_S = 0.05
+#: How long one teardown waits in total for environments it cannot trust yet. A wait for
+#: each process kept the job's slot for 20 seconds beside 40 such processes.
+ENV_WAIT_S = 0.5
+#: PF_FORKNOEXEC in the flags of /proc/PID/stat: forked, and no program started since.
+FORKED_NO_EXEC = 0x40
 #: The ledger record is read on every scan. A fork storm must not bloat it.
 MAX_LISTED = 40
 
@@ -116,12 +122,44 @@ class _Marks(NamedTuple):
     socket_path: str | None
 
 
+class _Unsettled(ValueError):
+    """A process that execs shows its parent's environment, then none, for some
+    milliseconds. Read then, a live process looked like a foreign one: it was left
+    running and the receipt said nothing was left. Only one that stays so is unknown."""
+
+
+class _Pending:
+    """The processes whose last read was unsettled, and what is left of the wait for them."""
+    def __init__(self):
+        self.pids: set[int] = set()
+        self.wait_s = ENV_WAIT_S
+
+
+def _may_be_starting(proc: Path) -> bool:
+    """Whether this process may be on its way into its first program.
+
+    Its parent can already be running again by then: vfork and posix_spawn release
+    it before the new memory is in place. Only a process that runs or waits for the
+    disk can be there. One that sleeps, like a waiting subshell, really has the
+    environment of its parent; counting those too made most receipts unknown."""
+    fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+    return bool(int(fields[6]) & FORKED_NO_EXEC) and fields[0] in (b"R", b"D")
+
+
 def _marked(pid: int, marks: _Marks) -> bool:
     proc = Path(f"/proc/{pid}")
     if proc.stat().st_uid != os.getuid():
         return False
-    env = (proc / "environ").read_bytes().split(b"\0")
+    # Before the environment: an exec that ends between the two reads would
+    # otherwise pass off the parent's environment as the program's own.
+    starting = _may_be_starting(proc)
+    env = (proc / "environ").read_bytes()
+    if not env:
+        raise _Unsettled("empty environment")
+    env = env.split(b"\0")
     if marks.agent not in env or marks.tmpdir not in env:
+        if starting:
+            raise _Unsettled("environment of the parent")
         return False
     # A separately launched pane can inherit both marks. Its own scope or
     # pane identity takes precedence over the environment fallback.
@@ -149,20 +187,33 @@ def _marked(pid: int, marks: _Marks) -> bool:
     return same_socket and panes[0] == b"TMUX_PANE=" + marks.pane_id.encode()
 
 
-def _candidates(path, unknown):
+def _candidates(path, unknown, pending):
     if isinstance(path, str):
         return _left(path)
     matches = []
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdecimal() or (pid := int(proc.name)) <= 1 or pid in unknown:
-            continue
-        try:
-            if _marked(pid, path):
-                matches.append(pid)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except (OSError, ValueError):
-            unknown.add(pid)
+
+    def read(pids):
+        pending.pids = set()
+        for pid in pids:
+            try:
+                if _marked(pid, path):
+                    matches.append(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except _Unsettled:
+                pending.pids.add(pid)
+            except (OSError, ValueError, IndexError):
+                unknown.add(pid)
+
+    pids = (int(proc.name) for proc in Path("/proc").iterdir() if proc.name.isdecimal())
+    read(pid for pid in pids if pid > 1 and pid not in unknown)
+    # All of them share one wait. Once it is used up, a later round still reads
+    # them again, but no round waits for them.
+    while pending.pids and pending.wait_s > 0:
+        since = time.monotonic()
+        time.sleep(POLL_S)
+        read(sorted(pending.pids))
+        pending.wait_s -= time.monotonic() - since
     return matches
 
 
@@ -192,6 +243,14 @@ def _pin(pid: int):
         return
     try:
         yield fd
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        # /proc can disappear between opening the pidfd and reading ancestry
+        # or identity. Only the pinned target's exit resolves that uncertainty.
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        events = poller.poll(0)
+        if not events or not (events[0][1] & select.POLLIN):
+            raise
     finally:
         os.close(fd)
 
@@ -252,6 +311,7 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
         receipt["scope"], path = entry["scope"], entry["cgroup"]
     seen: dict[int, dict] = {}
     unknown: set[int] = set()
+    pending = _Pending()
     term: dict[int, tuple[str, float]] = {}
 
     # Checking every same-user environment costs more than reading one cgroup.
@@ -280,7 +340,7 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
                 raise ValueError("a report is running and cannot be identified")
             protected.add(who["pid"])
         targets = []
-        for pid in _candidates(path, unknown):
+        for pid in _candidates(path, unknown, pending):
             if pid <= 1 or pid in unknown:
                 continue
             try:
@@ -290,6 +350,9 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
                     if send:
                         stop(pid, fd, protected)
                     targets.append(pid)
+            except _Unsettled:
+                # It began another exec after it was selected: look again next round.
+                targets.append(pid)
             except (OSError, ValueError, IndexError):
                 # A missing stat may belong to an ancestor of a live target.
                 unknown.add(pid)
@@ -314,6 +377,7 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
         receipt["result"] = "still running" if left else "stopped" if seen else "nothing left"
         if left:
             receipt["left"] = left[:MAX_LISTED]
+    unknown |= pending.pids
     if unknown:
         receipt.update(result="unknown", unknown=sorted(unknown)[:MAX_LISTED])
         receipt.setdefault("reason", "process identity or signal uncertain")

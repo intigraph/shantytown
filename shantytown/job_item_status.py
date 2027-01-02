@@ -32,7 +32,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import config, ephemeral as eph
+from . import config, ephemeral as eph, publication_providers as providers, spawn_attempt
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
@@ -194,7 +194,9 @@ def pull_request(rec) -> str:
     repo, pr, _head = eph.reported_pr_head(rec)
     if not repo or not pr:
         return ""
-    if rec.get("forge") in (None, "github"):
+    forge = rec.get("forge")
+    provider = providers.lookup(providers.DEFAULT if forge is None else forge)
+    if provider and provider.result_urls:
         return f"https://github.com/{repo}/pull/{pr}"
     url = (rec.get("publication") or {}).get("url")
     return url if isinstance(url, str) and _PR_REF.fullmatch(url) else f"{repo}#{pr}"
@@ -343,6 +345,7 @@ def _comment(rec, first, ref):
 
 def read_row(tracker, item):
     """One exact row with comments, children and revision."""
+    spawn_attempt.item_read()
     reader = getattr(tracker, "stranded_read", None)
     if reader is not None:
         return reader(item)

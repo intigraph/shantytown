@@ -271,7 +271,11 @@ def deferral_reason(exc: PaneNotAgent) -> str:
     if isinstance(exc, PaneSubmissionUnverified):
         # A busy Codex pane retains the body for idle recovery; every other
         # unverified submission may have typed keys. Operators act differently.
-        return 'busy-codex' if 'busy Codex' in str(exc) else 'submission-unverified'
+        if 'busy Codex' in str(exc):
+            return 'busy-codex'
+        if str(exc).endswith(('nothing typed', 'nothing added')):
+            return 'not-typed'
+        return 'submission-unverified'
     if isinstance(exc, PaneInMode):
         return 'pane-in-mode'
     if isinstance(exc, PaneTaskList):
@@ -834,7 +838,8 @@ def push_to_admin(reg, panes, message: str) -> str | None:
     return push_to_role(reg, panes, message, role="administrator")
 
 
-def push_to_role(reg, panes, message: str, *, role: str, log=None) -> str | None:
+def push_to_role(reg, panes, message: str, *, role: str, log=None,
+                 pending: list[str] | None = None) -> str | None:
     """A failed delivery stays pending for the selected role alone."""
     from .tier import find_role_recipient
     def failed(reason):
@@ -853,6 +858,8 @@ def push_to_role(reg, panes, message: str, *, role: str, log=None) -> str | None
     try:
         panes.send(card.pane, attribute(message, ST_TEND))   # aegis-5vxmz
     except PaneNotAgent as exc:
+        if pending is not None and exc.pending_custody:
+            pending.append(exc.pending_custody)
         return failed(type(exc).__name__)
     return recipient
 
@@ -1134,6 +1141,10 @@ class IdleFleetAlerter:
             from .frozen import eligible
             active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
+            # Before the resumable read and the head choice below: both take a
+            # started item from this list without asking hauls().
+            from .plate_capacity import drop_gated
+            active = drop_gated(active, self._log)
         except Exception as exc:      # noqa: BLE001
             if census_only:
                 raise incomplete('anchors', exc) from exc
@@ -2065,7 +2076,8 @@ class LeadStallAlerter:
         if verdict is not None and verdict.excludes(ag, self._catalog):
             store.pop(ag.name, None)
             return False
-        mine = _assigned_to(ag.name, ready)
+        mine = _assigned_to(ag.name, ready,
+                            log=lambda msg: self._log(f"lead-stalled: {msg}"))
         if mine and verdict is not None:
             from .feed_check import admitted_haul
             mine = admitted_haul(
@@ -2971,7 +2983,7 @@ class BlockedMisstatusAlerter:
     treating absence as all-closed is the false-clear direction.
     """
 
-    def __init__(self, root, reg, panes, *, push=push_to_admin,
+    def __init__(self, root, reg, panes, *, push=None,
                  bd_blocked=None, bd_show=None, now=None, log=None, seen=None):
         self._root = root          # aegis-mxgzh: the sweeps need it to resolve the br backend
         self.path = Path(root) / "notify" / "blocked_misstatus.json"
@@ -2985,6 +2997,23 @@ class BlockedMisstatusAlerter:
         self._bd_show = bd_show
         self._now = now
         self._log = log or (lambda msg: None)
+
+    def _receipt_state(self, receipt):
+        # Custody updates this one file atomically, including when idle
+        # recovery finishes between sweeps. Never match by queue preview.
+        if not isinstance(receipt, str) or not re.fullmatch(r"send-[0-9a-f]{32}", receipt):
+            return "unknown"
+        path = Path(self._root) / "delivery" / f"{receipt}.json"
+        try:
+            if (path.parent.is_symlink() or path.is_symlink()
+                    or path.stat().st_uid != os.getuid()):
+                return "unknown"
+            row = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return "unknown"
+        if isinstance(row, dict) and row.get("id") == receipt:
+            return row.get("state")
+        return "unknown"
 
     def sweep(self) -> list[str]:
         from .feed_check import bd_cwd
@@ -3039,14 +3068,55 @@ class BlockedMisstatusAlerter:
                 continue
             if gate_kind == "gate":
                 continue    # an active gate holds it; the status is correct
-            last = ledger.get(bid)
-            if not isinstance(last, (int, float)) or now - last >= 86400:
-                due.append((bid, row, [d.get("id", "?") for d in deps]))
+            ids = sorted(d.get("id", "?") for d in deps)
+            due.append((bid, row, ids))
 
-        for bid in [b for b in ledger if b not in live]:
-            del ledger[bid]
+        # Eligibility controls the daily reminder, but a send can outlive
+        # eligibility. Keep independent receipts even if the blockers change
+        # and then change back before either send finishes.
+        current = {bid: json.dumps(ids) for bid, _, ids in due}
+        for bid, entries in list(ledger.items()):
+            if isinstance(entries, (int, float)):
+                # Honor existing daily timestamps through their first expiry.
+                if bid not in live or now - entries >= 86400:
+                    del ledger[bid]
+                continue
+            for key, value in list(entries.items()):
+                if isinstance(value, (int, float)):
+                    if bid not in live or now - value >= 86400:
+                        del entries[key]
+                elif key != current.get(bid):
+                    state = self._receipt_state(value)
+                    if state == "delivered" and bid in live:
+                        # An unreadable inspection cannot verify a current alert,
+                        # but delivery still starts the original facts' cooldown.
+                        entries[key] = now
+                    elif state not in ("queued", "deferred"):
+                        del entries[key]
+            if not entries:
+                del ledger[bid]
+
         surfaced = []
         for bid, row, deps in due:
+            entries = ledger.setdefault(bid, {})
+            if isinstance(entries, (int, float)):
+                continue
+            key = current[bid]
+            last = entries.get(key)
+            if isinstance(last, (int, float)):
+                continue
+            if last is not None:
+                state = self._receipt_state(last)
+                if state in ("queued", "deferred"):
+                    continue
+                if state == "delivered":
+                    entries[key] = now
+                    surfaced.append(bid)
+                    continue
+                from .delivery import TERMINAL
+                if state not in TERMINAL and state != "cleared":
+                    self._log(f"blocked-misstatus: {bid} delivery UNKNOWN")
+                del entries[key]
             msg = (f"⚠ MIS-STATUSED BLOCKED item: {bid} has dependencies and "
                    f"EVERY one is closed ({', '.join(deps)}). It is unblocked "
                    f"in fact but blocked on paper, so br ready and every feed "
@@ -3060,10 +3130,19 @@ class BlockedMisstatusAlerter:
                 if missed:
                     msg += (" EVENT MISSED: chaski emitted no workitem-unblocked for "
                             "it, so the event path did not correct it. Check the emitter.")
-            if self._push(self._reg, self._panes, msg):
-                ledger[bid] = now
+            pending = []
+            sent = (push_to_role(self._reg, self._panes, msg, role="administrator",
+                                 pending=pending) if self._push is None
+                    else self._push(self._reg, self._panes, msg))
+            if sent:
+                entries[key] = now
                 surfaced.append(bid)
+            elif pending:
+                entries[key] = pending[0]
+                self._log(f"blocked-misstatus: {bid} delivery pending")
             else:
+                if not entries:
+                    del ledger[bid]
                 self._log(f"blocked-misstatus: {bid} push did not land — not ledgered")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(self.path, ledger)

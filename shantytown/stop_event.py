@@ -57,7 +57,7 @@ from . import workflow
 from .answer import CouldNotLook, PartialAnswer
 from .deployment import deployment_default, resolve_root
 from .events import FilesEvents, StopEvent, warn_delivery
-from .inbox import is_deploy_operation, is_anchor, is_decision, is_board_message, is_unfeedable
+from .inbox import is_deploy_operation, is_anchor, is_decision, is_board_message, is_receipt, is_unfeedable, item_type
 from .ask_visibility import is_ask
 from .files import FilesRegistry, FilesTracker, plate as files_plate
 from .policy import NullRanker, PolicyRanker
@@ -66,7 +66,7 @@ from .runtime import ClaudeRuntime, live_wiring
 from .stopped import FilesStops
 from . import handoff_text
 from . import job_first
-from .tier import LeadStatus, deployment_catalog, is_governance, route_stop
+from .tier import STARTUP_REASONS, LeadStatus, deployment_catalog, is_governance, route_stop
 from .triage import running_shells, context_tokens_k, CYCLE_THRESHOLD_K
 from .tmux import Tmux, declared_socket
 
@@ -740,7 +740,7 @@ def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=Non
     return _assigned_to(me, values)
 
 
-def _assigned_to(me: str, beads: list[dict]) -> list[dict]:
+def _assigned_to(me: str, beads: list[dict], *, log=None) -> list[dict]:
     """The WORK assigned to `me` — trailing-segment match, the same parse
     feed_check.hauls uses (bd stores crew paths or bare names).
 
@@ -761,8 +761,13 @@ def _assigned_to(me: str, beads: list[dict]) -> list[dict]:
     Applied to the in_progress check as well as the ready check, deliberately:
     an unread message is not an active anchor, and counting one as work-in-hand
     would silently suppress the advance for a worker that is genuinely free.
+
+    `log` gets one line with the number of receipts left out (inbox.is_receipt).
+    Lists still show them, so a count that is silently lower than the list
+    would read as lost work.
     """
     out = []
+    receipts = 0
     for b in beads:
         assignee = b.get("assignee") or ""
         if (assignee.split("/")[-1] == me
@@ -770,9 +775,13 @@ def _assigned_to(me: str, beads: list[dict]) -> list[dict]:
                 and not is_ask(b)
                 and not is_decision(b.get("labels"))
                 and not is_anchor(b.get("labels"))
-                and not is_unfeedable(b.get("title", ""), b.get("labels"))
                 and not is_deploy_operation(b)):
-            out.append(b)
+            if not is_unfeedable(b.get("title", ""), b.get("labels"), item_type(b)):
+                out.append(b)
+            elif is_receipt(item_type(b), b.get("labels")):
+                receipts += 1
+    if receipts and log is not None:
+        log(f"{me}: {receipts} automatic receipt(s) left out of ready work")
     return out
 
 
@@ -995,7 +1004,8 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
             # for both assigned work and unowned ranked alternatives.
             all_ready = [row for row in eligible(all_ready, root=root)
                          if not row.get("open_blockers")]
-            mine = available(_assigned_to(me, all_ready))
+            mine = available(_assigned_to(
+                me, all_ready, log=lambda msg: print(f"haul: {msg}", file=sys.stderr)))
             if not mine:
                 asks = held_asks + _owned_asks(me, all_ready)
                 if asks:
@@ -1225,6 +1235,11 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
     """
     if not events:
         return ""
+    starts = [e for e in events if e.reason in STARTUP_REASONS]
+    events = [e for e in events if e.reason not in STARTUP_REASONS]
+    startup_lines = ["Ephemeral startup incidents"] if starts else []
+    startup_lines += [f"  - {_age(e.ts, now)}: {e.detail}"
+                      for e in sorted(starts, key=lambda e: (e.ts, e.id))]
     stalled = [e for e in events if e.reason == 'delivery-stalled']
     events = [e for e in events if e.reason != 'delivery-stalled']
     delivery_lines = ['⚠ Unconfirmed message delivery — inspect retained inbox/input:'] if stalled else []
@@ -1242,7 +1257,7 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
                      "these are alerts, not agent stops:"] if failures else []
     failure_lines += [f"  - {e.frm} ({_age(e.ts, now)}): {e.detail}"
                       for e in sorted(failures, key=lambda e: (e.ts, e.id))]
-    failure_lines = result_lines + delivery_lines + failure_lines
+    failure_lines = startup_lines + result_lines + delivery_lines + failure_lines
     if not events:
         return "\n".join(failure_lines)
     latest: dict[str, StopEvent] = {}

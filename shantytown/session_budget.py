@@ -151,10 +151,18 @@ class Limits:
         if fallback is None and (self.context_by_role or self.context_by_agent
                                  or self.context_window_by_harness):
             fallback = ContextLimits()
-        limits = self.context_by_agent.get(agent, self.context_by_role.get(role, fallback))
-        # Window precedence: agent or role declaration > harness > fleet.
+        by_agent = self.context_by_agent.get(agent)
+        by_role = self.context_by_role.get(role)
+        limits = by_agent or by_role or fallback
+        # Window precedence: agent > role > harness > fleet, resolved apart from
+        # the thresholds. Taking the window from whichever table won the
+        # thresholds let an agent table that only tuned a threshold hide the
+        # role's declared window.
+        for table in (by_agent, by_role):
+            if table is not None and table.declared:
+                return replace(limits, window=table.window, declared=True)
         window = self.context_window_by_harness.get(harness) if harness else None
-        if limits is not None and window is not None and not limits.declared:
+        if limits is not None and window is not None:
             limits = replace(limits, window=window, declared=True)
         return limits
 

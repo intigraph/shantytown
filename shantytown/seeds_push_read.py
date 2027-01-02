@@ -121,12 +121,15 @@ def read(proof, query: str, timeout: int, *, typed=False) -> dict:
     if len(payload) > 60 * 1024:
         raise ValueError("push read UNKNOWN: projection query exceeds budget")
     try:
+        from . import spawn_attempt
+        options = sdk_subprocess_options(read_operation="push-projection")
+        spawn_attempt.sd_environment(options["env"])
         child = subprocess.run(
             [os.environ.get("SHANTY_SD_BIN", "sd"), "--quipu", proof.quipu_url,
              "--graph", proof.graph, "read-stream-query"],
             input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=min(timeout, 5), check=False,
-            **sdk_subprocess_options(read_operation="push-projection"),
+            **options,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ReaderUnavailable("push read UNKNOWN: local SDK unavailable") from error

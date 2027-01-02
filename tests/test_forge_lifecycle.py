@@ -11,6 +11,12 @@ from shantytown import cli, ephemeral as eph, forge_lifecycle as lifecycle, job_
 
 SHA = 'a' * 40
 
+
+def no_objection(repo, pr, head):
+    """No recorded or running review; tests/test_review_gate.py covers the rest."""
+    return '', False
+
+
 @pytest.fixture(autouse=True)
 def holds(tmp_path, monkeypatch):
     """Every landing here reads this empty hold directory, never the host's."""
@@ -582,7 +588,8 @@ class Lane:
     def land(self, **kw):
         return lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=self.checkout,
                                        records=self.records, request=paged(self.request), run=self.run,
-                                       environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'}, **kw)
+                                       environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
+                                       **dict(dict(reviews=no_objection), **kw))
 
     def helper_calls(self):
         return [c[2:] for c in self.calls if c[0] != 'git']
@@ -669,7 +676,7 @@ def test_ci_green_lane_refuses_a_foreign_checkout_before_classify(tmp_path, orig
 
 def test_ci_green_lane_missing_checkout_stays_pending(tmp_path):
     with pytest.raises(eph.Refused, match='local checkout') as error:
-        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path,
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path, reviews=no_objection,
                                 request=paged(Lane(tmp_path).request), environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
                                 run=lambda *a, **k: pytest.fail('helper ran'))
     assert not isinstance(error.value, lifecycle.LandingSettled)
@@ -709,7 +716,7 @@ def test_drain_settles_ci_green_landing_once(store, monkeypatch, tmp_path, outco
 def test_ci_green_lane_refuses_an_unconfigured_author_before_any_read(tmp_path, author):
     environ = {} if author is None else {'SHANTY_LANDING_AUTHOR': author}
     with pytest.raises(eph.Refused, match='SHANTY_LANDING_AUTHOR') as error:
-        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
                                 request=lambda path: pytest.fail('forge read'),
                                 run=lambda *a, **k: pytest.fail('helper ran'), environ=environ)
     assert not isinstance(error.value, lifecycle.LandingSettled)  # pending until configured
@@ -844,7 +851,7 @@ def test_hold_stops_both_landings_before_any_read(holds, tmp_path, lane, kind, d
         if lane == 'native':
             lifecycle.land('owner/repo', 7, SHA, request=paged(request), run=no_run, dry_run=dry_run)
         else:
-            lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+            lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path, reviews=no_objection,
                                     request=paged(request), run=no_run, dry_run=dry_run,
                                     environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'})
     assert not isinstance(error.value, lifecycle.LandingSettled) and not error.value.unreadable
@@ -975,7 +982,22 @@ def test_drain_reports_held_and_lands_after_the_lift(store, monkeypatch, tmp_pat
     assert _st(root, *args) == cli.CANNOT_TELL
     assert fake.calls == [] and eid not in pe.settled(root)
     green[0] = True
+    metric = 'st_forge_landing_paused_since_seconds{reason="classifier-currency"} '
+    assert metric + '0\n' in lifecycle.landing_metrics(root)
+    if lane == 'ci-green':
+        monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN'))
+        since = int(clock[0])
+        for _ in range(2):
+            assert _st(root, *args) == cli.CANNOT_TELL
+            assert 'classifier-currency: UNKNOWN' in capsys.readouterr().out
+            assert metric + str(since) + '\n' in lifecycle.landing_metrics(root)
+            assert eid not in pe.first_refused(root) and eid not in pe.settled(root)
+            clock[0] += 7201
+        monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
+        assert _st(root, *args, '--dry-run') == cli.OK
+        assert metric + str(since) + '\n' in lifecycle.landing_metrics(root)
     assert _st(root, *args) == cli.OK
+    assert metric + '0\n' in lifecycle.landing_metrics(root)
     assert pe.settled(root)[eid]['outcome'] == 'admitted'
     assert sum('--execute' in c for c in fake.calls) == 1 and not launched
 
@@ -1125,3 +1147,23 @@ def test_job_status_reads_cover_every_check(forge_server, kind):
     forge_server.rows = check_rows(39, bad=1)
     result = json.loads(job_reads.read(rec, kind, SHA if kind == 'ci-runs' else None))
     assert result['state'] == 'failure' and result['total_count'] == len(result['statuses']) == 39
+
+
+def test_classifier_pause_clears_even_after_event_disappears(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, _, _ = store
+    records = pe.ledger_path(root).parent / 'pr-risk-records'
+    records.mkdir(parents=True, exist_ok=True)
+    marker = records / 'classifier-paused-since'
+    marker.write_text('broken')
+    assert 'UNKNOWN' in lifecycle.landing_metrics(root)
+    marker.write_text('123')
+    stream = tmp_path / 'empty.jsonl'
+    stream.touch()
+    args = ('--drain-events', str(stream))
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN'))
+    assert _st(root, *args) == cli.OK
+    assert marker.read_text() == '123'
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
+    assert _st(root, *args) == cli.OK
+    assert not marker.exists()

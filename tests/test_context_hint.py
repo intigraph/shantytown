@@ -361,6 +361,78 @@ def test_harness_window_ranks_below_declarations_and_above_fleet():
     assert sb.parse({"context_window": 1000}).context_for("worker", "w", "codex") == sb.ContextLimits(1000, 50)
 
 
+@pytest.mark.parametrize("harness", ["codex", "claude"])
+def test_thresholds_only_agent_does_not_hide_the_role_window(harness):
+    # An agent table was taken whole, so one that tuned only a threshold dropped
+    # the role's declared window and read against the harness or fleet capacity.
+    raw = {"context_window": 1000, "context_threshold_pct": 65,
+           "context_by_harness": {"codex": {"context_window": 400},
+                                  "claude": {"context_window": 800}},
+           "context_by_role": {"pinned": {"context_window": 900, "context_threshold_pct": 60,
+                                          "context_nudge_pct": 20}},
+           "context_by_agent": {"tuned": {"context_threshold_pct": 55},
+                                "declared": {"context_window": 500}}}
+    limits = sb.parse(raw)
+    tuned = limits.context_for("pinned", "tuned", harness)
+    assert tuned.window == 900, "the role's explicit window outranks the harness"
+    # Policy is still the agent table over the fleet; the role lends only capacity.
+    assert (tuned.threshold_pct, tuned.hard_pct, tuned.nudge_pct) == (55, 75, None)
+    assert limits.context_for("pinned", "tuned").window == 900, "no harness resolved"
+    declared = limits.context_for("pinned", "declared", harness)
+    assert (declared.window, declared.threshold_pct) == (500, 65), "the agent's window wins"
+    # Without a fleet window there is nothing to inherit, and the role still counts.
+    del raw["context_window"], raw["context_by_harness"]
+    assert sb.parse(raw).context_for("pinned", "tuned", harness).window == 900
+
+
+@pytest.mark.parametrize("harness,capacity", [("codex", 400), ("claude", 800)])
+def test_removing_window_declarations_falls_through_in_order(harness, capacity):
+    raw = {"context_window": 1000,
+           "context_by_harness": {"codex": {"context_window": 400},
+                                  "claude": {"context_window": 800}},
+           "context_by_role": {"pinned": {"context_window": 900, "context_threshold_pct": 60}},
+           "context_by_agent": {"a": {"context_window": 500, "context_threshold_pct": 55}}}
+    def read():
+        got = sb.parse(raw).context_for("pinned", "a", harness)
+        return got.window, got.threshold_pct
+    assert read() == (500, 55)
+    del raw["context_by_agent"]["a"]["context_window"]
+    assert read() == (900, 55)
+    del raw["context_by_role"]["pinned"]["context_window"]
+    assert read() == (capacity, 55)
+    del raw["context_by_harness"][harness]
+    assert read() == (1000, 55), "the other harness's window is never borrowed"
+    del raw["context_window"]
+    assert read() == (None, 55), "native transcript capacity decides"
+    # Restoring one declaration restores its rank, whatever was removed below it.
+    raw["context_by_role"]["pinned"]["context_window"] = 900
+    assert read() == (900, 55)
+
+
+@pytest.mark.parametrize("table", ["context_by_harness.codex", "context_by_harness.claude",
+                                   "context_by_role.worker", "context_by_agent.reader"])
+def test_emptied_override_table_is_refused_out_loud(tmp_path, table):
+    # Deleting a table's only key leaves the header behind. That must name the
+    # table, never read as an override that quietly does nothing.
+    card, _ = world(tmp_path, extra=f"[session_budget.{table}]\n")
+    limits, error = ch.policy(tmp_path, card)
+    assert error and table in error
+    assert limits == sb.ContextLimits(), "a refused config lends no capacity"
+
+
+@pytest.mark.parametrize("harness", ["codex", "claude"])
+def test_hook_policy_uses_role_window_under_a_thresholds_only_agent(tmp_path, harness):
+    world(tmp_path, extra=(
+        '[session_budget.context_by_harness.codex]\ncontext_window = 400\n'
+        '[session_budget.context_by_harness.claude]\ncontext_window = 800\n'
+        '[session_budget.context_by_role.worker]\ncontext_window = 900\n'
+        '[session_budget.context_by_agent.reader]\ncontext_threshold_pct = 55\n'))
+    card = Agent(name="reader", role="worker", pane="p", harness=harness)
+    limits, error = ch.policy(tmp_path, card)
+    assert error is None
+    assert (limits.window, limits.threshold_pct) == (900, 55)
+
+
 def test_harness_window_alone_arms_coverage_without_inventing_capacity():
     limits = sb.parse({"context_by_harness": {"codex": {"context_window": 400}}})
     assert limits.context_for("worker", "w", "codex") == sb.ContextLimits(400, 50)

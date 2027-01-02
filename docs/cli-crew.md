@@ -414,8 +414,38 @@ it later. A positively observed resolution re-arms a genuine later recurrence.
 
 ## Pair an existing Codex crew server
 
-`st agent remote list [--json]` discovers per-card Codex control sockets and
-reports identity, host and observed availability. `st agent remote pair NAME
+`st agent remote list [--json]` lists standing agents and excludes jobs.
+Claude’s `remote_configured` reflects `SHANTY_REMOTE_CONTROL` (default on).
+AGY’s `remote_requested` reflects the same setting (default off).
+For AGY, `remote_configured` is false when off, true when the interactive
+launcher honors the request, and null when the setting is invalid or the
+build cannot apply the request.
+On Linux, `launch_flag` reports whether
+the matching pane process has the remote-control flag. Discovery requires
+an exact session name with one pane or an explicit pane ID such as `%3`
+before reading any process arguments. It checks
+the pane executable or a shell’s sole child without reading process
+environments. A flag name used as a model or settings value does not count
+as a switch. Missing or ambiguous evidence leaves the flag null. Even a
+present flag leaves `connection` unknown.
+The legacy `availability` value stays `unavailable` for these two harnesses.
+
+Local-only OpenCode builds report `availability: unsupported` and
+`remote_configured: false`. On builds that read the deployment file’s
+`[env] SHANTY_REMOTE_CONTROL` setting, `remote_configured` records the request
+(default off). Even when requested, policy refuses remote launch because
+same-session attach requires a trusted executable and credentials isolated
+from hooks and tools. The listing explains the refusal in `detail` and keeps
+`availability` at `unavailable`.
+
+Independently, OpenCode’s `launch_flag` is true for the selected
+process’s loopback launch with an explicit port, mDNS disabled and a session,
+false for a local launch, and null for ambiguous or unreadable arguments.
+Discovery leaves `connection` unknown. It reads no private binding or credentials,
+prints no arguments and never probes the listener or tunnel.
+
+For Codex, discovery checks the per-card control socket and reports identity,
+host and observed availability. `st agent remote pair NAME
 [--json]` requests a short-lived manual code from that explicitly selected
 existing server. `--timeout` bounds each card request (default three seconds).
 Neither command launches, stops, restarts or enables a daemon. A stopped card

@@ -1,5 +1,6 @@
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -144,6 +145,45 @@ def test_down_overdue_and_unverified_completion_alert_then_handoff(fleet):
     message, = fleet.box.unread("audio")
     assert "https://reports.example/week" in message.body
     assert not fleet.state()["reports"]
+
+
+def test_weekly_compile_requires_pr_feedback_review(fleet):
+    fleet.tick(codex=85)
+    ident, = fleet.state()["reports"]
+    description = fleet.tracker.get(ident).description
+    assert sprint_boundary.PR_FEEDBACK_TEMPLATE in description
+    text = " ".join(description.split())
+    for requirement in (
+        "every managed repository", "in every lane and on every forge",
+        "`read`, `partial`, `unknown` or `no PRs`", "never 0",
+        "each PR once and each challenged head once", "are duplicate receipts",
+        "place or release a hold apart from other review chatter",
+        "two or more distinct PRs", "earliest step that could have prevented it",
+        "Cite regression evidence or write `unknown`",
+        "Name one owner and link a ranked work item, reusing an existing one",
+        "Compare the previous sprint's actions", "escaped regressions",
+        "python -m shantytown.review_outcomes SNAPSHOT",
+        "Do not add polling, PR comments, gates or automatic writes",
+        "Do not copy raw private text",
+    ):
+        assert requirement in text
+    # The other weekly requirements and the closing rule still follow it.
+    assert text.index("## PR feedback review") < text.index("Grafana")
+    assert text.endswith("Close only after verification.")
+
+
+def test_weekly_compile_names_previous_report(fleet):
+    fleet.tick(codex=85)
+    first, = fleet.state()["reports"]
+    assert "Previous report item: none recorded here" in fleet.tracker.get(first).description
+    fleet.tick(WEEK + 1, codex=90)
+    second, = set(fleet.state()["reports"]) - {first}
+    assert f"Previous report item: {first}." in fleet.tracker.get(second).description
+
+
+def test_pr_feedback_template_matches_docs():
+    doc = Path(__file__).parents[1] / "docs" / "dream.md"
+    assert f"```markdown\n{sprint_boundary.PR_FEEDBACK_TEMPLATE}```" in doc.read_text()
 
 
 def test_failed_create_alerts_and_never_replays(fleet, monkeypatch):

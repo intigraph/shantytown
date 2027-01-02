@@ -629,6 +629,72 @@ def test_switch_delivers_projected_home(live_admin, profile_state, monkeypatch, 
         assert worker.read_bytes() == worker_before
 
 
+@pytest.fixture
+def delivered(live_admin, monkeypatch):
+    """Reach the send without a pane process and report what provisioning saw."""
+    from shantytown import job_tools
+
+    root, reg, switch, panes = live_admin
+    events = []
+    monkeypatch.setattr(cli, "provision_ws",
+                        lambda *a, settings_path=None, **kw: events.append(settings_path) or [])
+    prepare = job_tools.prepare_settings
+    monkeypatch.setattr(job_tools, "prepare_settings",
+                        lambda *a, **kw: events.append("compose") or prepare(*a, **kw))
+    monkeypatch.setattr(panes, "respawn", lambda *args, **kw: None)
+    monkeypatch.setattr(cli, "_refresh_clone", lambda *_: None)
+    monkeypatch.setattr(cli, "_observe_live", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cli, "_verify_live_hooks", lambda *args: cli.OK)
+    monkeypatch.setattr(cli, "_deliver_job_startup", lambda *args: True)
+    stamps = []
+    monkeypatch.setattr(cli, "_launched_now", lambda a, name, path: stamps.append(path))
+    return events, stamps
+
+
+@pytest.mark.parametrize("target", ["opencode", "agy"])
+def test_ordinary_launch_composes_after_provisioning(live_admin, delivered, monkeypatch, target):
+    """A job config copies the kit that provisioning wrote, so a command kept
+    from before provisioning starts the agent without its tools."""
+    import argparse
+    root, reg, _, panes = live_admin
+    reg.set(replace(reg.get("scratch"), role="worker", harness=target, chrome=False))
+    cli._emit_role_settings(root, {"worker"}, harness_name=target)
+    panes._live.clear()
+    args = argparse.Namespace(root=root, registry="files", agent="scratch")
+    assert cli._launch(args, reg.get("scratch"), panes, cli._runtime(args, panes)) == cli.OK
+    events, _ = delivered
+    provisioned = next(i for i, event in enumerate(events) if event != "compose")
+    assert "compose" in events[provisioned + 1:]
+    assert len(panes.sent) == 1
+
+
+def test_switch_to_claude_pins_the_provisioned_copy(live_admin, delivered, monkeypatch):
+    """Claude reads a derived copy of the role file. Checks, provisioning, the
+    command and the stamp must name that copy, even if an override appears late."""
+    import shlex
+    root, reg, switch, panes = live_admin
+    reg.set(replace(reg.get("scratch"), harness="codex"))
+    role = cli._emit_role_settings(root, {"administrator"})[0]
+    data = json.loads(role.read_text())
+    del data["autoMemoryEnabled"]  # A role file from before the memory switch.
+    role.write_text(json.dumps(data))
+    save = FilesRegistry.set
+
+    def override_during_save(registry, card):
+        save(registry, card)
+        (root / "settings" / harness.get("claude").agent_settings_name("scratch")).write_text("{}")
+
+    monkeypatch.setattr(FilesRegistry, "set", override_during_save)
+    assert switch("claude", "--now") == cli.OK
+    events, stamps = delivered
+    selected = next(event for event in events if event != "compose")
+    assert Path(selected) != role and Path(selected).is_file()
+    assert json.loads(Path(selected).read_text())["autoMemoryEnabled"] is False
+    assert stamps == [selected]
+    words = shlex.split(panes.sent[0][1])
+    assert words[words.index("--settings") + 1] == selected
+
+
 @pytest.mark.parametrize("undo", [False, True])
 def test_trust_conflict_during_write(conversion, monkeypatch, undo):
     from contextlib import ExitStack
@@ -692,6 +758,82 @@ def test_shared_config_writers_hold_same_lock(conversion, monkeypatch):
     assert "sample" in data["mcp_servers"]
     assert ephemeral.untrust_codex_workspace(job) == "removed"
     assert len(writes) == 6
+
+
+@pytest.mark.parametrize("writer", [
+    "role", "capture", "drift", "provision", "hooks", "kit", "job-trust", "job-untrust",
+    "switch-trust", "account"])
+def test_each_config_writer_waits_for_a_held_home(conversion, profile_state, monkeypatch, writer):
+    """A launch holds the home until its command is sent. Every writer that st
+    itself runs must wait for it, each one alone, or the launch loses its hooks."""
+    import fcntl
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from shantytown import account_auth, codex, ephemeral, settings_drift
+
+    root, reg, _ = conversion
+    card = replace(reg.get("scratch"), harness="codex")
+    config = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+    # Stale in every way that one of the writers repairs.
+    data = tomllib.loads(config.read_text())
+    del data["hooks"]["SessionStart"]
+    config.write_text(codex.dumps(data))
+    job = {"workspace": str(root / "job"), "codex_trust_config": str(config)}
+    if writer == "job-untrust":
+        config.write_text(codex.trust_projects(config.read_text(), [job["workspace"]]))
+    if writer == "capture":
+        agent = config.parent.parent / "agent-scratch" / config.name
+        agent.parent.mkdir()
+        agent.write_bytes(config.read_bytes())
+        config = agent
+        (root / "settings/.operator-capture-scratch").write_text("managed\n")
+    if writer == "account":
+        source = config
+        named_login(root)
+        card = replace(card, account="sample")
+        config = root / "settings/accounts/sample/scratch" / source.name
+        config.parent.mkdir(parents=True)
+        config.write_text("")
+    write = {
+        "role": lambda: cli._emit_role_settings(root, {"worker"}, harness_name="codex"),
+        "capture": lambda: cli._default_settings(root)(card),
+        "drift": lambda: settings_drift.reemit_drifted(
+            root, lambda h, role: cli._render_role_settings(root, role, harness_name=h),
+            cli.write_text_atomic),
+        "provision": lambda: harness.get("codex").provision(
+            str(config), root=root, workspaces=[card.workspace]),
+        "hooks": lambda: codex.update_config(config, lambda text: codex.with_workspace_hooks(
+            text, card.role, root, agent=card.name)),
+        "kit": lambda: provision._project_codex_mcp(
+            card, root, '{"mcpServers":{"sample":{"command":"tool"}}}'),
+        "job-trust": lambda: ephemeral.trust_codex_workspace(job, config),
+        "job-untrust": lambda: ephemeral.untrust_codex_workspace(job),
+        "switch-trust": lambda: codex.trust_switch_workspace(config, card.workspace),
+        "account": lambda: account_auth.settings_path(card, str(source), root, prepare=True),
+    }[writer]
+    owner = threading.get_ident()
+    flock = fcntl.flock
+    blocked = []
+
+    def refuse_to_wait(fd, operation):
+        if threading.get_ident() == owner:
+            return flock(fd, operation)
+        try:
+            return flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            blocked.append(writer)
+            raise
+
+    monkeypatch.setattr(fcntl, "flock", refuse_to_wait)
+    before = config.read_bytes()
+    with codex.config_lock(config), ThreadPoolExecutor(max_workers=1) as pool:
+        # Some callers turn an OSError into a note, so look at the lock itself.
+        pool.submit(write).exception(timeout=30)
+        assert blocked == [writer]
+        assert config.read_bytes() == before
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(write).result(timeout=30)
+    assert blocked == [writer] and config.read_bytes() != before
 
 
 def test_distrust_survives_shared_trust_writers(conversion):
@@ -768,6 +910,8 @@ def test_render_keeps_absence_distinct_from_empty_and_inherited(conversion):
     dest, original, rendered, _ = cli._render_role_settings(
         root, "worker", "codex", agent="scratch")
     assert original is None and rendered
+    assert not dest.parent.exists()  # Previews render too and must not write.
+    dest.parent.mkdir()
     dest.write_text("")
     with pytest.raises(FileExistsError):
         codex.publish_rendered(dest, original, rendered)
