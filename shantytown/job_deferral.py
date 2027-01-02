@@ -12,6 +12,8 @@ from .queue_priority import hold_label
 from .unblocked_events import HOLDING_LABEL, TOPIC_LABELS
 from .work_item import exact, refuse_open_admission, show_with_comments
 
+HAUL = "a haul is not reopened by its date; set the haul to open first"
+
 
 def _instant(value):
     try:
@@ -101,6 +103,8 @@ def holding(item, tracker):
 
     The drain passed over every deferred item, so a queued job waited past the
     end of the deferral until the queue age limit dropped it."""
+    if getattr(item, "issue_type", None) == "haul":
+        return HAUL
     try:
         raw = None
         if getattr(item, "defer_until", None):
@@ -111,6 +115,12 @@ def holding(item, tracker):
     except Exception as error:  # noqa: BLE001 -- an unread hold keeps the ticket waiting
         return str(error) or type(error).__name__
     return ""
+
+
+def refuse_haul(item, *, queued):
+    """Nothing reopens a haul, so it started with no reopening and no note of its deferral."""
+    until = getattr(item, "defer_until", None) or "(no time)"
+    raise (Passing if queued else Refused)(f"{item.id} deferred until {until}: {HAUL}")
 
 
 def release(item, raw, tracker, *, dry_run, read_only, queued=False):

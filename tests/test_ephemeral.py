@@ -9952,6 +9952,140 @@ def test_drain_keeps_the_ticket_when_another_writer_wins(deferred_ticket, monkey
     assert row["status"] == "deferred" and row["labels"] == ["hold"]
 
 
+@pytest.fixture
+def deferred_pool_ticket(deferred_ticket, monkeypatch):
+    """The same ticket from the pool, whose launch also asks the grouped ready list."""
+    root, row, tracker, writes, launched = deferred_ticket
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text() + "\n[ephemeral.pool]\nready_hauls = true\n")
+    with eph.lock(root):
+        ticket, = eph.tickets(root)
+        eph.update_ticket_without_grant(root, dict(ticket, requester="pool"))
+    reads = []
+
+    def ready():
+        reads.append(row["status"])
+        return [dict(id=row["id"], issue_type="task")] if row["status"] == "open" else []
+
+    tracker.ready_hauls = ready
+    return root, row, tracker, writes, launched, reads
+
+
+def test_pool_ticket_starts_once_its_deferral_ended(deferred_pool_ticket):
+    """A deferred item is in no ready list, so asking before the reopening dropped the ticket."""
+    root, row, _, writes, launched, reads = deferred_pool_ticket
+    ticket, = eph.tickets(root)
+    assert _st(root, "--drain") == cli.OK
+    assert writes == [dict(status="open", defer_until="", if_revision=5)] and reads == ["open"]
+    rec, = eph.live(root)
+    assert rec["ticket"] == ticket["id"] and rec["deferral"] == "deferral ended at 2020-01-02T00:00:00Z"
+    assert len(launched) == 1 and not eph.tickets(root)
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == len(writes) == 1
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("changes", [
+    dict(defer_until="2099-01-02T00:00:00Z"), dict(defer_until=None), dict(labels=["hold"]),
+    dict(labels=["#parked"]), dict(open_blockers=("it-3",)), dict(revision=None),
+])
+def test_pool_ticket_is_kept_while_its_deferral_holds(deferred_pool_ticket, monkeypatch, changes, late):
+    root, row, _, writes, launched, reads = deferred_pool_ticket
+    row.update(changes)
+    if late:    # the hold came after the drain had looked
+        monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    _st(root, "--drain")
+    ticket, = eph.tickets(root)
+    assert ticket["item"] == "it-1" and ticket["state"] == eph.QUEUED
+    assert not writes and not launched and not reads and row["status"] == "deferred"
+
+
+def test_pool_ticket_is_kept_when_another_writer_wins(deferred_pool_ticket, monkeypatch):
+    root, row, tracker, writes, launched, reads = deferred_pool_ticket
+    update = tracker.update
+
+    def race(item, **fields):
+        row.update(revision=6)
+        update(item, **fields)
+
+    monkeypatch.setattr(tracker, "update", race)
+    _st(root, "--drain")
+    assert len(eph.tickets(root)) == len(writes) == 1 and not launched and not reads
+    assert row["status"] == "deferred"
+
+
+@pytest.mark.parametrize("answer", ["absent", "unknown"])
+def test_reopened_pool_item_still_needs_the_ready_list(deferred_pool_ticket, monkeypatch, capsys, answer):
+    root, row, tracker, writes, launched, _ = deferred_pool_ticket
+    monkeypatch.setattr(tracker, "ready_hauls", lambda: [] if answer == "absent" else None)
+    _st(root, "--drain")
+    assert len(writes) == 1 and row["status"] == "open" and not launched
+    if answer == "absent":
+        assert "item no longer independently ready" in capsys.readouterr().err
+    assert len(eph.tickets(root)) == (answer == "unknown")
+
+
+def _defer_haul(sd, until, status="deferred"):
+    from dataclasses import replace
+    sd.items["it-h"] = replace(sd.items["it-h"], status=status, defer_until=until)
+
+
+HAUL_UNTIL = ["2020-01-02T00:00:00Z", "2099-01-02T00:00:00Z", None]
+
+
+@pytest.mark.parametrize("until", HAUL_UNTIL)
+@pytest.mark.parametrize("args", [(), ("--dry-run",)])
+def test_deferred_haul_is_refused_at_a_direct_start(bound_store, capsys, until, args):
+    root, _, launched, sd = bound_store
+    _defer_haul(sd, until)
+    assert _bound_spawn(root, *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "set the haul to open first" in err and (until or "no time") in err
+    assert not launched and not sd.calls and not eph.tickets(root) and not eph.records(root)
+    _defer_haul(sd, until, status="open")
+    assert _bound_spawn(root, *args) == cli.OK
+    assert bool(launched) == (not args)
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("until", HAUL_UNTIL)
+def test_deferred_haul_keeps_its_ticket_waiting(bound_store, monkeypatch, until, late):
+    root, _, launched, sd = bound_store
+    assert _st(root, "--pool", "pause") == cli.OK
+    assert _bound_spawn(root) == cli.OK
+    assert _st(root, "--pool", "resume") == cli.OK
+    original, = eph.tickets(root)
+    sd.calls.clear()
+    _defer_haul(sd, until)
+    with monkeypatch.context() as patch:
+        if late:    # deferred after the drain had looked
+            patch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+        _st(root, "--drain")
+    ticket, = eph.tickets(root)
+    assert ticket["id"] == original["id"] and ticket["state"] == eph.QUEUED
+    if not late:
+        why = ticket["waits_on"]["why"]
+        assert why.startswith("deferred") and "set the haul to open first" in why
+    assert not launched and not sd.calls and not eph.records(root)
+    assert sd.items["it-h"].status == "deferred"
+    _defer_haul(sd, None, status="open")
+    if not late:
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now + 600)
+        assert _st(root, "--drain") == cli.OK
+        rec, = eph.live(root)
+        assert rec["ticket"] == original["id"] and len(launched) == 1
+
+
+def test_blocker_override_still_launches_a_deferred_haul(bound_store):
+    root, _, launched, sd = bound_store
+    _defer_haul(sd, "2099-01-02T00:00:00Z")
+    assert _bound_spawn(root, "--despite-blocker", "this slice can start") == cli.OK
+    assert launched and sd.items["it-h"].status == "deferred"
+    assert not any(call[0] == "update" and "status" in call[2] and call[1] == "it-h"
+                   for call in sd.calls)
+
+
 def test_deferral_with_unread_gates_refuses(store, deferred_launch, monkeypatch, capsys):
     """The launch falls back to a plain read, which cannot show a gate."""
     from types import SimpleNamespace
