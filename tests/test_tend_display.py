@@ -1,6 +1,8 @@
 """Display fixtures must not touch the operator's deployment or HOME."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from types import SimpleNamespace
+import os
 import time
 
 import pytest
@@ -121,16 +123,38 @@ def test_interactive_and_admission_options_stay_live(scoped, monkeypatch):
         assert display.status_command(args) is None
 
 
+def _assert_no_child_left():
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)
+
+
 def test_child_deadline_is_bounded_and_reaped(scoped, monkeypatch):
-    import os
     monkeypatch.setattr(display, 'DEADLINE', .05)
     monkeypatch.setattr(display, 'observation', lambda *args: time.sleep(5))
     started = time.monotonic()
     with pytest.raises(ValueError, match='deadline'):
         display.bounded_observation(scoped, [], None, None)
     assert time.monotonic() - started < 1
-    with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)
+    _assert_no_child_left()
+
+
+def test_an_unreaped_deadline_child_is_detected(scoped, monkeypatch):
+    # The check above must say no when the deadline path forgets its own child.
+    forgotten = []
+    monkeypatch.setattr(display, 'DEADLINE', .05)
+    monkeypatch.setattr(display, 'observation', lambda *args: time.sleep(5))
+    with monkeypatch.context() as broken:
+        broken.setattr(os, 'waitpid', lambda pid, flags: forgotten.append(pid) or (pid, 0))
+        with pytest.raises(ValueError, match='deadline'):
+            display.bounded_observation(scoped, [], None, None)
+    assert len(forgotten) == 1
+    try:
+        with pytest.raises(pytest.fail.Exception, match='DID NOT RAISE'):
+            _assert_no_child_left()
+    finally:
+        with suppress(ChildProcessError):       # the check itself may have reaped it
+            os.waitpid(forgotten[0], 0)
+    _assert_no_child_left()
 
 
 def test_real_scope_separates_root_graph_namespace_audience_not_session(tmp_path, monkeypatch):

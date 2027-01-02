@@ -1077,7 +1077,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             # tie-breaking id). A second, tolerant read could lose a reservation.
             jobs = [r for r in history if r.get("ticket_claim")]
             reserved = eph.starting(root, jobs, now, queue=capacity_queue)
-            ahead = eph.claims_ahead(reserved, ticket)
+            ahead = eph.claims_ahead(reserved, ticket, shares=policy.track_shares)
             tasks = [r for r in (*holders, *ahead) if r.get("job") == "task"]
             if eph.room(tasks, limit, policy.priority_slots, ticket) <= 0:
                 return None, "task concurrency cap"

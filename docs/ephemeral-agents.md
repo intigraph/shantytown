@@ -1833,7 +1833,10 @@ as fallback. A lost launch with only a grant has no known requester and
 continues to reach the administrator.
 
 **Order.** Tickets start by the current priority of their item, P0 first, then by board
-rank (ranked items first), then by age. A drain that claims a ticket reserves a free slot for it, so
+rank (ranked items first, including ahead of older tickets without a rank), then
+by age. With track shares, the track deficit comes before rank within a
+priority. A second drain respects an equal-priority claim even when the
+claimed ticket has a worse rank. A drain that claims a ticket reserves a free slot for it, so
 concurrent drains never claim more tickets than there are slots. A reservation
 for less urgent work does not hold up a more urgent ticket, and a claimer that
 died reserves nothing.
@@ -1893,7 +1896,16 @@ needs it reads for itself and reports the failure.
 admission lock. The launches of a host wait for it in the queue's order, and only
 the first of them asks for the lock. A launch that reaches the front looks at the
 line once more and steps back if a more urgent one has joined. A launch waits up
-to five minutes (`launch_line.WAIT_S`) and prints how many are ahead of it. The
+to five minutes (`launch_line.WAIT_S`) and prints how many are ahead of it.
+A launch already first in line reports the first busy lock retry once.
+
+An eight-minute limit (`launch_line.HANG_S`) covers the whole interval from
+joining the line through releasing admission. On expiry a watchdog reports
+the launcher's PID and terminates that launcher. The kernel releases its locks
+before a successor can enter. The watchdog has its own session, so Ctrl-Z on a
+start by hand does not stop it too. On systems without process handles the launcher
+uses a timer, which requires a stopped process to resume. That timer ends the
+launcher even when nobody reads its stderr; the PID report is then lost. The
 lock covers the census, the checks that depend on it and the start of the
 runtime. It is released once the job's pane runs, so jobs wait for their harness
 and receive their prompt side by side. The order is per host: hosts that share an
