@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sqlite3
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -560,3 +561,99 @@ def test_an_absent_source_item_is_refused_and_not_waited_for(review):
     review.reap(board)
     assert review.state(name) == {"state": "refused", "reason": "the source item is not on the board"}
     assert not board.creates and ledger(review.root) == []
+
+
+# --- one failed source read ends that review for the pass ---------------------
+
+THREE = (SUMMARY + "\n2. [P2 low-risk] Fix typo | Cosmetic. Check text."
+         "\n3. [P3 low-risk] Sort imports | Cosmetic. Check order.")
+
+
+class SlowBoard(Board):
+    """Counts the calls that ask for a source item. `down` says how they fail."""
+    def __init__(self, down=None):
+        super().__init__()
+        self.down, self.asked = down, []
+
+    def get(self, ident):
+        if ident in self.sources:
+            self.asked.append(ident)
+            if self.down == "timeout":
+                raise subprocess.TimeoutExpired("sd", 30)
+            if self.down:
+                raise LookupError("private diagnostic")
+        return super().get(ident)
+
+    def _bd(self, *args):
+        if args[0] == "show":
+            self.asked.append(args[1])
+            if self.down == "timeout":
+                raise subprocess.TimeoutExpired("sd", 30)
+            if self.down:
+                return SimpleNamespace(returncode=7, stdout="")
+        return super()._bd(*args)
+
+
+# After a timeout nothing is asked again. Any other failure takes one more call,
+# which tells an absent item from a board that is down.
+@pytest.mark.parametrize("down,calls", [("timeout", 1), ("exit 7", 2)])
+def test_a_failed_source_read_ends_the_review_for_this_pass(tmp_path, capsys, down, calls):
+    board = SlowBoard(down)
+    name = _ended(tmp_path, "eph-review-slow", item="it-1", summary=THREE,
+                  followup_filing={"state": "pending"})["name"]
+    line, = follow.file_pending(tmp_path, lambda: board)
+    assert line.startswith(f"{name}: review follow-ups pending")
+    assert board.asked == ["it-1"] * calls
+    waits = eph.read(tmp_path, name)["followup_filing"]
+    assert (waits["state"], waits["requested"], waits["filed"]) == ("pending", 3, 0)
+    assert ledger(tmp_path) == [] and not board.creates
+    err = capsys.readouterr().err
+    assert "3 review follow-up(s) wait" in err and "private diagnostic" not in err
+    board.down = None
+    for _ in range(2):
+        follow.file_pending(tmp_path, lambda: board)
+        assert eph.read(tmp_path, name)["followup_filing"] == {
+            "state": "filed", "requested": 3, "filed": 3}
+        assert ledger(tmp_path) == [(f"new-{n}", "filed") for n in (1, 2, 3)]
+        assert [fields["priority"] for fields in board.creates] == [3, 2, 3]
+
+
+def test_a_source_read_that_fails_later_keeps_what_was_filed(tmp_path):
+    board = SlowBoard()
+    opened = board.update
+
+    def update(ident, **fields):
+        opened(ident, **fields)
+        board.down = "timeout"
+
+    board.update = update
+    name = _ended(tmp_path, "eph-review-half", item="it-1", summary=THREE,
+                  followup_filing={"state": "pending"})["name"]
+    follow.file_pending(tmp_path, lambda: board)
+    assert board.asked == ["it-1"] * 2 and ledger(tmp_path) == [("new-1", "filed")]
+    waits = eph.read(tmp_path, name)["followup_filing"]
+    assert (waits["state"], waits["requested"], waits["filed"]) == ("pending", 3, 1)
+    board.update, board.down = opened, None
+    follow.file_pending(tmp_path, lambda: board)
+    assert eph.read(tmp_path, name)["followup_filing"]["state"] == "filed"
+    assert len(board.creates) == len(board.moves) == 3
+
+
+def test_a_failed_source_read_does_not_end_the_pass_for_other_reviews(tmp_path):
+    board = SlowBoard()
+    for ended, (name, item) in enumerate([("eph-review-first", "it-1"), ("eph-review-next", "task-1")]):
+        rec = _ended(tmp_path, name, item=item, followup_filing={"state": "pending"},
+                     summary=THREE.replace("dialog", item))
+        eph.write(tmp_path, {**rec, "ended_at": float(ended + 1)})
+    answers = board.get
+
+    def get(ident):
+        board.down = "timeout" if ident == "it-1" else None
+        return answers(ident)
+
+    board.get = get
+    line, = follow.file_pending(tmp_path, lambda: board)
+    assert line.startswith("eph-review-first: review follow-ups pending")
+    assert board.asked.count("it-1") == 1
+    assert eph.read(tmp_path, "eph-review-next")["followup_filing"] == {
+        "state": "filed", "requested": 3, "filed": 3}
