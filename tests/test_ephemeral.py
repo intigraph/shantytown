@@ -782,7 +782,7 @@ def test_spawn_repo_flag_does_not_clobber_the_tracker_store():
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def store(tmp_path, monkeypatch, one_commit_checkout):
     root = tmp_path / ".shanty"
     (root / "crew").mkdir(parents=True)
     (root / "crew" / "boss.json").write_text(json.dumps(
@@ -808,13 +808,8 @@ def store(tmp_path, monkeypatch):
     # A task job must name --repo (aegis-za4f.15), and a named repo must resolve
     # a real checkout to cut from, so `--repo o/n` lands on this one-commit
     # clone unless a test stubs its own.
-    import subprocess
     src = tmp_path / "fixture-src"
-    subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True)
-    subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
-                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
-    subprocess.run(["git", "-C", str(src), "remote", "add", "origin",
-                    "https://github.com/o/n.git"], check=True)
+    shutil.copytree(one_commit_checkout, src, symlinks=True)
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: src)
     from shantytown import actor_identity
     panes.verified_actor = 'boss'

@@ -114,18 +114,27 @@ def index_rows(root) -> dict[str, dict]:
     return rows
 
 
-def archived_records(root, where: Callable[[dict], bool] | None = None) -> list[dict]:
+def archived_records(root, where: Callable[[dict], bool] | None = None, *,
+                     unreadable: list | None = None) -> list[dict]:
     """Archived records. Without `where`, every archived file. With it, only the
     files whose index row matches: a row whose file is missing is a move that
-    has not happened yet, and that record is still read from the hot directory."""
+    has not happened yet, and that record is still read from the hot directory.
+    `unreadable`, when given, receives each name whose record this could not
+    return, including an archived file that the index does not name."""
     from .ephemeral import BINDING_SUFFIX, _read_record, record_files
     out = []
     if where is None:
         paths = [p for month in _months(root) for p in record_files(month)]
     else:
         base = archive_dir(root)
+        # Listed before the index is read: a move appends its row first, so a
+        # file seen here without a row is a lost row and not a move in progress.
+        names = archived_names(root) if unreadable is not None else set()
+        rows = index_rows(root)
+        if unreadable is not None:
+            unreadable.extend(sorted(names - rows.keys()))
         paths = [base / str(row.get("month")) / f"{name}.json"
-                 for name, row in sorted(index_rows(root).items())
+                 for name, row in sorted(rows.items())
                  if _MONTH.fullmatch(str(row.get("month"))) and Path(name).name == name and where(row)]
     for p in paths:
         if p.name.endswith(BINDING_SUFFIX):
@@ -133,6 +142,8 @@ def archived_records(root, where: Callable[[dict], bool] | None = None) -> list[
         try:
             out.append(_read_record(root, p))
         except (OSError, ValueError):
+            if unreadable is not None:
+                unreadable.append(p.stem)
             continue
     return out
 

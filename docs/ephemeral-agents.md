@@ -2278,6 +2278,9 @@ Check them in this order:
 3. `priority` — The ceiling admits P0 and P1 here. A fresh P2 task with
    `sprint` stops here, before checks for holds, claims and open PRs.
 
+The velocity census applies the same filters on every pass and reports P0 and P1
+separately. See [refill demand](configuration.md#refill-demand-beside-the-raw-ready-counts).
+
 Chaski ready-work events share the priority ceiling but skip the ranked
 label and attempt checks. Check the separate local admission line for event
 activity. With `ready_hauls` enabled, only a grouped event can recruit a haul.
@@ -2476,7 +2479,9 @@ review. The drain prints `waiting` and writes one `review-awaited` ledger line p
 The wait settles nothing and does not count towards the pending expiry, and every
 drain asks the merge gate again. Unknown evidence and other merge refusals do not recruit reviewers.
 Workflow changes still require attended lead approval after review.
-Every arm uses `--match-head-commit`.
+Every arm uses `--match-head-commit`. Immediately before auto-merge or a
+queue jump, the drain reads labels again. A new hold or unreadable labels
+stop the request, including a fallback after a refused jump.
 A hold set after GitHub admitted the PR also counts. While the event is still in
 the stream, the next drain finds the hold over an armed or queued head, reopens
 the settled event and disarms through the same path with read-back. After the
@@ -2487,7 +2492,8 @@ arm state that cannot be read are UNKNOWN: nothing changes and the drain exits 2
 With a REST limit, a drain handles only some of the open PRs. Every second place
 goes to a PR whose landing request can act now: a pending request on an unheld
 current head, an admitted one whose arm is gone, or an arm under a hold. The
-limit and the number of reads stay the same.
+listing can show an empty arm for a queued PR, so a held, previously
+admitted head also gets priority for a live queue check.
 The disarm waits for a drain, so it does not replace a hold workflow or a
 required hold check.
 
@@ -2732,10 +2738,34 @@ incomplete, the original stays open.
   fetch or classify stays pending.
 - **Classifier currency.** Before `classify`, the drain checks that the
   execution copy of `pr-risk.py`, the scripts it loads, `scripts/lib` and its
-  configuration match `origin/main`, have no local changes, and that `main` was
-  fetched in the last two hours. Other commits do not matter. If any of this is
+  configuration match `main` of `origin`, have no local changes, and that `main`
+  was fetched in the last two hours. The commit and the age of `main` come from
+  `FETCH_HEAD`, and only when it records a successful fetch of `main` from
+  `origin`. After a failed fetch, or a fetch of another branch only, the answer
+  is UNKNOWN until `main` is fetched again. Other commits do not matter. A package folder
+  beside the script is compared as a whole. A link in the compared paths is
+  refused, because git compares only the text of its target. A file that runs
+  but that git does not track is refused too. The scorer comes from a second
+  checkout, at the default path below the home folder that the script names. That
+  checkout must pass the same checks against its own `main`, with the
+  scorer's whole folder compared. If the script's environment variable names
+  another file, if that checkout loads from a third one, or if a module name
+  exists in both script folders, the answer is UNKNOWN. A script that loads code
+  from any other path the check cannot read from the source is also not proved;
+  the reason names the file and line, and landings stay paused until that script
+  changes. One case is not seen: an import from a folder that a script adds to
+  `sys.path` is not compared, and not refused, unless that folder is already
+  compared as a whole. If any of this is
   not proved, the landing prints `held` with an UNKNOWN reason, settles nothing,
-  and is offered again; the drain exits 2. Jobs ask the same question with
+  and is offered again. The drain exits 2 with reason `classifier-currency`.
+  Governor telemetry exports
+  `st_forge_landing_paused_since_seconds{reason="classifier-currency"}`
+  as the Unix time of the first pause across all PRs. A later live drain
+  clears it to zero once currency is proved, even if the PR has closed. If that
+  check itself fails, the drain reports the pause state as UNKNOWN, keeps the
+  time, handles every other event and exits 2.
+  Alert when the value is positive and at least two hours old.
+  Jobs ask the same question with
   `python -m shantytown.classifier_currency` (exit 0 current, exit 2 UNKNOWN) and
   report the tier as UNKNOWN when it does not pass. No other copy is used.
 - **Recorded reviews.** A review job that cannot post its verdict on the pull

@@ -542,6 +542,9 @@ class Config:
     haul_frozen_items: tuple[str, ...] = ()
     haul_frozen_labels: tuple[str, ...] = ("hold", "ceremony", "revision-pinned")
     haul_frozen_label_prefixes: tuple[str, ...] = ("hold:", "ceremony:", "revision-pinned:")
+    # Labels an unattended producer puts on its own receipts. Empty by default:
+    # the names belong to a deployment, never to this source.
+    haul_receipt_labels: tuple[str, ...] = ()
     mode: str = DEFAULT_MODE
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
@@ -1013,7 +1016,7 @@ def _resolve(data: dict, path: Path) -> Config:
                    for value in prefixes)):
         raise ConfigError(f"{path}: launch.forbidden_env_prefixes must be a list of nonempty environment prefixes")
     haul = _table(path, data, "haul")
-    _refuse_unknown(path, "haul", haul, {"frozen_items", "frozen_labels", "frozen_label_prefixes"})
+    _refuse_unknown(path, "haul", haul, {"frozen_items", "frozen_labels", "frozen_label_prefixes", "receipt_labels"})
     items = haul.get("frozen_items", [])
     if (not isinstance(items, list)
             or any(not isinstance(value, str)
@@ -1021,7 +1024,7 @@ def _resolve(data: dict, path: Path) -> Config:
                    for value in items)):
         raise ConfigError(f"{path}: haul.frozen_items must be a list of item identifiers")
     frozen = {"haul_frozen_items": tuple(items)}
-    for key in ("frozen_labels", "frozen_label_prefixes"):
+    for key in ("frozen_labels", "frozen_label_prefixes", "receipt_labels"):
         values = haul.get(key, list(getattr(Config(), "haul_" + key)))
         if (not isinstance(values, list)
                 or any(not isinstance(value, str) or not value.strip() or value != value.strip()

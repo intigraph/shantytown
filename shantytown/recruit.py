@@ -197,6 +197,11 @@ def label_refusal(ticket: dict, required: str | None, item) -> str:
     return f"item {ticket['item']} no longer has the required label {required}"
 
 
+def grouped(row) -> bool:
+    """A haul or its projection. Only a grouped event may recruit one."""
+    return row.get("issue_type") == "haul" or "bound_members" in row
+
+
 def rank(items, state: State) -> list[dict]:
     """The recruit order: one pick per eligible row, best first.
 
@@ -209,18 +214,17 @@ def rank(items, state: State) -> list[dict]:
     by_id = {r.get("id"): r for r in items if r.get("id")}
     picks = []
     for row in ordered([r for r in items if r.get("id")]):
-        if row.get("issue_type") == "haul" or "bound_members" in row or skip_reason(row, state) is not None:
+        if grouped(row) or skip_reason(row, state) is not None:
             continue
         picks.append({"item": row["id"], "repo": repo_of(row), "priority": priority(row),
                       "rank": row.get("rank"), "tier": tier(row, state.focus, by_id)})
     return sorted(picks, key=lambda p: TIERS.index(p["tier"]))
 
 
-def skipped(items, state: State) -> dict:
-    """Counts by reason for the rows rank() left out, for the fill's log line."""
+def refusals(items, state: State):
+    """(row, reason) for every row; None means no rule refuses it."""
     from .refill import ordered
     kept = {r["id"] for r in ordered([r for r in items if r.get("id")])}
-    counts: dict = {}
     for row in items:
         if row.get("id") in kept:
             why = skip_reason(row, state)
@@ -230,6 +234,13 @@ def skipped(items, state: State) -> dict:
             why = "blocked"
         else:
             why = "not-ready"
+        yield row, why
+
+
+def skipped(items, state: State) -> dict:
+    """Counts by reason for the rows rank() left out, for the fill's log line."""
+    counts: dict = {}
+    for _, why in refusals(items, state):
         if why:
             counts[why] = counts.get(why, 0) + 1
     return counts
@@ -614,7 +625,8 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             now=None, max_priority=None, forge_of=None, require_ready_label=None) -> State:
+             now=None, max_priority=None, forge_of=None, require_ready_label=None,
+             unreadable: list | None = None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown).
@@ -623,7 +635,12 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     configured `forgejo` set does not name. Without it every unmapped repo was
     read from GitHub: a self-hosted repo answered 404 there, so all of its
     ready work sat as pr-unknown while the launch path, which resolves the
-    forge from the checkout origin, would have run it."""
+    forge from the checkout origin, would have run it.
+
+    A caller that reports the answer instead of acting on it passes
+    `unreadable`. It receives the name of each job record that was left out, and
+    an unreadable ticket raises: a lost record hides an earlier attempt."""
+    strict = unreadable is not None
     now = time.time() if now is None else now
     forgejo = set(forgejo)
     # A done or merged report holds its item for good, not just while the
@@ -633,14 +650,15 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # changes by including them.
     items = {r.get("id") for r in rows} - {None}
     recs = eph.records(root, include_archive=True, where=lambda row: (
-        row.get("item") in items and (require_ready_label is not None or row.get("job") in ("task", "review"))))
+        row.get("item") in items and (require_ready_label is not None or row.get("job") in ("task", "review"))),
+        unreadable=unreadable)
     # A labelled task gets one automatic attempt even if an earlier probe
     # was read-only or a failure has already cooled out of the retry window.
     attempted = frozenset(r.get("item") for r in recs) if require_ready_label is not None else frozenset()
     from . import pr_events as pe
     history = pe.change_requests(recs)
     capped = frozenset(i for i in items if pe.change_rounds(history, i) >= pe.MAX_REVIEW_ROUNDS)
-    queued, drops = eph.tickets(root), eph.dropped(root, now)
+    queued, drops = eph.tickets(root, strict=strict), eph.dropped(root, now, strict=strict)
     held, cool = claimed(root, recs, queued), cooling(root, now, recs, drops)
     done, blocked = _latest_reports(recs)
     repos = {repo_of(r) for r in rows} - {None}

@@ -396,6 +396,22 @@ def test_a_veto_that_lands_during_the_release_puts_the_hold_back(tmp_path, appro
     assert review_hold.read_record(tmp_path, "o/n", 7)["review"] == JOB["name"]
 
 
+def test_a_persons_hold_that_lands_after_the_release_stops_the_arm(tmp_path, approve, monkeypatch):
+    """The label check waits for the release, and then it must still say no."""
+    f = DraftForge()
+    author(tmp_path)
+
+    def veto():
+        if "unhold" in f.steps:
+            f.info["labels"].append({"name": "hold"})
+        return ""
+
+    monkeypatch.setattr(cli, "_spawn_veto", lambda *a, **k: veto)
+    with pytest.raises(eph.Refused, match="has a merge hold"):
+        approve(f)
+    assert f.steps == ["ready", "unhold"] and "hold" in f.names
+
+
 def test_a_refused_arm_after_the_release_says_what_is_left(tmp_path, approve):
     f = DraftForge(); f.after = "refused"
     author(tmp_path)

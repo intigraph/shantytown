@@ -10668,6 +10668,17 @@ def _drain_events(a, discovery=None) -> int:
               "launch-failed": 0, "capped": 0, "held": 0, "minted": 0, "mint-reused": 0,
               "mint-capped": 0, "landing": 0}
     with pe.lock(a.root):
+        records_dir = pe.ledger_path(a.root).parent / "pr-risk-records"
+        if not a.dry_run:
+            from .forge_lifecycle import refresh_pause
+            try:
+                refresh_pause(records_dir)
+            except Exception as error:
+                # Any error, not only OSError: a missing scripts folder raised
+                # Refused here, and no event of any forge was handled. The
+                # marker stays, so the pause keeps its time.
+                print(f"  classifier-currency: pause state UNKNOWN ({error})", file=sys.stderr)
+                rc = CANNOT_TELL
         reported = pe.malformed_seen(a.root)
         for lid, problem in problems:
             if lid in reported:
@@ -10969,7 +10980,7 @@ def _drain_events(a, discovery=None) -> int:
                             ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
                             reviews=_landing_reviews(a, ev, cfg),
                             checkout=_spawn_checkout({"repo": ev["repo"]}),
-                            records=pe.ledger_path(a.root).parent / "pr-risk-records")
+                            records=records_dir)
                     elif providers.for_record(ev).native_landing:
                         from .forge_lifecycle import land
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
@@ -25654,6 +25665,9 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
     snapshot = {}
 
     tracker = _tracker(a)
+    if hasattr(tracker, "extra_repos"):
+        # An unreadable extra store only prints a line; refill demand must know.
+        tracker.skipped_stores = set()
 
     def tracker_call(operation, *args, **kwargs):
         # This pass owns its tracker. Remote backends use its timeout for
@@ -25752,7 +25766,17 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
             log=lambda msg: print(f"  {msg}", file=sys.stderr))
         return checker.sweep(candidates)
 
+    def refill_demand(rows, stamp):
+        from . import refill_demand as demand
+        if getattr(tracker, "skipped_stores", None):
+            raise cv.Unknown("ready items of an extra store were not read")
+        return demand.evidence(
+            root, rows, cfg.ephemeral, stamp=stamp,
+            sources=forges.inventory(cfg.velocity_repos).values(), open_heads=forges.open_heads,
+            forge_token=_recruit_forge_token(cfg.ephemeral, cfg))
+
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
+                         refill_demand=refill_demand,
                          repo_events=forges.repo_events, live_jobs=live,
                          repo_work=lambda source, at, previous: forges.repo_work(
                              source, at, previous, cfg.ephemeral.forge_hold_labels if cfg.ephemeral else {}),
