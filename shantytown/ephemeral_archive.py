@@ -217,6 +217,9 @@ def keep_reason(root, rec: dict, now: float, *, over=frozenset()) -> str | None:
     if comment.get("state") in ("queued", "posting"):
         # The controller posts queued verdict comments from hot records only.
         return VERDICT_COMMENT_PENDING
+    if rec.get("held_changes") == eph.HELD_QUEUED:
+        # The controller reads the draft, and tells its owner, from hot records only.
+        return "held draft notice pending"
     # The replacement ticket owns delivery. No result event is emitted
     # for the abandoned launch whose record proved worktree ownership.
     handoff = rec.get("requeued_as") and eph.launch_requeued(rec["result"])

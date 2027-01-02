@@ -20,6 +20,8 @@ from test_review_changes_binding import OLD, ReviewForge, a_for
 
 from shantytown import cli, ephemeral as eph, notice_bundle
 from shantytown.events import FilesEvents
+from shantytown.recruit import REQUESTER
+from shantytown.review_handoff import RECRUIT
 from shantytown.stop_event import pending_for_stop
 
 CARDS = {"lead": _Card("lead", "lead"), "boss": _Card("boss", "administrator")}
@@ -106,6 +108,8 @@ def test_an_undelivered_wake_leaves_the_event_for_the_next_stop(tmp_path):
     ({}, {"boss"}),                            # the requesting lead is down
     ({"spawned_by": "gone"}, {"lead", "boss"}),  # not on the roster
     ({"spawned_by": "operator"}, {"lead", "boss"}),
+    # The review that a finished held draft asked for by itself.
+    ({"spawned_by": REQUESTER, "recruit": dict(RECRUIT)}, {"lead", "boss"}),
     ({"spawned_by": "boss"}, {"lead", "boss"}),
 ])
 def test_no_live_requester_falls_back_to_the_administrator(tmp_path, fields, up):
@@ -380,3 +384,15 @@ def test_the_reap_pass_runs_the_queued_reading(tmp_path, queued, monkeypatch):
     monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg: lambda path: queued.row)
     cli._spawn_reap(a_for(tmp_path), quiet=True)
     assert len(d.saved("lead")) == 1
+
+
+def test_a_queued_reading_keeps_the_record_hot(tmp_path, queued):
+    """The reap pass reads hot records only: an archived one is never told."""
+    from shantytown import ephemeral_archive as archive
+    rec, d = queued.start()
+    later = NOW + 10 * archive.ARCHIVE_AFTER_S
+    assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), later) == \
+        "held draft notice pending"
+    queued.sweep()
+    assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), later) != \
+        "held draft notice pending"
