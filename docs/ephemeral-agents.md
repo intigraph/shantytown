@@ -5589,6 +5589,23 @@ the shared controller ledger lock. At report handling or the next tend pass, the
 supervisor checks the job, repository, PR, branch, local HEAD and fresh remote
 head against its ledger before recording the publication under the ledger lock.
 A mismatched receipt is retained for inspection without changing the ledger.
+
+A damaged receipt holds only its own job. Damaged means that the file is empty,
+cut off, too large, of the wrong types, not a regular file, or names another job,
+repository or pull request. The reap pass then prints
+`<job>: publication UNKNOWN: <reason>; receipt file and slot retained`, goes on
+with the other jobs, and `st agent spawn --reap` exits with "cannot tell". It does
+not count the job as published, does not change or remove the file, and looks again
+in the next pass. The reap pass does not end such a job, also when its pane is gone
+or its deadline has passed. The job's own report, its Stop hook and
+`st agent spawn --stop <job>` still end it. An administrator therefore reads the
+file, then repairs it or stops the job. A sound receipt that the forge does not
+confirm holds nothing: the pass prints `publication receipt retained` and the job
+ends by the normal rules.
+
+Any other error while the pass handles one job is contained in the same way. The
+pass prints `<job>: state UNKNOWN (<error>); left to a later pass` and goes on.
+
 The supervisor binds the remote head it re-reads, not the job's cached receipt
 head. A job may push again after its tested head, for example a docs commit
 after the fix. When the remote head fast-forwards from the receipt head and is
