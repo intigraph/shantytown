@@ -1003,7 +1003,7 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
     files that can match are opened; hot records are all returned, or those that
     `only(record)` accepts. `only` must not change the record it is shown.
-    `unreadable`, when given, receives the name of each hot record left out."""
+    `unreadable`, when given, receives the name of each record left out."""
     out, shared = [], _PARSED.get() is not None and not ended
     hot = set() if include_archive else None
     for p, rec, error in _hot_records(root, ended):
@@ -1026,11 +1026,15 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
             unreadable.append(p.stem)
     if hot is not None:
         from .ephemeral_archive import archived_records
-        for rec in archived_records(root, where):
+        missed = None if unreadable is None else []
+        for rec in archived_records(root, where, unreadable=missed):
             if isinstance(name := rec.get("name"), str) and name in hot:
                 continue
             if only is None or only(rec):
                 out.append(rec)
+        # A row whose file has not moved yet names a record already read here.
+        if missed:
+            unreadable.extend(name for name in missed if name not in hot)
     return out
 
 
@@ -2813,7 +2817,7 @@ def write_kept(path: Path, ticket: dict) -> None:
 
 
 def dropped(root, now: float, within: float = DROPPED_VISIBLE_S, *,
-            include_retries=False) -> list[dict]:
+            include_retries=False, strict=False) -> list[dict]:
     """Tickets dropped in the last `within` seconds, newest first, so --list
     shows a ticket that failed instead of letting it vanish (aegis-za4f.16)."""
     out = []
@@ -2821,6 +2825,8 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S, *,
         try:
             t = json.loads(p.read_text())
         except (OSError, ValueError):
+            if strict:
+                raise
             continue
         if now - (t.get("dropped_at") or 0) <= within or (include_retries and t.get("startup_retry")):
             out.append(t)
