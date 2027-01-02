@@ -10855,12 +10855,29 @@ def _drain_events(a, discovery=None) -> int:
             github_ids = {e["event_id"] for e in pr_only}
             events = [e for e in events if e["event_id"] not in github_ids or pe.scope(e) in order]
             pr_only = [e for e in pr_only if e["repo"] in selected_repos]
+        read = discovery.read if discovery else _gh_json
+        listed = {}
+
+        def discovery_read(path, *args):
+            rows = read(path, *args)
+            repo, sep, _ = path.removeprefix("repos/").partition("/pulls?state=open&")
+            if sep and isinstance(rows, list):
+                listed.setdefault(repo, []).extend(rows)
+            return rows
         repairs, discovery_problems = pr_triage.discover(
-            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time(),
+            pr_only, gh=discovery_read, now=time.time(),
             **({"selected": order} if discovery else {}))
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
+        # Before the review history is read below, so that a reopened step keeps
+        # its round cap. Discovery listed these PRs anyway: no extra forge read.
+        for ev in pe.closed_reopens(settled, pr_only, listed):
+            print(f"  reopened {ev['job']} {ev['repo']}#{ev['pr']}@{ev['head'][:12]}: "
+                  "the PR is open again at this head")
+            if not a.dry_run:
+                pe.settle(a.root, ev, pe.PR_REOPENED, time.time(), "listed open at the same head")
+            del settled[ev["event_id"]]
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
                                            and not pe.is_ready_work(e)] + repairs)
         landing_repairs = pe.landing_repairs(settled, observed_heads)
@@ -11062,7 +11079,7 @@ def _drain_events(a, discovery=None) -> int:
             # before review-round caps, with no LLM job or respawn path.
             review_detail = {}
             from .forge_lifecycle import api as lifecycle_api
-            from .pr_auto_merge import ReviewRequired, capture_execution
+            from .pr_auto_merge import ClosedUnmerged, ReviewRequired, capture_execution
             execution = None
             if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
                     _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
@@ -11105,6 +11122,9 @@ def _drain_events(a, discovery=None) -> int:
                         pe.settle(a.root, ev, "admitted", time.time(), receipt,
                                   execution=execution.receipt(_state) if execution else None)
                     counts["admitted"] += 1
+                    continue
+                except ClosedUnmerged as error:
+                    _drain_event_pr_closed(a, pe, ev, label, counts, error)
                     continue
                 except ReviewRequired as error:
                     # Reuse review admission so replay, caps and stale-head
@@ -11183,6 +11203,9 @@ def _drain_events(a, discovery=None) -> int:
                     print("  " + receipt)
                 except Exhausted:
                     raise
+                except ClosedUnmerged as error:
+                    _drain_event_pr_closed(a, pe, ev, label, counts, error)
+                    continue
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
@@ -12321,6 +12344,15 @@ def _drain_event_review_awaited(a, pe, ev, label, refused, counts, why) -> None:
     timed = refused.pop(ev["event_id"], None) is not None
     if timed or pe.review_waits(a.root).get(ev["event_id"]) != why[:300]:
         pe.settle(a.root, ev, pe.REVIEW_AWAITED, time.time(), why)
+
+
+def _drain_event_pr_closed(a, pe, ev, label, counts, why) -> None:
+    """Settle an event whose PR is proved closed and unmerged at its own head.
+    `pe.closed_reopens` offers it again when the PR is open at that head."""
+    if not a.dry_run:
+        pe.settle(a.root, ev, pe.PR_CLOSED, time.time(), str(why))
+    counts["superseded"] += 1
+    print(f"  closed {label}: {why}; not offered again unless it reopens at this head")
 
 
 def _drain_event_hold_seconds(ev, start, end) -> float | None:
