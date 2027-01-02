@@ -154,9 +154,10 @@ _CHECKSUM_PRINTF = re.compile(
 
 # Structured release pins are public integrity data. Require a named checksum
 # field; generic checksum names also need nearby artifact evidence.
-_ARTIFACT_FIELD = re.compile(
+_ARTIFACT_FIELD, _REMOTE_FIELD = (re.compile(
     r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
-    r'(?:artifact|file|url|tag|ref|version)["\']?\s*[:=]\s*[^\s#},]+', re.I)
+    rf'(?:{names})["\']?\s*[:=]\s*[^\s#}},]+', re.I)
+    for names in ("artifact|file|url|tag|ref|version", "artifact|url|tag|ref|version"))
 _RELEASE_URL = re.compile(r'^\s*https://[^\s/]+/[^\s]*releases/[^\s]+\s*$', re.I)
 _ARTIFACT_CHECKSUM = re.compile(
     r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
@@ -164,14 +165,21 @@ _ARTIFACT_CHECKSUM = re.compile(
     r'["\']?(?P<digest>[a-f0-9]{64})["\']?(?=\s*(?:[,}#]|$))', re.I)
 
 
-def _artifact_checksums(text):
+def _artifact_checksums(text, *, file_evidence=True):
+    """Checksum fields with artifact evidence beside them.
+
+    Any text in a `file` field used to admit any value next to it. Callers whose
+    source type has a proof of the file's bytes pass file_evidence=False. The
+    other fields can name things outside the repository, where no bytes can be
+    compared, so they still count as they are."""
+    field = _ARTIFACT_FIELD if file_evidence else _REMOTE_FIELD
     spans = set()
     lines = text.split('\n')
     offset = 0
     for index, line in enumerate(lines):
         nearby = lines[max(0, index - 1):index + 2]
         # Comments cannot supply the evidence for admitting an opaque value.
-        artifact = any(_ARTIFACT_FIELD.search(part.split('#', 1)[0])
+        artifact = any(field.search(part.split('#', 1)[0])
                        or _RELEASE_URL.fullmatch(part) for part in nearby)
         for pin in _ARTIFACT_CHECKSUM.finditer(line.split('#', 1)[0]):
             if re.search(r'token|secret|key|password|credential|auth', pin['key'], re.I):
@@ -306,7 +314,7 @@ def test_path(path):
             and "tests" in parts[:-1])
 
 
-def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False, spans=False):
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False, file_evidence=True, spans=False):
     """Return token locations without retaining matched text.
 
     With spans=True each hit is (field, kind, start, end) so redact() can
@@ -336,7 +344,8 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
-        asserted = (_asserted_checksums(text) | _artifact_checksums(text) | _iri_checksums(text)
+        asserted = (_asserted_checksums(text) | _iri_checksums(text)
+                    | _artifact_checksums(text, file_evidence=file_evidence)
                     if release_checksums else set())
         for match in (_BARE_ITEM.finditer(text) if public else ()):
             line = text.count("\n", 0, match.start()) + 1
@@ -854,7 +863,8 @@ def _release_lines(read, commit, path, proof, item_exists):
 # A commit that changes a fixture usually changes only the sha256 line of the
 # object that names it. The added line alone then held an opaque digest and the
 # correct update was refused. The tree being published holds both halves, so
-# prove the pair there; a reading with any doubt in it leaves the refusal.
+# prove the pair there; a reading with any doubt in it leaves the refusal. In
+# these source types the same proof is the only way a `file` field counts.
 _PROOF_LIMIT = 1 << 20
 _PIN_SOURCES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json")
 _JS_STRING = re.compile(r"""'(?:[^'\\\n]|\\[\s\S])*+'|"(?:[^"\\\n]|\\[\s\S])*+\"""")
@@ -1092,7 +1102,10 @@ def _fixture_prover(read):
         if (digest is None or not file.isprintable() or "\\" in file
                 or any(part in {"", ".", ".."} for part in file.split("/"))):
             return False
-        return once(checksum, tree, file) == digest
+        # A vendored manifest counts from its own folder. Both places are in the
+        # published tree, so a match in either shows that the value is public.
+        beside = str(PurePosixPath(path).parent / file)
+        return any(once(checksum, tree, name) == digest for name in (file, beside))
 
     return proved
 
@@ -1193,6 +1206,7 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
              workflow_checksums=workflow, release_checksums=path not in proofs,
              public=public, test_vectors=test_path(path),
              lockfile_checksums=lockfile_kind(path),
+             file_evidence=not path.endswith(_PIN_SOURCES),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         hits = [hit for hit in hits
                 if not (hit[1] == "digest" and (

@@ -1086,8 +1086,9 @@ retain the usual checks. Configured denylist patterns still apply.
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
 field (or a release URL) occurs on the same or immediately adjacent line in
-that hunk. Fields ending in `_sha256`, `_sha` or `_digest` need no nearby
-artifact evidence, unless the field name contains `token`, `secret`, `key`,
+that hunk. In the source types listed below, a `file` field is no such evidence:
+it counts only for a `sha256` field that the published tree proves. Fields ending
+in `_sha256`, `_sha` or `_digest` need no nearby artifact evidence, unless the field name contains `token`, `secret`, `key`,
 `password`, `credential` or `auth`. Content-addressed IRIs also admit a digest
 immediately after `-`, `:` or `/`: angle-bracketed IRIs with a scheme, URNs
 and HTTP(S) URLs must contain no whitespace. Bare digests and credential
@@ -1137,13 +1138,16 @@ when its exact position in the committed post-image is the expected argument
 of that complete assertion. Unreadable post-images grant no exception. These
 exceptions do not apply to commit messages or PR metadata; other assignments,
 prose, comments and configured denylist matches still refuse.
-A change to only the `sha256` value of an object that also names its `file` is
-admitted when the published tree proves the pair: the index for a commit in
+The `sha256` value of an object that also names its `file` is admitted, whether
+both lines are new or only the checksum changed, when the published tree proves
+the pair: the index for a commit in
 progress, and each commit's own tree for a range, never the working directory.
 This covers `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts` and `.json` sources. The
 object must have exactly one `file` and one `sha256` field, both plain string
 literals, with no spread, computed or escaped key, and no enclosing object may
-name either field. `file` is a plain path from the repository root to one regular
+name either field. `file` is a plain relative path without `.` or `..` parts. It
+is read in two places and no other: from the repository root, then from the folder
+of the source file, as a vendored manifest counts. One of the two must be a regular
 file of at most 1 MiB of UTF-8 text with LF endings whose exact bytes have that
 SHA-256. A link, a missing or untracked file, another checksum, an unreadable tree
 or source that cannot be read without doubt grants no exception. Only that one
@@ -1151,6 +1155,12 @@ digest position is admitted; every other finding on the line still refuses. A
 merge in progress is judged by its merged index, and a renamed file by its new
 path. In a range a later commit cannot prove an earlier one: change the fixture in
 the same commit as its checksum, or before it.
+This proof has limits. In these source types a checksum beside an `artifact`, `url`,
+`tag`, `ref` or `version` field or a release URL, and a field ending in `_sha256`,
+`_sha` or `_digest`, is still admitted without a check of any bytes, also when a
+`file` field stands beside it: those can name things outside the repository, where
+nothing can be proved. In every other file type a `file` field is still evidence
+with any text in it. Review such values by hand.
 Added lines in a file under a directory named `tests` (at any depth, such as
 `tests/vectors.json` or `crates/core/tests/vectors.rs`) may carry 64-hex values,
 so shared SHA-256 test vectors can publish. The same value in any other file, a

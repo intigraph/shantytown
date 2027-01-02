@@ -113,6 +113,111 @@ def test_other_plain_forms_are_proved(repo, path, template):
     repo.check()
 
 
+def both_new(repo, path, text, **files):
+    """Stage a source and files that the base does not have."""
+    for name, content in files.items():
+        repo.add(name, content)
+    repo.add(path, text)
+
+
+PAIR = f"export const pin = {{\n  file: 'data.json',\n  sha256: '{digest(NEW)}',\n}};\n"
+LINE = f"export const pin = {{ file: 'data.json', sha256: '{digest(NEW)}' }};\n"
+JSON_PAIR = f'{{\n  "file": "data.json",\n  "sha256": "{digest(NEW)}"\n}}\n'
+
+
+@pytest.mark.parametrize("path,text", [
+    *((f"vendor/lib/pin{suffix}", PAIR) for suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")),
+    ("vendor/lib/pin.ts", LINE), ("vendor/lib/pin.json", JSON_PAIR),
+])
+def test_new_file_field_needs_the_proof(repo, path, text):
+    """Any text in a new file field used to admit any value beside it."""
+    both_new(repo, path, text.replace(digest(NEW), FOREIGN), **{"data.json": NEW, "vendor/lib/data.json": OLD})
+    repo.check("digest at ")
+
+
+def test_checksum_key_beside_a_file_has_no_proof(repo):
+    """Only sha256 says which bytes to compare, so the right value refuses too."""
+    both_new(repo, "vendor/lib/pin.ts", PAIR.replace("sha256", "checksum"), **{"data.json": NEW})
+    repo.check("digest at 3:14")
+
+
+@pytest.mark.parametrize("files", [
+    {"data.json": NEW},
+    {"vendor/lib/data.json": NEW},
+    {"data.json": NEW, "vendor/lib/data.json": OLD},
+    {"data.json": OLD, "vendor/lib/data.json": NEW},
+], ids=["root", "folder", "root-of-both", "folder-of-both"])
+@pytest.mark.parametrize("path,text", [
+    ("vendor/lib/pin.ts", PAIR), ("vendor/lib/pin.mjs", LINE), ("vendor/lib/pin.json", JSON_PAIR)])
+def test_root_and_source_folder_are_the_two_places(repo, files, path, text):
+    both_new(repo, path, text, **files)
+    repo.check()
+
+
+@pytest.mark.parametrize("name,place", [
+    ("data.json", "vendor/other/data.json"), ("data.json", "vendor/data.json"),
+    ("data.json", "vendor/lib/deep/data.json"), ("../data.json", "vendor/data.json"),
+    ("./data.json", "vendor/lib/data.json"), ("../lib/data.json", "vendor/lib/data.json"),
+])
+def test_no_third_place_is_read(repo, name, place):
+    both_new(repo, "vendor/lib/pin.ts", PAIR.replace("data.json", name), **{place: NEW})
+    repo.check("digest at 3:12")
+
+
+@pytest.mark.parametrize("state", ["untracked", "unstaged", "link"])
+def test_file_in_the_source_folder_must_be_in_the_tree(repo, state):
+    both_new(repo, "vendor/lib/pin.ts", PAIR)
+    if state == "unstaged":
+        repo.add("vendor/lib/data.json", OLD)
+    if state == "link":
+        repo.add("vendor/real.json", NEW)
+        (repo.root / "vendor/lib/data.json").symlink_to("../real.json")
+        repo.git("add", "--", "vendor/lib/data.json")
+    else:
+        repo.write("vendor/lib/data.json", NEW)
+    repo.check("digest at 3:12")
+
+
+@pytest.mark.parametrize("refused,value", [(None, None), ("digest at 1:13", FOREIGN)])
+def test_checksum_only_change_is_proved_from_the_source_folder(repo, refused, value):
+    repo.pinned(PLAIN.replace(FIXTURE, "data.json"), path="vendor/lib/pin.ts",
+                fixture="vendor/lib/data.json", value=value)
+    repo.check(refused)
+
+
+@pytest.mark.parametrize("path,fields", [
+    *(("vendor/lib/pin.ts", f"{name}: 'x', sha256: '{FOREIGN}'")
+      for name in ("url", "tag", "ref", "version", "artifact")),
+    ("vendor/lib/pin.ts", f"file: 'x', url: 'y', sha256: '{FOREIGN}'"),
+    *(("vendor/lib/pin.ts", f"{key}: '{FOREIGN}'") for key in ("tool_sha256", "tool_sha", "tool_digest")),
+    ("vendor/lib/pin.ts", f"file: 'x', tool_sha256: '{FOREIGN}'"),
+    # No proof reads these types, so their file field counts as before.
+    *((f"vendor/lib/pin.{suffix}", f"file: 'x', sha256: '{FOREIGN}'") for suffix in ("py", "jsx", "yaml")),
+])
+def test_evidence_that_cannot_be_proved_here_still_counts(repo, path, fields):
+    both_new(repo, path, f"pin = {{ {fields} }}\n")
+    repo.check()
+
+
+@pytest.mark.parametrize("place", ["data.json", "vendor/lib/data.json"])
+def test_new_pair_in_a_range_is_judged_by_its_own_tree(repo, place):
+    base = repo.git("rev-parse", "HEAD")
+    both_new(repo, "vendor/lib/pin.ts", PAIR)
+    early = repo.commit("pair first")
+    repo.add(place, NEW)
+    head = repo.commit("file second")
+    with pytest.raises(guard.Refused, match="digest at 3:12"):
+        guard.commits(repo.git, base, head)
+    guard.commits(repo.git, early, head)
+    repo.git("reset", "-q", "--hard", base)
+    repo.add(place, NEW)
+    repo.commit("file first")
+    both_new(repo, "vendor/lib/pin.ts", PAIR)
+    repo.commit("pair second")
+    repo.add(place, OLD)
+    guard.commits(repo.git, base, repo.commit("file again"))
+
+
 def test_executable_fixture_is_a_regular_file(repo):
     repo.pinned()
     (repo.root / FIXTURE).chmod(0o755)
