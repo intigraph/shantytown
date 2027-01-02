@@ -984,7 +984,7 @@ def _literal_pin(entries):
 def _names_pin_field(entries):
     """Whether an enclosing object could claim the checksum or the file too."""
     return any(token[0] in {"word", "string"} and (token[1] or "").casefold() in _PIN_FIELDS
-               and (len(entry) == 1 or entry[index + 1:] and entry[index + 1][:2] == ("punct", ":"))
+               and (len(entry) == 1 or index + 1 < len(entry) and entry[index + 1][:2] == ("punct", ":"))
                for entry in entries for index, token in enumerate(entry))
 
 

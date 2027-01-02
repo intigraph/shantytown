@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 import hashlib
 import subprocess
+import time
 
 import pytest
 
@@ -360,6 +361,19 @@ def test_patch_line_must_be_the_post_image_line(repo):
 def test_deeply_nested_source_is_read_in_one_pass():
     """Keeping every ancestor of every object needed gigabytes for this text."""
     assert guard._fixture_pins("{a:" * 100_000 + "1" + "}" * 100_000) == {}
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("claim,refused", [("", None), ("  file: 1,\n", "digest at 1:13")])
+def test_many_field_words_in_one_object_are_read_in_one_pass(repo, claim, refused):
+    """Copying the rest of the entry for each word took quadratic time."""
+    words = "const all = {\n  n: " + "file + " * 40_000 + "file,\n" + claim + "  cases: "
+    repo.pinned(PLAIN.replace("const cases = ", words).replace("];\n", "]};\n"))
+    started = time.process_time()
+    with pytest.raises(guard.Refused, match=refused) if refused else nullcontext():
+        guard.staged(repo.git, "update", public=True)
+    assert time.process_time() - started < 2
+    repo.check(refused)
 
 
 def test_foreign_digest_cannot_borrow_a_proved_position(repo):
