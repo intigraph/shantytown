@@ -164,6 +164,117 @@ def test_no_third_place_is_read(repo, name, place):
     repo.check("digest at 3:12")
 
 
+def check_wrong_then_right(repo, path, text=PAIR):
+    """A foreign value refuses, the right one passes, each newly added."""
+    base = repo.git("rev-parse", "HEAD")
+    for value, refused in ((FOREIGN, "digest at "), (digest(NEW), None)):
+        repo.git("reset", "-q", "--hard", base)
+        both_new(repo, path, text.replace(digest(NEW), value), **{"data.json": NEW})
+        repo.check(refused)
+
+
+@pytest.mark.parametrize("name", [
+    "pin\u00e9.ts", 'p"in.ts', "p\\in.ts", 'p "\u00e9.ts', "pin\x0c.ts", "pin.TS", "pin.Mjs"])
+def test_source_name_in_any_spelling_needs_the_proof(repo, name):
+    """Git quotes some names, and a quoted or capital name kept the older rule."""
+    check_wrong_then_right(repo, "vendor/lib/" + name)
+
+
+def test_json_name_in_capitals_needs_the_proof(repo):
+    check_wrong_then_right(repo, "vendor/lib/pin.JSON", JSON_PAIR)
+    both_new(repo, "vendor/lib/not.JSON", PAIR, **{"data.json": NEW})
+    repo.check("digest at 3:12")
+
+
+SETTINGS = [("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("diff.dstPrefix", "z/"),
+            ("color.ui", "always"), ("color.diff", "always")]
+
+
+@pytest.mark.parametrize("name", ["pin.ts", "pin\u00e9.ts"])
+@pytest.mark.parametrize("key,value", SETTINGS)
+def test_git_settings_do_not_hide_the_source(repo, key, value, name):
+    repo.git("config", key, value)
+    check_wrong_then_right(repo, "vendor/lib/" + name)
+
+
+@pytest.mark.parametrize("key,value", SETTINGS)
+def test_git_settings_do_not_hide_the_source_in_a_merge(repo, key, value):
+    main = repo.git("branch", "--show-current")
+    repo.git("switch", "-qc", "side")
+    repo.add("side", "side\n")
+    repo.commit("side")
+    repo.git("switch", "-q", main)
+    repo.add("main", "main\n")
+    repo.commit("main")
+    repo.git("config", key, value)
+    repo.git("merge", "--no-commit", "--no-ff", "side")
+    both_new(repo, "vendor/lib/pin.ts", PAIR.replace(digest(NEW), FOREIGN), **{"data.json": NEW})
+    with pytest.raises(guard.Refused, match="digest at 3:12"):
+        guard.staged(repo.git, "merge", public=True)
+    repo.add("vendor/lib/pin.ts", PAIR)
+    guard.staged(repo.git, "merge", public=True)
+
+
+def test_unquoted_separator_does_not_cut_the_source_name(repo):
+    """Half of this name has no source type, and the file would lose its rule."""
+    repo.git("config", "core.quotePath", "false")
+    check_wrong_then_right(repo, "vendor/lib/pin\u2028.ts")
+
+
+def test_git_settings_do_not_join_separate_hunks(repo):
+    """Lines with an unchanged line between them are not beside each other."""
+    text = "pin = {{\n  {}: 'x',\n  'n': 1,\n  'sha256': '{}',\n}}\n"
+    repo.add("pin.py", text.format("'old'", "none"))
+    repo.commit("old")
+    repo.git("config", "diff.interHunkContext", "5")
+    repo.add("pin.py", text.format("'file'", FOREIGN))
+    repo.check("digest at 1:14")
+
+
+def test_git_settings_do_not_skip_a_root_commit(repo):
+    """A branch whose first parent line starts anew adds a root to the range."""
+    base = repo.git("rev-parse", "HEAD")
+    repo.git("config", "log.showRoot", "false")
+    repo.git("switch", "-q", "--orphan", "anew")
+    repo.add("note.txt", FOREIGN + "\n")
+    repo.commit("root")
+    repo.git("merge", "-q", "--allow-unrelated-histories", "-m", "merge", base)
+    with pytest.raises(guard.Refused, match="digest at 1:1"):
+        guard.commits(repo.git, base, repo.git("rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("fields", [
+    f"file: 'data.json', sha256: '{FOREIGN}'", f"tag: 'x', sha256: '{FOREIGN}'", f"tool_sha256: '{FOREIGN}'"])
+@pytest.mark.parametrize("header", ["+++ vendor/lib/pin.ts", '+++ "b/vendor/lib/pin.ts', '+++ "b/vendor/\\9.ts"'])
+def test_no_evidence_counts_for_an_unknown_path(repo, fields, header):
+    """An unreadable header must not be the way to the widest rule."""
+    def unknown(*args):
+        out = repo.git(*args)
+        return out.replace("+++ b/vendor/lib/pin.ts", header) if "--unified=0" in args else out
+
+    repo.add("vendor/lib/pin.ts", "const plain = 1;\n")
+    repo.check(read=unknown)
+    repo.add("vendor/lib/pin.ts", f"const pin = {{ {fields} }};\n")
+    repo.check("digest at ", read=unknown)
+
+
+def test_quoted_name_keeps_the_exceptions_of_its_real_path(repo):
+    repo.add("tests/vector\u00e9.txt", FOREIGN + "\n")
+    repo.add("caf\u00e9/uv.lock", f'sdist = {{ hash = "sha256:{FOREIGN}" }}\n')
+    repo.check()
+    repo.add("caf\u00e9/other.lock", f'sdist = {{ hash = "sha256:{FOREIGN}" }}\n')
+    repo.check("digest at ")
+
+
+@pytest.mark.parametrize("header,path", [
+    ("b/a b.ts\t", "a b.ts"), ('"b/\\303\\251\\t\\"\\\\.ts"', '\u00e9\t"\\.ts'),
+    ('"b/\\351.ts"', "\udce9.ts"), ("/dev/null", ""), ("", ""), ('"', ""), ('"b/a', ""),
+    ('"b/a\\"', ""), ('"b/\\400.ts"', ""), ('"b/a"b"', ""), ('"a/x.ts"', ""), ("x.ts", ""),
+])
+def test_patch_path_is_the_real_name_or_unknown(header, path):
+    assert guard._patch_path(header) == path
+
+
 @pytest.mark.parametrize("state", ["untracked", "unstaged", "link"])
 def test_file_in_the_source_folder_must_be_in_the_tree(repo, state):
     both_new(repo, "vendor/lib/pin.ts", PAIR)

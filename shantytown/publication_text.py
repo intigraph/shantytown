@@ -489,6 +489,15 @@ def inventory_digests(read, commit):
         return ()
 
 
+# The author's Git settings must not decide what is scanned. A changed prefix hid
+# the path and with it the rules for that file, wider hunks put lines beside each
+# other that are not, and forced color or a skipped root hid every added line.
+# core.quotePath has no option here, so _patch_path reads both of its forms.
+_PATCH_OPTIONS = ("--unified=0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
+                  "--no-color", "--no-relative", "--submodule=short",
+                  "--no-ext-diff", "--no-textconv", "--no-renames")
+
+
 def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge="github",
             public_base=None):
     """Scan branch-authored messages and additions, excluding imported history."""
@@ -507,8 +516,7 @@ def commits(read, base, head, *, item_exists=None, public=True, repo=None, forge
         messages = read("log", *options, "--format=%B%x00", span)
         # Forcing text makes binary assets fail the caller's UTF-8 decode.
         patch = read("log", "--first-parent", "--diff-merges=off", "--format=%H",
-                     "--patch", "--unified=0",
-                     "--no-ext-diff", "--no-textconv", "--no-renames", span)
+                     "--root", "--patch", *_PATCH_OPTIONS, span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
     item_exists = item_exists or item_checker()
@@ -527,14 +535,13 @@ def staged(read, message, *, public, repo=None, forge="github"):
     """Use Git's index (including an alternate index for a partial commit)."""
     item_exists = item_checker()
     scan([("commit message", message)], item_exists=item_exists, public=public)
-    options = ("--unified=0", "--no-ext-diff", "--no-textconv", "--no-renames")
-    patch = read("diff", "--cached", *options)
+    patch = read("diff", "--cached", *_PATCH_OPTIONS)
     merging = _merge_heads(read)
     if merging:
         # A merge's index differs from HEAD by everything the other side already
         # published, so merging main into a stale PR was refused for main's own
         # changelog lines. Only lines new to every parent are this commit's work.
-        patch = _common_additions([patch] + [read("diff", "--cached", *options, parent)
+        patch = _common_additions([patch] + [read("diff", "--cached", *_PATCH_OPTIONS, parent)
                                              for parent in merging])
     # The empty revision makes post-image reads use :path from the same index.
     _scan_patch(read, patch, "", item_exists=item_exists, public=public, merging=merging,
@@ -552,10 +559,39 @@ def _merge_heads(read):
     return heads
 
 
+def _patch_lines(patch):
+    """splitlines(), but a `+++ ` line stays whole.
+
+    With core.quotePath off a name can hold a separator such as U+2028, and the
+    first half of a name is the path of another file."""
+    for line in patch.split("\n"):
+        yield from [line] if line.startswith("+++ ") else line.splitlines() or [""]
+
+
+_QUOTED_BYTE = re.compile(rb'\\([0-3][0-7]{2}|[abtnvfr"\\])')
+_QUOTED_NAME = re.compile(rb'(?:[^"\\]|' + _QUOTED_BYTE.pattern + rb')*')
+_QUOTED_CONTROL = dict(zip(b"abtnvfr", b"\a\b\t\n\v\f\r"))
+
+
+def _patch_path(header):
+    """The real path in the text after `+++ `, or "" when it is not known."""
+    # Git ends a name that has a space with a tab, outside the quotes.
+    name = header.removesuffix("\t")
+    if name.startswith('"'):
+        quoted = name[1:-1].encode("utf-8", "surrogateescape")
+        if len(name) < 2 or name[-1] != '"' or not _QUOTED_NAME.fullmatch(quoted):
+            return ""
+        name = _QUOTED_BYTE.sub(
+            lambda part: bytes([int(part[1], 8) if len(part[1]) == 3
+                                else _QUOTED_CONTROL.get(part[1][0], part[1][0])]),
+            quoted).decode("utf-8", "surrogateescape")
+    return name[2:] if name.startswith("b/") else ""
+
+
 def _added_lines(patch):
     """Map each file header to its added post-image lines in a --unified=0 patch."""
     added, header, number = {}, None, 0
-    for line in patch.splitlines():
+    for line in _patch_lines(patch):
         if line.startswith("diff --git "):
             header = None
         elif header is None and line.startswith("+++ "):
@@ -867,6 +903,13 @@ def _release_lines(read, commit, path, proof, item_exists):
 # these source types the same proof is the only way a `file` field counts.
 _PROOF_LIMIT = 1 << 20
 _PIN_SOURCES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json")
+
+
+def _pin_source(path):
+    """Whether the proof reads this type. pin.TS is the same source as pin.ts."""
+    return path.lower().endswith(_PIN_SOURCES)
+
+
 _JS_STRING = re.compile(r"""'(?:[^'\\\n]|\\[\s\S])*+'|"(?:[^"\\\n]|\\[\s\S])*+\"""")
 _JS_TEMPLATE = re.compile(r"(?:[^`\\$]|\\[\s\S]|\$(?!\{))*+(`|\$\{)")
 _JS_REGEX = re.compile(r"/(?:[^\\/\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*+\])++/\w*")
@@ -1078,7 +1121,7 @@ def _fixture_prover(read):
         # its line numbers, and can end a comment where this parser does not.
         if text.splitlines() != text.removesuffix("\n").split("\n"):
             raise ValueError("ambiguous lines")
-        if path.endswith(".json"):
+        if path.lower().endswith(".json"):
             json.loads(text)
         starts = [0]
         for line in lines:
@@ -1089,7 +1132,7 @@ def _fixture_prover(read):
         return hashlib.sha256(_tree_text(read, tree, path).encode("utf-8")).hexdigest()
 
     def proved(commit, path, value, number, column):
-        if not path.endswith(_PIN_SOURCES):
+        if not _pin_source(path):
             return False
         tree = once(tree_of, commit)
         found = tree and once(source, tree, path)
@@ -1202,11 +1245,13 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
         # Empty and binary additions can have a diff header but no +++ line.
         if pending_script:
             raise Refused("public publication refused: missing script lock post-image")
+        # No evidence counts without a path: the file could be one whose
+        # checksums need a proof. The other exceptions below each name a path.
         hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
-             workflow_checksums=workflow, release_checksums=path not in proofs,
+             workflow_checksums=workflow, release_checksums=bool(path) and path not in proofs,
              public=public, test_vectors=test_path(path),
              lockfile_checksums=lockfile_kind(path),
-             file_evidence=not path.endswith(_PIN_SOURCES),
+             file_evidence=not _pin_source(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         hits = [hit for hit in hits
                 if not (hit[1] == "digest" and (
@@ -1221,7 +1266,7 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
         numbers.clear()
         proven_literals.clear()
 
-    for line in patch.splitlines():
+    for line in _patch_lines(patch):
         if re.fullmatch(sha, line):
             flush()
             commit = line
@@ -1237,8 +1282,8 @@ def _scan_patch(read, patch, head, *, item_exists, public, repo=None, forge="git
             pending_script = public and line.endswith((".py.lock", '.py.lock"'))
         elif pending_script and line.startswith("deleted file mode "):
             pending_script = False
-        elif not in_hunk and line.startswith("+++ b/"):
-            path = line[6:].removesuffix("\t")
+        elif not in_hunk and line.startswith("+++ "):
+            path = _patch_path(line[4:])
             if path in proofs and path not in pin_lines:
                 raise Refused("publication refused: release path mismatch")
             if public and path.endswith(".py.lock"):
