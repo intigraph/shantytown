@@ -413,8 +413,8 @@ after that window. A longer gap also restarts consecutive observations.
 A failed read publishes
 `shantytown_crew_idle_ready_census_failure_timestamp_seconds{stage,reason}`
 with the failure time, until the next complete observation removes it. The
-stage is one of `setup`, `workers`, `anchors`, `continuations`, `leads`, `ready`,
-`admission` or `publish`. The reason is one of `timeout`, `partial`,
+stage is one of `setup`, `workers`, `jobs`, `anchors`, `continuations`, `leads`,
+`ready`, `admission` or `publish`. The reason is one of `timeout`, `partial`,
 `pane_unknown`, `unreadable`, `malformed`, `invalid` or `error`. The tend log
 line names the same pair, never exception text. The note lives in
 `notify/idle-work-failure.json`, apart from the retained census.
