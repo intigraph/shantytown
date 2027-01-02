@@ -54,6 +54,12 @@ class Vetoed(eph.Refused):
     """The veto read immediately before the mutation stands or is UNKNOWN."""
 
 
+class ClosedUnmerged(eph.Refused):
+    """The forge proves this exact PR and head closed and never merged, and this
+    call has written nothing. Only `_refuse_closed` raises it: a close read after
+    a write stays an ordinary refusal, since that write may have taken effect."""
+
+
 class ReviewRequired(eph.Refused):
     """Admission needs a review job for the pinned head."""
 
@@ -76,7 +82,7 @@ def observe(repo, pr, head, *, run, node_id, branch):
     return state, line
 
 
-def _read_node(repo, pr, head, *, run, node_id, branch):
+def _read_node(repo, pr, head, *, run, node_id, branch, before_write=False):
     owner, name = repo.split("/", 1)
     r = run(["gh", "api", "graphql", "-f", f"query={_QUERY}",
              "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"],
@@ -94,6 +100,10 @@ def _read_node(repo, pr, head, *, run, node_id, branch):
             or type(node.get("isInMergeQueue")) is not bool):
         raise eph.Refused("auto-merge read-back identity/head moved or is unproved")
     if node.get("state") == "CLOSED" and node.get("merged") is False:
+        if before_write and not node["isInMergeQueue"] and all(
+                key in node and node[key] is None
+                for key in ("mergedAt", "mergeCommit", "mergeQueueEntry", "autoMergeRequest")):
+            raise ClosedUnmerged("auto-merge PR is closed")
         raise eph.Refused("auto-merge PR is closed")
     if node.get("merged") is True:
         sha = (node.get("mergeCommit") or {}).get("oid")
@@ -109,6 +119,19 @@ def _read_node(repo, pr, head, *, run, node_id, branch):
             or (not node["isInMergeQueue"] and entry is not None)):
         raise eph.Refused("auto-merge queue read-back is inconsistent")
     return node
+
+
+def _refuse_closed(info, repo, pr, head, *, run, node_id, branch):
+    """Raise ClosedUnmerged when both forge reads prove it; call before any write.
+
+    A closed PR keeps its hold label, so as a plain refusal its event neither
+    expired nor settled, and every drain read it again. Both reads must agree
+    on the head, and every merge and queue field must be present and empty:
+    anything less stays an ordinary refusal, which the caller offers again."""
+    if (info.get("state") != "closed" or info.get("merged") is not False
+            or (info.get("head") or {}).get("sha") != head):
+        return
+    _read_node(repo, pr, head, run=run, node_id=node_id, branch=branch, before_write=True)
 
 
 def _observed_state(node, repo, pr, head):
@@ -338,6 +361,7 @@ def disarm(repo, pr, head, *, gh, reason, run=subprocess.run, dry_run=False):
 
     if (info.get("head") or {}).get("sha") != head or not re.fullmatch("[0-9a-f]{40}", head or ""):
         raise eph.Refused("auto-merge target head moved or is unproved")
+    _refuse_closed(info, repo, pr, head, run=run, node_id=node_id, branch=branch)
 
     def read_back():
         node = _read_node(repo, pr, head, run=run, node_id=node_id, branch=branch)
@@ -416,6 +440,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         and label["name"].casefold() in {"hold", "do-not-merge"} for label in labels)
     if held and serial_selected is not None:
         return "approved-waiting", "operator hold"
+    _refuse_closed(info, repo, pr, head, run=run, node_id=node_id, branch=branch)
     opened, kept = None, ""
     if review_release is not None and not dry_run and (held or info.get("draft") is not False):
         opened, kept = review_release.plan(info)
@@ -478,10 +503,21 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     admission_policy(repo, info, gh=gh)
     outer = veto
 
-    def veto():
-        # Read with the caller's veto, immediately before any arm or queue jump:
-        # a queue failure can land between the gate reads above and the mutation.
+    def standing():
+        # A queue failure can land between the gate reads above and the mutation.
         return queue_refusal(repo, pr, head, run=run) or (outer() if outer is not None else "")
+
+    def veto():
+        # Immediately before any arm or queue jump, labels included. Not before a
+        # review release: there the hold it is about to remove is still set.
+        if why := standing():
+            return why
+        current = gh(f"repos/{repo}/pulls/{pr}")
+        if (current.get("node_id") != node_id or current.get("number") != pr
+                or (current.get("head") or {}).get("sha") != head
+                or (current.get("base") or {}).get("ref") != branch):
+            return "the PR identity, head or base changed"
+        return eph.merge_label_refusal(current)
 
     def enable():
         from . import queue_jump
@@ -492,7 +528,6 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             state, line = read_back()
             if state != "unarmed":
                 return state, line
-            _vetoed(veto)  # before a queue jump too: it is an arm by another route
             note = ""
             if queue_jump.eligible(info, queue_policy, priority):
                 checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
@@ -507,14 +542,15 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                 if green:
                     if execution := _execution.get():
                         execution.command = "queue-jump"
-                    jumped, note = queue_jump.attempt(repo, head, info, run=run)
+                    jumped, note = queue_jump.attempt(
+                        repo, head, info, run=run, before_enqueue=lambda: _vetoed(veto))
                     if jumped or note == "jump refused; normal enqueue":
                         state, line = read_back()
                         if jumped and state not in {"enqueued", "merged"}:
                             raise eph.Refused("jump admission unproved; no normal enqueue attempted")
                         if state != "unarmed":
                             return state, line + "; " + note
-            state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False)
+            state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False, veto=veto)
             return state, line + ("; " + note if note else "")
 
     def admit():
@@ -531,7 +567,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
 
     if opened is None:
         return admit()
-    _vetoed(veto)
+    _vetoed(standing)
     note = review_release.perform()
     try:
         state, line = admit()

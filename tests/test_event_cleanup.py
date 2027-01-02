@@ -731,9 +731,10 @@ def test_deleted_observations_retire_while_retained_observations_age(repo, monke
 
 def test_successful_exit_without_removal_does_not_retire_observation(repo, monkeypatch):
     root, primary, tree = repo
-    real = c.shutil.rmtree
+    from shantytown import discard
+    real = discard.aside
     # A removal that returns without removing: the tree's existence decides.
-    monkeypatch.setattr(c.shutil, 'rmtree', lambda p, *a, **k: None if Path(p) == tree else real(p, *a, **k))
+    monkeypatch.setattr(discard, 'aside', lambda r, p, **k: None if Path(p) == tree else real(r, p, **k))
     rows = sweep(repo)
     assert tree.exists()
     assert any(row['reason'] == 'removal refused' for row in rows)

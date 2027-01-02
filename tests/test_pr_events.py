@@ -1914,7 +1914,7 @@ def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_p
     from shantytown import recruit
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     monkeypatch.setattr(recruit, "free_slots",
-                        lambda root, policy, live=None, queued=None: 1 - len(queued or eph.tickets(root)))
+                        lambda root, policy, live=None, queued=None, *, held=None: 1 - len(queued or eph.tickets(root)))
     _ready_ctx(monkeypatch, root, [_row(), _row(item="aegis-x.2")])
     path = _write(tmp_path / "ready.jsonl", _ready(), _ready(item="aegis-x.2"))
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
@@ -2661,7 +2661,7 @@ def test_unconfigured_capacity_expiry(store, tmp_path, monkeypatch):
     start = cli.time.time()
     for offset in (0, 86399, 86400, 86401):
         monkeypatch.setattr(cli.time, "time", lambda: start + offset)
-        monkeypatch.setattr(recruit, "free_slots", lambda *args: int(offset > 86400))
+        monkeypatch.setattr(recruit, "free_slots", lambda *args, held=None: int(offset > 86400))
         _st(root, "--drain-events", str(path))
         assert pe.settled(root).get(ev["event_id"], {}).get("outcome") == (
             "expired" if offset >= 86400 else None)
@@ -3151,3 +3151,37 @@ def test_capacity_release_budget_cannot_relax_event_limits(capacity_case, limits
     with pe.lock(case.root):
         assert not cli._drain_ready_work(case.args, pe, case.ev, {}, dict(pending=0), {})
     assert not case.marker.exists()
+
+
+@pytest.mark.parametrize("fault", ["no-scripts-folder", "unexpected"])
+@pytest.mark.parametrize("paused", [True, False])
+def test_an_error_in_the_landing_pause_check_does_not_stop_the_drain(
+        store, tmp_path, monkeypatch, capsys, paused, fault):
+    from shantytown import forge_lifecycle as lifecycle
+    root, _panes, launched = store
+    marker = pe.ledger_path(root).parent / "pr-risk-records" / "classifier-paused-since"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    if paused:
+        marker.write_text("123")
+    if fault == "no-scripts-folder":
+        monkeypatch.setenv("SHANTY_FLEET_SCRIPTS", str(tmp_path / "absent"))
+    else:
+        def broken():
+            raise RuntimeError("no home folder")
+        monkeypatch.setattr(lifecycle, "_helper", broken)
+    landed, api = [], cli._lifecycle_api
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: (
+        (lambda path: {"number": 8, "state": "open", "head": {"sha": HEAD}})
+        if rec.get("forge") == FORGEJO else api(rec)))
+    monkeypatch.setattr(lifecycle, "land_ci_green",
+                        lambda *a, **kw: landed.append(a) or ("merged", "merged"))
+    events = _write(tmp_path / "ev.jsonl", _ev(),
+                    _ev(job="merge", pr=8, item=None, reason="ci-green", forge=FORGEJO))
+    assert _st(root, "--drain-events", str(events)) == (cli.CANNOT_TELL if paused else cli.OK)
+    assert ("pause state UNKNOWN" in capsys.readouterr().err) is paused
+    # One event of each forge, both handled.
+    assert len(launched) == 1 and landed == [("o/n", 8, HEAD)]
+    assert {row["outcome"] for row in pe.settled(root).values()} == {"admitted"}
+    assert len(pe.settled(root)) == 2
+    # The pause is neither ended nor started again by an error.
+    assert marker.exists() is paused and (not paused or marker.read_text() == "123")

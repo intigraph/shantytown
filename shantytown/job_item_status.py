@@ -32,7 +32,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import config, ephemeral as eph, publication_providers as providers
+from . import config, ephemeral as eph, publication_providers as providers, spawn_attempt
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
@@ -345,6 +345,7 @@ def _comment(rec, first, ref):
 
 def read_row(tracker, item):
     """One exact row with comments, children and revision."""
+    spawn_attempt.item_read()
     reader = getattr(tracker, "stranded_read", None)
     if reader is not None:
         return reader(item)

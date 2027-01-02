@@ -47,7 +47,7 @@ def test_no_usable_interpreter_REFUSES_rather_than_emitting_a_dead_hook(monkeypa
     assert "cannot run" in str(e.value)
 
 
-def test_usable_does_not_let_the_CWD_satisfy_the_import():
+def test_usable_does_not_let_the_CWD_satisfy_the_import(_interpreter_asked_once):
     """The check must model where the hook RUNS, not where the emitter sits.
 
     My first version ran `python -c "import shantytown"` with the inherited CWD.
@@ -64,7 +64,7 @@ def test_usable_does_not_let_the_CWD_satisfy_the_import():
     # /usr/bin/python3 is not the venv; from the repo root it CAN import via CWD.
     from_cwd = subprocess.run([sys.executable, "-c", "import shantytown"],
                               capture_output=True).returncode
-    isolated = rt._usable(sys.executable)
+    isolated = _interpreter_asked_once(sys.executable)
     if from_cwd == 0 and not isolated:
         return                      # the CWD leak is real and _usable resists it
     # Otherwise sys.executable genuinely can (or cannot) import it independent of

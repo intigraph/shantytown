@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tomllib
 from typing import TYPE_CHECKING
 
@@ -99,6 +100,32 @@ def current(root=None) -> config.OperatorPolicy:
     if error is not None:
         raise error if isinstance(error, Unreadable) else Unreadable(str(error))
     return policy
+
+
+_RECEIPT_CACHE: dict = {}
+
+
+def receipt_labels(root=None) -> frozenset:
+    """``[haul] receipt_labels``, normalized, for the feed predicates.
+
+    An unreadable config answers with no labels and says so, unlike
+    ``current()``: refusing here would raise out of the stalled-lead sweep and
+    silence its notice, while an unfiltered receipt is only a surplus item."""
+    from . import config
+    path = config.config_path(_root(root))
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        stamp = None
+    key = (str(path), stamp)
+    if key not in _RECEIPT_CACHE:
+        cfg, error = config.load_or_default(path.parent)
+        if error:
+            print(f"haul: receipt labels may be incomplete, receipts can count as work ({error})",
+                  file=sys.stderr)
+        _RECEIPT_CACHE.clear()
+        _RECEIPT_CACHE[key] = frozenset(normalize_label(v) for v in cfg.haul_receipt_labels)
+    return _RECEIPT_CACHE[key]
 
 
 def checked(root=None) -> config.OperatorPolicy:

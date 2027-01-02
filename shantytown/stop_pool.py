@@ -91,12 +91,15 @@ class Pool:
         return f"Job pool has {self.free} free slot(s); {self.stuck()}." if self.waiting else ""
 
 
-def launch_gate(root, cfg) -> str:
+def launch_gate(root, cfg, *, owner=None) -> str:
     """Why spawn would refuse every job on this host, or ''. Spawn's own two
     gates: a slot that no job may launch into must not block a stop."""
     from .cli import _spawn_administrator
     from .files import FilesRegistry
-    administrator, dangerous = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
+    if owner is None:
+        administrator, dangerous = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
+    else:
+        administrator, dangerous = owner.name, owner.dangerous
     if not administrator:
         return "this host has no administrator card"
     policy = cfg.ephemeral
@@ -164,7 +167,7 @@ def _queue(root, jobs, policy, now, *, successors=False):
 
     eph.release_usage_holds(candidates, jobs, now)  # only the drain writes these changes
     no_account = _account_waits(candidates, jobs)
-    routes = eph.routing(policy)
+    routes = eph.queue_routing(root, policy)
     routes["harness_caps"].update(dict.fromkeys(no_account, 0))
     # A successor must fit once holders turn over, even at a full pool.
     running = [] if successors else eph.live_jobs(jobs)
@@ -200,7 +203,7 @@ def _task_room(policy, running, priority, no_account):
     return max(0, room)
 
 
-def read(root, cfg, error, *, now=None) -> Pool | None:
+def read(root, cfg, error, *, now=None, owner=None) -> Pool | None:
     """The pool of this deployment, or None where it declares none."""
     from . import disk, host_admission, job_first
     if error:
@@ -220,7 +223,7 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
         # Individually eligible tickets can compete for the same harness or
         # job limit. Replay the drain so each launch uses its actual lane.
         running.extend(starting)
-        routes = eph.routing(policy)
+        routes = eph.queue_routing(root, policy)
         routes["harness_caps"].update(dict.fromkeys(no_account, 0))
         plan = eph.drain_plan(ready, running, now=now, **routes)
         running.extend(plan)
@@ -229,7 +232,7 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
             waiting[reason] += len(ready) - len(plan)
         ordinary = _task_room(policy, running, 2, no_account)
         p0 = _task_room(policy, running, 0, no_account)
-        hold = launch_gate(root, cfg) or eph.pool_refusal(state)
+        hold = launch_gate(root, cfg, owner=owner) or eph.pool_refusal(state)
         if not hold and used < policy.max_agents:
             hold = disk.read(policy, root).refusal() or host_admission.read(cfg).refusal
     except Exception as exc:  # noqa: BLE001 - UNKNOWN is the answer, and it is said
@@ -263,7 +266,7 @@ def refill_line(root, cfg, now) -> Refill | None:
         eph._listed(directory, lambda name: False)
     jobs = eph.records(root, strict=True)
     _, starting, eligible, _, blocked = _queue(root, jobs, policy, now, successors=True)
-    routes = eph.routing(policy)
+    routes = eph.queue_routing(root, policy)
     routes["harness_caps"].update(dict.fromkeys(blocked, 0))
     running = [*eph.slot_holders(eph.live_jobs(jobs)), *starting]
     # Charge immediate starts only once. The rest are successive launches,

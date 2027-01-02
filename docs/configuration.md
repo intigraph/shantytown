@@ -593,9 +593,14 @@ establish that a real subscription or its native refresh works.
 and agent overrides use the existing `context_by_role` and `context_by_agent`
 tables. `[session_budget.context_by_harness.<harness>]` declares only a
 `context_window` for every agent whose card resolves to that harness (card, role,
-fleet default, as launched), including agents named at launch. For capacity, a
-window declared in the agent's or role's own table wins, then the harness window,
-then the fleet `context_window`; thresholds still come from fleet, role and agent.
+fleet default, as launched), including agents named at launch. Capacity is
+resolved apart from the thresholds: a window declared in the agent's own table
+wins, then one declared in its role's table, then the harness window, then the
+fleet `context_window`. An agent table that sets only thresholds therefore keeps
+its role's window. Thresholds come from the agent's table when it has one, else
+the role's; keys that table omits come from the fleet settings. To remove an
+override, delete its key, and delete the table too when that was its only key: an
+empty agent, role or harness table is refused.
 A threshold crossing produces a visible hook instruction to checkpoint
 and request `st agent cycle --self --checkpoint-file <notes-file>`.
 `context_hard_pct` sets a separate handoff line (default 75%, configurable above
@@ -897,6 +902,19 @@ branch or published PR for the same item and repository. Unfinished work never
 opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
+`[ephemeral] receipt_title_kept` defaults to `false`. When it is `true`, a job's
+`--publish` on an existing PR writes the boolean `title_kept` in its publication
+receipt (see [ephemeral agents](ephemeral-agents.md)). A supervisor that cannot
+read the field refuses the whole receipt, and a version that does not know this
+key refuses the configuration file, so enable it in this order:
+
+1. Install a version that reads the field on every host that uses this root.
+2. Restart every long-lived `st` process that started on the older version.
+3. Set `receipt_title_kept = true`.
+
+To go back to an older version, reverse the order. Remove the key, wait until
+the jobs that published while it was set have ended, and then downgrade.
+
 For a verified GitHub DONE publication on a task branch, the controller writes
 `<root>/ephemeral/<branch-job>.binding-v1.json` beside the job records. The
 directory is owner-only (0700) and new records and bindings use 0600. Repairs
@@ -957,6 +975,14 @@ reserves its members using the first member’s priority and the planned harness
 and context window. Launch checks the current group again before starting.
 Turning the option off prevents queued grouped events from starting. Running
 hauls retain their usual handoff and yield rules.
+
+`[ephemeral] review_handoff` defaults to `false`. When it is `true`, a task job that
+finishes with a held draft pull request queues one independent review of that exact
+head. Draft and hold stay until a person lifts them. It does not pick up drafts
+published before the switch. Install a version that knows the key on every host that
+reads the file first: an older one refuses a file with an unknown key. Before going
+back to an older version, remove the key and cancel the tickets it queued. See
+[A finished held draft asks for its own review](ephemeral-agents.md#a-finished-held-draft-asks-for-its-own-review).
 
 With `[ephemeral]` recruiting enabled (`recruit = true`), set
 `require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
@@ -1364,6 +1390,81 @@ leaves raw idle in force across leads. An unreadable or conditional
 feed hold leaves raw idle in force. The producer reads the local job queue once and reuses live jobs and
 ready rows without further tracker requests.
 
+### Refill demand beside the raw ready counts
+
+`ready_p0` and `ready_p1` count every ready item at that priority, whoever owns
+it and whether or not the pool may take it. `refill_demand` applies the filters
+of [ranked refill](ephemeral-agents.md#the-pool-recruits-from-ready-work) to the
+same ready rows. It changes neither count, and nothing dispatches from it.
+
+```json
+"refill_demand": {
+  "complete": true, "timestamp": 1800000000,
+  "recruit": true, "label_required": true,
+  "room": {"total": 2, "ordinary": 0},
+  "p0": {"eligible": 1, "attempted": 1, "ineligible": 3, "unknown": 0,
+         "reasons": {"attempted": 1, "ineligible": 2, "open-pr": 1}},
+  "p1": {"eligible": 0, "attempted": 0, "ineligible": 4, "unknown": 0,
+         "reasons": {"ineligible": 4}}
+}
+```
+
+Each distinct item is counted once, at its own priority:
+
+| Field | Meaning |
+| --- | --- |
+| `eligible` | no recruiter filter refuses the item; `null` when `unknown` is above zero |
+| `eligible_at_least` | present only beside a `null`, when some items were proven eligible |
+| `attempted` | `require_ready_label` is set, the item passes it, and an earlier job named the item |
+| `ineligible` | a filter gave a definite no; `reasons` says which |
+| `unknown` | the inputs could not settle the item |
+| `reasons` | the first matching reason per item, with the names pool status uses |
+
+The reason `ineligible` means the label rule: no `task` type or no required
+label. The field `ineligible` holds every definite refusal, so read the reason
+to find missing sprint labels. `recruit` says whether ranked refill is switched
+on. `room` is the recruiter's free slots after the queue, the review reserve
+and the P0 reserve. P1 needs `ordinary` room. Room never changes the demand.
+
+**Unknown is never zero.** `complete` is false when any P0 or P1 item is
+unknown. A priority without unknown items still has an exact count. When a whole
+input fails, the record holds only `complete: false`, the `timestamp` and a
+`reason` from the fixed failure set. That covers an unreadable job record,
+ticket or pool file, an archived job missing from its index, and an extra ready
+store that could not be read. The raw counts are published as before. A partial
+census, or one from an older release, has no `refill_demand` at all.
+
+**Coverage.** The record adds no tracker or forge request. It reads the local
+job ledger, its archive and the queue, and reuses the open pull requests the
+pass already listed. Its limits are:
+
+- An item in a repository outside `[velocity] repos` is `pr-unknown`. So is one
+  whose repository had no complete listing in this pass: more than 50 open pull
+  requests on GitHub, a Forgejo listing that stopped before its last page, or a
+  frozen repository.
+- The forge comes from `forge_by_repo` or else from `[velocity] repos`. The
+  recruiter reads the checkout's origin instead.
+- With `ready_hauls` on, an item that passes every filter is `haul-unknown`,
+  because only the grouped listing shows which items a haul has bound.
+- An item without a priority is in neither level, as in the raw counts.
+- Governor admission, harness caps, disk space, jobs on peer hosts and the checks
+  at launch are not applied. An eligible item can still be refused there.
+- It describes ranked refill only. Ready-work events and manual launches do not
+  use the label or the one-attempt rule.
+- It describes one moment. An item can be eligible in one pass and launched
+  before the next.
+
+For an alert on unused slots, keep the raw backlog visible and add this record
+as the explanation. Only a number in `eligible` is evidence:
+
+| Reading, with the raw count above zero | Meaning |
+| --- | --- |
+| `eligible` is 0, mostly the reason `ineligible` | sprint supply is missing: ready work lacks the label |
+| `eligible` is 0, mostly `attempted` | the labelled work has had its automatic attempt and needs a person |
+| `eligible` stays above 0 with `recruit` on and room for that priority | eligible demand is stuck |
+| `eligible` is above 0 without room | the pool is full, paused or reserved |
+| `eligible` is `null`, or the record is absent or failed | unknown: alert on the raw count as before |
+
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
 new ephemeral spawn, a crew dispatch, or a turn running in the lead's own pane.
 A turn that waits for a deploy or another long command is a running turn. A
@@ -1556,7 +1657,10 @@ to the administrator. Three successors clear the planning request even
 when a P0-only opening keeps the administrator's request active.
 
 The drain never wakes a pane for this request. A turn or the usual bundle
-dispatch delivers it. A pending request updates in place. After delivery,
+dispatch delivers it. When the last job exits, its immediate inbox nudge
+can claim the same idle notice. Only one path delivers that escalation per
+low period. The inbox message stays unread, and an uncertain pane attempt
+stays unconfirmed. A pending request updates in place. After delivery,
 a low buffer can escalate once when general or P0-only capacity opens,
 and again when no slots are used or planned and work can start. A P0-only
 opening still requires P0 work. The alerts reset when all openings are

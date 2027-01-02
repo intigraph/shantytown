@@ -441,6 +441,7 @@ def test_publish_pushes_both_groups_and_bumps_the_counter(tmp_path, monkeypatch)
     assert rc == gm.OK
     jobs = [job for job, _i, _b in sent]
     assert jobs == [gm.JOB, gm.PRODUCER_JOB]
+    assert 'st_forge_landing_paused_since_seconds{reason="classifier-currency"} 0' in sent[0][2]
     assert "st_eph_pool_target 4" in sent[0][2]
     assert "st_owner_plate_export_ok " in sent[0][2]
     assert all(inst == "host-a" for _j, inst, _b in sent)

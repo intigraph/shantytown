@@ -29,6 +29,8 @@ past it is skipped and the cut is logged. Nothing else is touched.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+import fcntl
 import getpass
 import os
 from pathlib import Path
@@ -48,6 +50,7 @@ TOOL_TIMEOUT_S = 600
 #: One pass, every step together. 2026-12-25 review: with a limit per call only, a job
 #: end could wait on du, go clean, du and uv prune at 600 s each, 40 minutes in all.
 PASS_BUDGET_S = 600
+ADMISSION_BUDGET_S = 180
 LIVE, NONE, UNKNOWN = "live", "none", "unknown"
 
 # Every go subcommand that reads or writes GOCACHE, and gopls, which builds through it.
@@ -59,10 +62,10 @@ PYTEST = r"pytest"
 TEST_RUN = r"pytest|(^|/)go (test|run)( |$)|\.test( |$)"
 
 
-def live(pattern: str, *, run=subprocess.run) -> str:
+def live(pattern: str, *, run=subprocess.run, timeout=30) -> str:
     """Whether a process whose command line matches the pattern runs now."""
     try:
-        done = run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=30)
+        done = run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return UNKNOWN
     # pgrep: 0 = a match, 1 = no match, anything else = it could not tell.
@@ -73,7 +76,7 @@ def size(path: Path, *, run=subprocess.run, timeout=TOOL_TIMEOUT_S) -> int | Non
     """Allocated bytes under path, like du; None when unreadable."""
     try:
         done = run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=timeout)
-        return int(done.stdout.split()[0]) * 1024
+        return int(done.stdout.split()[0]) * 1024 if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, IndexError, ValueError):
         return None
 
@@ -131,14 +134,23 @@ def mine(path: Path, *, uid=None) -> bool:
     return st.st_uid == (os.getuid() if uid is None else uid)
 
 
+@dataclass
+class Cache:
+    step: str
+    path: Path
+    pattern: str
+    command: list[str]
+
+
 class Pass:
     """One pass over the steps; each line it logs is also kept in `lines`."""
 
     def __init__(self, watched: Path, *, run, usage, log, now, roots=(), uid=None,
-                 clock=time.monotonic, budget=PASS_BUDGET_S):
+                 clock=time.monotonic, budget=PASS_BUDGET_S, deadline=None):
         self.watched, self.run, self.usage, self.now = watched, run, usage, now
         self.roots, self.uid = tuple(roots), uid
-        self.clock, self.deadline = clock, clock() + budget
+        self.clock, self.budget = clock, budget
+        self.deadline = clock() + budget if deadline is None else deadline
         self.cut = False
         self.lines: list[str] = []
         self._log = log
@@ -150,7 +162,7 @@ class Pass:
             return remaining
         if not self.cut:
             self.cut = True
-            self.log(f"{step}: pass cut short, {PASS_BUDGET_S} s budget spent; "
+            self.log(f"{step}: pass cut short, {self.budget} s budget spent; "
                      "the rest waits for the next pass")
         return None
 
@@ -176,7 +188,10 @@ class Pass:
             return f"free UNKNOWN ({type(error).__name__})"
 
     def held(self, step: str, pattern: str, what: str) -> bool:
-        state = live(pattern, run=self.run)
+        limit = self.timeout(step, 30)
+        if limit is None:
+            return True
+        state = live(pattern, run=self.run, timeout=limit)
         if state == NONE:
             return False
         reason = f"{what} is live" if state == LIVE else f"cannot tell whether {what} is live"
@@ -185,6 +200,11 @@ class Pass:
 
     def tool(self, step: str, binary: str, where: list[str], action: list[str],
              pattern: str, what: str) -> None:
+        cache = self.locate(step, binary, where, action, pattern, what)
+        if cache:
+            self.clean(cache)
+
+    def locate(self, step, binary, where, action, pattern, what, *, admission=False):
         if self.left(step) is None:
             return
         exe = shutil.which(binary)
@@ -202,27 +222,81 @@ class Pass:
             self.log(f"{step}: skipped, cache path UNKNOWN ({type(error).__name__})")
             return
         path = found.stdout.strip()
-        if found.returncode != 0 or not path or not Path(path).is_dir():
+        if found.returncode != 0 or not path or "\n" in path or not Path(path).is_absolute():
             self.log(f"{step}: skipped, no cache directory")
             return
-        if not self.allowed(step, Path(path)):
+        path = Path(path)
+        command = [exe, *action]
+        if admission and binary == "brew":
+            # Unrestricted brew cleanup can also uninstall old versions.
+            sandbox = shutil.which("sandbox-exec")
+            if not sandbox:
+                self.log("brew: skipped, sandbox-exec not installed")
+                return
+            path /= "downloads"
+            profile = ('(version 1)(allow default)(deny file-write*)'
+                       '(allow file-write* (subpath (param "DOWNLOADS")))')
+            command = [sandbox, "-D", f"DOWNLOADS={path}", "-p", profile, *command]
+        if admission and not self.safe(path):
+            self.log(f"{step}: skipped, unsafe or absent cache {path}")
             return
-        limit = self.timeout(step, TOOL_TIMEOUT_S)
+        if not path.is_dir() or not self.allowed(step, path):
+            return
+        return Cache(step, path, pattern, command)
+
+    def clean(self, cache, *, admission=False):
+        step, path, command = cache.step, cache.path, cache.command
+        if admission and not self.safe(path):
+            return
+        limit = self.timeout(step, 30 if admission else TOOL_TIMEOUT_S)
         if limit is None:
             return
-        self.log(f"{step}: {path} {_gib(size(Path(path), run=self.run, timeout=limit))} "
-                 f"before {' '.join(action)}")
-        limit = self.timeout(step, TOOL_TIMEOUT_S)
+        before = size(path, run=self.run, timeout=limit)
+        action = "cleanup" if admission else " ".join(command[1:])
+        self.log(f"{step}: {path} {_gib(before)} before {action}")
+        if admission:
+            if before is None:
+                self.log(f"{step}: skipped, size UNKNOWN")
+                return
+            if self.held(step, cache.pattern, step) or not self.safe(path):
+                return
+        limit = self.timeout(step, 60 if admission else TOOL_TIMEOUT_S)
         if limit is None:
             return
         try:
-            done = self.run([exe, *action], capture_output=True, text=True, timeout=limit)
+            done = self.run(command, capture_output=True, text=True, timeout=limit)
             outcome = "done" if done.returncode == 0 else f"exit {done.returncode}"
         except subprocess.TimeoutExpired:
             outcome = f"timed out after {limit:.0f} s"
         except (OSError, subprocess.SubprocessError) as error:
             outcome = f"failed ({type(error).__name__})"
-        self.log(f"{step}: {outcome}; {self.free()}")
+        if admission:
+            self.report(step, path, before, outcome)
+        else:
+            self.log(f"{step}: {outcome}; {self.free()}")
+
+    def safe(self, path):
+        try:
+            if (not path.is_absolute() or ".." in path.parts or path == Path("/")
+                    or path == Path.home() or ".colima" in path.parts or ".ssh" in path.parts):
+                return False
+            if any(parent.is_symlink() for parent in reversed(path.parents)):
+                return False
+            return (mine(path, uid=self.uid) and path.is_dir()
+                    and path.stat().st_dev == self.watched.stat().st_dev)
+        except OSError:
+            return False
+
+    def report(self, step, path, before, outcome):
+        after = None
+        if self.safe(path):
+            limit = self.timeout(step, 30)
+            if limit is not None:
+                after = size(path, run=self.run, timeout=limit)
+        elif not os.path.lexists(path):
+            after = 0
+        freed = before - after if after is not None else "UNKNOWN"
+        self.log(f"{step}: {outcome}, before={before} after={after} freed={freed} bytes, {self.free()}")
 
     def temp(self, step: str, folders: list[Path], pattern: str, what: str) -> None:
         if not folders:
@@ -252,6 +326,8 @@ class Pass:
 
 
 def due(policy, watched: Path, *, usage=shutil.disk_usage) -> bool:
+    if getattr(policy, "cache_before_spawn", False):
+        return False  # The admission pass owns these caches and its six-hour interval.
     margin = int(getattr(policy, "tool_cache_margin_gb", 0) or 0)
     if margin <= 0:
         return False
@@ -342,3 +418,106 @@ def sweep(st_root, policy, *, run=subprocess.run, usage=None, log=None,
     found = matches(root, globs)
     p.temp("configured temp", found, TEST_RUN, "a test run")
     return p.lines
+
+
+# Match interpreter-launched tools as well as native binaries. An unreadable
+# process table holds the step just like a match.
+_PROGRAMS = (
+    ("uv", ["cache", "dir"], ["cache", "prune"], "uv|uvx"),
+    ("npm", ["config", "get", "cache"], ["cache", "clean", "--force"], r"npm|npx|npm-cli\.js"),
+    ("go", ["env", "GOCACHE"], ["clean", "-cache"], "go|gopls"),
+    ("brew", ["--cache"], ["cleanup", "--prune=all"], r"brew|brew\.rb"),
+    ("pip", ["cache", "dir"], ["cache", "purge"], r"pip[0-9.]*"),
+)
+
+
+def _candidates(p):
+    for binary, where, action, names in _PROGRAMS:
+        pattern = rf"(^|/|[[:space:]])({names})([[:space:]]|$)"
+        cache = p.locate(binary, binary, where, action, pattern, binary, admission=True)
+        if cache:
+            yield cache
+
+
+def _claim(root, name, now, interval):
+    """Claim before starting. Concurrent launches and crashes share the cooldown."""
+    from . import ephemeral as eph
+    with eph._lock_file(root, name) as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        meta = os.fstat(stream.fileno())
+        if meta.st_size and now - meta.st_mtime < interval:
+            return False
+        os.write(stream.fileno(), b"1")
+        os.utime(stream.fileno(), (now, now))
+        return True
+
+
+def _run(command, **kwargs):
+    # Never let a requesting checkout's local package configuration select a cache.
+    return subprocess.run(command, cwd=Path.home(), **kwargs)
+
+
+def before_spawn(root, policy, reading, *, run=None, now=None, deadline=None):
+    from . import job_caller
+    if deadline is None:
+        deadline = time.monotonic() + ADMISSION_BUDGET_S
+    target = max(policy.cache_target_gb, reading.floor_gb) * disk.GB
+    if (not policy.cache_before_spawn or reading.state not in (disk.OK, disk.LOW)
+            or reading.free_gb * disk.GB >= target):
+        return []
+    job_caller.require(root, "clean shared tool caches")
+    now = time.time() if now is None else now
+    if not _claim(root, ".cache-admission", now, 6 * 3600):
+        return []
+    p = Pass(Path(reading.path), run=run or _run, usage=shutil.disk_usage, now=now,
+             log=lambda line: print(f"  tool caches: {line}", file=sys.stderr),
+             roots=policy.tool_cache_allowed_roots, clock=time.monotonic, budget=ADMISSION_BUDGET_S,
+             deadline=deadline)
+    p.log(f"before cleanup on {p.watched}: {p.free()}")
+    candidates = []
+    for cache in _candidates(p):
+        try:
+            candidates.append((cache.path.lstat().st_mtime_ns, cache))
+        except OSError:
+            continue
+    for _, cache in sorted(candidates, key=lambda pair: pair[0]):
+        if p.left(cache.step) is None or p.usage(p.watched).free >= target:
+            break
+        try:
+            p.clean(cache, admission=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            p.log(f"{cache.step}: failed ({type(error).__name__})")
+    p.log(f"after cleanup on {p.watched}: {p.free()}")
+    return p.lines
+
+
+def largest(home, run, timeout):
+    """One bounded, physical, single-filesystem scan. Keep partial results on EACCES."""
+    try:
+        result = run(["du", "-kx", "-d", "1", str(home)], timeout=timeout,
+                     capture_output=True, text=True, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return "UNKNOWN"
+    folders = []
+    for line in result.stdout.splitlines():
+        count, _, path = line.partition("\t")
+        if count.isdecimal() and Path(path).parent == home:
+            folders.append((int(count) * 1024, path))
+    return ", ".join(f"{path!r} ({n} bytes)" for n, path in sorted(folders, reverse=True)[:5]) or "UNKNOWN"
+
+
+def low_notice(root, policy, reading, deliver, *, run=None, now=None, deadline=None):
+    from . import job_caller
+    if not policy.cache_before_spawn or reading.state != disk.LOW:
+        return
+    job_caller.require(root, "report disk pressure")
+    def left():
+        return 60 if deadline is None else min(60, deadline - time.monotonic())
+
+    if left() > 0 and _claim(root, ".cache-low-notice", time.time() if now is None else now, 86400):
+        limit = left()
+        folders = largest(Path.home(), run or _run, limit) if limit > 0 else "UNKNOWN"
+        deliver(f"{reading.line()}. Largest home folders: {folders}")

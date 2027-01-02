@@ -37,7 +37,7 @@ def test_the_FAIL_OPEN_CONTRACT_survives_the_env_prefix():
     """CONTROL: stdout still captured and echoed only on exit 0, so a dying
     yupana contributes nothing rather than a fragment of a briefing."""
     cmd = runtime._yupana_brief_cmd()["command"]
-    assert cmd.startswith("out=$(")
+    assert cmd.startswith(runtime.YUPANA_PRESENT + "out=$(")
     assert "yupana hook session-start) || exit 0" in cmd
     assert cmd.endswith('printf %s "$out"')
 

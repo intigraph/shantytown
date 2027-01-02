@@ -208,14 +208,30 @@ def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list
     scratch = base() if scratch is None else Path(scratch)
     deadline = time.monotonic() + BUDGET_S
     key = "scratch_reap" if mode == "remove" else "scratch_list"
-    ready = [r for r in eph.records(root, ended=True)
-             if r.get("state") == eph.DONE and not (r.get(key) or {}).get("settled")
-             and now >= due_at(r) and now - ((r.get(key) or {}).get("at") or 0) >= RETRY_S]
+
+    def due(rec):
+        last = rec.get(key) or {}
+        return (rec.get("state") == eph.DONE and not last.get("settled")
+                and now >= due_at(rec) and now - (last.get("at") or 0) >= RETRY_S)
+    ready = [r for r in eph.records(root, ended=True) if due(r)]
     ready.sort(key=lambda r: ((r.get(key) or {}).get("at") or 0, r.get("torn_down_at") or 0))
     out = []
     for rec in ready:
         if len(out) >= BATCH or time.monotonic() >= deadline:
             break
+        if not folders(rec, home, scratch):
+            continue  # nothing on this host, or already gone: no ledger write
+        # The receipt below was the first step that checked the record's file, and
+        # by then the folder was gone. Check first, and act on that reading.
+        path = eph._path(root, rec["name"])
+        try:
+            with eph.lock(root):
+                rec = eph._read_ended(root, path, repair=True)
+        except eph._RECORD_ERRORS as error:
+            eph._skip_record(path, error)
+            continue
+        if not due(rec):
+            continue
         rows = []
         for folder in folders(rec, home, scratch):
             row = dict(path=str(folder), bytes=0)
@@ -231,7 +247,7 @@ def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list
                             line=f"{rec['name']}: scratch {folder.name} {row['result']} "
                                  f"({row['bytes'] / 2**20:.0f} MiB)"))
         if not rows:
-            continue  # nothing on this host, or already gone: no ledger write
+            continue
         settled = not any(row["result"].startswith("kept") for row in rows)
         with eph.lock(root):
             current = eph.read(root, rec["name"])

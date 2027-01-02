@@ -81,6 +81,8 @@ NOT_WORDING = {
     "investigate_alert.SOURCE": "a key that selects a prompt, never printed",
     "stale_blocker.SOURCE": "a key that selects a sentence, never printed",
     "stale_draft.SOURCE": "a key that selects a sentence, never printed",
+    "isolated_helper._LOAD": "code inside a command, not a sentence",
+    "isolated_helper.APPLICATION": "where this host keeps the package; it differs per host",
 }
 
 
