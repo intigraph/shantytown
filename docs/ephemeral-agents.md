@@ -2137,6 +2137,14 @@ can be missed, and then the item stands still. So st also reports the state: a
 **lost start** is an item whose newest start ended before an agent worked and that
 nothing has replaced. It is shown until it is solved.
 
+Each such start is in exactly one of two groups:
+
+- **Lost**: its item was read and is open, or its item closed without the review.
+- **Cannot be read**: st has no usable answer about its item, so nobody can say that it is
+  lost. It is listed, counted and aged apart, with the last priority st knew (`unknown`
+  when it never knew one), and it never blocks a stop. When a read works again, a closed
+  item ends it and an open one makes it lost at once, with the time of the original start.
+
 - **What counts.** A ticket dropped from the queue, a job that ended as
   `launch refused`, `launch failed`, `launch stalled` or `died`, or a launch that left
   only its grant and no job record. The grant does not hold the request, so that line
@@ -2172,6 +2180,8 @@ nothing has replaced. It is shown until it is solved.
   through, so nobody loops. A lead that is held, stopped or over its session ceiling is
   not blocked.
   `--list --json` stays a list of jobs and does not carry lost starts.
+  A start whose item cannot be read is on the list as `CANNOT BE READ`, with the reason.
+  A stop only counts it: in the same line when it shows lost starts, else as a log line.
 
 **Silent priority work** is a P0 or P1 item with the label `directive` or an operator
 directive label that is open and has no job, no ticket, no job that ended in the last
@@ -2192,19 +2202,22 @@ configured tracker:
 - One run reads at most 20 items and takes at most 10 seconds for all of them.
 - The item read longest ago comes first. The turns are kept in
   `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
-- Open answers last an hour. A closure saves reads for at most six hours.
+- Open answers last an hour, also when a later read fails. A closure saves reads for at
+  most six hours.
   A newer failed start or a listing showing the item open ends that wait early.
 - A closure is read again in its last 15 minutes, within the same limits and turns,
   so that it does not expire between the reap and the metrics of one tend pass. If that
   read fails, the closure still ends at six hours and is tried again on the next pass.
-  Once it expires, the item is UNKNOWN until a read succeeds.
+  Once it expires, the item cannot be read until a read succeeds.
+- A listing row without a known status is no answer. That item is read too.
 - An item that was not reached is UNKNOWN and is counted on its own line.
 
 Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
 `--list` use the states the last tend pass saved, and the stop notice says how old they
-are. A closed item clears a lost task. A missing or failed exact read leaves the task
-visible as `[item state UNKNOWN]`, which does not block a stop. Unreadable records are
-counted separately and never block a stop.
+are. A closed item clears a lost task. Without an answer the start stays visible as
+`CANNOT BE READ ... [item state UNKNOWN: reason]`. Unreadable records are another thing: a
+job record or a state file of st that does not read. They are counted separately and never
+block a stop either.
 
 ### Approvals on the pull request
 
@@ -2245,9 +2258,11 @@ Each tend pass publishes, with no item text in any label:
 | Metric | Meaning |
 |---|---|
 | `st_eph_lost_starts{priority,reason}` | lost starts; reason is `approved-head`, `done-head`, `red-base`, `limit`, `crash`, `expired`, `merged-without-review` or `other` |
-| `st_eph_lost_start_oldest_age_seconds{priority}` | age of the oldest, 0 when there is none |
-| `st_eph_lost_start_unknown_records` | records that did not read |
-| `st_eph_lost_start_unread_items` | items whose state is UNKNOWN because no pass has reached them yet |
+| `st_eph_lost_start_oldest_age_seconds{priority}` | age of the oldest lost start, 0 when there is none |
+| `st_eph_unreadable_starts{priority,reason}` | starts whose item cannot be read, never also in `st_eph_lost_starts`; reasons below |
+| `st_eph_lost_start_oldest_age_seconds{priority,evidence="unreadable"}` | age of the oldest of those, 0 when there is none |
+| `st_eph_lost_start_unknown_records` | job records and state files that did not read |
+| `st_eph_lost_start_unread_items` | items no pass has reached yet, without those whose read failed |
 | `st_eph_lost_start_evaluated_timestamp_seconds` | time of the last evaluation |
 | `st_eph_lost_start_board_timestamp_seconds` | time of the board copy; absent when there is none |
 | `st_eph_silent_priority_items{priority}` | silent P0 and P1 items; absent when the board copy is over an hour old |
@@ -2255,6 +2270,18 @@ Each tend pass publishes, with no item text in any label:
 
 An alert needs the evaluation time as well as the counts: when the evaluation
 fails, no count is published.
+
+The reason of an unreadable start is `read-failed` (the last read, at most an hour ago,
+failed), `not-reached` (the fresh board copy does not show the item, because it is
+incomplete or the item is closed, and no pass has read it yet) or `board-old` (the same
+without a board copy under an hour old).
+
+**Alerts on the age.** Lost starts carry only the label `priority`; unreadable ones have
+`evidence="unreadable"` as well. A rule that takes `max by (priority)` of the metric without
+naming `evidence` sees both, as it did when st counted both as lost. To tell them apart,
+select `evidence=""` in the rule for lost starts and, in the same change, add a rule for
+`evidence="unreadable"`. Without that second rule nothing reports an urgent start whose item
+cannot be read: the record and item counts above say something else.
 
 ### Stranded start tickets
 

@@ -60,6 +60,28 @@ def lost(root, now=NOW):
     return [row["item"] for row in ls.evaluate(root, now=now)["lost"]]
 
 
+def owed(root, now=NOW):
+    """What nothing has solved, also when there is no board copy to confirm the item."""
+    result = ls.evaluate(root, now=now)
+    return [row["item"] for row in (*result["lost"], *result["unreadable"])]
+
+
+@pytest.fixture(autouse=True)
+def one_group(monkeypatch):
+    """In every evaluation of this file a start is in one group, and the group fits it."""
+    evaluate = ls.evaluate
+
+    def checked(*args, **kwargs):
+        result = evaluate(*args, **kwargs)
+        assert {r["state"] for r in result["lost"]} <= {"open", "closed"}
+        assert {(r["state"], r["unread"] in ls.UNREAD) for r in result["unreadable"]} <= {
+            ("unknown", True)}
+        sources = [r["source"] for r in (*result["lost"], *result["unreadable"])]
+        assert len(sources) == len(set(sources))
+        return result
+    monkeypatch.setattr(ls, "evaluate", checked)
+
+
 # --- the case that was missed ---------------------------------------------------
 
 def test_the_missed_case_shows_in_one_pass_and_goes_when_the_work_starts_again(root):
@@ -136,11 +158,13 @@ def test_unrelated_queue_refusal_still_offers_restart(root):
 
 
 def test_a_limit_never_teaches_the_override(root):
+    board(root, {"id": "it-1"})
     drop(root, reason="launch refused: governor: tier is engaged; pass --despite-governor REASON")
     assert "--despite" not in ls.evaluate(root, now=NOW)["lost"][0]["start"]
 
 
 def test_the_restart_command_is_one_st_accepts_and_keeps_what_the_caller_asked(root):
+    board(root, {"id": "it-1"})
     drop(root, reason="launch refused: it-1 is blocked; pass --despite-blocker REASON",
          task_brief="- read 'this'", despite_blocker="the blocker is done", max_context_k=200,
          allow_root="needs root", checkout="/a b/c", head="a" * 40)
@@ -220,26 +244,26 @@ def test_a_start_refused_because_the_work_was_running_lost_nothing(root, what):
 def test_a_ticket_dropped_for_a_closed_item_is_no_lost_task(root):
     """No board copy here: the drop itself says that the item is closed."""
     drop(root, at=NOW - 2 * HOUR, reason="item it-1 is closed", n=2)
-    assert lost(root) == []
+    assert owed(root) == []
     drop(root, at=NOW - 3 * HOUR)                      # an older failure went with it
-    assert lost(root) == []
+    assert owed(root) == []
     drop(root, at=NOW - HOUR, n=3)                     # reopened, and refused again
-    assert lost(root) == ["it-1"]
+    assert owed(root) == ["it-1"]
 
 
 def test_an_alerts_ticket_and_job_are_left_to_their_own_replay(root):
     from shantytown.investigate_alert import SOURCE
     drop(root, source=SOURCE)
     job(root, "it-2", job="triage", source=SOURCE, **ended("launch failed", "x"))
-    assert lost(root) == []
+    assert owed(root) == []
     drop(root, n=2)
-    assert lost(root) == ["it-1"]
+    assert owed(root) == ["it-1"]
 
 
 @pytest.mark.parametrize("how", ["ticket", "live job", "ended job"])
 def test_a_job_for_several_items_solves_each_of_them(root, how):
     drop(root, "it-2")
-    assert lost(root) == ["it-2"]
+    assert owed(root) == ["it-2"]
     if how == "ticket":
         row = {"id": "q-00000000000b", "job": "task", "item": "it-1", "state": "queued",
                "bound_members": ["it-1", "it-2"]}
@@ -247,7 +271,7 @@ def test_a_job_for_several_items_solves_each_of_them(root, how):
     else:
         job(root, "it-1", bound_members=["it-1", "it-2"],
             **(ended("report", verdict="done") if how == "ended job" else {}))
-    assert lost(root) == []
+    assert owed(root) == []
 
 
 # --- a change that was merged unread ------------------------------------------------------
@@ -399,12 +423,12 @@ def test_a_launch_that_left_only_a_grant_is_a_lost_start(root):
 
 def test_a_grant_is_settled_like_the_others(root):
     grant(root)
-    assert lost(root) == ["it-1"]
+    assert owed(root) == ["it-1"]
     assert ls.note_comment(root, "it-1", "PARKED: later", actor="lead1", now=NOW - HOUR)
-    assert lost(root) == []
+    assert owed(root) == []
     grant(root, "it-2", "eph-task-fee456")
     board(root, {"id": "it-2", "status": "closed"})
-    assert lost(root) == []
+    assert owed(root) == []
 
 
 def test_a_grant_that_names_no_item_is_unknown(root):
@@ -514,6 +538,7 @@ def test_a_failed_evaluation_publishes_no_zero(root, monkeypatch):
 
 def test_a_failed_peer_read_names_the_hosts_unknown_and_keeps_the_local_result(root, monkeypatch):
     from shantytown import config
+    board(root, {"id": "it-1"})
     drop(root)
     monkeypatch.setattr(config, "load_or_default", lambda _root: 1 / 0)
     result = ls.evaluate(root, now=NOW)
@@ -523,6 +548,7 @@ def test_a_failed_peer_read_names_the_hosts_unknown_and_keeps_the_local_result(r
 
 def test_work_on_another_host_solves_it(root, monkeypatch):
     from shantytown import config, peer_items
+    board(root, {"id": "it-1"})
     drop(root)
     monkeypatch.setattr(config, "load_or_default",
                         lambda _root: (SimpleNamespace(host_peers={"h2": object()}), None))
@@ -731,7 +757,7 @@ def test_an_unreadable_record_alone_never_blocks_a_stop(root, monkeypatch, capsy
     assert "st_eph_lost_start_unknown_records 1\n" in ls.metrics(root, now=NOW)
 
 
-@pytest.mark.parametrize("listing", ["missing", "torn", "too old", "not the sweep owner"])
+@pytest.mark.parametrize("listing", ["missing", "torn", "too old", "not the sweep owner", "incomplete"])
 def test_a_lost_start_whose_item_state_is_not_known_is_shown_and_never_blocks(
         root, monkeypatch, capsys, listing):
     """Its item was closed since. Without a fresh listing st cannot know, and held each stop."""
@@ -745,11 +771,15 @@ def test_a_lost_start_whose_item_state_is_not_known_is_shown_and_never_blocks(
         board(root, {"id": "it-1"}, at=now - ls.BOARD_STALE_S - 60)
     elif listing == "not the sweep owner":     # nothing here has written it since before the drop
         board(root, {"id": "it-9"}, at=now - 9 * HOUR)
+    elif listing == "incomplete":
+        board(root, {"id": "it-9"}, at=now - 60)
     text = ls.metrics(root, now=now)
-    assert 'st_eph_lost_starts{priority="0",reason="approved-head"} 1\n' in text
+    why = "not-reached" if listing == "incomplete" else "board-old"
+    assert 'st_eph_lost_starts{priority="0",reason="approved-head"} 0\n' in text
+    assert f'st_eph_unreadable_starts{{priority="0",reason="{why}"}} 1\n' in text
     (line, *_rest) = ls.render(ls.evaluate(root, now=now))
-    assert line.startswith("it-1  LOST START  P0") and "[item state UNKNOWN]" in line
-    said = "lost starts with item state UNKNOWN: 1 (P0 1)"
+    assert line.startswith("it-1  CANNOT BE READ  P0") and "[item state UNKNOWN: " in line
+    said = "job starts whose item cannot be read: 1 (P0 1)"
     for _ in range(3):
         after = stop_policy._with_lost_starts(
             root, "boss", stop_policy.Inputs(me="boss", role="administrator"),
@@ -767,7 +797,7 @@ def test_an_old_listing_does_not_make_an_unread_merge_block_either(root):
     board(root, {"id": "it-9"}, at=NOW - 2 * HOUR)
     ls.refresh(root, now=NOW)
     text, aside = ls.notice(root, "boss", administrator=True, now=NOW)
-    assert text == "" and "item state UNKNOWN: 1 (P0 1)" in aside
+    assert text == "" and "item cannot be read: 1 (P0 1)" in aside
     board(root, {"id": "it-1", "status": "closed"})
     assert "merged without review" in ls.notice(root, "boss", administrator=True, now=NOW)[0]
 
@@ -801,10 +831,15 @@ def test_the_administrators_quiet_stop_becomes_a_block_and_a_stand_down_stays_qu
 
 def test_list_puts_lost_starts_first(root, capsys):
     job(root, "it-5", deadline=None, max_turns=5)
+    board(root, {"id": "it-1"}, at=time.time())
     drop(root)
+    drop(root, "it-2", n=2)
     assert cli.main(["--root", str(root), "agent", "spawn", "--list"]) == cli.OK
-    first = capsys.readouterr().out.splitlines()[0]
+    first, second, *_ = capsys.readouterr().out.splitlines()
     assert first.startswith("  it-1  LOST START  P0") and "start again: st agent spawn" in first
+    # Nobody knows whether that item is finished, so the command does not stand alone.
+    assert second.startswith("  it-2  CANNOT BE READ  P0") and "LOST" not in second
+    assert "read the item first; if it still needs this, start again: st agent spawn" in second
 
 
 def test_a_failed_evaluation_says_unknown_and_still_lists_the_jobs(root, monkeypatch, capsys):
@@ -850,8 +885,9 @@ def test_exact_read_failure_keeps_missing_task_unknown(root):
     drop(root)
     board(root, {"id": "it-9"})
     result = ls.evaluate(root, now=NOW, reads=1)
-    (row,) = result["lost"]
-    assert row["state"] == "unknown" and "[item state UNKNOWN]" in ls.line(row, NOW)
+    (row,) = result["unreadable"]
+    assert row["unread"] == "read-failed"
+    assert "[item state UNKNOWN: the last read failed]" in ls.line(row, NOW)
     assert result["items_unread"] == 0          # it was read, and the read failed
 
 
@@ -977,7 +1013,8 @@ def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
                 reader.join(5)
                 assert not reader.is_alive()
         assert 0.2 <= took < 5 and calls == ["it-0"]
-    assert [row["state"] for row in result["lost"]] == ["unknown"] * 3
+    assert {row["item"]: row["unread"] for row in result["unreadable"]} == {
+        "it-0": "read-failed", "it-1": "board-old", "it-2": "board-old"}
     assert result["items_unread"] == 2                     # the slow one had its turn
     monkeypatch.setattr(work_item, "exact", lambda _t, item: calls.append(item) or 1 / 0)
     ls.evaluate(root, now=NOW + 60, reads=2)
@@ -1000,15 +1037,15 @@ def test_no_stop_hook_metric_or_plain_list_reads_an_item(root, exact_reads, monk
     assert after.block and "last tend pass, 7m ago" in after.reason
     ls.metrics(root, now=now)
     assert cli.main(["--root", str(root), "agent", "spawn", "--list"]) == cli.OK
-    assert "[item state UNKNOWN]" in capsys.readouterr().out
+    assert "it-2  CANNOT BE READ" in capsys.readouterr().out
     assert exact_reads.calls == ["it-1"]
 
 
 def test_a_saved_state_is_not_used_for_ever(root, exact_reads):
     drop(root)
     tend(root)
-    for later, state in ((ls.BOARD_STALE_S - 1, "open"), (ls.BOARD_STALE_S + 1, "unknown")):
-        assert ls.evaluate(root, now=NOW + later)["lost"][0]["state"] == state
+    for later, group in ((ls.BOARD_STALE_S - 1, "lost"), (ls.BOARD_STALE_S + 1, "unreadable")):
+        assert [r["item"] for r in ls.evaluate(root, now=NOW + later)[group]] == ["it-1"]
 
 
 def test_a_newer_refusal_invalidates_an_unexpired_closure(root, exact_reads):
@@ -1047,8 +1084,7 @@ def test_listing_reopens_one_item_during_another_read(root, exact_reads, monkeyp
         # Simulate an unlocked writer restoring the snapshot despite the reopening.
         path.write_bytes(stale)
         later = NOW + 6 * HOUR
-        assert {r["item"]: r["state"] for r in ls.evaluate(root, now=later)["lost"]}[
-            "it-1"] == "unknown"
+        assert "it-1" in [r["item"] for r in ls.evaluate(root, now=later)["unreadable"]]
     result = tend(root, later)
     assert exact_reads.calls.count("it-1") == 2
     assert result["lost"] == 2
@@ -1063,7 +1099,7 @@ def test_newer_listing_wins_over_an_in_flight_closure(root, monkeypatch):
 
     monkeypatch.setattr(ls, "_read_items", late_closure)
     tend(root)
-    assert lost(root, NOW + 61 + ls.BOARD_STALE_S) == ["it-1"]
+    assert owed(root, NOW + 61 + ls.BOARD_STALE_S) == ["it-1"]
 
 
 def test_two_hundred_closures_refresh_in_bounded_hourly_batches(root, exact_reads):
@@ -1142,11 +1178,12 @@ def test_an_unreachable_tracker_keeps_a_closure_until_it_expires_and_no_longer(
             assert tend(root, NOW + later)["lost"] == 0
             assert pushed(root, monkeypatch, NOW + later)[0] == 0
         # The failed reads did not extend it: from here on nobody knows, and it says so.
-        assert pushed(root, monkeypatch, NOW + TTL)[:2] == (1, 1)
-        assert tend(root, NOW + TTL)["lost"] == 1
-        (row,) = ls.evaluate(root, now=NOW + TTL)["lost"]
-        assert (row["state"], row["priority"]) == ("unknown", 0)
-        assert pushed(root, monkeypatch, NOW + TTL + 40)[:2] == (1, 0)     # read, and failed
+        # But nobody knows that it was lost either, and the last read was no "not reached".
+        for later in (TTL, TTL + 40):
+            assert pushed(root, monkeypatch, NOW + later)[:2] == (0, 0)
+            (row,) = ls.evaluate(root, now=NOW + later)["unreadable"]
+            assert (row["unread"], row["priority"]) == ("read-failed", 1)     # as it was read
+            assert tend(root, NOW + later)["unreadable_starts"] == 1
     tend(root, NOW + TTL + 300)
     assert pushed(root, monkeypatch, NOW + TTL + 340)[:2] == (0, 0)
 
@@ -1211,7 +1248,7 @@ def test_a_failed_early_read_does_not_restore_a_closure_a_listing_removed(
     monkeypatch.setattr(ls, "_read_items", reopened_meanwhile)
     tend(root, due)
     assert lost(root, due + 40) == ["it-1"]
-    assert lost(root, due + 6 + ls.BOARD_STALE_S) == ["it-1"]
+    assert owed(root, due + 6 + ls.BOARD_STALE_S) == ["it-1"]
 
 
 def test_a_newer_refusal_makes_a_failed_read_unknown_although_the_closure_is_due(
@@ -1223,8 +1260,8 @@ def test_a_newer_refusal_makes_a_failed_read_unknown_although_the_closure_is_due
     drop(root, n=2, at=due - 60, reason="no room")
     monkeypatch.setattr(work_item, "exact", lambda *_: 1 / 0)
     result = tend(root, due)
-    assert (result["lost"], result["items_unread"]) == (1, 0)
-    assert ls.evaluate(root, now=due)["lost"][0]["state"] == "unknown"
+    assert (result["lost"], result["unreadable_starts"], result["items_unread"]) == (0, 1, 0)
+    assert ls.evaluate(root, now=due)["unreadable"][0]["unread"] == "read-failed"
 
 
 def test_a_newer_listing_that_shows_a_closed_item_reopens_it(root, exact_reads):
@@ -1249,7 +1286,7 @@ def test_a_failed_job_that_is_over_is_not_carried_for_ever(root, exact_reads, ho
     job(root, **ended("launch failed", "job not started"))
     ls.refresh(root, now=NOW)
     (eph.ledger_dir(root) / "eph-task-abc123.json").unlink()        # archived meanwhile
-    assert lost(root) == ["it-1"]
+    assert owed(root) == ["it-1"]
     if how == "settled":
         ls.note_comment(root, "it-1", "PARKED: later", actor="lead1", now=NOW)
     for later in (60, 120):
@@ -1259,13 +1296,14 @@ def test_a_failed_job_that_is_over_is_not_carried_for_ever(root, exact_reads, ho
 
 
 @pytest.mark.parametrize("text", [
-    "{torn", '{"it-1": {"at": 1, "tried": "soon", "facts": {"status": "closed"}}}'])
+    "{torn", '{"it-1": {"at": 1, "tried": "soon", "facts": {"status": "closed"}}}',
+    '{"it-1": {"at": 1, "priority_at": "soon", "priority": 0, "facts": {}}}'])
 def test_a_torn_record_of_the_reads_is_named_and_repaired(root, exact_reads, text):
     drop(root)
     tend(root)
     (ls.directory(root) / "item-reads.json").write_text(text)
     result = ls.evaluate(root, now=NOW)
-    assert result["unknown"] == ["item-reads"] and result["lost"][0]["state"] == "unknown"
+    assert result["unknown"] == ["item-reads"] and result["unreadable"][0]["item"] == "it-1"
     tend(root, NOW + 60)
     assert ls.evaluate(root, now=NOW + 60)["unknown"] == []
 
@@ -1290,3 +1328,271 @@ def test_crash_quoting_a_holder_refusal_still_counts_as_lost(root):
     drop(root, startup_incident=True, lost=True,
          reason="launch crashed: PRIVATE 'already has a task job'")
     assert lost(root) == ["it-1"]
+
+
+# --- what cannot be judged is not lost ------------------------------------------------------
+
+PASS = 12 * 60          # a tend pass really comes about every 12 minutes
+
+
+def samples(body):
+    """(metric, labels) -> value, as a scrape of the push reads it."""
+    return {(name, tuple(sorted(re.findall(r'(\w+)="([^"]*)"', labels)))): float(value)
+            for name, labels, value in re.findall(r"^(\w+)(?:\{(.*)\})? (\S+)$", body, re.M)}
+
+
+def groups(root, now):
+    """(lost, cannot be read) as published: {priority: number}, without the zeroes."""
+    found = ({}, {})
+    for (name, labels), value in samples(ls.metrics(root, now=now)).items():
+        if value and name in ("st_eph_lost_starts", "st_eph_unreadable_starts"):
+            group = found[name == "st_eph_unreadable_starts"]
+            priority = dict(labels)["priority"]
+            group[priority] = group.get(priority, 0) + int(value)
+    return found
+
+
+def age(root, now, priority, unreadable=False):
+    labels = dict(priority=priority, **({"evidence": "unreadable"} if unreadable else {}))
+    return samples(ls.metrics(root, now=now))[
+        "st_eph_lost_start_oldest_age_seconds", tuple(sorted(labels.items()))]
+
+
+def save_reads(root, **rows):
+    ls._write(root, ls.directory(root) / "item-reads.json",
+              {name.replace("_", "-"): row for name, row in rows.items()})
+
+
+CASES = {
+    "listed open": ([{"id": "it-1"}], 300, {}, "lost"),
+    "listed blocked": ([{"id": "it-1", "status": "blocked"}], 300, {}, "over"),
+    "listed closed": ([{"id": "it-1", "status": "closed"}], 300, {}, "over"),
+    "listed without a status": ([{"id": "it-1", "status": None}], 300, {}, "not-reached"),
+    "listed with a status nobody knows": (
+        [{"id": "it-1", "status": "op"}], 300, {}, "not-reached"),
+    "listing incomplete": ([{"id": "it-9"}], 300, {}, "not-reached"),
+    "listing old": ([{"id": "it-1"}], HOUR + 1, {}, "board-old"),
+    "no listing": (None, 0, {}, "board-old"),
+    "read open": (None, 0, {"at": NOW - HOUR, "facts": {"status": "open"}}, "lost"),
+    "read open too long ago": (
+        None, 0, {"at": NOW - HOUR - 1, "facts": {"status": "open"}}, "board-old"),
+    "read open, then not": (
+        None, 0, {"at": NOW - 60, "tried": NOW, "facts": {"status": "open"}}, "lost"),
+    "read open too long ago, then not": (
+        None, 0, {"at": NOW - HOUR - 1, "tried": NOW, "facts": {"status": "open"}}, "read-failed"),
+    "read without a status": (None, 0, {"at": NOW, "facts": {"priority": 0}}, "board-old"),
+    "read closed": (None, 0, {"at": NOW - 5 * HOUR, "facts": {"status": "closed"}}, "over"),
+    "closure ran out": (
+        None, 0, {"at": NOW - 6 * HOUR, "facts": {"status": "closed"}}, "board-old"),
+    "closure ran out, then not read": (
+        None, 0, {"at": NOW - 6 * HOUR, "tried": NOW - 60, "facts": {"status": "closed"}},
+        "read-failed"),
+    "read failed": ([{"id": "it-9"}], 300, {"at": NOW - 60, "facts": {}}, "read-failed"),
+    "read failed long ago": (
+        [{"id": "it-9"}], 300, {"at": NOW - HOUR - 1, "facts": {}}, "not-reached"),
+}
+
+
+@pytest.mark.parametrize("kind", ["ticket", "job", "grant", "review"])
+@pytest.mark.parametrize("case", CASES)
+def test_each_start_is_lost_or_cannot_be_read_and_never_both_or_neither(root, case, kind):
+    listing, old, read, expected = CASES[case]
+    if listing is not None:
+        board(root, *listing, at=NOW - old)
+    if read:
+        save_reads(root, it_1=read)
+    if kind == "job":
+        job(root, **ended("launch failed", "x", at=NOW - 7 * HOUR))
+    elif kind == "grant":
+        grant(root, at=NOW - 7 * HOUR)
+    else:
+        drop(root, **({"job": "review", "head": HEAD} if kind == "review" else {}))
+    if kind == "review" and expected == "over" and "closed" in case:
+        expected = "lost"                       # nobody read the change
+    result = ls.evaluate(root, now=NOW)
+    assert [len(result["lost"]), len(result["unreadable"])] == {
+        "lost": [1, 0], "over": [0, 0]}.get(expected, [0, 1])
+    assert [r["unread"] for r in result["unreadable"]] == (
+        [expected] if expected in ls.UNREAD else [])
+    lost_now, unread = groups(root, NOW)
+    assert sum(lost_now.values()) + sum(unread.values()) == (expected != "over")
+    shown = "\n".join(ls.render(result))
+    assert ("LOST START" in shown, "CANNOT BE READ" in shown) == (
+        expected == "lost", expected in ls.UNREAD)
+    judged = stranded_starts.evaluate(root, now=NOW, run=lambda *a, **k: 1 / 0)
+    assert (judged["lost"], judged["unreadable_starts"]) == (
+        len(result["lost"]), len(result["unreadable"]))
+
+
+def test_a_closure_that_ran_out_while_every_read_fails_is_never_lost(
+        root, exact_reads, monkeypatch):
+    """Old finished work became an urgent lost start, for as long as the reads failed."""
+    exact_reads.answers["it-1"] = "closed"
+    drop(root, priority=3)
+    tend(root)
+    monkeypatch.setattr(work_item, "exact", lambda *_: 1 / 0)
+    for turn in range(15):
+        now = NOW + TTL + turn * PASS
+        tend(root, now)
+        assert groups(root, now + 40) == ({}, {"1": 1})        # P1 when it was last read
+        (row,) = ls.evaluate(root, now=now + 40)["unreadable"]
+        assert row["unread"] == "read-failed" and row["at"] == NOW - 7.5 * HOUR
+        assert (age(root, now, "1"), age(root, now, "1", True)) == (0, now - row["at"])
+
+
+@pytest.mark.parametrize("old, reason", [(60, "not-reached"), (2 * HOUR, "board-old")])
+def test_an_incomplete_or_old_board_copy_loses_nothing(root, old, reason):
+    board(root, {"id": "it-9"}, at=NOW - old)
+    for n in range(3):
+        drop(root, f"it-{n}", n=n, priority=n)
+    assert groups(root, NOW) == ({}, {"0": 1, "1": 1, "2": 1})
+    assert {r["unread"] for r in ls.evaluate(root, now=NOW)["unreadable"]} == {reason}
+
+
+@pytest.mark.parametrize("status, left", [("closed", ({}, {})), ("in_progress", ({"1": 1}, {}))])
+def test_a_read_that_works_again_settles_it_at_once_with_the_time_of_the_start(
+        root, exact_reads, monkeypatch, status, left):
+    drop(root)
+    with monkeypatch.context() as down:
+        down.setattr(work_item, "exact", lambda *_: 1 / 0)
+        for turn in range(3):
+            tend(root, NOW + turn * PASS)
+        assert groups(root, NOW + 3 * PASS) == ({}, {"0": 1})
+    exact_reads.answers["it-1"] = status
+    now = NOW + 3 * PASS
+    tend(root, now)
+    assert groups(root, now) == left
+    assert age(root, now, "0", True) == age(root, now, "1", True) == 0
+    assert age(root, now, "1") == (now - (NOW - 7.5 * HOUR) if left[0] else 0)
+
+
+def test_a_start_that_was_lost_shows_beside_twenty_that_cannot_be_read(
+        root, monkeypatch, capsys):
+    now = time.time()
+    monkeypatch.setattr(work_item, "exact", lambda *_: 1 / 0)
+    for n in range(20):
+        drop(root, f"it-{n}", n=n, at=now - 30 * 24 * HOUR)
+    drop(root, "it-90", n=90, at=now - 60)
+    board(root, {"id": "it-90"}, at=now)
+    tend(root, now)
+    assert groups(root, now) == ({"0": 1}, {"0": 20})
+    assert (age(root, now, "0"), age(root, now, "0", True)) == (60, 30 * 24 * HOUR)
+    text, _unread = ls.notice(root, "boss", administrator=True, now=now)
+    head, named = text.splitlines()
+    assert "until solved: 1 (P0 1); and 20 (P0 20) whose item cannot be read" in head
+    assert named.startswith("it-90  LOST START")
+    assert "it-90" in json.loads(_haul_stop(root, monkeypatch, capsys).out)["reason"]
+
+
+def test_one_failed_read_does_not_make_a_known_loss_unreadable(root, exact_reads, monkeypatch):
+    """The failed read erased an answer of five minutes ago. While both states counted as
+    lost nobody saw it; now it would end the alert for a start that is known to be lost."""
+    drop(root)
+    tend(root)
+    monkeypatch.setattr(work_item, "exact", lambda *_: 1 / 0)
+    for later in (300, HOUR):
+        tend(root, NOW + later)
+        assert groups(root, NOW + later) == ({"1": 1}, {})
+    tend(root, NOW + HOUR + 1)                            # the answer is too old now
+    assert groups(root, NOW + HOUR + 1) == ({}, {"1": 1})
+
+
+def test_a_tracker_that_cannot_be_opened_is_a_failed_read(root, monkeypatch):
+    drop(root)
+    monkeypatch.setattr(cli, "_raw_tracker", lambda *_: (_ for _ in ()).throw(SystemExit(2)))
+    result = ls.evaluate(root, now=NOW, reads=20)
+    assert [r["unread"] for r in result["unreadable"]] == ["read-failed"]
+    assert result["items_unread"] == 0
+
+
+def test_the_priority_of_an_unreadable_start_is_the_last_one_known(
+        root, exact_reads, monkeypatch):
+    def priority(now=NOW):
+        (row,) = ls.evaluate(root, now=now)["unreadable"]
+        return row["priority"]
+    job(root, **ended("launch failed", "x"))
+    assert priority() is None and groups(root, NOW) == ({}, {"unknown": 1})    # never P0
+    assert "it-1  CANNOT BE READ  P?" in ls.render(ls.evaluate(root, now=NOW))[0]
+    drop(root, "it-1", at=NOW - 60, priority=3, enqueued_at=NOW - 120)
+    board(root, {"id": "it-1", "priority": 2}, at=NOW - 2 * HOUR)
+    assert priority() == 3                          # the ticket is newer than the copy
+    board(root, {"id": "it-1", "priority": 2}, at=NOW - 2 * HOUR + 1)
+    tend(root)                                      # read as P1
+    monkeypatch.setattr(work_item, "exact", lambda *_: 1 / 0)
+    for later in (HOUR + 1, 2 * HOUR, 9 * HOUR):
+        tend(root, NOW + later)
+        assert priority(NOW + later) == 1
+    board(root, {"id": "it-1", "priority": 0}, at=NOW + 10 * HOUR)
+    assert priority(NOW + 12 * HOUR) == 0
+
+
+def test_a_lost_review_stays_visible_when_its_item_cannot_be_read(root):
+    """A later job replaced the start. Only a closed item makes the review lost, so it was
+    in no list at all while nobody could read whether the item is closed."""
+    drop(root, job="review", head=HEAD)
+    job(root, **ended("report", verdict="done"))
+    assert groups(root, NOW) == ({}, {"0": 1})
+    assert stranded_starts.evaluate(root, now=NOW)["tickets"] == []       # no start is owed
+    board(root, {"id": "it-1"})
+    assert groups(root, NOW) == ({}, {})
+    board(root, {"id": "it-1", "status": "closed"}, at=NOW - 60)
+    assert groups(root, NOW) == ({"0": 1}, {})
+
+
+def test_only_the_requester_and_the_administrator_are_told_of_an_unreadable_start(root):
+    drop(root)
+    ls.refresh(root, now=NOW)
+    for me, administrator, told in (("lead1", False, True), ("boss", True, True),
+                                    ("other", False, False)):
+        text, aside = ls.notice(root, me, administrator=administrator, now=NOW)
+        assert text == "" and ("cannot be read: 1 (P0 1)" in aside) is told
+        assert "lost" not in aside.lower()
+    # An evaluation saved by an older st has no second list.
+    path = ls.directory(root) / "latest.json"
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps({**{k: v for k, v in saved.items() if k != "unreadable"},
+                                "lost": saved["unreadable"]}))
+    assert "cannot be read: 1 (P0 1)" in ls.notice(root, "lead1", administrator=False, now=NOW)[1]
+
+
+@pytest.mark.parametrize("priority", [0, 1])
+@pytest.mark.parametrize("readable", [True, False])
+def test_an_urgent_start_can_alert_at_the_same_minute_whether_or_not_it_can_be_read(
+        root, monkeypatch, priority, readable):
+    """A rule on the maximum age by priority, above 30 minutes, was the only one that saw an
+    urgent start nobody could read. It must still see it, and at the same moment."""
+    monkeypatch.setattr(work_item, "exact", lambda *_: 1 / 0)
+    drop(root, at=NOW, priority=priority)
+    first = {}
+    for minute in range(0, 61, 12):                         # the start ends just before a pass
+        now = NOW + minute * 60
+        board(root, {"id": "it-1" if readable else "it-9", "priority": priority}, at=now)
+        tend(root, now)
+        oldest = {}
+        for (name, labels), value in samples(ls.metrics(root, now=now)).items():
+            if name == "st_eph_lost_start_oldest_age_seconds":
+                key = dict(labels)
+                group = key.get("evidence", "confirmed")
+                for who in ("any", group):
+                    at = who, key["priority"]
+                    oldest[at] = max(oldest.get(at, 0), value)
+        for (who, which), value in oldest.items():
+            if which == str(priority) and value > 1800:
+                first.setdefault(who, minute)
+    assert first == {"any": 36, "confirmed" if readable else "unreadable": 36}
+
+
+def test_every_series_is_published_at_zero_too(root):
+    """A rule that keeps the last sample of a day clears only when a zero comes."""
+    empty = samples(ls.metrics(root, now=NOW))
+    drop(root)
+    drop(root, "it-2", n=2, priority=None)
+    board(root, {"id": "it-1"})
+    assert set(empty) <= set(samples(ls.metrics(root, now=NOW)))
+    for p in ls.PRIORITIES:
+        assert empty["st_eph_lost_start_oldest_age_seconds",
+                     (("evidence", "unreadable"), ("priority", p))] == 0
+        # The confirmed series keep their labels: rules join them with the evaluation time.
+        assert empty["st_eph_lost_start_oldest_age_seconds", (("priority", p),)] == 0
+        assert all(empty["st_eph_unreadable_starts", (("priority", p), ("reason", r))] == 0
+                   for r in ls.UNREAD)

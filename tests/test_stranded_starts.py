@@ -191,7 +191,8 @@ def test_an_item_no_listing_covers_is_unknown(root):
     drop(root, reason=RED)
     states, result = judged(root)
     assert states == {"it-1": "unknown"}
-    assert result["tickets"][0]["why"] == ["item state UNKNOWN"]
+    assert result["tickets"][0]["why"] == ["item cannot be read: the last read failed"]
+    assert (result["lost"], result["unreadable_starts"]) == (0, 1)
 
 
 # --- the grace period ------------------------------------------------------------------------
@@ -485,3 +486,14 @@ def test_the_reap_pass_judges_alerts_once_and_saves_the_judgement_for_the_gauge(
     assert told.reason == "ephemeral-stranded-start" and told.item == "it-1"
     assert json.loads((ls.directory(root) / "latest.json").read_text())["lost"]
     assert 'st_eph_stranded_tickets{host="h1"} 1' in ss.metrics(root, "h1", now=NOW)
+
+
+def test_the_reap_pass_names_a_start_whose_item_cannot_be_read_and_alerts_nobody(
+        root, monkeypatch, capsys):
+    drop(root, reason=RED)
+    monkeypatch.setattr(ss.time, "time", lambda: NOW)
+    monkeypatch.setattr(ls.time, "time", lambda: NOW)
+    cli.main(["--root", str(root), "agent", "spawn", "--reap"])
+    assert "lost starts: 0, starts whose item cannot be read: 1, unreadable records: 0" in (
+        "".join(capsys.readouterr()))
+    assert FilesEvents(root / "events").pending("lead1") == []

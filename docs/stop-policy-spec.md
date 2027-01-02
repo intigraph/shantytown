@@ -105,7 +105,7 @@ turns an ALLOW into a BLOCK at every stop until it is solved, and is appended to
 BLOCK. It is not once per state like rank 2a, because one missed message is what
 let an item stand still. The one stop that answers the notice is let through. A
 stand-down and the routine-wake budget stay ALLOW and only log it. A record that st
-cannot read, or a lost start whose item no fresh listing shows, is logged as UNKNOWN and
+cannot read, or a start whose item cannot be read, is logged and
 never turns an ALLOW into a BLOCK. A stop reads no tracker: item states are those the
 last tend pass saved, and the notice gives their age. For a lead the
 notice comes after the hold and the session ceiling.
