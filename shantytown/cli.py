@@ -8606,9 +8606,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                   "clears, or --despite-host REASON")
             # Settled here: a second refusal after the original ends would lose the work.
             host_exempt = True
+        drain_settled = False
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
-            # A retry cannot queue if the drain started during the original job.
-            eph.check_dream_drain(a.root, req.harness, item_priority=_spawn_item_level(a, req.item))
+            eph.check_dream_drain(a.root, eph.harness_for(req, policy),
+                                  item_priority=_spawn_item_level(a, req.item))
+            # This one answer covers the whole replacement. A tend pass can start
+            # a drain while the original ends. Asking again then refused the
+            # retry, which cannot queue, and the work was lost.
+            drain_settled = True
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
                        "retried", detached=False, drain=False)
@@ -8793,6 +8798,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                pressure="" if host_exempt else pressure.refusal,
                                ahead=ahead, priority=a._launch_place["priority"],
                                item_priority=a._launch_place.get("item_priority", _spawn_item_level(a, req.item)),
+                               drain_settled=drain_settled,
                                reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.TicketWait) or auto):

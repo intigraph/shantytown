@@ -770,6 +770,73 @@ def test_dream_drain_refuses_retry_before_ending_live_job(board, capsys):
     assert not eph.tickets(root)
 
 
+@pytest.mark.parametrize("moment", ["before the original ends", "after the original ends"])
+def test_dream_drain_that_starts_during_a_replacement_keeps_the_retry(
+        board, monkeypatch, capsys, moment):
+    """The original ended, then planning read the new drain and refused its
+    replacement. A retry cannot queue, so the work was lost."""
+    from concurrent.futures import ThreadPoolExecutor
+    from test_weekly_retro import make_fleet
+    from shantytown import dream_drain
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    board.put("routine", 2)
+    assert _st(root, *TASK, "routine", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    fleet, end, swept = make_fleet(root), cli._spawn_end, []
+    for card in fleet.reg.all().exact():
+        card.harness = "claude"
+
+    def sweep():
+        # The real sweep with its own locks, joined here so the order is fixed.
+        with ThreadPoolExecutor(1) as tend:
+            swept.append(tend.submit(fleet.tick, codex=90).result(timeout=30))
+        assert swept == [[]] and dream_drain.pool_limit(root, "codex") == 1
+
+    def racing_end(a, name, *args, **kwargs):
+        first = name == job["name"] and not swept
+        if first and moment.startswith("before"):
+            sweep()
+        ended = end(a, name, *args, **kwargs)
+        if first and moment.startswith("after"):
+            sweep()
+        return ended
+
+    monkeypatch.setattr(cli, "_spawn_end", racing_end)
+    assert dream_drain.pool_limit(root, "codex") is None
+    assert _st(root, "--retry", job["name"]) == cli.OK, capsys.readouterr().err
+    (replacement,) = eph.live(root)
+    assert (replacement["item"], replacement["retry_of"]) == ("routine", job["name"])
+    assert eph.read(root, job["name"])["state"] == eph.DONE
+    # The decision covers that one replacement. The next launch meets the drain.
+    assert _st(root, "--retry", replacement["name"]) == cli.REFUSED
+    assert "dream drain" in capsys.readouterr().err
+    assert eph.live(root) == [replacement]
+    _stop_running(root)
+    board.put("other", 2)
+    assert _st(root, *TASK, "other", "--harness", "codex") == cli.OK
+    assert not eph.live(root) and _order(root) == [("other", 2)]
+
+
+@pytest.mark.parametrize("level, finished, rc", [
+    (1, False, cli.OK), (1, True, cli.OK), (2, True, cli.REFUSED)])
+def test_retry_during_a_dream_drain_follows_the_item_level(board, capsys, level, finished, rc):
+    root = board.root
+    _configure_dream_drain(root)
+    _stop_running(root)
+    board.put("candidate", level)
+    assert _st(root, *TASK, "candidate", "--harness", "codex") == cli.OK
+    (job,) = eph.live(root)
+    if finished:
+        # Nothing is replaced here, so planning alone decides.
+        _stop_running(root)
+    (root / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    assert _st(root, "--retry", job["name"]) == rc
+    assert [r["retry_of"] for r in eph.live(root)] == ([job["name"]] if rc == cli.OK else [])
+    assert ("dream drain" in capsys.readouterr().err) == (rc == cli.REFUSED)
+
+
 def test_dream_drain_passes_over_raised_routine_item_for_eligible_job(board):
     root = board.root
     _configure_dream_drain(root)

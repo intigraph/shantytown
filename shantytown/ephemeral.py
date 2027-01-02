@@ -2116,7 +2116,8 @@ def check_dream_drain(root, harness, *, item_priority, priority=None):
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
-         pressure="", ahead=(), priority=None, item_priority=None, reclaim="") -> dict:
+         pressure="", ahead=(), priority=None, item_priority=None, drain_settled=False,
+         reclaim="") -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing.
 
     `priority` decides which slots this launch may use. It passes only the caps:
@@ -2124,6 +2125,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
 
     `ahead` are the tickets whose turn for a slot comes before this launch.
     `pressure` is host_admission's refusal, read by the caller for THIS launch.
+    `drain_settled` means the caller passed check_dream_drain before it ended the
+    job this launch replaces.
     `reclaim` is the --reclaim reason: such a job may launch below the disk floor."""
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
@@ -2151,7 +2154,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         # Paused holds launches but keeps taking work, so it is over-cap (a
         # fresh spawn queues); draining takes no new work at all.
         raise (Refused if pool["draining"] else OverCap)(refusal)
-    check_dream_drain(root, harness, item_priority=item_priority, priority=priority)
+    if not drain_settled:
+        check_dream_drain(root, harness, item_priority=item_priority, priority=priority)
     # Disk below its floor QUEUES (aegis-xa6w): the work is fine, the host just
     # has nowhere to put its worktree yet. OverCap is the queueing refusal.
     from . import disk
