@@ -271,6 +271,25 @@ def test_failed_job_keeps_its_folder_for_two_days(tmp_path, disk, monkeypatch):
     assert sweep(tmp_path, later=js.KEEP_S + 60)[0]["result"] == "removed" and not list(disk.iterdir())
 
 
+def test_the_record_stays_in_reach_of_the_sweep_while_its_folder_exists(tmp_path, disk, monkeypatch):
+    """Records are archived after one day, and the evidence stays for two."""
+    import time
+    from shantytown import ephemeral_archive
+    monkeypatch.setattr(ephemeral_archive, "result_event_delivered", lambda *_: True)
+    rec = reserve(tmp_path, disk, job="review")
+    fill(rec)
+    finish(tmp_path, rec, "failed")
+    teardown(tmp_path, rec, monkeypatch)
+    later = time.time() + js.KEEP_S + 60
+
+    def reason():
+        ended = dict(eph.read(tmp_path, NAME), workspace=None)     # its worktree is gone
+        return ephemeral_archive.keep_reason(tmp_path, ended, later)
+    assert reason() == "scratch folder still on disk"
+    assert sweep(tmp_path, later=js.KEEP_S + 60)[0]["result"] == "removed"
+    assert reason() is None
+
+
 def test_failed_launch_has_no_evidence_to_keep(tmp_path, disk, monkeypatch):
     rec = reserve(tmp_path, disk, turns=0, delivery=dict(state="failed"))
     finish(tmp_path, rec, "failed")

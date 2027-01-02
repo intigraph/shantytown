@@ -5796,7 +5796,8 @@ root `PYTEST_DEBUG_TEMPROOT` stays in the short folder in `/tmp`.
   `request-changes`, or when the job never received its prompt. The folder of any other
   job is evidence for two days. It also stays while a session is live, a process uses it,
   the job result names it, a mount is inside, or it holds git work that exists nowhere
-  else. `scratch_teardown` gives the reason, and the tend reap pass looks again.
+  else. `scratch_teardown` gives the reason, and the tend reap pass looks again. The job
+  record is not archived while the folder exists.
 - `scratch_reap` does not apply here. It governs the folders in `/tmp`, which st did not
   make; the placed folder is st's own. Folders under `scratch_parent` that no job record
   names are never touched.

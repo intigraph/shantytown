@@ -246,7 +246,7 @@ def remove(folder: Path, rec: dict, *, home: Path, dry_run: bool, busy=None) -> 
     return size
 
 
-def remove_placed(root, folder: Path, rec: dict, *, home: Path, busy=None, git_s=GIT_S) -> int:
+def remove_placed(root, folder: Path, rec: dict, *, home: Path, busy=None, git_s=GIT_S) -> None:
     """Free a placed job's folder behind the guards of remove(), through its reservation.
 
     job_tmp.remove checks device, inode, owner, mode and mounts, and moves the folder aside in
@@ -258,11 +258,10 @@ def remove_placed(root, folder: Path, rec: dict, *, home: Path, busy=None, git_s
     check_quiet(folder, home, busy, sessions)
     if work := scratch_git_work.open_work(folder, git_s):
         raise Kept("git work: " + work)
-    size = _usage(folder, USAGE_TIMEOUT_S)["bytes"]
+    # Git can take a while: ask again right before the removal.
     check_quiet(folder, home, busy, sessions)
     if (said := job_tmp.remove(rec, root)) not in ("removed", "none"):
         raise Kept(said.removeprefix("kept (").removesuffix(")"))
-    return 0 if size == "unknown" else size
 
 
 def end(root, rec: dict, *, home=None, busy=None) -> str:
@@ -335,7 +334,9 @@ def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list
             row = dict(path=str(folder), bytes=0)
             try:
                 if placed:
-                    row["bytes"] = remove_placed(root, folder, rec, home=home, busy=busy)
+                    size = _usage(folder, USAGE_TIMEOUT_S)["bytes"]
+                    remove_placed(root, folder, rec, home=home, busy=busy)
+                    row["bytes"] = 0 if size == "unknown" else size
                 else:
                     row["bytes"] = remove(folder, rec, home=home, dry_run=mode == "list", busy=busy)
                 row["result"] = "removed" if placed or mode == "remove" else "would remove"
