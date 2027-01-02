@@ -7,7 +7,8 @@ hid a worker whose lead was logged out, out of budget or a bare shell. So each
 case first shows the worker left to a live, told lead and then, with one thing
 changed, back on the administrator's list: it fails without the routing and without
 the proof. A second attempt took the worker off the list because the lead WOULD see
-it in its next block; a quiet lead has no next block, and nobody was told.
+it in its next block; a quiet lead has no next block, and nobody was told. A third took
+a healthy input box without a KNOWN error sentence for a lead that can answer.
 """
 from __future__ import annotations
 
@@ -18,33 +19,58 @@ from pathlib import Path
 
 import pytest
 
-from shantytown import notice_bundle, stop_event, stop_failure, triage
+from shantytown import notice_bundle, stats, stop_event, stop_failure, triage
 from shantytown.answer import Answer
+from shantytown.codex import render
 from shantytown.events import FilesEvents
+from shantytown.launched import FilesLaunches
 from shantytown.runtime import settings_for_role
-from tests.test_auth_dead import AUTH_DEAD_PANE, BUSY_PANE, IDLE_PANE
+from tests.test_auth_dead import AUTH_DEAD_PANE, BUSY_PANE
+from tests.test_auth_dead import IDLE_PANE as CLEARED_PANE
 from tests.test_stop_event import FOREIGN_CMDLINE, PICKER_SCREEN
 
+RULE = "─" * 80
+# A turn that ended: the answer, the line drawn after it, the empty box.
+IDLE_PANE = (f"❯ look at the report\n\n● Nothing to hand out.\n\n✻ Churned for 4s\n\n{RULE}\n❯ \n{RULE}\n"
+             "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents")
 LIMIT_PANE = f"● Usage limit reached · resets in 3h\n\n{IDLE_PANE}"
 # The sentence codex ends a turn with; the runtime's own banner check misses it.
 CODEX_LIMIT_PANE = ("■ You've hit your usage limit. Please try again at "
                     f"2027-01-17T08:00:00Z.\n\n{IDLE_PANE}")
 OLD_LOGIN_PANE = AUTH_DEAD_PANE.replace("❯ ", "task\n" * 12 + "❯ ")
 ASSIGN = "assign work kelly"
-CODEX_PANE = (Path(__file__).parent / "fixtures/codex_input/codex-0177-placeholder-80x24.txt").read_text()
-RULE = "─" * 80
+CODEX_INPUT = Path(__file__).parent / "fixtures/codex_input"
+# A codex that has just started, and the end of a turn as another capture shows it.
+CODEX_START_PANE = (CODEX_INPUT / "codex-0177-placeholder-80x24.txt").read_text()
+CODEX_TURN = (CODEX_INPUT / "codex-0177-held-notice-warning-row.ansi").read_text().split("\x1b[38;2;128;128;128m─")[0]
+CODEX_BOX = CODEX_START_PANE[CODEX_START_PANE.index("\x1b[38;2;128;128;128m─"):]
+CODEX_PANE = CODEX_TURN + CODEX_BOX
+# Sentences of codex 0.177.3 that no wording list here knows. Its error cell is
+# "■ " and the sentence, in red, from the first column (new_error_event).
+CODEX_LOGIN = ("Your access token could not be refreshed because your refresh token has expired. "
+               "Please log out and sign in again.")
+CODEX_CREDITS = "Your workspace is out of credits. Add credits to continue."
+
+
+def codex_error(sentence, *, before=CODEX_TURN, after="", box=CODEX_BOX):
+    """A failed turn: the error, wrapped as the terminal wraps it, above the box."""
+    return f"{before}\x1b[31m■ {sentence}\x1b[39m\n\n{after}{box}"
+
+
 # A turn in flight keeps the input box on screen, under the spinner.
-WORKING_PANE = f"{BUSY_PANE}\n\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"
+# The spinner has several frames, and only one of them is also the mark of a past turn.
+WORKING_PANE = f"{BUSY_PANE.replace('✻', '✶')}\n\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"
+CODEX_WORKING_PANE = f"{CODEX_TURN}• Working (42s • esc to interrupt)\n\n{CODEX_BOX}"
 BANNER_PANE = " ▐▛███▜▌   Claude Code v2.1.214\n  ⏸ manual mode on · ? for shortcuts"
 
 
 class Panes:
     """The tmux adapter's readers over seeded screens; None = the read fails."""
 
-    def __init__(self, drain_cmdline):
+    def __init__(self, cmdlines):
         self.screens = {"p-chief": IDLE_PANE, "p-lead": IDLE_PANE, "p-kelly": IDLE_PANE}
         self.foregrounds = dict.fromkeys(self.screens, "claude")
-        self.cmdlines = dict.fromkeys(self.screens, drain_cmdline)
+        self.cmdlines = {"p-chief": None, **cmdlines}
         self.delivery_root = None
 
     def exists(self, pane):
@@ -72,11 +98,13 @@ def fleet(tmp_path, monkeypatch, capsys):
                            ("kelly", "worker", "lead"), ("other", "worker", "chief")):
         (crew / f"{name}.json").write_text(json.dumps(
             dict(role=role, reports_to=to, pane=f"p-{name}")))
-    settings = tmp_path / "lead.settings.json"
-    settings.write_text(json.dumps(settings_for_role("lead", root=tmp_path)))
-    (tmp_path / "launched").mkdir()
-    (tmp_path / "launched" / "lead.json").write_text("{}")
-    panes = Panes(f"claude --settings {settings}")
+    cmdlines = {}
+    for name, role in (("lead", "lead"), ("kelly", "worker")):
+        settings = tmp_path / f"{role}.settings.json"
+        settings.write_text(json.dumps(settings_for_role(role, root=tmp_path)))
+        FilesLaunches(tmp_path / "launched").record(name, settings)
+        cmdlines[f"p-{name}"] = f"claude --settings {settings}"
+    panes = Panes(cmdlines)
     monkeypatch.setattr(stop_event, "Tmux", lambda **kw: panes)
     monkeypatch.setattr(stop_event, "_stop_identity", lambda reg, panes, me: me)
     monkeypatch.setattr("shantytown.job_launch.local_job", lambda: None)
@@ -100,13 +128,28 @@ def fleet(tmp_path, monkeypatch, capsys):
         assert stop_event.main(["drain", "--root", str(tmp_path)]) == 0
         assert capsys.readouterr().out == ""
 
-    def tell():
-        """kelly stops and its lead's own stop hook hands that to the lead."""
+    def tell(answered=True):
+        """kelly stops and its lead's own stop hook hands that to the lead, whose
+        model answers: the turn that the block started ends."""
         told = drain("lead", frm="kelly", reason=None)   # as a plain stop is sent
         assert "kelly stopped 0s ago — now: idle · tracker now: no open item" in told
+        if answered:
+            quiet("lead")
         return told
 
+    def codex(screen, name="lead"):
+        """The program in this pane is codex, launched as st launches it."""
+        home = tmp_path / f"codex-{name}"
+        home.mkdir(exist_ok=True)
+        if name == "lead":                         # nobody asks what a worker drains
+            (home / "config.toml").write_text(render(settings_for_role(
+                "lead", root=tmp_path, harness_name="codex")))
+        panes.cmdlines[f"p-{name}"] = f"CODEX_HOME={home} codex"
+        panes.foregrounds[f"p-{name}"] = "codex"
+        panes.screens[f"p-{name}"] = screen
+
     drain.root, drain.panes, drain.quiet, drain.tell = tmp_path, panes, quiet, tell
+    drain.codex = codex
     return drain
 
 
@@ -116,16 +159,140 @@ def fail_stop(root, agent, **payload):
                          plate=lambda _who: (None, None), deliver=lambda *a, **k: True)
 
 
-@pytest.mark.parametrize("screen", [IDLE_PANE, WORKING_PANE, CODEX_PANE],
-                         ids=["idle", "busy", "codex"])
-def test_a_told_live_lead_keeps_its_idle_worker_off_the_administrators_list(fleet, screen):
+def tool_call(root, agent, **payload):
+    """The capture hook of a tool call of `agent`, as the program runs it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("SHANTY_AGENT", agent)
+        stats.capture(root, {"hook_event_name": "PostToolUse", "tool_name": "Read",
+                             "session_id": "s-1", **payload})
+
+
+@pytest.mark.parametrize("screen,codex", [
+    (IDLE_PANE, False), (WORKING_PANE, False), (CODEX_PANE, True), (CODEX_WORKING_PANE, True),
+], ids=["idle", "busy", "codex-idle", "codex-busy"])
+def test_a_told_live_lead_keeps_its_idle_worker_off_the_administrators_list(fleet, screen, codex):
     assert ASSIGN in fleet("chief")
     fleet.tell()
     fleet.panes.screens["p-lead"] = screen
+    if codex:
+        fleet.codex(screen)
     for _ in range(3):
         assert ASSIGN not in fleet("chief")
         assert "own lead was told of: kelly (lead)" in fleet.err   # said, not silent
         fleet.quiet("lead")                        # and the lead gets no extra block
+
+
+def test_a_told_lead_whose_model_never_answered_is_not_proven_to_have_heard(fleet):
+    """Its screen is healthy, and nothing came back since the block: over several
+    stops of the administrator the worker stays listed, until the lead answers."""
+    fleet.tell(answered=False)
+    for _ in range(3):
+        assert ASSIGN in fleet("chief")
+    fleet.quiet("lead")
+    assert ASSIGN not in fleet("chief")
+
+
+def test_a_busy_lead_answers_with_its_first_tool_call(fleet):
+    """The turn that the block started can be long: it need not end first."""
+    tool_call(fleet.root, "lead")                  # a call from before it was told
+    fleet.tell(answered=False)
+    fleet.panes.screens["p-lead"] = WORKING_PANE
+    tool_call(fleet.root, "other")                 # somebody else's model works
+    assert ASSIGN in fleet("chief")
+    tool_call(fleet.root, "lead")
+    assert ASSIGN not in fleet("chief")
+
+
+def test_the_stop_that_tells_a_lead_is_not_its_answer(fleet):
+    """Told again of a newer stop: the answer to the first block does not count."""
+    fleet.tell()
+    assert ASSIGN not in fleet("chief")
+    fleet.tell(answered=False)
+    assert ASSIGN in fleet("chief")
+
+
+def test_a_turn_of_another_lead_is_no_answer(fleet):
+    (fleet.root / "crew" / "second.json").write_text(json.dumps(
+        dict(role="lead", reports_to="chief", pane="p-lead")))
+    fleet.tell(answered=False)
+    fleet.quiet("second")
+    assert ASSIGN in fleet("chief")
+
+
+@pytest.mark.parametrize("screen", [
+    pytest.param(codex_error(CODEX_LOGIN, before=""), id="login"),
+    pytest.param(codex_error(CODEX_CREDITS, before=""), id="credits"),
+    pytest.param(codex_error(CODEX_LOGIN), id="login-after-a-good-turn"),
+    pytest.param(codex_error(CODEX_CREDITS), id="credits-after-a-good-turn"),
+    pytest.param(codex_error("some sentence of a later version"), id="unknown-sentence"),
+    # A notice or the end of the turn is drawn below the error.
+    pytest.param(codex_error(CODEX_CREDITS, after="• You have 2 usage limit resets available.\n\n"),
+                 id="error-above-a-notice"),
+    pytest.param(codex_error(CODEX_LOGIN, after="▸ Worked for 2s • 11:58 AM\n\n"),
+                 id="error-above-the-turn-end"),
+    # A queued message starts the next turn, which fails as well.
+    pytest.param(codex_error(CODEX_LOGIN, box="• Working (1s • esc to interrupt)\n\n" + CODEX_BOX),
+                 id="error-above-a-spinner"),
+    pytest.param(CODEX_TURN + "• Reconnecting... 2/5 (12s • esc to interrupt)\n"
+                 "  └ stream disconnected before completion\n\n" + CODEX_BOX, id="reconnecting"),
+    # Nothing on these names an error, and none of them is an answer.
+    pytest.param("  Please log out and sign in again.\n\n" + CODEX_BOX, id="error-cut-off"),
+    pytest.param(CODEX_TURN + "› look at the report\n\n" + CODEX_BOX, id="prompt-unanswered"),
+    pytest.param(CODEX_TURN + "ⓘ This content can't be shown\n  Learn more: …\n\n" + CODEX_BOX,
+                 id="refused"),
+    pytest.param(CODEX_TURN + "⚠ stream closed\n\n" + CODEX_BOX, id="warning"),
+    pytest.param(CODEX_START_PANE, id="just-started"),
+    pytest.param(CODEX_BOX, id="nothing-above-the-box"),
+])
+@pytest.mark.parametrize("who", ["lead", "kelly"])
+def test_a_codex_that_did_not_answer_last_is_not_proven_able(fleet, who, screen):
+    """Codex records no failed stop, so its screen is all there is. The lead heard
+    of the worker and answered; then its login or its credits ran out."""
+    fleet.codex(CODEX_PANE, who)
+    fleet.tell()
+    assert ASSIGN not in fleet("chief")
+    fleet.codex(screen, who)
+    assert ASSIGN in fleet("chief")
+
+
+def test_a_codex_lead_that_cannot_drain_is_not_proven_alive(fleet):
+    fleet.codex(CODEX_PANE)
+    fleet.tell()
+    assert ASSIGN not in fleet("chief")
+    (fleet.root / "codex-lead" / "config.toml").write_text("")
+    assert ASSIGN in fleet("chief")
+
+
+def test_an_answer_that_quotes_an_error_mark_is_still_an_answer(fleet):
+    fleet.tell()
+    fleet.codex(CODEX_TURN + "• The log says:\n\n  ■ out of credits\n\n" + CODEX_BOX)
+    assert ASSIGN not in fleet("chief")
+
+
+@pytest.mark.parametrize("who", ["lead", "kelly"])
+def test_a_claude_whose_failures_nobody_records_is_not_proven_able(fleet, who):
+    """Claude draws an error like an answer. "No failed stop on record" counts only
+    when the running settings carry the hook that writes the record."""
+    fleet.tell()
+    fleet.panes.screens[f"p-{who}"] = IDLE_PANE.replace(
+        "Nothing to hand out.", "Credit balance is too low")
+    assert ASSIGN not in fleet("chief")            # no record: the sentence alone is unknown
+    stamp = FilesLaunches(fleet.root / "launched")
+    path = Path(stamp.get(who).settings)
+    settings = json.loads(path.read_text())
+    del settings["hooks"]["StopFailure"]
+    path.write_text(json.dumps(settings))
+    launched = (fleet.root / "launched" / f"{who}.json").stat().st_mtime_ns
+    stamp.record(who, path)
+    os.utime(fleet.root / "launched" / f"{who}.json", ns=(launched, launched))
+    assert ASSIGN in fleet("chief")
+
+
+def test_a_program_st_does_not_know_is_not_proven_able(fleet):
+    fleet.tell()
+    assert ASSIGN not in fleet("chief")
+    fleet.panes.cmdlines["p-kelly"] = "some-agent --config x"
+    assert ASSIGN in fleet("chief")
 
 
 def test_a_lead_that_was_not_told_leaves_the_worker_with_the_administrator(fleet):
@@ -198,8 +365,16 @@ def _relaunch(root):
     os.utime(root / "launched" / "lead.json", (1, 1))
 
 
+def _relaunch_and_end_a_turn(root):
+    _relaunch(root)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("SHANTY_AGENT", "lead")
+        assert stop_event.main(["drain", "--root", str(root)]) == 0
+
+
 @pytest.mark.parametrize("change", [
     pytest.param(_relaunch, id="lead-relaunched"),
+    pytest.param(_relaunch_and_end_a_turn, id="relaunched-lead-ended-a-turn"),
     pytest.param(lambda root: (root / "launched" / "lead.json").unlink(), id="launch-unknown"),
     pytest.param(lambda root: [p.write_text("{") for p in (root / "idle-told").iterdir()],
                  id="record-torn"),
@@ -212,7 +387,7 @@ def test_a_told_record_that_no_longer_fits_is_no_proof(fleet, change):
     (fleet.root / "crew" / "second.json").write_text(json.dumps(
         dict(role="lead", reports_to="chief", pane="p-lead")))
     launched = fleet.root / "launched"
-    (launched / "second.json").write_text("{}")
+    FilesLaunches(launched).record("second", fleet.root / "lead.settings.json")
     os.utime(launched / "second.json", ns=(1, (launched / "lead.json").stat().st_mtime_ns))
     fleet.tell()
     assert ASSIGN not in fleet("chief")
@@ -279,6 +454,9 @@ def test_a_lead_that_did_nothing_does_not_hide_its_worker_for_good(fleet, monkey
     pytest.param(lambda p: p.screens.update({"p-lead": "user@host:~$ "}), id="shell-prompt"),
     pytest.param(lambda p: p.foregrounds.update({"p-lead": None}), id="program-unread"),
     pytest.param(lambda p: p.screens.update({"p-lead": ""}), id="screen-empty"),
+    pytest.param(lambda p: p.screens.update({"p-lead": CLEARED_PANE}), id="context-cleared"),
+    pytest.param(lambda p: p.screens.update({"p-lead": IDLE_PANE.split("● ")[0] + CLEARED_PANE}),
+                 id="prompt-unanswered"),
     pytest.param(lambda p: p.screens.update({"p-lead": None}), id="screen-unread"),
     pytest.param(lambda p: p.cmdlines.update({"p-lead": None}), id="wiring-unread"),
     pytest.param(lambda p: p.cmdlines.update({"p-lead": OSError}), id="wiring-read-raises"),
@@ -289,7 +467,7 @@ def test_a_lead_that_did_nothing_does_not_hide_its_worker_for_good(fleet, monkey
     pytest.param(lambda p: p.screens.update({"p-lead": IDLE_PANE.splitlines()[-1]}),
                  id="last-row-only"),
     pytest.param(lambda p: p.screens.update({"p-lead": BUSY_PANE}), id="busy-cut-off"),
-    pytest.param(lambda p: p.screens.update({"p-lead": "\n".join(CODEX_PANE.splitlines()[:8])}),
+    pytest.param(lambda p: p.screens.update({"p-lead": "\n".join(CODEX_START_PANE.splitlines()[:8])}),
                  id="codex-starting"),
     pytest.param(lambda p: p.screens.update({"p-lead": "\n".join(CODEX_PANE.splitlines()[-2:])}),
                  id="codex-footer-only"),
@@ -344,11 +522,18 @@ def test_a_workers_stop_that_reached_the_administrator_stays_on_the_list(fleet, 
     assert " kelly —" in told.split("PRIORITIZE")[1]
 
 
-def test_a_sender_unread_at_first_and_idle_a_moment_later_stays_on_the_list(fleet, monkeypatch):
+@pytest.mark.parametrize("older", [False, True], ids=["newest-stop", "older-stop"])
+def test_a_sender_unread_at_first_and_idle_a_moment_later_stays_on_the_list(
+        fleet, monkeypatch, older):
     """The drain reads the sender's pane, then the list reads it again. A first
-    read that failed leaves the sender looking like any idle worker."""
+    read that failed leaves the sender looking like any idle worker. Its stop can
+    have waited here while it stopped again and its lead was told of that."""
+    if older:
+        FilesEvents(fleet.root / "events").persist(
+            to="chief", frm="kelly", reason="turn-ended", rose=False)
     fleet.tell()
-    assert ASSIGN not in fleet("chief")
+    if not older:
+        assert ASSIGN not in fleet("chief")
     read, failed = fleet.panes.capture, []
 
     def flaky(pane, *a, **kw):
@@ -357,7 +542,8 @@ def test_a_sender_unread_at_first_and_idle_a_moment_later_stays_on_the_list(flee
             raise OSError("capture failed")
         return read(pane, *a, **kw)
     monkeypatch.setattr(fleet.panes, "capture", flaky)
-    assert ASSIGN in fleet("chief", frm="kelly")
+    told = fleet("chief", frm="other" if older else "kelly")
+    assert "kelly stopped" in told and ASSIGN in told
     assert failed
 
 

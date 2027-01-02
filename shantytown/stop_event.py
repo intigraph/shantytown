@@ -1599,13 +1599,44 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     return 0
 
 
-# Any of these on the visible screen means the program's model calls fail. The
-# runtime's own banner checks read the last rows only and know fewer wordings: a
-# codex pane that said "You've hit your usage limit" read as idle. As a proof of
-# life that is not enough, so the whole screen counts here. A healed banner or a
-# quoted one costs a line the administrator also got before, never a lost worker.
+# Any of these on the visible screen means the program's model calls fail or are
+# being retried. The runtime's own banner checks read the last rows only and know
+# fewer wordings. A healed banner or a quoted one costs a line the administrator
+# also got before, never a lost worker. This list is a second look, NOT the proof:
+# it once was, and a codex lead with an expired login or no credits passed it.
 _CALLS_FAIL = re.compile(
-    r"login expired|/login\b|limit reached|hit your .{0,40}limit|api error", re.I)
+    r"login expired|/login\b|limit reached|hit your .{0,40}limit|api error"
+    r"|reconnecting(?:\.\.\.|…)", re.I)
+# Codex starts EVERY error cell with this mark in the first column, whatever the
+# sentence says (codex-rs/tui/src/history_cell/notices.rs, new_error_event). What
+# the model writes is indented, so a quoted mark is not one.
+_CODEX_ERROR = re.compile(r"^■", re.M)
+# First column of what the program itself wrote: a claude or codex message or tool
+# call, and the line each of them draws when a turn is over.
+_ANSWER_MARKS = ("●", "⏺", "•", "✻", "▸")
+
+
+def _ends_on_an_answer(plain: str) -> bool:
+    """Is the last thing above the input box something the program answered? A
+    prompt nobody answered, a warning, the tail of a long error, a fresh or cleared
+    session and every shape not known here are not: they prove nothing."""
+    rows = plain.splitlines()
+    box = max((i for i, row in enumerate(rows)
+               if row.lstrip()[:1] in triage._PROMPT_GLYPHS and row.strip()), default=0)
+    for row in reversed(rows[:box]):
+        if row.strip() and not row[0].isspace() and row[0] != "─":
+            return row[0] in _ANSWER_MARKS
+    return False
+
+
+def _failures_are_seen(root, panes, card) -> bool:
+    """Would a failed model call of this program show? "No failure on record" is
+    evidence only where the hook that writes the record runs. Codex has no such
+    hook and marks each error on its screen; any other program is not understood."""
+    from . import harness, stop_failure
+    program = harness.running_name(panes.cmdline(card.pane))
+    return program == "codex" or (program == "claude" and stop_failure.verify_wiring(
+        root, card.name, card.pane, panes.cmdline) == "verified")
 
 
 def _proven_able(root, panes, card, states) -> bool:
@@ -1622,21 +1653,23 @@ def _proven_able(root, panes, card, states) -> bool:
         if not foreground or foreground in SHELL_COMMANDS:
             return False
         if (stop_failure.state(root, card.name) not in ("", stop_failure.RECOVERED)
-                or feed_check.haul_hold_reason(root, card.name)):
+                or feed_check.haul_hold_reason(root, card.name)
+                or not _failures_are_seen(root, panes, card)):
             return False
         screen = panes.capture(card.pane, attrs=True)
         plain = triage.strip_attrs(screen)
-        if _CALLS_FAIL.search(" ".join(plain.split())):
+        if _CALLS_FAIL.search(" ".join(plain.split())) or _CODEX_ERROR.search(plain):
             return False
         # work_state reads "no input box on screen" as idle, so a startup banner or
         # the last footer row alone passed for a lead that could take work.
         if triage.input_state(screen) not in (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER):
             return False
         runtime = ClaudeRuntime(panes, lambda _card: None, root=root)
-        return triage.work_state(
+        state = triage.work_state(
             screen, runtime.shows_ready_ui(plain),
             awaiting=runtime.awaiting_answer(plain), auth_dead=runtime.auth_dead(plain),
-            limited=runtime.limit_reached(plain)) in states
+            limited=runtime.limit_reached(plain))
+        return state in states and (state == triage.BUSY or _ends_on_an_answer(plain))
     except Exception as exc:  # noqa: BLE001 — an unread pane is no proof
         print(f"stop_event: {card.name} not proven able to work ({type(exc).__name__})",
               file=sys.stderr)
@@ -1679,27 +1712,50 @@ def _record_told(root, me, told) -> None:
         print(f"stop_event: told record not written ({type(exc).__name__})", file=sys.stderr)
 
 
-def _was_told(root, lead: str, worker: str, newest_stops) -> bool:
-    """Was THIS session of `lead` told of the worker's newest stop, recently? A
-    later stop of the worker is a new idle time that nobody has reported yet."""
+def _record_answered(root, me) -> None:
+    """`me` ended a turn: its model calls worked after all it was told before. Both
+    programs skip the Stop hooks of a turn that an API error ended. Called before
+    this stop is delivered, so a block cannot count as the answer to itself. The
+    reader compares the launch: the answer of a later launch is none."""
+    from .files import write_json_atomic
+    for path in (Path(root) / "idle-told").glob("*.json"):
+        try:
+            saved = json.loads(path.read_text())
+            if saved["lead"] == me:
+                write_json_atomic(path, {**saved, "answered": True})
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"stop_event: told record not read ({type(exc).__name__})", file=sys.stderr)
+
+
+def _was_told(root, lead: str, worker: str, newest_stops, last_tool) -> bool:
+    """Was THIS session of `lead` told of the worker's newest stop, recently, and
+    did its model answer since: a turn that ended, or a tool call in a turn that
+    still runs? A lead whose login or credits ran out shows a healthy input box,
+    so a screen without a known error was never proof that it heard. A later stop
+    of the worker is a new idle time that nobody has reported yet."""
     from .stop_failure import _launch
     try:
         saved = json.loads(_told_path(root, worker).read_text())
         return (saved["lead"] == lead and 0 <= time.time() - saved["at"] < TOLD_FOR
                 and saved["launch"] == _launch(root, lead) != "UNKNOWN"
-                and saved["stop"] == newest_stops()[worker])
+                and saved["stop"] == newest_stops()[worker]
+                and (saved.get("answered") is True
+                     or last_tool().get(lead, 0) > saved["at"]))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
 def _held_by_told_lead(root, reg, panes, agents, candidates, events) -> dict[str, str]:
-    """Idle worker -> its lead, only where that lead WAS told of it and is PROVEN
-    alive: its program is able to work and its running hooks will drain. A stop
-    that was routed here is never taken off the list, whoever leads its sender."""
+    """Idle worker -> its lead, only where that lead WAS told of it, answered since
+    and is PROVEN alive: its program is able to work and its running hooks will
+    drain. A stop that was routed here is never taken off the list, whoever leads
+    its sender: it can be older than the one the lead was told of."""
     if root is None:
         return {}
+    from . import stats
     cards, senders = {a.name: a for a in agents}, {e.frm for e in events}
     newest_stops = cache(FilesEvents(Path(root) / "events").latest_by_sender)
+    last_tool = cache(lambda: stats.last_activity(root, kind="tool") or {})
     drains = _lead_is_up(reg, panes)
     alive = cache(lambda name: _proven_able(root, panes, cards[name], (triage.IDLE, triage.BUSY))
                   and bool(drains(name)))
@@ -1710,7 +1766,7 @@ def _held_by_told_lead(root, reg, panes, agents, candidates, events) -> dict[str
                 or c.agent in senders):
             continue
         try:
-            if (_was_told(root, lead, c.agent, newest_stops) and alive(lead)
+            if (_was_told(root, lead, c.agent, newest_stops, last_tool) and alive(lead)
                     and _proven_able(root, panes, cards[c.agent], (triage.IDLE,))):
                 held[c.agent] = lead
         except Exception as exc:  # noqa: BLE001 — must never cost the stops
@@ -1847,6 +1903,8 @@ def _main(argv: list[str] | None = None) -> int:
     with hook_reads():
         from . import notice_bundle
         told = []
+        if mode == "drain":
+            _record_answered(root, me)
         if mode in ("drain", "haul") and notice_bundle.database(root).exists():
             status = notice_bundle.stop_turn(
                 root, me, lambda: _dispatch(mode, reg, events, panes, me, root, told))
