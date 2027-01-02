@@ -130,6 +130,25 @@ def _pr(gh, repo, pr):
     return info, head
 
 
+def parked_draft(info, pr: int, refused: str, *, title_drafts=False) -> bool:
+    """Whether the refused head is still the head of an open draft under a hold.
+
+    The PR lifecycle recruits no job for a draft, so nothing automatic repairs
+    such a head. A hold alone is no reason: a held PR that is ready still gets
+    its fix round. Raises ValueError when the PR read proves neither."""
+    head = (info.get("head") or {}).get("sha") if isinstance(info, dict) else None
+    if (not isinstance(info, dict) or info.get("number") != pr or not _SHA.fullmatch(head or "")
+            or info.get("state") not in ("open", "closed")):
+        raise ValueError("the PR identity, head or state is unproved")
+    if info["state"] == "closed" or head != refused:
+        return False
+    # Forgejo servers that only know title drafts can omit the field.
+    draft = info.get("draft", False if title_drafts else None)
+    if type(draft) is not bool:
+        raise ValueError("the draft state is unproved")
+    return draft and bool(_labels(info) & HOLD_NAMES)
+
+
 def _own_login(gh) -> str:
     """The login st's forge credentials act as; ValueError when unproved."""
     me = gh("user")

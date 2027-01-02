@@ -540,7 +540,7 @@ def needs_decision(rec, recorded):
 
 
 def result(root, policy, routes, recipient, rec, recorded):
-    from .ephemeral import reported_pr_head
+    from .ephemeral import held_changes, reported_pr_head
     from .job_evidence import authorship_failure
     verdict = rec["result"]["verdict"]
     repo, pr, head = reported_pr_head(rec)
@@ -553,6 +553,8 @@ def result(root, policy, routes, recipient, rec, recorded):
         line += " (authorship UNKNOWN)"
     if rec.get("review_capped"):
         line += " (review cap reached)"
+    if held := held_changes(rec):
+        line += f" ({held})"
     if evidence := (rec.get("report_evidence") or {}).get("item"):
         if recorded:
             line += f" evidence {evidence}"
