@@ -1,0 +1,494 @@
+"""A checksum-only change is admitted only when its own tree proves the fixture bytes."""
+from contextlib import nullcontext
+import hashlib
+import subprocess
+
+import pytest
+
+from shantytown import job_commit, pr_preflight as p, publication_text as guard, workspace
+
+MANIFEST = "tools/check.mjs"
+FIXTURE = "tests/fixtures/example.json"
+OLD, NEW = '{"value": 1}\n', '{"value": 2}\n'
+FOREIGN = "ab" * 32
+PLAIN = f"""// The reader isn't confused by 'quotes' here.
+const cases = [
+  {{
+    label: 'example',
+    file:'{FIXTURE}',
+    sha256:'SUM',
+  }},
+];
+"""
+
+
+def digest(text):
+    return hashlib.sha256(text if isinstance(text, bytes) else text.encode()).hexdigest()
+
+
+@pytest.fixture(autouse=True)
+def policy(tmp_path_factory, monkeypatch):
+    root = tmp_path_factory.mktemp("policy")
+    (root / "shantytown.toml").write_text(
+        "[publication]\n[publication.denylist]\n"
+        "internal-host = '\\b[a-z0-9.-]+\\.example\\.test\\b'\n")
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
+    monkeypatch.setattr(guard, "item_checker", lambda: lambda _: False)
+    return root
+
+
+class Repo:
+    def __init__(self, root):
+        self.root = root
+        self.git("init", "-q")
+        self.git("config", "user.name", "Author")
+        self.git("config", "user.email", "author@example.org")
+        self.git("commit", "--allow-empty", "-qm", "base")
+
+    def git(self, *args):
+        return p.git(self.root, *args)
+
+    def write(self, path, content):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(content if isinstance(content, bytes) else content.encode())
+        return file
+
+    def add(self, path, content):
+        file = self.write(path, content)
+        self.git("add", "--", path)
+        return file
+
+    def commit(self, message="change"):
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def pinned(self, template=PLAIN, *, path=MANIFEST, new=NEW, value=None, fixture=FIXTURE):
+        """Commit the old pair, then stage a new fixture and only its checksum."""
+        self.add(fixture, OLD)
+        self.add(path, template.replace("SUM", digest(OLD)))
+        self.commit("old pair")
+        self.add(fixture, new)
+        self.add(path, template.replace("SUM", value or digest(new)))
+
+    def check(self, refused=None, *, read=None):
+        """The index first, then the same content as a commit."""
+        read = read or self.git
+
+        def expected():
+            return pytest.raises(guard.Refused, match=refused) if refused else nullcontext()
+
+        base = self.git("rev-parse", "HEAD")
+        with expected():
+            guard.staged(read, "update", public=True)
+        head = self.commit()
+        with expected():
+            guard.commits(read, base, head)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path)
+
+
+def test_checksum_only_change_is_proved_from_its_own_tree(repo):
+    repo.pinned()
+    added = [line for line in repo.git("diff", "--cached", "--unified=0", "--", MANIFEST).splitlines()
+             if line.startswith("+") and not line.startswith("+++")]
+    assert added == [f"+    sha256:'{digest(NEW)}',"]
+    repo.check()
+
+
+@pytest.mark.parametrize("path,template", [
+    ("tools/a.ts", f"const a = {{ sha256: 'SUM'\n, n: 1,\n\n file: \"{FIXTURE}\" }};\n"),
+    ("tools/a.js", f"#!/usr/bin/env node's\nf({{\n'file': '{FIXTURE}',\nx: [1, {{}}],\n'sha256':\n'SUM'\n}})\n"),
+    ("tools/a.json", f'{{"cases": [{{"file": "{FIXTURE}",\n"size": 3,\n"sha256": "SUM"}}]}}\n'),
+    # Text that could be misread before the object must not hide or move it.
+    ("tools/a.cjs", "const q = /['\"`/*]/g, h = a / 2, t = `it's ${f({a: `}`})} {`;\n"
+     f"x = (a) / 2;\n/* ' { '{' } */\nv = [{{\nfile: '{FIXTURE}',\nn: 1,\nsha256: 'SUM',\n}}];\n"),
+])
+def test_other_plain_forms_are_proved(repo, path, template):
+    repo.pinned(template, path=path)
+    repo.check()
+
+
+def test_executable_fixture_is_a_regular_file(repo):
+    repo.pinned()
+    (repo.root / FIXTURE).chmod(0o755)
+    repo.git("update-index", "--chmod=+x", FIXTURE)
+    repo.check()
+
+
+@pytest.mark.parametrize("value", [FOREIGN, digest(OLD + " "), digest(NEW).upper()])
+def test_wrong_checksum_is_refused(repo, value):
+    repo.pinned(value=value)
+    repo.check("digest at 1:13")
+
+
+@pytest.mark.parametrize("new", [
+    b"\xff\xfe binary \x00", b"\xe0\xa0 cut", b"one\r\ntwo\r\n", b"x" * (guard._PROOF_LIMIT + 1)
+    if hasattr(guard, "_PROOF_LIMIT") else b"\xff",
+], ids=["binary", "invalid-utf8", "crlf", "oversized"])
+def test_bytes_a_text_reader_cannot_prove_are_refused(repo, new):
+    """The checksum is right here, but the decoded text is not the blob."""
+    repo.pinned(new=new)
+
+    def lossy(*args):
+        result = subprocess.run(["git", "-C", str(repo.root), *args], check=True,
+                                capture_output=True, text=True, errors="replace")
+        return result.stdout if "-z" in args or args[0] in {"show", "log"} else result.stdout.strip()
+
+    repo.check("digest at 1:13", read=lossy)
+
+
+def test_index_is_read_instead_of_the_working_directory(repo):
+    repo.pinned()
+    repo.write(FIXTURE, "unstaged\n")
+    repo.write(MANIFEST, "unstaged\n")
+    repo.check()
+
+
+def test_fixture_bytes_only_in_the_working_directory_are_refused(repo):
+    repo.pinned()
+    repo.add(FIXTURE, OLD)
+    repo.write(FIXTURE, NEW)
+    repo.check("digest at 1:13")
+
+
+@pytest.mark.parametrize("state", ["untracked", "intent", "deleted", "link", "linked-folder", "submodule", "folder"])
+def test_fixture_must_be_one_tracked_regular_file(repo, state):
+    repo.pinned()
+    file = repo.root / FIXTURE
+    repo.git("rm", "-q", "--cached", "--", FIXTURE)
+    if state == "intent":
+        repo.git("add", "--intent-to-add", "--", FIXTURE)
+    elif state == "deleted":
+        file.unlink()
+    elif state == "link":
+        repo.add("tests/real.json", NEW)
+        file.unlink()
+        file.symlink_to("../real.json")
+        repo.git("add", "--", FIXTURE)
+    elif state == "linked-folder":
+        repo.add("tests/real/example.json", NEW)
+        file.unlink()
+        file.parent.rmdir()
+        file.parent.symlink_to("real")
+        repo.git("add", "--", "tests/fixtures")
+    elif state == "submodule":
+        head = repo.git("rev-parse", "HEAD")
+        repo.git("update-index", "--add", "--cacheinfo", f"160000,{head},{FIXTURE}")
+    elif state == "folder":
+        file.unlink()
+        repo.add(FIXTURE + "/inner", NEW)
+    repo.check("digest at 1:13")
+
+
+def test_link_text_cannot_stand_for_the_fixture(repo):
+    """A link blob holds its target, so that text has a provable checksum too."""
+    repo.pinned()
+    file = repo.root / FIXTURE
+    file.unlink()
+    file.symlink_to("target")
+    repo.git("add", "--", FIXTURE)
+    repo.add(MANIFEST, PLAIN.replace("SUM", digest("target")))
+    repo.check("digest at 1:13")
+
+
+@pytest.mark.parametrize("name", [
+    "../" + FIXTURE, "tests/../" + FIXTURE, "./" + FIXTURE, "/" + FIXTURE, "tests//fixtures/example.json",
+    FIXTURE + "/", "", "tests\\\\fixtures\\\\example.json", "tests/fixtures/\\x65xample.json",
+    "tests/fixtures/example.json\t", "tests/fixtures/*.json", ":(glob)tests/**/example.json",
+    "fixtures/example.json", "https://example.org/" + FIXTURE,
+])
+def test_only_a_plain_path_from_the_root_is_proved(repo, name):
+    repo.pinned(PLAIN.replace(FIXTURE, name))
+    repo.check("digest at 1:13")
+
+
+def test_absolute_path_to_the_real_file_is_refused(repo):
+    repo.pinned(PLAIN.replace(FIXTURE, str(repo.root / FIXTURE)))
+    repo.check("digest at 1:13")
+
+
+FILE = f"file: '{FIXTURE}'"
+
+
+@pytest.mark.parametrize("template", [
+    # Another object, or more than one that could fit.
+    f"a = [{{ {FILE} }},\n{{\nn: 1,\nsha256: 'SUM'\n}}];\n",
+    f"a = {{ {FILE},\nmeta: {{\nn: 1,\nsha256: 'SUM'\n}} }};\n",
+    f"a = {{ meta: {{ {FILE} }},\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ file: 'other',\ncases: [{{ {FILE},\nn: 1,\nsha256: 'SUM'\n}}] }};\n",
+    f"a = {{ cases: [{{ {FILE},\nn: 1,\nsha256: 'SUM'\n}}],\nfile }};\n",
+    f"a = {{ cases: [{{ {FILE},\nn: 1,\nsha256: 'SUM'\n}}],\n'sha256': b }};\n",
+    # No field at all: text in comments, strings, templates and expressions.
+    f"a = {{\n// {FILE},\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{\n/* {FILE}, */\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{\nnote: \"{FILE}, \",\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{\nnote: `{FILE}, `,\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{\nnote: /, {FILE}, /,\nn: 1,\nsha256: 'SUM'\n}};\n".replace("tests/fixtures/", ""),
+    f"a = `{{ {FILE},\nn: 1,\nsha256: 'SUM'\n}}`;\n",
+    f"/* a = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n}} */\n",
+    f"a = `${{f({{ {FILE},\nn: 1,\nsha256: 'SUM'\n}})}}`;\n",
+    "a = {\nn: 1,\nsha256: 'SUM'\n};\n",
+    # Two fields, in any spelling, and keys that can replace one.
+    f"a = {{ {FILE},\nfile: 'other',\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\n'file': '{FIXTURE}',\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\nFile: 'other',\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\nn: 1,\nsha256: 'SUM',\nn: 1,\nsha256: b\n}};\n",
+    f"a = {{ {FILE},\nfile,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\n...other,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\n[name]: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\nget file() {{ return b; }},\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\n'\\x66ile': 'other',\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\nf\\u0069le: 'other',\nsha256: 'SUM'\n}};\n",
+    # Values that are not one literal.
+    f"a = {{ file: `{FIXTURE}`,\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ file: 'tests/' + 'fixtures/example.json',\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ file: '{FIXTURE}' + tail,\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"const name = '{FIXTURE}';\na = {{ file: name,\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ file: f('{FIXTURE}'),\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"a = {{ {FILE},\nn: 1,\nsha256: 'SUM' + tail\n}};\n",
+    f"a = {{ {FILE},\nn: 1,\nsha256: 'sha256-SUM'\n}};\n",
+    f"a = {{ {FILE},\nn: 1,\nother: 'SUM'\n}};\n",
+    f"a = {{ path: '{FIXTURE}',\nn: 1,\nsha256: 'SUM'\n}};\n",
+    # Truncated or ambiguous source.
+    f"a = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n",
+    f"a = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n);\n",
+    f"a = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n}};\n/* open\n",
+    f"a = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n}};\nb = 'open\n",
+    f"if (a) /'/.test(b), /'/.test(c);\na ={{ {FILE},\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"b = <p>x</p>;\na = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"// a\u2028\na = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n}};\n",
+    f"// a\x0c\na = {{ {FILE},\nn: 1,\nsha256: 'SUM'\n}};\n",
+])
+def test_anything_but_one_literal_pair_is_refused(repo, template):
+    repo.pinned(template)
+    repo.check("digest")
+
+
+@pytest.mark.parametrize("path,template", [
+    ("tools/a.txt", PLAIN), ("tools/a.py", PLAIN.replace("//", "#")), ("tools/a.jsx", PLAIN),
+    ("tools/a.json", PLAIN), ("tools/a.json", f'{{"file": "{FIXTURE}",\n"n": 1, // note\n"sha256": "SUM"}}\n'),
+])
+def test_unsupported_source_is_refused(repo, path, template):
+    repo.pinned(template, path=path)
+    repo.check("digest")
+
+
+@pytest.mark.parametrize("before,after,refused", [
+    ("sha256:'SUM',", f"sha256:'SUM', note:'{FOREIGN}',", "^[^;]*digest at 1:86$"),
+    ("sha256:'SUM',", f"sha256:'SUM', // {FOREIGN}", "^[^;]*digest at 1:83$"),
+    ("sha256:'SUM',", f"sha256:'SUM',\n    note:'{FOREIGN}',", "^[^;]*digest at 2:11$"),
+    ("];\n", f"];\n\nconst note = '{FOREIGN}';\n", "^[^;]*digest at 2:15$"),
+    ("sha256:'SUM',", "sha256:'SUM', token:'" + "a1" * 10 + "',", "^[^;]*token at 1:80$"),
+    ("sha256:'SUM',", "sha256:'SUM', // node.example.test", "^[^;]*configured-internal-host at 1:83$"),
+])
+def test_every_other_finding_still_refuses(repo, before, after, refused):
+    repo.pinned()
+    repo.add(MANIFEST, PLAIN.replace(before, after).replace("SUM", digest(NEW)))
+    repo.check(refused)
+
+
+def test_configured_digest_class_still_refuses(repo, policy):
+    config = policy / "shantytown.toml"
+    config.write_text(config.read_text() + "digest = '[a-f0-9]{64}'\n")
+    repo.pinned()
+    repo.check("^[^;]*configured-digest at 1:13$")
+
+
+def test_checksum_in_the_message_still_refuses(repo):
+    repo.pinned()
+    with pytest.raises(guard.Refused, match="commit message: digest"):
+        guard.staged(repo.git, digest(NEW), public=True)
+
+
+def test_second_pin_is_judged_alone(repo):
+    other = "tests/fixtures/other.json"
+    template = PLAIN + PLAIN.replace("cases", "more").replace(FIXTURE, other).replace("SUM", "TWO")
+    repo.add(other, OLD)
+    repo.pinned(template.replace("TWO", digest(OLD)))
+    repo.add(MANIFEST, template.replace("SUM", digest(NEW)).replace("TWO", digest(NEW)))
+    repo.check("^[^;]*digest at 1:13$")
+    repo.git("reset", "-q", "--hard", "HEAD~1")
+    repo.add(FIXTURE, NEW)
+    repo.add(other, NEW)
+    repo.add(MANIFEST, template.replace("SUM", digest(NEW)).replace("TWO", digest(NEW)))
+    repo.check()
+
+
+@pytest.mark.parametrize("broken", ["write-tree", "ls-tree", "show"])
+def test_unreadable_tree_is_refused(repo, broken):
+    repo.pinned()
+
+    def read(*args):
+        if args[0] == broken:
+            raise OSError("unavailable")
+        return repo.git(*args)
+
+    with pytest.raises(guard.Refused, match="digest at 1:13"):
+        guard.staged(read, "update", public=True)
+    if broken != "write-tree":
+        base = repo.git("rev-parse", "HEAD")
+        with pytest.raises(guard.Refused, match="digest at 1:13"):
+            guard.commits(read, base, repo.commit())
+
+
+def test_replaced_object_is_refused(repo):
+    """A local replacement changes what Git shows, not what it publishes."""
+    repo.pinned(value=digest("local\n"))
+    repo.write("local", "local\n")
+    local = repo.git("hash-object", "-w", "local")
+    repo.git("replace", repo.git("rev-parse", ":" + FIXTURE), local)
+    assert repo.git("show", ":" + FIXTURE) == "local\n"
+    repo.check("digest at 1:13")
+
+
+def test_patch_line_must_be_the_post_image_line(repo):
+    repo.pinned()
+
+    def moved(*args):
+        out = repo.git(*args)
+        return out.replace("+6 @@", "+5 @@") if args[0] == "diff" else out
+
+    with pytest.raises(guard.Refused, match="digest at 1:13"):
+        guard.staged(moved, "update", public=True)
+
+
+@pytest.mark.timeout(60)
+def test_deeply_nested_source_is_read_in_one_pass():
+    """Keeping every ancestor of every object needed gigabytes for this text."""
+    assert guard._fixture_pins("{a:" * 100_000 + "1" + "}" * 100_000) == {}
+
+
+def test_foreign_digest_cannot_borrow_a_proved_position(repo):
+    """The patch and the tree can disagree if the index moves between reads."""
+    repo.pinned()
+
+    def raced(*args):
+        out = repo.git(*args)
+        return out.replace("+    sha256:'" + digest(NEW), "+    sha256:'" + FOREIGN) if args[0] == "diff" else out
+
+    with pytest.raises(guard.Refused, match="digest at 1:13"):
+        guard.staged(raced, "update", public=True)
+
+
+def test_each_commit_is_judged_by_its_own_tree(repo):
+    """A later commit cannot prove what an earlier one published."""
+    repo.pinned()
+    base = repo.git("rev-parse", "HEAD")
+    repo.git("reset", "-q", "--", FIXTURE)
+    early = repo.commit("checksum first")
+    repo.git("add", "--", FIXTURE)
+    head = repo.commit("fixture second")
+    with pytest.raises(guard.Refused, match="digest at 1:13"):
+        guard.commits(repo.git, base, head)
+    guard.commits(repo.git, early, head)
+
+    # The other order publishes the bytes before the checksum.
+    repo.add(FIXTURE, "third\n")
+    repo.commit("fixture first")
+    repo.add(MANIFEST, PLAIN.replace("SUM", digest("third\n")))
+    pair = repo.commit("checksum second")
+    guard.commits(repo.git, head, pair)
+    # A later fixture change does not undo the proof of the earlier commit.
+    repo.add(FIXTURE, "fourth\n")
+    guard.commits(repo.git, head, repo.commit("fixture again"))
+
+
+def test_renamed_fixture_needs_the_new_path(repo):
+    repo.pinned()
+    repo.git("mv", "-f", FIXTURE, "tests/fixtures/renamed.json")
+    repo.check("digest at 1:13")
+
+
+def test_renamed_manifest_is_proved_at_its_new_path(repo):
+    template = PLAIN.replace("    sha256", "    size: 1,\n    sha256")
+    repo.pinned(template)
+    repo.git("mv", MANIFEST, "tools/renamed.mjs")
+    repo.check()
+
+
+@pytest.mark.parametrize("proved", [True, False])
+def test_merge_is_judged_by_the_merged_index(repo, proved):
+    repo.add(FIXTURE, OLD)
+    repo.add(MANIFEST, PLAIN.replace("SUM", digest(OLD)))
+    base = repo.commit("old pair")
+    main = repo.git("branch", "--show-current")
+    repo.git("switch", "-qc", "side")
+    repo.add("side", "side\n")
+    repo.commit("side")
+    repo.git("switch", "-q", main)
+    repo.add("main", "main\n")
+    repo.commit("main")
+    repo.git("merge", "--no-commit", "--no-ff", "side")
+    repo.add(MANIFEST, PLAIN.replace("SUM", digest(NEW)))
+    if proved:
+        repo.add(FIXTURE, NEW)
+        guard.staged(repo.git, "merge", public=True)
+    else:
+        with pytest.raises(guard.Refused, match="digest at 1:13"):
+            guard.staged(repo.git, "merge", public=True)
+    # A recorded merge has no patch of its own; the commits after it do.
+    repo.commit("merge")
+    repo.add(FIXTURE, "third\n")
+    repo.add(MANIFEST, PLAIN.replace("SUM", digest("third\n")))
+    guard.commits(repo.git, base, repo.commit("after"))
+
+
+def test_private_target_reads_no_proof(repo):
+    repo.pinned(value=FOREIGN)
+    reads = []
+
+    def read(*args):
+        reads.append(args[0])
+        return repo.git(*args)
+
+    guard.staged(read, "update", public=False)
+    assert "ls-tree" not in reads
+
+
+@pytest.mark.parametrize("proved", [True, False])
+def test_commit_hook_and_push_use_the_same_proof(repo, tmp_path_factory, policy, monkeypatch, proved):
+    """Both real entry points, each with its own Git reader."""
+    monkeypatch.setenv("SHANTY_ROOT", str(policy))
+    repo.add(FIXTURE, OLD)
+    repo.add(MANIFEST, PLAIN.replace("SUM", digest(OLD)))
+    base = repo.commit("old pair")
+    job = tmp_path_factory.mktemp("jobs") / "job"
+    repo.git("worktree", "add", "-qb", "job", str(job))
+    assert job_commit.install(job, public=True) == "installed"
+    (job / FIXTURE).write_text(NEW)
+    (job / MANIFEST).write_text(PLAIN.replace("SUM", digest(NEW) if proved else FOREIGN))
+
+    def commit(*options):
+        return subprocess.run(["git", "-C", str(job), "commit", *options, "-am", "fix: update"],
+                              capture_output=True, text=True)
+
+    result = commit()
+    assert (result.returncode == 0) is proved, result.stderr
+    if not proved:
+        assert "digest at 1:13" in result.stderr and FOREIGN not in result.stderr
+        assert commit("--no-verify").returncode == 0
+
+    repo.git("remote", "add", "origin", "https://github.com/owner/example.git")
+    monkeypatch.setattr(p, "github", lambda url: {"visibility": "public"}
+                        if url == "repos/owner/example" else {"sha": base})
+    run = workspace.run_with_group_timeout
+
+    def local_fetch(command, *args, **kwargs):
+        if command[3] == "fetch":
+            command = [*command[:-2], str(repo.root), base]
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "run_with_group_timeout", local_fetch)
+    pushes = []
+
+    def push(*args):
+        pushes.append(args)
+        return 0, "", ""
+
+    outcome, = workspace.push_every_remote(job, "HEAD", "topic", push_run=push)
+    assert outcome.ok is proved, outcome.reason
+    assert len(pushes) == proved

@@ -507,11 +507,18 @@ def _lock_file(root, filename, within=None):
     if Path(filename).name != filename:
         raise Refused("invalid ledger lock name")
     with _ledger_directory(root, within or ledger_dir(root), create=True) as directory:
-        fd = _create_lock(filename, directory)
+        path = (within or ledger_dir(root)) / filename
+        try:
+            fd = _create_lock(filename, directory)
+        except OSError as error:
+            # Opened below a directory fd, so the error names only the bare file:
+            # a reader of the message could not tell which path to look at.
+            error.filename = str(path)
+            raise
         with os.fdopen(fd, "w") as stream:
             meta = os.fstat(fd)
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
-                raise Refused("unsafe ledger lock")
+                raise Refused(f"unsafe ledger lock: {path}")
             yield stream
 
 
@@ -3791,22 +3798,32 @@ def overdue(root, ttl_minutes: int, now: float) -> list[dict]:
             and now - (t.get("enqueued_at") or now) > ttl_minutes * 60]
 
 
-def overdue_text(t: dict, ttl_minutes: int, now: float) -> str:
+def overdue_text(t: dict, ttl_minutes: int, now: float,
+                 age_limit_hours: int | None = None) -> str:
+    """`age_limit_hours` is the CONFIGURED limit that drops a ticket (0 = never).
+    The notice named only the TTL, which drops nothing, and was read as an expiry:
+    tickets that would still have launched were cancelled on it. None, a caller
+    that did not read the setting, names no limit rather than the default."""
+    from .investigate_alert import alert_ticket    # its own recheck limit drops it
+    limit = ("" if age_limit_hours is None or alert_ticket(t) else
+             f"It is dropped after {age_limit_hours}h in the queue, pauses not counted "
+             "(queue_age_limit_hours). " if age_limit_hours else
+             "No queue age limit is set, so its age never drops it. ")
     age = int((now - (t.get("enqueued_at") or now)) // 60)
     return (f"Ephemeral queue ticket {t['id']} ({t['job']} on {t['item']}, requested by "
             f"{t.get('requester')}) has waited {age}m, past the {ttl_minutes}m queue TTL. "
-            "It is still queued. `st agent spawn --pool status` shows why nothing "
+            f"It is still queued. {limit}`st agent spawn --pool status` shows why nothing "
             f"launched; `st agent spawn --stop {t['id']}` cancels it.")
 
 
 def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float, *,
-                   persist_event, comment) -> list[str]:
+                   persist_event, comment, age_limit_hours: int | None = None) -> list[str]:
     """Tell the administrator and the item about each overdue ticket. Marked
     reported only when a leg landed: with both legs down it stays unmarked, so
     the next sweep tries again instead of going quiet. Caller holds lock()."""
     lines = []
     for t in overdue(root, ttl_minutes, now):
-        text, landed, problems = overdue_text(t, ttl_minutes, now), 0, []
+        text, landed, problems = overdue_text(t, ttl_minutes, now, age_limit_hours), 0, []
         if administrator:
             try:
                 persist_event(to=administrator, frm=t["id"], reason="ephemeral-queue-ttl",
@@ -7242,9 +7259,15 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                     try:
                         _, optional = review_scope.groups(summary, verdict=verdict, tagged_followups=True)
                     except ValueError:
-                        pass  # An unreadable count must never prevent recording the verdict.
+                        # An unreadable count must never prevent recording the verdict.
+                        rec.setdefault("followup_filing", {
+                            "state": "unproved", "reason": "the recorded report cannot be parsed"})
                     else:
                         rec["result"]["optional_followups"] = len(optional)
+                        if optional:
+                            # The only request to file them (review_followups). An
+                            # isolated review already carries its outcome here.
+                            rec.setdefault("followup_filing", {"state": "pending"})
             if rec.get("job") == "review" and verdict == "request-changes":
                 from . import pr_events as pe
                 target = pe.scope(rec)
@@ -7276,6 +7299,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
+            from .job_evidence import request_delivery
+            request_delivery(rec)
             from . import review_handoff
             review_handoff.capture(root, rec, now)
             if failed_start and not (duplicate and cause == "launch refused"):
@@ -7358,8 +7383,12 @@ def wake_text(rec: dict) -> str:
     from .job_evidence import requires_alert_evidence
     receipt = rec.get("report_evidence") or {}
     pointer = f"{report_head(rec)} for {rec['item']}."
-    if receipt.get("item") and (receipt.get("state") == "posted" or not requires_alert_evidence(rec)):
+    alert = requires_alert_evidence(rec)
+    if receipt.get("item") and (receipt.get("state") == "posted" or not alert):
         return f"{pointer} Read the result on evidence item {receipt['item']}."
+    if receipt or alert:
+        # Its reader was sent to an item that said nothing about the result.
+        return f"{pointer} The result is not proven on the item. Read it in the job ledger of {rec['name']}."
     return f"{pointer} Read the result on the item."
 
 
@@ -7525,7 +7554,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         except ValueError:
             # A pointer too large for delivery must not also prevent teardown.
             text = "Result evidence UNKNOWN. Inspect the job ledger."
-    elif rec.get('report_evidence'):
+    elif receipt.get('state') == 'not-written':
+        text = f"Result evidence is not on item {rec['item']} yet; until then inspect the job ledger."
+    elif receipt:
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
         text = report_text(rec)
@@ -8666,8 +8697,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         except Exception as error:
             rec = read(root, name)
             # A repeat ending must still name the first write's recorded cause.
-            cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
-            evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
+            receipt = rec.get('report_evidence') or {}
+            cause = receipt.get('error') or failure_class(error)
+            evidence_problems.append(
+                f"report evidence not on the item yet ({cause}); the next tick tries again"
+                if receipt.get('state') == 'not-written' else
+                f"report evidence UNKNOWN ({cause}); inspect before retrying")
     from .config import load_or_default
     cfg, _ = load_or_default(root)
     problems = group_problems + evidence_problems + notify(
@@ -8943,13 +8978,17 @@ def _settings_candidates(root) -> list[dict]:
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None, orphan_budget_s=None, rejection_over=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None, rejection_over=None,
+         problems=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL.
+
+    `problems`, when given, receives each job whose state stayed UNKNOWN; without
+    it those lines are returned with the others.
 
     `rejection_over` goes to archive_pass."""
     if not dry_run:
@@ -9022,8 +9061,11 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             except TeardownBusy as busy:
                 out.append(f"{rec['name']}: {busy}; left to a later pass")
                 return None
-            except Refused:
-                pass    # an unsafe lock file: `end` meets it too and reports this one job
+            except (Refused, OSError):
+                # An unsafe lock file: `end` meets it too and reports this one job.
+                # A link, a directory or a read-only file is an OSError, and that
+                # one used to end the pass before it reached the other jobs.
+                pass
             # An owner that finished after the listing leaves the lock free.
             try:
                 current = read(root, rec["name"])
@@ -9034,48 +9076,55 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                     return None
             return end(rec["name"], verdict, cause) is not False
 
-    for path, rec, error in list(_hot_records(root, False)):
-        if error is not None or not isinstance(rec, dict):
-            continue
-        name = path.stem
+    unknown = out if problems is None else problems
+
+    def visit(name, rec):
         # Jobs are ended by name here. A file with another job's name and a
         # passed deadline ended that job, whose own record was in order.
         if not _named(rec, name):
             out.append(f"{name}: job record names another job; nothing was stopped or removed")
-            continue
+            return
         if rec.get("state") == DONE and not finalized(rec):
             out.append(f"{name}: final terminal verification pending")
             if not dry_run:
                 settle(rec, None, None)
-            continue
+            return
         if rec.get("state") not in (LAUNCHING, LIVE, ENDING):
-            continue
-        if not dry_run and rec['state'] in (LIVE, LAUNCHING):
-            from .publication_receipt import merge
+            return
+        if rec['state'] in (LIVE, LAUNCHING):
+            from .publication_receipt import Damaged, load, merge
             try:
-                if note := merge(root, name):
+                if dry_run:
+                    load(rec, name)
+                elif note := merge(root, name):
                     out.append(f'{name}: {note}')
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
+            except Damaged as error:
+                # Whether this job published is UNKNOWN. Ending it would settle
+                # that as "no", so it waits for its file or for a person's --stop.
+                unknown.append(f'{name}: publication UNKNOWN: {str(error)[:180]}; '
+                               'receipt file and slot retained')
+                return
+            except (*_RECORD_ERRORS, subprocess.SubprocessError) as error:
                 out.append(f'{name}: publication receipt retained: {str(error)[:180]}')
         if "terminal_release" in rec:
             from .terminal_release import released
             if not released(rec):
                 out.append(f"{name}: release record invalid; slot and evidence retained")
-            continue
+            return
         if rec["state"] == ENDING:
             # Teardown would wait for it here, and hold up every other job's reap.
             if left := report_wait(root, rec):
                 out.append(f"{name}: still reporting; teardown waits up to {left:.0f}s more")
-                continue
+                return
             if _pane_at_risk(root, name):
                 out.append(f"{name}: reporter separation unproven; teardown deferred")
-                continue
+                return
             settled = True if dry_run else settle(rec, None, None)
             if settled is not None:
                 out.append(f"{name}: finishing interrupted teardown")
             if settled is False:
                 out.append(f'{name}: termination unproven; retained')
-            continue
+            return
         launching = (rec["state"] == LAUNCHING
                      and now - rec.get("spawned_at", 0) < LAUNCH_GRACE_S)
         # Past the grace a job still LAUNCHING has no live spawner: the spawner
@@ -9097,7 +9146,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                     with lock(root):
                         current = read(root, name)
                         if not current or current["state"] != LIVE or current.get("result"):
-                            continue
+                            return
                         current["usage_limit"] = limit
                         write(root, current)
         if not cause and not launching and rec["state"] == LIVE and prompting is not None:
@@ -9112,15 +9161,26 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         if not cause and rec["state"] == LIVE and _idle(root, rec, now):
             cause = IDLE_CAUSE
         if not cause:
-            continue
+            return
         if not dry_run:
             settled = settle(rec, verdict, cause)
             if settled is None:
-                continue
+                return
             if not settled:
                 out.append(f'{name}: termination unproven; retained')
-                continue
+                return
         out.append(f"{name}: {cause} -> reported to {rec['administrator']}, torn down")
+
+    for path, rec, error in list(_hot_records(root, False)):
+        if error is not None or not isinstance(rec, dict):
+            continue
+        try:
+            visit(path.stem, rec)
+        except Exception as error:  # noqa: BLE001 - one job must not cost the others their ending
+            # One malformed receipt ended the whole pass here, and every job
+            # listed after it kept its slot past its deadline.
+            unknown.append(f"{path.stem}: state UNKNOWN ({type(error).__name__}: "
+                           f"{' '.join(str(error).split())[:180]}); left to a later pass")
     return out
 
 

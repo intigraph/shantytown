@@ -550,6 +550,7 @@ def test_without_the_key_no_label_changes_and_the_comment_is_as_before(tmp_path,
     attempt(tmp_path, labelled, "eph-task-0000cc")
     assert "labels" not in row(labelled, "it-3")
     assert last(labelled, "it-3") == ("Not finished: the second host\n"
+                                      "Result text: only in the job ledger of eph-task-0000cc.\n"
                                       + jis.marker(eph.read(tmp_path, "eph-task-0000cc")))
 
 

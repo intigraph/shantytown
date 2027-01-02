@@ -52,6 +52,30 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.76.0](https://github.com/intigraph/shantytown/compare/v0.75.0...v0.76.0) (2027-01-02)
+
+
+### Features
+
+* **jobs:** build and verify a standalone protected job controller ([#1926](https://github.com/intigraph/shantytown/issues/1926)) ([55ccc3e](https://github.com/intigraph/shantytown/commit/55ccc3e1855d5a0892de0924ff02c45adb819335))
+* **review:** ask for an independent review when a held draft is finished ([#1937](https://github.com/intigraph/shantytown/issues/1937)) ([5dcc505](https://github.com/intigraph/shantytown/commit/5dcc5056695edb19684bcc1f300b5880abe1eb65))
+* **velocity:** report eligible P0 and P1 refill demand beside the raw ready counts ([#1929](https://github.com/intigraph/shantytown/issues/1929)) ([d2ecd79](https://github.com/intigraph/shantytown/commit/d2ecd790e31d85a8c956a5cb1239cc5c8bddd00b))
+
+
+### Bug Fixes
+
+* **drain:** settle an event whose PR is closed at its own head ([#1938](https://github.com/intigraph/shantytown/issues/1938)) ([6773e90](https://github.com/intigraph/shantytown/commit/6773e90ac825b7f9a58cf34e93ac22b26c5954eb))
+* **ephemeral:** keep the reap pass moving past a busy teardown ([#1918](https://github.com/intigraph/shantytown/issues/1918)) ([a06d99d](https://github.com/intigraph/shantytown/commit/a06d99d10b952284d5942e9ba1ea88a9f18fb35f))
+* **feed:** leave automatic receipts out of a lead's ready work ([#1931](https://github.com/intigraph/shantytown/issues/1931)) ([a40ad3a](https://github.com/intigraph/shantytown/commit/a40ad3a9fd125a5731d41e650eab1aee9dadbec8))
+* **job-scope:** count a live process that is still starting as unknown ([#1939](https://github.com/intigraph/shantytown/issues/1939)) ([a52f680](https://github.com/intigraph/shantytown/commit/a52f680824c9d3804ef6507453218055dbabb886))
+* **landing:** recheck holds before arming and expose classifier pauses ([#1763](https://github.com/intigraph/shantytown/issues/1763)) ([fa270b6](https://github.com/intigraph/shantytown/commit/fa270b61a2ad91a34414de0cdc560ffbe002f80d))
+* **queue:** pause a harness after repeated startup composer refusals ([#1822](https://github.com/intigraph/shantytown/issues/1822)) ([729e14e](https://github.com/intigraph/shantytown/commit/729e14ec6b6bf638a8aeeed80c9fab492923fc78))
+
+
+### Tests
+
+* stop paying for the same setup and waits in every test ([#1928](https://github.com/intigraph/shantytown/issues/1928)) ([212f06a](https://github.com/intigraph/shantytown/commit/212f06a70715b0fb96ec1c057c909c9970988e32))
+
 ## [0.75.0](https://github.com/intigraph/shantytown/compare/v0.74.0...v0.75.0) (2027-01-01)
 
 

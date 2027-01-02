@@ -1,5 +1,8 @@
 """One durable evidence item and one bounded parent receipt per job run."""
+import math
+from pathlib import Path
 import subprocess
+import time
 
 from . import ephemeral
 
@@ -14,9 +17,29 @@ from . import ephemeral
 EVIDENCE_WRITE_TIMEOUT_S = 60
 
 
+class NotWritten(RuntimeError):
+    """A board write that was never sent, because a read before it failed or the
+    board refused it. It may be tried again; every other failure may have landed.
+
+    The two were stored alike, so a board that was away for a minute lost the
+    result of each job that reported in it: nothing ever tried again."""
+
+    def __init__(self, cause):
+        super().__init__(str(cause) or type(cause).__name__)
+        self.cause = cause
+
+
+def title(rec):
+    """The evidence child's title. The job name in it is what finds a child
+    whose creation was never answered."""
+    return f"Ephemeral run result: {rec['name']}"
+
+
 def failure_class(error):
     """A bounded, argv-free cause: TimeoutExpired's text embeds the command,
     which holds the whole report body."""
+    if isinstance(error, NotWritten):
+        error = error.cause
     if isinstance(error, subprocess.TimeoutExpired):
         return f'TimeoutExpired after {error.timeout:g} s'
     return type(error).__name__
@@ -101,6 +124,56 @@ def summary(rec, evidence):
     return ' '.join(parts)[:600 - len(pointer)] + pointer
 
 
+def boot_id():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip() or None
+    except OSError:
+        return None         # not Linux, or hidden: `waited` then takes the safe case
+
+
+def moment():
+    """Now, on the wall clock and as the uptime of this boot.
+
+    The wall clock alone was stored once. One step forward in the wait for an
+    unanswered write then ended that wait, and a write that landed late was sent
+    a second time."""
+    clock = getattr(time, 'CLOCK_BOOTTIME', None)       # goes on while the host sleeps
+    up = time.monotonic() if clock is None else time.clock_gettime(clock)
+    return {'at': time.time(), 'boot': boot_id(), 'up': up}
+
+
+def waited(since, now):
+    """Seconds that surely passed from one moment to another, or None when `since`
+    lacks a clock, as the receipts of older versions do.
+
+    The uptime is exact within one boot. After a restart only the new uptime is
+    sure. When the boot is unknown, the difference of the two uptimes is never too
+    much either. The wall clock can only make the result smaller; behind `since` it
+    was set back and measures nothing, and would hold a result for as long as that."""
+    if not all(type(since.get(key)) in (int, float) and math.isfinite(since[key]) for key in ('at', 'up')):
+        return None
+    up, boots = now['up'] - since['up'], (since.get('boot'), now['boot'])
+    if up < 0 or None not in boots and boots[0] != boots[1]:
+        up = now['up']
+    wall = now['at'] - since['at']
+    return min(up, wall) if wall >= 0 else up
+
+
+def request_delivery(rec):
+    """Called in the ledger commit that records the job's first result.
+
+    Only a job that carries this is delivered by the tick. A job that ended under
+    an older st has none, so installing this version sends nothing by itself."""
+    if rec.get('item') and not requires_alert_evidence(rec) and not ephemeral.launch_requeued(rec['result']):
+        rec['evidence_delivery'] = {'state': 'pending', **moment()}
+
+
+def delivery_pending(rec):
+    return ((rec.get('evidence_delivery') or {}).get('state') == 'pending'
+            and isinstance(rec.get('result'), dict)
+            and (rec.get('report_evidence') or {}).get('state') != 'posted')
+
+
 def _save(root, name, receipt):
     with ephemeral.lock(root):
         current = ephemeral.read(root, name)
@@ -109,8 +182,70 @@ def _save(root, name, receipt):
         return current
 
 
+def claim(root, name, was, receipt):
+    """Store `receipt` ahead of an external write, if the stored one is still `was`.
+
+    Teardown removes the run lock's file, so that lock alone does not keep two
+    deliveries of one ended job apart. The ledger lock's file is never removed."""
+    with ephemeral.lock(root):
+        current = ephemeral.read(root, name)
+        if current is None or current.get('report_evidence') != was:
+            raise ephemeral.Refused(f'{name}: its evidence receipt changed meanwhile; nothing written')
+        current['report_evidence'] = receipt
+        ephemeral.write(root, current)
+        return current
+
+
+def write_child(root, name, rec, create, *, was, alert=False):
+    """Claim, create and prove the evidence child. Returns the receipt.
+
+    The time is always read here and never handed in. The start of a whole pass was
+    stored once: the wait for an unanswered write then ended minutes early, and a
+    write that landed late was sent a second time."""
+    receipt = {'state': 'creating', 'kind': 'child', **moment()}
+    rec['report_evidence'] = receipt
+    claim(root, name, was, dict(receipt))
+    try:
+        evidence = create(rec, ephemeral.report_text(rec))
+        if not isinstance(evidence, str) or not evidence:
+            raise ValueError('missing evidence identifier')
+        receipt.update(state='created', item=evidence)
+        _save(root, name, receipt)
+    except Exception as error:
+        # An alert's child is never created twice, not even after a write that
+        # was never sent, so its receipt keeps the word that stops a retry.
+        unsent = isinstance(error, NotWritten) and not alert
+        receipt.update(state='not-written' if unsent else 'unknown', error=failure_class(error),
+                       **moment())      # no later than this was it sent; the claim is older
+        _save(root, name, receipt)
+        raise
+    return receipt
+
+
+def write_link(root, name, rec, receipt, post, *, alert=False):
+    """Claim and write the one parent comment that links the child."""
+    body = summary(rec, receipt['item'])
+    was = dict(receipt)
+    receipt.update(state='posting', **moment())
+    receipt.pop('error', None)
+    claim(root, name, was, dict(receipt))
+    try:
+        post(body)
+    except Exception as error:
+        unsent = isinstance(error, NotWritten) and not alert
+        receipt.update(state='created' if unsent else 'unknown', error=failure_class(error),
+                       **moment())
+        _save(root, name, receipt)
+        raise
+    receipt['state'] = 'posted'
+    _save(root, name, receipt)
+
+
 def deliver(root, name, *, create, comment):
-    """Claim before each external write: an uncertain acknowledgement is not a retry."""
+    """Claim before each external write: an uncertain acknowledgement is not a retry.
+
+    What this leaves undelivered, result_delivery tries again after a look at the
+    board. A repeat of the ending itself never does: it has not looked."""
     with ephemeral.run_lock(root, name):
         rec = ephemeral.read(root, name)
         receipt = rec.get('report_evidence')
@@ -129,19 +264,7 @@ def deliver(root, name, *, create, comment):
                     or verify is None or verify(rec, item, ephemeral.report_text(rec)) != item):
                 raise ephemeral.Refused('alert evidence readback unproven')
         if receipt is None:
-            receipt = {'state': 'creating', 'kind': 'child'}
-            rec['report_evidence'] = receipt
-            _save(root, name, receipt)
-            try:
-                evidence = create(rec, ephemeral.report_text(rec))
-                if not isinstance(evidence, str) or not evidence:
-                    raise ValueError('missing evidence identifier')
-                receipt.update(state='created', item=evidence)
-                _save(root, name, receipt)
-            except Exception as error:
-                receipt.update(state='unknown', error=failure_class(error))
-                _save(root, name, receipt)
-                raise
+            receipt = write_child(root, name, rec, create, was=None, alert=alert)
         if receipt['state'] != 'created':
             if receipt['state'] == 'posted':
                 return ephemeral.read(root, name)
@@ -157,18 +280,6 @@ def deliver(root, name, *, create, comment):
             post = getattr(create, 'post_summary', None)
             if post is None:
                 raise ephemeral.Refused('alert summary writer unavailable')
-        body = summary(rec, receipt['item'])
-        receipt['state'] = 'posting'
-        _save(root, name, receipt)
-        try:
-            if alert:
-                post(rec, body)
-            else:
-                comment(rec['item'], body)
-        except Exception as error:
-            receipt.update(state='unknown', error=failure_class(error))
-            _save(root, name, receipt)
-            raise
-        receipt['state'] = 'posted'
-        _save(root, name, receipt)
+        write_link(root, name, rec, receipt, alert=alert,
+                   post=lambda body: post(rec, body) if alert else comment(rec['item'], body))
         return ephemeral.read(root, name)
