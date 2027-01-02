@@ -811,6 +811,11 @@ a controller sends the text. The adapter checks that the returned markdown
 keeps the original content and ends with one author signature. Missing identity,
 command errors, timeouts and invalid responses prevent the write.
 
+A host without an identity policy has no attested actor, and `SHANTY_AGENT` is
+only a claim. With Yupana installed, foreground sends from such a host are
+refused and the message names the missing policy. A Yupana without the
+`github-publication` command exits 2, and the refusal says that it is too old.
+
 This applies to PR creation and description edits, review verdicts, change
 requests, hold comments and their queued retries, predecessor and supersession
 comments, workflow notices, lifecycle markers and advisory reviews. Existing
@@ -833,8 +838,11 @@ fields are `repository_id` (positive integer), `repository` (canonical
 body off the command line and out of logs. Supply no policy, owner list or
 approval token. The sender checks the GitHub host and repository identity,
 rejects a changed slug and verifies the author against the authenticated
-session or the trusted job record. Review jobs also require a matching launch
-target. A queued send uses the original job name even under another controller.
+session or the trusted job record. An unattended review speaks only for the pull
+request and head bound at launch. An attended review keeps that pull request but
+may also name a newer head, if GitHub returns it as the current one at the time
+of the report. A missing target or launch head is bound by the same check. Any
+other head is refused. A queued send uses the original job name even under another controller.
 
 Only exit zero with a single JSON object containing just a string `body`
 permits a send. Yupana returns the final Markdown. Shantytown checks the
@@ -856,7 +864,7 @@ refusal to the operator. Never retry an uncertain write automatically.
 | --- | --- |
 | PR creation and updates | `pr_preflight.run` checks the complete description with trailers and overlap advice. `task_checkpoint.update_metadata` and `finalize` check description edits and retain readback. Title-only patches need no footer. |
 | Holds and succession | `hold_comment.write` checks explanations, renewals and pending retries while preserving the first-line marker. `pr_lineage.retire` and `pr_triage.close_superseded` check the comment before closing. |
-| Lifecycle and workflow | `pr_binding` checks lifecycle comments and retains marker readback. `workflow_approval` checks the approval notice before arming auto-merge and both notices before recording a send attempt. A refused check leaves the notice retryable. |
+| Lifecycle and workflow | `pr_binding` checks lifecycle comments before it records the send attempt and retains marker readback. A refused comment leaves its pull request unchanged, does not stop the other bindings, and is reported at the end of the pass. `workflow_approval` checks the approval notice before arming auto-merge and both notices before recording a send attempt. A refused check leaves the notice retryable. |
 | Reviews | The direct verdict sender checks the public comment. Native change requests include their review marker. `agy_job` writes approved text to the advisory comment file. |
 | Issue creation | The dispatch and session retro skills require the Shantytown module in their Python environment for combined installations. They resolve an implicit repository before posting, use `issue.create` with target `issues` and send the checked body over stdin. A title-only request uses the title as its opening paragraph. |
 

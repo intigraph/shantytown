@@ -130,9 +130,13 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
     ledger = eph.ledger_dir(root) / 'workflow-approvals.jsonl'
     # Share the ordinary admission lock so simultaneous approvals reconcile.
     with queue_jump.lock(root, repo):
-        _, node, branch = ready(repo, pr, head, gh=gh, verdict=verdict)
         records = [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
         prior = [r for r in records if r.get('repo') == repo and r.get('pr') == pr and r.get('head') == head]
+        if not any(r['outcome'] in ('commenting', 'commented') for r in prior):
+            # Only a replay needs no new notice. Anything else would arm a merge
+            # that this host could then never announce.
+            github_publication.require_policy(identity_mode)
+        _, node, branch = ready(repo, pr, head, gh=gh, verdict=verdict)
         def record(outcome, **fields):
             with ledger.open('a') as stream:
                 stream.write(json.dumps(dict(repo=repo, pr=pr, head=head, actor=actor,

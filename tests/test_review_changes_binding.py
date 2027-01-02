@@ -737,3 +737,126 @@ def test_dismissal_requires_bound_approval(tmp_path, publication_tool):
                           body=cli._CHANGES_REVIEW_MARK))
     notes, problem = cli._spawn_clear_own_changes(job, HEAD, root=tmp_path, gh=f.gh, run=pytest.fail)
     assert not notes and "publication refused" in problem and not publication_tool
+
+
+NEW = "c" * 40
+
+
+@pytest.fixture
+def verdict(tmp_path, monkeypatch, publication_tool):
+    """Report one verdict of a review launched at HEAD, offline."""
+    from types import SimpleNamespace
+    state = SimpleNamespace(current=NEW, sent=[], reads=[], requests=publication_tool,
+                            job=dict(JOB, forge="github", harness="claude"), number=7)
+
+    def gh(path):
+        state.reads.append(path)
+        if path == "repos/o/n":
+            return dict(id=17, full_name="o/n")
+        assert path == "repos/o/n/pulls/7"
+        return dict(number=state.number, state="open", head=dict(sha=state.current),
+                    base=dict(repo=dict(full_name="o/n")))
+
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda rec, verdict, head, body:
+                        state.sent.append(body) or ("https://example.test/comment", "posted"))
+
+    def launch(*, bound=True, head=HEAD, **changes):
+        state.job.update(changes)
+        eph.write(tmp_path, state.job)
+        if bound:
+            eph.bind_review_target(tmp_path, dict(state.job, head=head))
+
+    def report(head, verdict="approve", **claimed):
+        return cli._spawn_direct_review_comment(
+            tmp_path, dict(state.job, **claimed), verdict, head, "report")
+
+    state.launch, state.report = launch, report
+    state.target = lambda: eph.review_target(tmp_path, state.job["name"])
+    return state
+
+
+def test_attended_verdict_at_its_launch_head_needs_no_second_read(verdict):
+    verdict.launch()
+    verdict.report(HEAD)
+    assert len(verdict.sent) == 1 and verdict.reads == ["repos/o/n"]
+
+
+@pytest.mark.parametrize("outcome", ["approve", "request-changes"])
+def test_attended_verdict_follows_the_pull_request_to_its_current_head(verdict, outcome):
+    verdict.launch()
+    verdict.report(NEW, outcome)
+    body, = verdict.sent
+    assert f"at head {NEW}" in body and HEAD not in body
+    assert verdict.target()["head"] == HEAD  # the launch binding is history, not rewritten
+
+
+@pytest.mark.parametrize("launched", ["no target", "no head"])
+def test_attended_report_binds_an_unbound_target(verdict, launched):
+    verdict.launch(bound=launched == "no head", head=None)
+    verdict.report(NEW)
+    assert len(verdict.sent) == 1 and verdict.target()["head"] == NEW
+    # From here on the binding holds like one written at launch.
+    verdict.current = OLD
+    with pytest.raises(eph.Refused, match="current head"):
+        verdict.report("d" * 40)
+    assert len(verdict.sent) == 1
+
+
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("head", [OLD, None, "", NEW[:12], NEW.upper()])
+def test_attended_verdict_refuses_a_head_that_is_not_current(verdict, bound, head):
+    verdict.launch(bound=bound)
+    with pytest.raises(eph.Refused):
+        verdict.report(head)
+    assert not verdict.sent and not verdict.requests
+    if not bound:
+        with pytest.raises(eph.Refused, match="no pull request was bound"):
+            verdict.target()
+
+
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("fault", ["record", "answer", "base", "no-pr", "target"])
+def test_attended_verdict_refuses_another_pull_request(tmp_path, verdict, monkeypatch, bound, fault):
+    if fault == "target" and not bound:
+        pytest.skip("needs a target")
+    verdict.launch(bound=bound)
+    claimed = {}
+    if fault == "record":
+        claimed = dict(pr=8)
+    elif fault == "answer":
+        verdict.number = 8
+    elif fault == "base":
+        gh = cli._gh_json
+        monkeypatch.setattr(cli, "_gh_json", lambda path: dict(
+            gh(path), base=dict(repo=dict(full_name="other/n"))) if "pulls" in path else gh(path))
+    elif fault == "no-pr":
+        eph.write(tmp_path, {k: v for k, v in verdict.job.items() if k != "pr"})
+    else:
+        eph.bind_review_target(tmp_path, dict(verdict.job, pr=8))
+    with pytest.raises(eph.Refused):
+        verdict.report(NEW, **claimed)
+    assert not verdict.sent and not verdict.requests
+
+
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("kind", [dict(uid_binding={"uid": 1}), dict(harness="agy")])
+def test_unattended_verdict_stays_at_its_launch_head(verdict, bound, kind):
+    verdict.launch(bound=bound, **kind)
+    with pytest.raises(eph.Refused):
+        verdict.report(NEW)
+    assert not verdict.sent and not verdict.requests
+    if bound:
+        verdict.report(HEAD)
+        assert len(verdict.sent) == 1
+
+
+def test_attended_binding_change_request_at_the_newer_head(tmp_path, verdict):
+    verdict.launch()
+    f = ReviewForge()
+    f.info["head"]["sha"] = NEW
+    f.info.update(number=7)
+    f.info["base"]["repo"] = dict(full_name="o/n")
+    gh = lambda path: dict(id=17, full_name="o/n") if path == "repos/o/n" else f.gh(path)
+    cli._spawn_request_changes(verdict.job, NEW, "report", root=tmp_path, gh=gh, run=f.run)
+    assert f"at head {NEW}" in f.posted[0]["body"] and f.posted[0]["commit_id"] == NEW

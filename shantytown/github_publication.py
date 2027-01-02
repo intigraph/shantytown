@@ -14,6 +14,19 @@ class Refused(eph.Refused):
     """The proposed text must not be sent."""
 
 
+class Explained(Refused):
+    """A refusal whose text is fixed here, so it can be shown without private content."""
+
+
+NO_POLICY = ("GitHub publication refused: Yupana is installed and needs a proven agent name, "
+             "but this host has no identity policy. Nothing was sent. Install the identity policy "
+             "or refer to operator")
+TOO_OLD = ("GitHub publication refused: the installed Yupana is too old, it has no "
+           "github-publication command. Nothing was sent. Install a release with that command")
+NOT_CURRENT = ("GitHub publication refused: the verdict does not name the pull request's "
+               "current head. Nothing was sent. Review the current head and report again")
+
+
 @dataclass(frozen=True)
 class Publication:
     repository_id: int
@@ -62,6 +75,8 @@ def checked_publication(
     request = Publication(resolved["id"], resolved["full_name"], operation, target, author, body)
     try:
         allowed = evaluate(request)
+    except Explained:
+        raise
     except Exception:
         # Transport errors can include the entire private request.
         allowed = False
@@ -84,10 +99,57 @@ def without_footer(body, author):
     return body.rstrip("\r\n").removesuffix(f"\n\n{_MARKER}`{author}`").rstrip("\r\n")
 
 
-def _identity(job, repo, number, head, claimed):
+def _proven_actor():
+    """The authenticated name. A claimed one, such as SHANTY_AGENT, is never proof."""
+    from .actor_identity import authenticated_actor
+    if (name := authenticated_actor()) is None:
+        raise Explained(NO_POLICY)
+    return name
+
+
+def require_policy(identity_mode):
+    """Refuse a whole action early when its notice could never be sent from this host."""
+    if identity_mode != "verified" and installed():
+        raise Explained(NO_POLICY)
+
+
+def _review_binding(api, root, saved, repo, number, head, body):
+    """Prove that this review job may speak for this head of this pull request.
+
+    An unattended review speaks only for its launch head. An attended one is told
+    to review the current head, and its launcher may not have seen Yupana, so a
+    head that GitHub names as current now counts too. The pull request itself
+    always stays the one of the job record and of the launch binding."""
+    name = saved["name"]
+    try:
+        target = eph.review_target(root, name, pinned=False)
+    except eph.ReviewUnbound:
+        target = None
+    if target is not None:
+        if (not providers.for_record(target).github_publication
+                or (target["repo"], target["pr"]) != (repo, number)):
+            raise Refused("review binding mismatch")
+        if target["head"] is not None and target["head"] == head:
+            return
+    if (not eph.attended_review(saved) or type(saved.get("pr")) is not int
+            or saved["pr"] != number):
+        raise Refused("review binding mismatch")
+    if type(head) is not str or not eph._SHA.fullmatch(head) or head not in body:
+        raise Explained(NOT_CURRENT)
+    info = api(f"repos/{repo}/pulls/{number}")
+    if (info["number"] != number
+            or info["base"]["repo"]["full_name"].lower() != repo.lower()):
+        raise Refused("review pull request mismatch")
+    if info["head"]["sha"] != head:
+        raise Explained(NOT_CURRENT)
+    if target is None or target["head"] is None:
+        eph.bind_review_target(root, {**saved, "forge": providers.for_record(saved).name,
+                                      "head": head})
+
+
+def _identity(api, job, repo, number, head, claimed, body):
     if job is None:
-        from .actor_identity import authenticated_actor
-        bound = authenticated_actor()
+        bound = _proven_actor()
         author = claimed if claimed is not None else os.environ.get("SHANTY_AGENT", bound)
         return author, bound
     root, rec = job
@@ -98,14 +160,11 @@ def _identity(job, repo, number, head, claimed):
         raise Refused("publication author mismatch")
     saved = eph._read_record(root, eph._path(root, name), trusted=True)
     if (saved.get("repo") != repo or not providers.for_record(saved).github_publication
-            or any(saved.get(k) != rec.get(k) for k in ("job", "repo", "item", "spawned_at"))
+            or any(saved.get(k) != rec.get(k) for k in ("name", "job", "repo", "item", "spawned_at"))
             or saved.get("pr") is not None and (type(saved["pr"]) is not int or saved["pr"] != number)):
         raise Refused("publication job mismatch")
     if rec["job"] == "review":
-        target = eph.review_target(root, name)
-        if (not providers.for_record(target).github_publication
-                or (target["repo"], target["pr"], target["head"]) != (repo, number, head)):
-            raise Refused("review binding mismatch")
+        _review_binding(api, root, saved, repo, number, head, body)
     return name, saved["name"]
 
 
@@ -123,12 +182,13 @@ def approved(api, repo, operation, target, body, *, forge="github", job=None,
     tool = installed()
     if not tool and operation != "issue.create":
         return body
+    refusal = Refused("GitHub publication refused; verify identity and refer to operator")
     try:
         if not tool or not _valid_repo(repo):
             raise Refused("unverified publication")
         if not os.path.isabs(tool) or os.environ.get("GH_HOST", "github.com").lower() != "github.com":
             raise Refused("unverified executable or GitHub host")
-        author, bound = _identity(job, repo, number, head, claimed)
+        author, bound = _identity(api, job, repo, number, head, claimed, body)
         if operation not in ("pull.create", "issue.create") and (type(number) is not int or number <= 0):
             raise Refused("invalid target")
         if operation == "issue.create" and (number is not None or target != "issues"):
@@ -147,6 +207,9 @@ def approved(api, repo, operation, target, body, *, forge="github", job=None,
                 return False
             reply = subprocess.run([tool, "github-publication"], input=data, timeout=15,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/")
+            # The argument parser's own exit code: this Yupana does not know the command.
+            if reply.returncode == 2:
+                raise Explained(TOO_OLD)
             if reply.returncode != 0 or len(reply.stdout) > _MAX_BYTES:
                 return False
             result = json.loads(reply.stdout.decode("utf-8"), object_pairs_hook=_response)["body"]
@@ -159,10 +222,12 @@ def approved(api, repo, operation, target, body, *, forge="github", job=None,
         checked_publication(repo=repo, resolved=resolved, operation=operation, target=target,
                             author=author, bound_name=bound, body=body, evaluate=evaluate)
         return result
+    except Explained as error:
+        refusal = Explained(str(error))
     except Exception:
         # Subprocess, API and decoder exceptions can all carry private text.
         pass
-    raise Refused("GitHub publication refused; verify identity and refer to operator")
+    raise refusal
 
 
 def comment(api, repo, number, body, *, forge="github", job=None, head=None, claimed=None):
@@ -174,6 +239,7 @@ def create_issue(repo, title, body):
     """Create a skill's issue once, pinning the resolved destination for the POST."""
     from .pr_binding import GitHubAdapter
 
+    reason = "GitHub issue creation unconfirmed; refer to operator"
     try:
         if not repo:
             # Freeze gh's implicit repository before validation. A second implicit
@@ -191,7 +257,9 @@ def create_issue(repo, title, body):
         number = result["number"]
         if type(number) is int and number > 0:
             return f"#{number}"
+    except Explained as error:
+        reason = str(error)
     except Exception:
         # Neither a denial nor an unknown write permits a raw gh fallback.
         pass
-    raise RuntimeError("GitHub issue creation unconfirmed; refer to operator")
+    raise RuntimeError(reason)

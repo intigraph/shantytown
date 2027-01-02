@@ -293,3 +293,79 @@ def test_publication_refusal_leaves_workflow_retryable(
     request = publication_tool[0]
     assert request['agent'] == 'manager' and request['target'] == 'issues/7'
     assert f.comments == [f"{request['body']}\n\n{github_publication._MARKER}`manager`"]
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_approval_without_policy_names_it_before_any_read_or_effect(
+        tmp_path, monkeypatch, publication_tool, dry_run):
+    from shantytown import actor_identity
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', lambda: None)
+    # A claimed name is not a proven one, and must not be used as such.
+    monkeypatch.setenv('SHANTY_AGENT', 'manager')
+    f = WorkflowForge()
+    f.gh = lambda path: pytest.fail('must refuse before reading')
+    with pytest.raises(eph.Refused, match='identity policy'):
+        f.approve(tmp_path, identity_mode='compat-unverified', dry_run=dry_run)
+    assert not f.calls and not f.comments and not publication_tool
+    assert not (eph.ledger_dir(tmp_path) / 'workflow-approvals.jsonl').exists()
+
+
+def test_completed_compat_approval_still_reconciles_after_yupana_arrives(tmp_path, monkeypatch):
+    from shantytown import actor_identity, github_publication
+    f = WorkflowForge()
+    assert f.approve(tmp_path, identity_mode='compat-unverified')[0] == 'enqueued'
+    monkeypatch.setattr(github_publication, 'installed', lambda: '/tools/yupana')
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', lambda: None)
+    assert f.approve(tmp_path, identity_mode='compat-unverified')[0] == 'enqueued'
+    assert len(f.calls) == len(f.comments) == 1
+
+
+def test_waiting_notice_without_policy_refuses_and_blocks_nothing(tmp_path, monkeypatch, publication_tool):
+    from shantytown import actor_identity
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', lambda: None)
+    monkeypatch.setenv('SHANTY_AGENT', 'manager')
+
+    def arm(f):
+        return workflow.auto.arm('o/n', 7, HEAD, root=tmp_path, gh=f.gh, run=f.run, verdict=f.proof)
+
+    f = WorkflowForge()
+    for _ in range(2):
+        with pytest.raises(eph.Refused, match='identity policy'):
+            arm(f)
+    assert not f.calls and not f.comments and not publication_tool
+    assert not (eph.ledger_dir(tmp_path) / 'workflow-awaiting.jsonl').exists()
+    # Ordinary work sends no notice, so the same host still lands it.
+    ordinary = WorkflowForge()
+    ordinary.changed = [{'filename': 'src/main.py', 'status': 'modified'}]
+    assert arm(ordinary)[0] in {'enqueued', 'auto-merge'}
+
+
+def test_drain_passes_a_refused_waiting_notice(store, tmp_path, monkeypatch, publication_tool):
+    from shantytown import actor_identity, cli, pr_events as pe
+    from test_ephemeral import _st
+    from test_pr_auto_merge import no_open_prs
+    root, _, _ = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda e, **kw: '')
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', lambda: 'boss')
+    f = WorkflowForge()
+
+    def admit(a, repo, pr, head):
+        if pr == 7:
+            # Only the notice lacks a name here; the drain's own admission is not under test.
+            with monkeypatch.context() as patch:
+                patch.setattr(actor_identity, 'authenticated_actor', lambda: None)
+                return workflow.auto.arm(repo, pr, head, root=root, gh=f.gh, run=f.run, verdict=f.proof)
+        return 'enqueued', 'queued'
+
+    monkeypatch.setattr(cli, '_spawn_auto_merge', admit)
+    events = [dict(event_id=pe.event_id('o/n', pr, HEAD, 'auto-merge'), repo='o/n', pr=pr, head=HEAD,
+                   job='auto-merge', item='it-1', reason='review-satisfied') for pr in (7, 8)]
+    path = tmp_path / 'events.jsonl'
+    path.write_text(''.join(json.dumps(event) + '\n' for event in events))
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    settled = [json.loads(line) for line in
+               (eph.ledger_dir(root) / 'pr-events.jsonl').read_text().splitlines()]
+    assert {row['pr']: row['outcome'] for row in settled} == {7: 'refused', 8: 'admitted'}
+    assert 'identity policy' in settled[0]['detail']
+    assert not f.comments

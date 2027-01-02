@@ -254,3 +254,26 @@ def test_invalid_footer_separator_refused(monkeypatch, publication_tool, separat
     with pytest.raises(Refused):
         publication.comment(Mock(return_value=dict(id=1, full_name="example/project")),
                             "example/project", 1, "line  ")
+
+
+@pytest.mark.parametrize("code,said", [(2, "github-publication"), (1, "operator")])
+def test_refusal_tells_an_old_yupana_from_a_refused_text(monkeypatch, publication_tool, code, said):
+    from shantytown import github_publication as publication
+    monkeypatch.setattr(publication.subprocess, "run",
+                        Mock(return_value=Mock(returncode=code, stdout=b"private")))
+    with pytest.raises(Refused, match=said) as exc:
+        publication.comment(lambda path: dict(id=1, full_name="example/project"),
+                            "example/project", 1, "private")
+    assert ("too old" in str(exc.value)) == (code == 2)
+    assert "private" not in str(exc.value) and exc.value.__context__ is None
+
+
+def test_missing_policy_is_named_and_a_claimed_name_is_not_proof(monkeypatch, publication_tool):
+    from shantytown import actor_identity, github_publication as publication
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: None)
+    monkeypatch.setenv("SHANTY_AGENT", "writer")
+    for claimed in (None, "writer"):
+        with pytest.raises(Refused, match="identity policy"):
+            publication.comment(lambda path: pytest.fail("no read"), "example/project", 1, "text",
+                                claimed=claimed)
+    assert not publication_tool

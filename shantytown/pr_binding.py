@@ -19,6 +19,11 @@ import subprocess
 
 from .pr_preflight import BEAD, Refused, Indeterminate
 
+
+class TextRefused(Refused):
+    """A public text was refused before its send, so asking again is safe."""
+
+
 SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 _LIFECYCLE_MARKER = 'crew-bead-lifecycle'
 
@@ -163,86 +168,120 @@ def reconcile(registry, board, read_bead, forge):
     Forge adapter exposes read, comments, comment, draft, close. Reads normalize
     exact head/body/state/draft. Writes are followed by independent reads. Unknown
     responses leave a durable intent and raise Indeterminate; no in-call retry.
+    comment calls before_send once its text is approved, directly before the send,
+    and raises TextRefused when it is not. A refused text costs only that binding:
+    the others still run, and the refusal is raised at the end of the pass.
     """
     if board != registry.board: raise Refused('board identity mismatch')
-    result = []
+    result, refused = [], {}
     with registry.locked() as data:
-        for record in data['bindings'].values():
-            item = read_bead(record['bead'])
-            if (not isinstance(item, dict) or item.get('id') != record['bead']
-                    or item.get('assignee') != record['author']):
-                raise Refused('work item owner or authoritative read unknown')
-            state = item.get('status')
-            if state not in ('open','in_progress','deferred','closed'):
-                raise Refused('unknown work item state')
-            pending = record.get('pending')
-            if state not in ('deferred','closed'):
-                if pending: raise Refused('work item changed while lifecycle write is pending')
-                continue
-            reason = item.get('close_reason') if state == 'closed' else item.get('notes')
-            if not isinstance(reason, str) or not reason.strip():
-                raise Refused('lifecycle reason missing')
-            identity = f"{record['repo']}:{record['number']}:{record['head']}:{state}:{reason}"
-            digest = hashlib.sha256(identity.encode()).hexdigest()
-            if pending and (pending['digest'] != digest
-                            or pending['state'] != state or pending['reason'] != reason):
-                raise Refused('work item changed while lifecycle write is pending')
-            if digest in record['done']: continue
-            pull = checked_pull(forge, record['repo'], record['number'],
-                                record['bead'], record['head'])
-            if not pending:
-                pending = {'digest': digest, 'state': state, 'reason': reason,
-                           'attempted': []}
-                record['pending'] = pending
-                registry.save(data)
-            elif 'attempted' not in pending:
-                # Legacy pending intents cannot establish which writes occurred.
-                # Positive reads may reconcile them; absence permits no replay.
-                pending['attempted'] = ['comment', 'close' if state == 'closed' else 'draft']
-                registry.save(data)
-            def attempt(action):
-                if action in pending['attempted']:
-                    raise Indeterminate('attempted lifecycle write needs positive reconciliation')
-                pending['attempted'].append(action)
-                registry.save(data)
-            marker = f'<!-- {_LIFECYCLE_MARKER}:{digest} -->'
-            # Private reason remains in the journal; do not publish arbitrary notes.
-            text = f"Work item {record['bead']} is {state}.\n\n{marker}"
-            try:
-                comments = forge.comments(record['repo'], record['number'])
-                if not isinstance(comments,list) or any(not isinstance(c,str) for c in comments):
-                    raise Refused('comment coverage unknown')
-                if not any(marker in comment for comment in comments):
-                    attempt('comment')
-                    forge.comment(record['repo'],record['number'],text)
-                    comments = forge.comments(record['repo'],record['number'])
-                    if not isinstance(comments,list) or not any(
-                            isinstance(c,str) and marker in c for c in comments):
-                        raise Refused('comment outcome unverified')
-                # Read again after comment, including the bead, before state mutation.
-                if read_bead(record['bead']) != item:
-                    raise Refused('work item changed before PR state write')
-                pull = checked_pull(forge,record['repo'],record['number'],
-                                    record['bead'],record['head'])
-                if state == 'closed' and pull['state'] != 'closed':
-                    attempt('close')
-                    forge.close(record['repo'],record['number'])
-                elif state == 'deferred' and not pull['draft']:
-                    if pull['state'] != 'open': raise Refused('closed PR cannot be drafted')
-                    attempt('draft')
-                    forge.draft(record['repo'],record['number'])
-                actual = checked_pull(forge,record['repo'],record['number'],
-                                      record['bead'],record['head'])
-                if ((state == 'closed' and actual['state'] != 'closed') or
-                    (state == 'deferred' and not actual['draft'])):
-                    raise Refused('lifecycle outcome unverified')
-            except Exception as error:
-                raise Indeterminate('lifecycle intent pending; require positive reconciliation before another write') from error
-            record['done'].append(digest)
+        try:
+            for key, record in data['bindings'].items():
+                try:
+                    done = _reconcile_one(registry, data, record, read_bead, forge)
+                except TextRefused as error:
+                    refused[key] = str(error)
+                    continue
+                if done: result.append(done)
+        except Exception as error:
+            # Another binding ended the pass. Its error must not hide the refusals.
+            error.refused_notices = refused
+            raise
+    if refused:
+        error = TextRefused('lifecycle notice refused and not sent, asked again in the next pass: '
+                            + ', '.join(refused))
+        error.refused_notices = refused
+        raise error
+    return result
+
+
+def _reconcile_one(registry, data, record, read_bead, forge):
+    item = read_bead(record['bead'])
+    if (not isinstance(item, dict) or item.get('id') != record['bead']
+            or item.get('assignee') != record['author']):
+        raise Refused('work item owner or authoritative read unknown')
+    state = item.get('status')
+    if state not in ('open','in_progress','deferred','closed'):
+        raise Refused('unknown work item state')
+    pending = record.get('pending')
+    if state not in ('deferred','closed'):
+        if pending: raise Refused('work item changed while lifecycle write is pending')
+        return None
+    reason = item.get('close_reason') if state == 'closed' else item.get('notes')
+    if not isinstance(reason, str) or not reason.strip():
+        raise Refused('lifecycle reason missing')
+    identity = f"{record['repo']}:{record['number']}:{record['head']}:{state}:{reason}"
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    if pending and (pending['digest'] != digest
+                    or pending['state'] != state or pending['reason'] != reason):
+        raise Refused('work item changed while lifecycle write is pending')
+    if digest in record['done']: return None
+    pull = checked_pull(forge, record['repo'], record['number'],
+                        record['bead'], record['head'])
+    if not pending:
+        pending = {'digest': digest, 'state': state, 'reason': reason,
+                   'attempted': []}
+        record['pending'] = pending
+        registry.save(data)
+    elif 'attempted' not in pending:
+        # Legacy pending intents cannot establish which writes occurred.
+        # Positive reads may reconcile them; absence permits no replay.
+        pending['attempted'] = ['comment', 'close' if state == 'closed' else 'draft']
+        registry.save(data)
+    def unattempted(action):
+        if action in pending['attempted']:
+            raise Indeterminate('attempted lifecycle write needs positive reconciliation')
+    def attempt(action):
+        unattempted(action)
+        pending['attempted'].append(action)
+        registry.save(data)
+    marker = f'<!-- {_LIFECYCLE_MARKER}:{digest} -->'
+    # Private reason remains in the journal; do not publish arbitrary notes.
+    text = f"Work item {record['bead']} is {state}.\n\n{marker}"
+    try:
+        comments = forge.comments(record['repo'], record['number'])
+        if not isinstance(comments,list) or any(not isinstance(c,str) for c in comments):
+            raise Refused('comment coverage unknown')
+        if not any(marker in comment for comment in comments):
+            unattempted('comment')
+            # Recorded after the text check: an attempt saved before it turned one
+            # refusal into an unknown send that no later pass would ask about.
+            forge.comment(record['repo'],record['number'],text,
+                          before_send=lambda: attempt('comment'))
+            comments = forge.comments(record['repo'],record['number'])
+            if not isinstance(comments,list) or not any(
+                    isinstance(c,str) and marker in c for c in comments):
+                raise Refused('comment outcome unverified')
+        # Read again after comment, including the bead, before state mutation.
+        if read_bead(record['bead']) != item:
+            raise Refused('work item changed before PR state write')
+        pull = checked_pull(forge,record['repo'],record['number'],
+                            record['bead'],record['head'])
+        if state == 'closed' and pull['state'] != 'closed':
+            attempt('close')
+            forge.close(record['repo'],record['number'])
+        elif state == 'deferred' and not pull['draft']:
+            if pull['state'] != 'open': raise Refused('closed PR cannot be drafted')
+            attempt('draft')
+            forge.draft(record['repo'],record['number'])
+        actual = checked_pull(forge,record['repo'],record['number'],
+                              record['bead'],record['head'])
+        if ((state == 'closed' and actual['state'] != 'closed') or
+            (state == 'deferred' and not actual['draft'])):
+            raise Refused('lifecycle outcome unverified')
+    except TextRefused:
+        if not pending['attempted']:
+            # Nothing was sent, so nothing holds the work item to this intent.
             record['pending'] = None
             registry.save(data)
-            result.append({'bead':record['bead'],'state':state,'digest':digest})
-    return result
+        raise
+    except Exception as error:
+        raise Indeterminate('lifecycle intent pending; require positive reconciliation before another write') from error
+    record['done'].append(digest)
+    record['pending'] = None
+    registry.save(data)
+    return {'bead':record['bead'],'state':state,'digest':digest}
+
 
 class GitHubAdapter:
     """CLI adapter; complete bounded comment reads, no merge operation."""
@@ -274,12 +313,13 @@ class GitHubAdapter:
             raise Refused('comment inventory unreadable')
         return [row['body'] for row in rows]
 
-    def comment(self,repo,number,text):
+    def comment(self,repo,number,text,before_send=None):
         from . import github_publication
         try:
             text = github_publication.comment(self.api, repo, number, text)
         except github_publication.Refused as error:
-            raise Refused(str(error)) from None
+            raise TextRefused(str(error)) from None
+        if before_send is not None: before_send()
         self.api(f'repos/{repo}/issues/{number}/comments',{'body':text})
 
     def close(self,repo,number):
@@ -431,8 +471,11 @@ def main(argv=None):
         return 0
     except (Refused,OSError,ValueError,TimeoutError,subprocess.SubprocessError) as error:
         # Private reason remains in journal, not command output or public comments.
-        print(json.dumps({'outcome':'indeterminate' if isinstance(error,Indeterminate) else 'refused',
-                          'message':'binding or lifecycle outcome unverified; inspect private journal'}))
+        report={'outcome':'indeterminate' if isinstance(error,Indeterminate) else 'refused',
+                'message':'binding or lifecycle outcome unverified; inspect private journal'}
+        # Fixed refusal texts only, each under its public pull request.
+        if notices:=getattr(error,'refused_notices',None): report['refused_notices']=notices
+        print(json.dumps(report))
         return 2
 
 

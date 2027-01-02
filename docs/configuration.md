@@ -877,8 +877,10 @@ once and never posted.
 
 The comment goes only to the pull request the review was launched on. The launch
 writes that repository, PR number and head to
-`ephemeral/review-targets/<job>.json`, and no step of a job's normal run writes
-there. An entry is `refused` when the record names another repository or PR, when
+`ephemeral/review-targets/<job>.json`, and no step of a job's normal run on
+Forgejo writes there. (On GitHub with Yupana, the report of an attended review
+writes a missing target once, see [adapters](adapters.md#github-publication-protocol).)
+An entry is `refused` when the record names another repository or PR, when
 the verdict is for another head, or when no whole target was bound, which
 includes every review launched before this file existed. A malformed entry is
 marked once, `refused` or, when it may already have been sent, `acknowledgement

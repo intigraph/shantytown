@@ -1109,12 +1109,18 @@ def bind_review_target(root, rec: dict) -> None:
         raise Refused(f"the review target is not bound ({type(error).__name__})") from None
 
 
-def review_target(root, name: str) -> dict:
-    """The pull request the job was launched on. Refused without a whole one."""
+class ReviewUnbound(Refused):
+    """No review target was written for this job, unlike an unreadable or wrong one."""
+
+
+def review_target(root, name: str, *, pinned: bool = True) -> dict:
+    """The pull request the job was launched on. Refused without a whole one.
+
+    pinned=False also returns a target whose head could not be read at launch."""
     try:
         target = _read_record(root, review_target_path(root, name), trusted=True)
     except FileNotFoundError:
-        raise Refused("no pull request was bound at launch") from None
+        raise ReviewUnbound("no pull request was bound at launch") from None
     except _RECORD_ERRORS as error:
         raise Refused(f"the target bound at launch is unreadable ({type(error).__name__})") from None
     if (not isinstance(target, dict) or target.get("name") != name
@@ -1122,6 +1128,8 @@ def review_target(root, name: str) -> dict:
             or not isinstance(target.get("repo"), str) or not _REPO.fullmatch(target["repo"])
             or type(target.get("pr")) is not int or target["pr"] < 1):
         raise Refused("the target bound at launch is malformed")
+    if not pinned and target.get("head") is None:
+        return {**target, "head": None}
     if not isinstance(target.get("head"), str) or not _SHA.fullmatch(target["head"]):
         raise Refused("no head was bound at launch")
     return target
