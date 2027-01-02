@@ -85,6 +85,10 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         ATTRIBUTED_UPSTREAM,
         "msg = attribute(msg, sender) after sender verification in _send_or_read_inbox. Behaviour pinned by "
         "test_inbox.py::test_a_pane_message_names_its_sender and its control."),
+    ("cli.py", "_job_pane"): (
+        ATTRIBUTED_HERE,
+        "one live line into a running job's pane; the sender is the verified "
+        "identity that may queue that kind of job."),
     ("cli.py", "_inbox_durable"): (
         ATTRIBUTED_UPSTREAM,
         "the same `msg` _send_or_read_inbox attributed, handed in as a parameter."),

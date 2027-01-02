@@ -7565,6 +7565,17 @@ def _spawn_parser_of(a) -> argparse.ArgumentParser:
 _REPORT_RETRY = "Nothing was saved, correct this and run the same command again."
 
 
+def _spawn_roles(a, files):
+    def role_of(name):
+        for reg in (files, _registry(a)):
+            try:
+                return reg.get(name).role
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+    return role_of
+
+
 @_with_launcher_lock
 def _cmd_spawn(a, *, recruitment=None) -> int:
     """`st agent spawn` — ephemeral, administrator-managed agents. Rules and the
@@ -7686,13 +7697,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     files = FilesRegistry(Path(a.root) / "crew")
 
-    def role_of(name):
-        for reg in (files, _registry(a)):
-            try:
-                return reg.get(name).role
-            except Exception:  # noqa: BLE001
-                continue
-        return None
+    role_of = _spawn_roles(a, files)
     try:
         from . import hold_comment
         if any(getattr(a, "hold_" + key, None) is not None for key in hold_comment.DEFAULT) and not getattr(a, "hold", False):
@@ -15725,6 +15730,104 @@ def _stop_locked(a) -> int:
     return OK
 
 
+def _authorize_job_line(a, job, sender):
+    from . import ephemeral as eph, job_caller
+    if why := job_caller.refusal(a.root, "steer a job"):
+        raise eph.Refused(why)
+    cfg, err = config.load_or_default(Path(a.root))
+    if err:
+        raise eph.Refused(err)
+    policy = cfg.ephemeral
+    actor = _spawn_actor(require_verified=policy.require_verified_identity)
+    inside = _spawn_inside(a, principal=actor)
+    eph.authority(inside or actor, _spawn_roles(a, FilesRegistry(Path(a.root) / "crew")),
+                  require_verified=policy.require_verified_identity,
+                  admit=eph.spawn_admit(policy, job))
+    if sender != actor:
+        raise eph.Refused("message sender differs from job queue identity")
+
+
+def _job_pane(a, panes, *, text=None, sender=None):
+    """Resolve the local ledger before touching a session. Cards disappear at teardown."""
+    import subprocess
+    from . import ephemeral as eph, session_process
+    from .jobs import mask_secrets
+    from .protocols import SubmissionObserved
+    from .tmux import JOB_LINE_MAX
+    name = a.agent
+    session = f"st-{name}"
+    try:
+        rec = eph.read(a.root, name) if eph.is_ephemeral_name(name) else None
+        if rec is None:
+            raise eph.Refused(f"unknown job {name}")
+        if not eph.record_is_job(rec, *eph.JOBS) or rec["name"] != name:
+            raise eph.Refused(f"invalid job record for {name}")
+        if text is not None:
+            _authorize_job_line(a, rec["job"], sender)
+        if rec.get("state") in (eph.DONE, eph.ENDING) or rec.get("result") is not None:
+            result = rec.get("result") or {}
+            if not isinstance(result, dict) or not isinstance(rec.get("exit_diagnostics") or {}, dict):
+                raise eph.Refused(f"invalid job result for {name}")
+            ended = rec.get("ended_at", result.get("at"))
+            when = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ended))
+                    if ended is not None else "UNKNOWN")
+            line = f"{name} ended at {when}, result on {rec['item']}"
+            if text is not None:
+                raise eph.Refused(line)
+            print(line)
+            print(mask_secrets("\n".join(map(str, (
+                f"{result.get('verdict', 'UNKNOWN')} {result.get('cause', '')}", result.get("summary", ""),
+                *(rec.get("exit_diagnostics") or {}).get("last_lines", []))))))
+            return OK
+        if rec.get("state") == eph.LAUNCHING:
+            raise eph.Refused(f"{name} is launching")
+        if rec.get("state") != eph.LIVE:
+            raise eph.Refused(f"unknown job state for {name}")
+        if not panes.exists(session):
+            raise eph.Refused(f"{name} pane not found")
+        process = rec.get(session_process.FIELD)
+
+        def same_session():
+            # The name alone can belong to a later session with other output.
+            if not panes.runs_process(session, process):
+                raise eph.Refused(f"cannot verify that {session} is still the recorded session of "
+                                  f"{name}: replaced, or its process was not recorded")
+        same_session()
+        if text is None:
+            screen = panes.capture(session, check=True, join=True)
+            same_session()          # it can be replaced while it is read
+            print(mask_secrets(screen))
+            return OK
+        if not text.strip() or not text.isprintable() or text.startswith("[from "):
+            raise eph.Refused("send one printable line without a sender prefix")
+        body = attribute(text, sender)
+        if len(body) > JOB_LINE_MAX:
+            raise eph.Refused(f"the line has {len(body)} characters with its sender, the limit is {JOB_LINE_MAX}: "
+                              "put the text on the item and send a line that points to it")
+        if getattr(a, "routine", False) or getattr(a, "retain_pointer", False):
+            raise eph.Refused("jobs have no durable inbox")
+        if a.dry_run:
+            print(f"  would send one live line to {session} (no durable copy)")
+            return OK
+        _capture_operator_inbox(a, sender, name, text)
+        proof = panes.send(session, attribute(text, sender), job_line=process)
+        if not isinstance(proof, SubmissionObserved) or not proof.matches(session, body):
+            raise PaneSubmissionUnverified(f"no proof that {session} took this line")
+        if _looks_stranded(panes, session):
+            raise PaneSubmissionUnverified(f"message still in {session} input box")
+        print(f"  delivered to {session} (live only, no durable copy)")
+        return OK
+    except PaneSubmissionUnverified as exc:
+        print(f"  delivery UNCONFIRMED: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    except (eph.Refused, PaneNotAgent) as exc:
+        print(f"  refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError, TypeError, KeyError) as exc:
+        print(f"  could not verify job or pane for {name} ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return CANNOT_TELL
+
+
 def _cmd_log(a) -> int:
     """log [agent] — what happened, = capture() on the session pane (arnold's #5
     ruling: log needs NOTHING new, it rides capture). Read-only."""
@@ -15732,6 +15835,9 @@ def _cmd_log(a) -> int:
     if not a.agent:
         print("  refused: log <agent> — whose log?", file=sys.stderr)
         return REFUSED
+    from .job_names import looks_like_job
+    if looks_like_job(a.agent):
+        return _job_pane(a, panes)
     try:
         agent = _registry(a).get(a.agent)
     except LookupError as e:
@@ -16901,6 +17007,9 @@ def _send_or_read_inbox(a) -> int:
         print("  refused: message sender identity could not be verified; "
               "nothing was sent", file=sys.stderr)
         return REFUSED
+    from .job_names import looks_like_job
+    if looks_like_job(a.agent):
+        return _job_pane(a, panes, text=typed, sender=sender)
     msg = attribute(msg, sender)
     try:
         agent = _message_recipient(a)

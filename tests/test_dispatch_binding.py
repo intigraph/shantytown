@@ -396,7 +396,7 @@ def test_actual_tmux_wrapper_recovery_requires_positive_observation(world, obser
     transport.runtime_identity = lambda _: next(identities)
     calls = []
 
-    def send(pane, text, *, custody=None):
+    def send(pane, text, *, custody=None, job_line=None):
         calls.append(text)
         custody.begin(text, 123)
         return SubmissionObserved(pane, hashlib.sha256(text.encode()).hexdigest()) if observed else None

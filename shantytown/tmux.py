@@ -69,7 +69,14 @@ OPTION_KEYS = frozenset("123456789")
 # is a message that is never delivered while the sender is told it was.
 _SEND_CHUNK = 512
 _SEND_CHUNK_GAP_S = 0.05
+# Codex folds a paste above this length into a label (measured below at send()).
+# A label hides the text, so the line would be typed and could never be submitted.
+JOB_LINE_MAX = 1000
 _CODEX_SETTLE_S = 0.5
+# ~25 s for a job's transcript to show the line: a busy Claude job takes a queued
+# message only at its next tool call.
+_JOB_PROOF_LOOKS = 50
+_JOB_PROOF_LOOK_S = 0.5
 
 
 def _chunk_argvs(chunk: str) -> list[list[str]]:
@@ -166,14 +173,20 @@ def _codex_owned_input(screen: str, text: str) -> bool:
     from . import triage
     if not text or triage.input_state(screen, for_submission=True) != triage.INPUT_QUEUED:
         return False
+    rows = _codex_body_rows(screen)
+    return rows is not None and ' '.join('\n'.join(rows).split()) == ' '.join(text.split())
+
+
+def _codex_body_rows(screen: str) -> list[str] | None:
+    """The composer's plain rows after its prompt glyph; None without a frame."""
+    from . import triage
     framed = triage.codex_composer(screen)
     if framed is not None:
-        body = triage.strip_attrs(framed).lstrip()[1:]
-        return ' '.join(body.split()) == ' '.join(text.split())
+        return triage.strip_attrs(framed).lstrip()[1:].split('\n')
     lines = triage.strip_attrs(screen).rstrip().splitlines()
     prompts = [i for i, line in enumerate(lines) if line.lstrip().startswith("›")]
     if not prompts:
-        return False
+        return None
     start = prompts[-1]
     rows = [lines[start].lstrip()[1:]]
     tail = lines[start + 1:]
@@ -181,11 +194,11 @@ def _codex_owned_input(screen: str, text: str) -> bool:
                re.match(r"\s*(?:GPT|gpt|codex)[\w.-]*(?:\s+\S+){0,3}\s+[·.]\s+(?:~|/)", line)
                or ("tab to queue message" in line and "context left" in line)]
     if not footers:
-        return False
+        return None
     # Use the final footer. Footer-looking words inside an input body must
     # not hide an appended foreign suffix and authorize its submission.
     rows.extend(tail[:footers[-1]])
-    return bool(rows) and " ".join("\n".join(rows).split()) == " ".join(text.split())
+    return rows
 
 
 def _codex_queue(screen: str) -> str:
@@ -408,6 +421,231 @@ class PaneInMode(PaneNotAgent):
     that already reports "not delivered" does so here as well. A durable
     `st inbox -d` keeps its pointer, so that message is deferred, not lost.
     """
+
+
+def _guard_job_line(pane, screen):
+    from . import ephemeral, picker, triage
+    from .runtime import ClaudeRuntime
+    plain = triage.strip_attrs(screen)
+    if not plain.strip():
+        raise PaneNotAgent(f"not delivered: cannot inspect {pane}")
+    question = picker.parse(plain)
+    if (ClaudeRuntime.awaiting_answer(plain) or ephemeral.awaiting_approval(plain)
+            or any(marker in plain for marker in ClaudeRuntime.CONSENT_MARKERS)
+            or (question and any(option.selected for option in question.options))):
+        raise PaneNotAgent(f"not delivered: a question is open in {pane}")
+
+
+# A border of the input box starts at the left edge. Every row that somebody typed is
+# drawn two columns in, so an indented row of lines is text, not a border.
+_JOB_BORDER = re.compile(r"[─━]{20,}")
+_JOB_FOOTER = re.compile(r"\s*(?:GPT|gpt|codex)[\w.-]*(?:\s+\S+){0,3}\s+[·.]\s+(?:~|/)")
+_JOB_FOOTER_HINT = re.compile(r"\? for shortcuts|tab to queue message|\d+ warnings?\s+·\s+f2 to view")
+_JOB_WRAP_SLACK = 8
+
+
+def _cells(text: str) -> int:
+    import unicodedata
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+               for ch in text)
+
+
+def _job_box(screen, *, codex):
+    """(raw prompt row, text rows, width) of the input box a job line goes into, or None.
+
+    The general readers look for the first row that could end the box. A person can
+    type such a row: everything below it was then invisible here, and one Enter sent
+    it to the agent together with the line. So the end must be the only candidate,
+    and anything this reader cannot explain means that the box is not readable.
+    """
+    from . import ephemeral, triage
+    raw = screen.splitlines()
+    lines = [triage.strip_attrs(line).rstrip() for line in raw]
+    starts = [n for n, line in enumerate(lines) if line.startswith("›" if codex else ephemeral._PROMPT)]
+    if not starts:
+        return None
+    start = starts[-1]
+    above, below = lines[start - 1] if start else "", lines[start + 1:]
+    borders = [n for n, line in enumerate(below) if _JOB_BORDER.fullmatch(line)]
+    width = max(map(_cells, lines))
+    if above[:1] in ("─", "━"):             # the upper border can carry a title
+        width = _cells(above)
+        if len(borders) != 1 or _cells(below[borders[0]]) != width:
+            return None
+        rows = below[:borders[0]]
+    elif codex and not borders:             # older Codex draws a footer and no borders
+        ends = [n for n, line in enumerate(below) if _JOB_FOOTER.match(line)]
+        if len(ends) != 1 or any(line and not _JOB_FOOTER_HINT.search(line) for line in below[ends[0] + 1:]):
+            return None
+        rows = below[:ends[0]]
+        while rows and not rows[-1]:
+            rows.pop()                      # it pads the space above its footer
+    else:
+        return None
+    if any(row and row[:2].strip(" \xa0") for row in rows):
+        return None
+    # A box that fills much of the screen can be scrolled, with text above its first row.
+    if not codex and rows and len(rows) >= len(lines) // 4:
+        return None
+    first = lines[start][1:]
+    return raw[start], [first[1:] if first[:1] in (" ", "\xa0") else first, *(row[2:] for row in rows)], width
+
+
+def _rows_hold(rows, text: str, width: int) -> bool:
+    """Are these drawn rows exactly `text`, apart from where the box wrapped it?
+
+    A wrap hides the spaces at the break and can split a word, so only there is
+    the text's own spacing taken on trust. Everything else must be identical, and a
+    row that ends where the next word still had room ends in a typed line break.
+    """
+    rest = text.rstrip(" ")
+    for n, row in enumerate(rows):
+        gap = len(rest) - len(rest.lstrip(" "))
+        if n and rest[gap:gap + 1] == "\n":
+            rest = rest[gap + 1:]
+        elif n:
+            body = row.lstrip(" ")
+            if not body or len(row) - len(body) > gap:
+                return False
+            word = re.match(r"\S*", rest[gap:]).group()
+            if not gap and rows[n - 1][-1:].isalnum() and word[:1].isalnum():
+                word = word[:1]             # cut inside a word: the row must be full
+            if width - 2 - _cells(rows[n - 1]) - gap - _cells(word) >= _JOB_WRAP_SLACK:
+                return False
+            row, rest = body, rest[gap:]
+        elif not row and rest[:1] != "\n":
+            return False
+        if not rest.startswith(row):
+            return False
+        rest = rest[len(row):]
+    return not rest
+
+
+def _holds_exactly(screen, text: str, *, codex) -> bool:
+    """Does the input box hold this text and nothing else?
+
+    A paste label, a clipped box or a suggestion drawn after the text is not
+    proof, so it answers no.
+    """
+    from . import triage
+    box = _job_box(screen, codex=codex)
+    if not text or box is None:
+        return False
+    prompt, rows, width = box
+    return (triage.input_state(screen if codex else prompt, for_submission=True) == triage.INPUT_QUEUED
+            and _rows_hold(rows, text, width))
+
+
+def _refuse_occupied_input(pane, screen, *, codex):
+    """Type a job line only into an input line that this screen proves empty.
+
+    A line that was typed and then refused stays in the box. The next line was
+    appended to it, and one Enter submitted both while st reported the second as
+    delivered. The draft is left alone: st cannot tell who typed it.
+    """
+    from . import triage
+    box = _job_box(screen, codex=codex)
+    nothing = (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER)
+    states = [triage.input_state(part) for part in ([screen, box[0]] if box else [])]
+    readable = bool(states) and all(state in (*nothing, triage.INPUT_QUEUED) for state in states)
+    if not (readable and all(state in nothing for state in states) and len(box[1]) == 1):
+        raise PaneNotAgent(f"not delivered: the input line is not {'empty' if readable else 'readable'} in {pane}")
+
+
+class _JobLine:
+    """Authorizes every key of one line typed into a job's pane.
+
+    The screen used to be read once, before the slower runtime checks. A
+    permission prompt drawn after that read took the text or the Enter as its
+    answer. So the process and then the screen are read again before each key.
+    """
+
+    def __init__(self, panes, pane, process, custody=None):
+        self.panes, self.pane, self.process, self.custody = panes, pane, process, custody
+        self.codex = False
+        self.runtime = panes.runtime_identity(pane)
+        self.session, self.since = panes.session_created(pane), None
+        self.typed = self.submitted = False
+
+    def same_process(self) -> bool:
+        return bool(self.panes.runs_process(self.pane, self.process) and self.runtime
+                    and self.panes.runtime_identity(self.pane) == self.runtime)
+
+    def check(self, *, typing: bool = False) -> str:
+        """Raise unless a key may go in now; returns the screen that allowed it."""
+        pane = self.pane
+        try:
+            self.panes._refuse_in_mode(pane, sent=int(self.typed))
+            if not self.same_process():
+                raise PaneNotAgent(f"not delivered: cannot verify that {pane} still runs the recorded job")
+            foreground = self.panes.foreground(pane)
+            if foreground is None or foreground in SHELL_COMMANDS:
+                raise PaneNotAgent(f"not delivered: no agent runtime in the foreground of {pane}")
+            try:
+                screen = self.panes.capture(pane, attrs=True, timeout=2, check=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise PaneNotAgent(f"not delivered: cannot inspect {pane}") from exc
+            _refuse_task_list(pane, screen)
+            _guard_job_line(pane, screen)
+            if typing and not self.typed:
+                _refuse_occupied_input(pane, screen, codex=self.codex)
+            return screen
+        except PaneNotAgent as exc:
+            if self.submitted:
+                # The first submit key may have landed: not proof of a refusal.
+                raise PaneSubmissionUnverified(f"submission not observed, no further key sent ({exc})") from exc
+            if self.typed:
+                raise PaneNotAgent(f"{exc}; the line was typed but not submitted") from exc
+            raise
+
+    def check_submit(self, text: str) -> str:
+        """Wait until the box holds exactly `text`; the caller then submits at once.
+
+        The box was proven empty before typing, but a person can type into it
+        while the line goes in. That draft joined the line, one Enter submitted
+        both, and the answer was "delivered". The box is left as it is: clearing
+        it would delete the person's text.
+        """
+        for poll in range(_CODEX_TYPED_POLLS):
+            if poll:
+                time.sleep(_CODEX_TYPED_POLL_S)
+            screen = self.check()
+            if _holds_exactly(screen, text, codex=self.codex):
+                self.submitting()
+                return screen
+        why = ("is not readable" if _job_box(screen, codex=self.codex) is None
+               else "does not hold exactly this line")
+        raise PaneNotAgent(f"not delivered: the input line {why} in {self.pane}; "
+                           "the line was typed but not submitted")
+
+    def submitting(self):
+        """A submit key goes in next: from here on the line may have been taken."""
+        self.submitted = True
+        self.since = self.since or time.time()
+        if self.custody is not None and self.custody.record:
+            self.custody.record["unconfirmed"] = True
+            self.custody.save(self.custody.record)
+
+    def observed(self, text: str) -> SubmissionObserved | None:
+        """Did the job's own transcript record exactly this text as one message?
+
+        The screen is no proof. A message is drawn with its blank rows, so a draft
+        that joined the line below one looked like the end of it, and st said
+        "delivered" for a turn that held more than the line.
+        """
+        if self.since is None or self.session is None or not self.same_process():
+            return None
+        try:
+            return self.panes._native_submission(self.pane, text, self.session, self.since,
+                                                 self.runtime, self.pane.removeprefix("st-"))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def proof(self, text: str) -> SubmissionObserved:
+        """A replacement session's activity says nothing about this line."""
+        if not self.same_process():
+            raise PaneSubmissionUnverified(f"{self.pane} changed before the submission was proven")
+        return SubmissionObserved(self.pane, hashlib.sha256(text.encode()).hexdigest())
 
 
 def _refuse_task_list(pane: str, screen: str) -> None:
@@ -757,7 +995,8 @@ class Tmux:
         return f"{prefix} {args}" if prefix else args
 
     def capture(self, pane: str, history: int = 0, attrs: bool = False,
-                *, timeout: float | None = None, check: bool = False) -> str:
+                *, timeout: float | None = None, check: bool = False,
+                join: bool = False) -> str:
         # -S -N extends the capture back N lines into scrollback. Default 0 keeps
         # the VISIBLE-only behaviour triage depends on (see the Panes protocol).
         # -e keeps the SGR sequences. Off by default because every plain-text
@@ -767,6 +1006,8 @@ class Tmux:
         args = ["capture-pane", "-t", pane, "-p"]
         if attrs:
             args.append("-e")
+        if join:
+            args.append("-J")       # undo terminal wraps, so a masker sees whole tokens
         if history > 0:
             args += ["-S", f"-{int(history)}"]
         bounded = {"timeout": timeout} if timeout is not None else {}
@@ -862,20 +1103,38 @@ class Tmux:
             f"nothing typed. Its mode was left alone; retry once it exits, or use "
             f"st inbox -d so the message waits.")
 
-    def send(self, pane: str, text: str, *, allow_shell: bool = False) -> SubmissionObserved | None:
+    def send(self, pane: str, text: str, *, allow_shell: bool = False, job_line: dict | None = None) -> SubmissionObserved | None:
+        """`job_line` is the recorded session process of the job the line is for.
+        It selects the guarded path that proves submission or raises."""
         if allow_shell or not self.delivery_root:
-            return self._send(pane, text, allow_shell=allow_shell)
+            return self._send(pane, text, allow_shell=allow_shell, job_line=job_line)
         from .delivery import Custody
         try:
             with Custody(self.delivery_root, pane, self.socket) as custody:
                 try:
                     runtime = self.runtime_identity(pane)
-                    observed = self._send(pane, text, custody=custody)
+                    # An earlier copy that nobody saw arrive can still be in the job's
+                    # queue. The transcript would show it in place of this one.
+                    twin = job_line is not None and any(
+                        r['text'] == text and r.get('unconfirmed') and r['state'] != 'delivered'
+                        and r['session'] == self.session_created(pane) for r in custody.records())
+                    observed = self._send(pane, text, custody=custody, job_line=job_line)
+                    if twin:
+                        raise PaneSubmissionUnverified(
+                            'an earlier copy of this line is unconfirmed too: cannot tell which one arrived')
                     if (isinstance(observed, SubmissionObserved)
                             and observed.matches(pane, text)
                             and runtime and self.runtime_identity(pane) == runtime):
                         custody.submitted(observed, runtime)
                 except Exception as exc:
+                    if job_line is not None:
+                        # A job line is live only. Any other state lets the tend
+                        # pass edit this composer or submit the line after its
+                        # sender was told that it was not delivered. 'superseded'
+                        # still lets it clear a box that only resembles the line.
+                        if custody.record:
+                            custody.finish('dequeued')
+                        raise
                     # A failed observation must not discard the original failure
                     # or its durable ownership record.
                     try:
@@ -892,7 +1151,7 @@ class Tmux:
                 return observed
         except OSError as exc:
             raise PaneSubmissionUnverified(
-                'UNVERIFIED: local delivery custody unavailable; check delivery and custody before retrying') from exc
+                f'UNVERIFIED: local delivery custody unavailable ({exc}); check delivery and custody before retrying') from exc
 
     def type_text(self, pane: str, text: str) -> None:
         """Type `text` into an agent pane WITHOUT submitting it (aegis-g9w).
@@ -925,7 +1184,7 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "Enter"), check=True)
 
     def _send(self, pane: str, text: str, *, allow_shell: bool = False,
-              custody=None, submit: bool = True) -> SubmissionObserved | None:
+              custody=None, submit: bool = True, job_line: dict | None = None) -> SubmissionObserved | None:
         # REFUSE A PANE IN COPY-MODE (aegis-6jx) before anything else reads or
         # types. See PaneInMode for what each key does to a person scrolling back.
         self._refuse_in_mode(pane)
@@ -943,6 +1202,7 @@ class Tmux:
         codex = False
         claude_before = None
         claude_birth = None
+        guard = None
         if not allow_shell:
             from .stop_failure import pane_state
             if pane_state(self.delivery_root, pane) == "safeguard-blocked":
@@ -956,11 +1216,18 @@ class Tmux:
                     f"the message as a shell command.")
             before = self.capture(pane, attrs=True)
             _refuse_task_list(pane, before)
+            if job_line is not None:
+                _guard_job_line(pane, before)
+                guard = _JobLine(self, pane, job_line, custody)
             codex = self._confirmed_codex(pane, fg)
             if not codex and self._confirmed_claude(pane, fg):
                 claude_before = self._claude_history(pane)
                 if claude_before is not None or custody is not None:
                     claude_birth = self.session_created(pane)
+            if guard and not codex and (claude_before is None or claude_birth is None):
+                raise PaneNotAgent(f"not delivered: cannot verify the job runtime in {pane}")
+            if guard:
+                guard.codex = codex
             if codex:
                 from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
                 from .codex_auth import signed_out
@@ -971,7 +1238,9 @@ class Tmux:
                     raise PaneCodexSignedOut(
                         f"Codex is signed out in {pane} (sign-in screen, no composer); "
                         f"nothing typed")
-                if (submit and custody is not None
+                # Jobs can disappear before idle recovery. Use the verified
+                # mid-turn submit below for an explicit live line.
+                if (submit and custody is not None and guard is None
                         and _codex_submission_busy(before)
                         and input_state(before) in (INPUT_EMPTY, INPUT_PLACEHOLDER)):
                     # Native follow-up queues can survive turn completion or
@@ -983,21 +1252,34 @@ class Tmux:
                     _journal_send(pane, '<deferred:busy-codex:' + text + '>')
                     raise PaneBusyDeferred(
                         f'UNVERIFIED: busy Codex delivery to {pane} deferred; nothing typed')
-                if _codex_owned_input(before, text):
+                if (_holds_exactly(before, text, codex=True) if guard
+                        else _codex_owned_input(before, text)):
                     # An explicit resend can find the previous attempt stranded
                     # after a slow Stop hook. Submit only this exact body; never
                     # append it again or commit unrelated operator input.
                     _journal_send(pane, "<retry-pending:" + text + ">")
+                    if guard:
+                        guard.typed = True
+                        if custody is not None:
+                            custody.begin(text, guard.session, runtime=guard.runtime)
+                        guard.submitting()      # an earlier key may still land
+                        self._verify_codex_submission(pane, text, before, guard=guard)
+                        return guard.proof(text)
                     self._verify_codex_submission(pane, text, before)
                     return SubmissionObserved(pane, hashlib.sha256(text.encode()).hexdigest())
                 if input_state(before) not in (INPUT_EMPTY, INPUT_PLACEHOLDER):
-                    if custody is not None and custody.clear_previous(self, before):
+                    if guard:
+                        guard.check()
+                    # Never for a job line: a person can type between the look and the key.
+                    if guard is None and custody is not None and custody.clear_previous(self, before):
                         before = self.capture(pane, attrs=True, timeout=2)
                     if input_state(before) not in (INPUT_EMPTY, INPUT_PLACEHOLDER):
                         # Journal the refusal (aegis-9t4). One stranded body makes
                         # every later send refuse here; unjournaled, a 64-minute
                         # outage on tim read as an empty send log, not a deaf pane.
                         _journal_send(pane, "<refused:occupied-composer:" + text + ">")
+                        if guard:
+                            _refuse_occupied_input(pane, before, codex=True)
                         raise PaneSubmissionUnverified(
                             f"UNVERIFIED: empty composer in {pane} not confirmed; nothing added")
         # -l sends the text literally; the separate Enter is the submit.
@@ -1061,8 +1343,19 @@ class Tmux:
         # instead of a delivery line. Partial delivery reported as neither
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
-        trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
+        trace = for_launch(self.delivery_root, pane, text) if codex and submit and guard is None else None
         bracketed = codex and submit and _codex_framed_body(pane, text)
+        if bracketed and guard:
+            # One tmux command for the whole frame. A prompt that opened between
+            # separate writes would leave a paste nobody may close.
+            frame = [["-H", "1b", "5b", "32", "30", "30", "7e"],
+                     *(argv for chunk in chunks for argv in _chunk_argvs(chunk)),
+                     ["-H", "1b", "5b", "32", "30", "31", "7e"]]
+            command = [part for argv in frame for part in (";", "send-keys", "-t", pane, *argv)]
+            guard.check(typing=True)
+            subprocess.run(self._cmd(*command[1:]), check=True)
+            guard.typed = True
+            chunks, bracketed = [], False
         if bracketed:
             # Unframed startup writes can still be draining after the composer
             # looks stable: Enter then joins Codex's heuristic paste burst and
@@ -1074,8 +1367,12 @@ class Tmux:
             if n:
                 self._refuse_in_mode(pane, sent=n)
             for argv in _chunk_argvs(chunk):
+                if guard:
+                    guard.check(typing=True)
                 subprocess.run(self._cmd("send-keys", "-t", pane, *argv),
                                check=True)
+                if guard:
+                    guard.typed = True
             if n + 1 < len(chunks):
                 time.sleep(_SEND_CHUNK_GAP_S)
         if bracketed:
@@ -1085,7 +1382,7 @@ class Tmux:
         if trace is not None:
             trace.capture('paste-end', self.capture)
         # Refuse copy-mode before settling or returning an unsubmitted body.
-        self._refuse_in_mode(pane, sent=len(chunks))
+        self._refuse_in_mode(pane, sent=len(chunks) or 1)
         if not submit:
             return None
         submit_key = "Enter"
@@ -1153,26 +1450,38 @@ class Tmux:
             # Keep that strict retry matcher; select Tab on the initial send.
             submit_key = "Tab" if _codex_submission_busy(current) else "Enter"
             before = current
-            self._refuse_in_mode(pane, sent=len(chunks))
-        native_probe = self._codex_native_probe(pane, text) if codex else None
+            self._refuse_in_mode(pane, sent=len(chunks) or 1)
+        native_probe = self._codex_native_probe(pane, text) if codex and guard is None else None
+        if guard:
+            before = guard.check_submit(text)
+            submit_key = "Tab" if codex and _codex_submission_busy(before) else "Enter"
         subprocess.run(self._cmd("send-keys", "-t", pane, submit_key), check=True)
         if codex:
             if trace is not None:
                 trace.capture('enter-sent', self.capture, key=submit_key)
             outcome = 'unverified'
             try:
-                self._verify_codex_submission(pane, text, before, native_probe=native_probe, trace=trace)
+                self._verify_codex_submission(pane, text, before, native_probe=native_probe, trace=trace, guard=guard)
                 outcome = 'observed'
             finally:
                 if trace is not None:
                     trace.capture('verify', self.capture, outcome=outcome)
+            if guard:
+                return guard.proof(text)
             return SubmissionObserved(pane, hashlib.sha256(text.encode()).hexdigest())
+        if guard:
+            for look in range(_JOB_PROOF_LOOKS):
+                if look:
+                    time.sleep(_JOB_PROOF_LOOK_S)
+                if guard.observed(text):
+                    return guard.proof(text)
+            raise PaneSubmissionUnverified(f"the transcript of {pane} does not show exactly this line as one message")
         if claude_before is not None and claude_birth is not None:
             from .triage import input_state, strip_attrs, INPUT_EMPTY, INPUT_PLACEHOLDER
             for attempt in range(3):
                 after = self._claude_history(pane)
-                if (after is not None and text not in strip_attrs(claude_before)
-                        and text in strip_attrs(after)
+                if (after is not None
+                        and text not in strip_attrs(claude_before) and text in strip_attrs(after)
                         and input_state(after) in (INPUT_EMPTY, INPUT_PLACEHOLDER)
                         and self.session_created(pane) == claude_birth):
                     return SubmissionObserved(pane, hashlib.sha256(text.encode()).hexdigest())
@@ -1210,7 +1519,19 @@ class Tmux:
         from .delivery import observed_submission
         observed = observed_submission(self.delivery_root, pane, self.socket,
                                        text, session, created, runtime)
-        if observed is None and self._confirmed_claude(pane, self.foreground(pane)):
+        if observed is None:
+            observed = self._native_submission(pane, text, session, created, runtime, worker)
+        if (self.runtime_identity(pane) != runtime
+                or self.session_created(pane) != session):
+            return None
+        return observed
+
+    def _native_submission(self, pane, text, session, created, runtime, worker):
+        """Exact consumption in the harness's own transcript of this process, or None."""
+        if self.runtime_identity(pane) != runtime or self.session_created(pane) != session:
+            return None
+        observed = None
+        if self._confirmed_claude(pane, self.foreground(pane)):
             from .claude_submission import observe
             proof = observe(self.delivery_root, worker, text, created)
             if proof:
@@ -1283,17 +1604,23 @@ class Tmux:
 
         return probe
 
-    def _verify_codex_submission(self, pane: str, text: str, before: str, *, deadline=None, native_probe=None, trace=None) -> None:
+    def _verify_codex_submission(self, pane: str, text: str, before: str, *, deadline=None, native_probe=None, trace=None, guard=None) -> None:
         from . import triage
         was_busy = _codex_submission_busy(before)
+        def owned(screen):
+            return (_holds_exactly(screen, text, codex=True) if guard
+                    else _codex_owned_input(screen, text))
         # The experiment adds a retained-frame gate; flag OFF preserves
         # the existing owned-composer retry for launches and crew alike.
         launch = bool(re.fullmatch('st-' + job_names.ANY, pane))
         guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
+        if guard:
+            native_probe = lambda: guard.observed(text)  # noqa: E731
         def observed(screen):
-            return (triage.input_state(screen) in
+            # A turn that started says nothing about what it was given.
+            return (guard is None and triage.input_state(screen) in
                     (triage.INPUT_EMPTY, triage.INPUT_PLACEHOLDER) and
                     not _codex_queue(screen) and
                     not was_busy and triage.mid_flight(screen))
@@ -1323,7 +1650,7 @@ class Tmux:
             seen, screen = watch(_CODEX_POLLS, "")
             if seen:
                 return
-            if screen and not _codex_owned_input(screen, text):
+            if screen and not owned(screen):
                 # aegis-cxy: 4 of ~14 codex job launches on 2026-11-28 raised
                 # "submission not observed; body was not resent" with NO stranded
                 # input: Codex had taken the body, but a fresh session (MCP
@@ -1337,7 +1664,7 @@ class Tmux:
                 break
             if ((not guarded_retry or attempt == 0)
                     and attempt + 1 < _CODEX_ATTEMPTS and time.monotonic() < deadline
-                    and _codex_owned_input(screen, text)):
+                    and owned(screen)):
                 # Submit only the exact body we own. Busy Codex queues with
                 # Tab; waiting for the old turn to end can strand this body.
                 try:
@@ -1346,7 +1673,7 @@ class Tmux:
                     screen = ""
                 if observed(screen):
                     return
-                if not _codex_owned_input(screen, text):
+                if not owned(screen):
                     break
                 # Initial identification cannot authorize a later keystroke:
                 # the runtime may have exited or become unreadable meanwhile.
@@ -1367,6 +1694,12 @@ class Tmux:
                         break
                     busy = False
                 self._refuse_in_mode(pane, sent=1)
+                if guard:
+                    screen = guard.check()
+                    if not owned(screen):
+                        break
+                    busy = _codex_submission_busy(screen)
+                    guard.submitting()
                 retry_outcome = 'key-error'
                 try:
                     subprocess.run(self._cmd("send-keys", "-t", pane,
@@ -1385,7 +1718,7 @@ class Tmux:
                 f'UNVERIFIED: Codex queued input in {pane}; not delivered')
         raise PaneSubmissionUnverified(
             f"UNVERIFIED: Codex submission in {pane} not observed; "
-            f"{'stranded input remains; ' if _codex_owned_input(screen, text) else ''}"
+            f"{'stranded input remains; ' if owned(screen) else ''}"
             "body was not resent, check delivery before retrying")
 
     def control(self, pane: str, key: str) -> None:
@@ -1674,6 +2007,23 @@ class Tmux:
         first = r.stdout.split()
         return first[0] if first else None
 
+    def runs_process(self, pane: str, process) -> bool:
+        """Is the pane that keys and captures reach still this exact process?
+
+        `process` is the value the launcher recorded (session_process). A session
+        name proves nothing: another session can carry it after a replacement.
+        """
+        from . import session_process
+        if not isinstance(process, dict):
+            return False
+        try:
+            # The active pane, as send-keys and capture-pane resolve this target.
+            r = subprocess.run(self._cmd("display-message", "-t", pane, "-p", "#{pane_pid}"),
+                               capture_output=True, text=True, timeout=5)
+            return r.returncode == 0 and session_process.read(r.stdout.strip()) == process
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return False
+
     def roster_sessions(self) -> dict[str, tuple[int, bool]]:
         """A single local observation. Never capture a screen or export commands."""
         result = subprocess.run(
@@ -1912,6 +2262,8 @@ class NullPanes:
         # real crew session behind a colliding name that st must refuse to reap.
         self._owned: set = set(owned) if owned is not None else set()
         self._created = dict(created or {})
+        # pane -> recorded session process; unseeded means "cannot verify".
+        self.processes: dict[str, dict] = {}
         # drops=True models a send that does NOT land — send-keys "succeeds" but
         # the pane never shows the text. This is what #2's verify must catch, and
         # it is the ONLY way to prove verify can fail (a verifier never seen
@@ -1927,7 +2279,8 @@ class NullPanes:
         return self._exists
 
     def capture(self, pane: str, history: int = 0, attrs: bool = False,
-                *, timeout: float | None = None, check: bool = False) -> str:
+                *, timeout: float | None = None, check: bool = False,
+                join: bool = False) -> str:
         # The double has no scrollback/visible split — one screen answers both.
         # attrs is accepted and ignored: whatever the caller seeded IS the
         # screen, escapes and all. Seed a screen with \x1b[2m in it to model a
@@ -1935,7 +2288,7 @@ class NullPanes:
         # answer UNKNOWN for, not idle).
         return self.screen
 
-    def send(self, pane: str, text: str, *, allow_shell: bool = False) -> None:
+    def send(self, pane: str, text: str, *, allow_shell: bool = False, job_line: dict | None = None) -> SubmissionObserved | None:
         # SAME REFUSAL AS THE REAL ADAPTER, and duplicated for the same reason
         # control()'s allowlist is: a double that delivered where the shipped
         # path refuses would let a test prove messages reach a dead pane safely
@@ -1949,12 +2302,22 @@ class NullPanes:
                 f"runtime — NOT DELIVERED.")
         if not allow_shell:
             _refuse_task_list(pane, self.screen)
+            if job_line is not None:
+                if not self.runs_process(pane, job_line):
+                    raise PaneNotAgent(f"not delivered: cannot verify that {pane} still runs the recorded job")
+                _guard_job_line(pane, self.screen)
+                _refuse_occupied_input(pane, self.screen, codex=self.foreground_cmd == "codex")
         self.sent.append((pane, text))
         # A real pane shows what was just typed into it, so capture() must
         # reflect the send — otherwise this double models a pane that silently
         # eats every message, which is not a pane. Unless drops=True.
         if not self._drops:
             self.screen += ("\n" if self.screen else "") + text
+        if job_line is not None:
+            if self._drops:
+                raise PaneSubmissionUnverified(f"submission to {pane} not observed")
+            return SubmissionObserved(pane, hashlib.sha256(text.encode()).hexdigest())
+        return None
 
     def type_text(self, pane: str, text: str) -> None:
         """Tmux.type_text's double: the text lands, no Enter is recorded."""
@@ -2055,6 +2418,9 @@ class NullPanes:
 
     def session_created(self, name: str) -> float | None:
         return self._created.get(name)
+
+    def runs_process(self, pane: str, process) -> bool:
+        return process is not None and self.processes.get(pane) == process
 
     def runtime_identity(self, pane: str) -> str | None:
         # A fixture must explicitly model a running process. A visible empty

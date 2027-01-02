@@ -1,5 +1,64 @@
 # Ephemeral agents
 
+## Send a line or read a job log
+
+Use the job name from `st agent spawn --list` on the host running the job.
+
+```console
+st inbox rex-123abc 'Pause before publishing and check the item.'
+st agent log rex-123abc
+```
+
+Anyone who may [queue that kind of job](#who-may-queue-a-job) can send one
+printable line. Jobs cannot steer other jobs. Delivery is live only, even
+with `-d`. Jobs have no durable inbox. The line can have 1000 characters with its
+sender: an input line can fold a longer text into a label that hides it.
+
+Before each key, `st` reads the pane again. If a permission prompt or picker is
+open, it types nothing more and answers `not delivered: a question is open`. If
+the question opened after the text was typed, the answer also says that the line
+was typed but not submitted. `st` does not send a refused or unconfirmed line again.
+
+`st` types only into an input line that the screen proves empty. Otherwise it types
+nothing and answers `not delivered: the input line is not empty` or `not delivered:
+the input line is not readable`. A line that was typed but not submitted can cause
+this. `st` never clears the input line, because somebody else may have typed there:
+clear it in the pane, then send again. If a Codex job still holds exactly the line that
+you send, `st` submits it without typing it again.
+
+Directly before the submit key, `st` reads the input line again. It submits only if
+the input line holds exactly the line that it typed. A wrapped line is compared row by
+row; only spaces at a wrap cannot be compared. If somebody typed there meanwhile, or
+the text is clipped, folded into a label or not readable, `st` submits nothing and
+changes nothing. It answers `not delivered: the input line does not hold exactly this
+line` or `is not readable`, and that the line was typed but not submitted. Remove the
+line from the input line in the pane before you send it again.
+
+The input line ends at its border, a full row at the left edge. An indented row of lines
+is text that somebody typed. If the screen shows no such end, or more than one, the input
+line is not readable.
+
+`delivered` means that the job's own transcript records exactly this line as one
+message, sent after this command started. The screen is no proof. `st` waits about 25
+seconds for it. Otherwise the answer is `delivery UNCONFIRMED`; inspect the log before you
+send the line again. The reasons can be:
+
+- The job is busy. It takes a queued message only after its current step, which can last
+  longer than the wait.
+- The transcript is missing or not readable.
+- A draft joined the line in the moment between the last reading and the submit key.
+- An earlier copy of the same line is unconfirmed too, so the transcript cannot tell which
+  one arrived. Use other words for the next line.
+
+Delivery to the pane does not establish that the job acted on the message.
+
+Both commands work only on [the recorded process](#the-session-process) of the
+job. If the session was replaced, or its process was not recorded, they refuse.
+A launching job accepts no line and shows no log yet. An ended job reports its
+end time and item. The log shows the live pane or, after teardown, the recorded
+verdict, summary and any retained diagnostic labels. Known secret formats are
+masked. Raw pane history is not saved.
+
 ## Review to auto-merge
 
 A successful exact-head review enables GitHub auto-merge immediately, even
@@ -1561,7 +1620,8 @@ How to use it:
   the three values.
 - A reader in another PID namespace, such as a sandboxed tool shell, sees other
   pids and cannot match.
-- It is evidence for readers, not a permission. No check of st uses it.
+- It is evidence, not a permission. `st inbox` and `st agent log` check it before they
+  reach the pane of a job.
 
 Names are generated as `eph-<job>-<6 hex>`. Each agent has its own worktree on
 branch `wt/<name>` when `--repo` names a checkout. New worktree branches
