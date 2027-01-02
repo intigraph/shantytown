@@ -533,6 +533,7 @@ def haul_filter(root, log):
     judged once, however many candidate lists the stop asks about. A stop
     once repeated every ledger and forge read, and every log line, three times."""
     from . import ephemeral, quiet_waits
+    from .plate_capacity import drop_gated
     holds = None
     decided: dict[str, bool] = {}
 
@@ -564,7 +565,8 @@ def haul_filter(root, log):
             else:
                 fresh.append(row)
         if fresh:
-            served = {row.get("id") for row in quiet_waits.ready(fresh, root=root, log=log)}
+            served = {row.get("id") for row in quiet_waits.ready(
+                drop_gated(fresh, log), root=root, log=log)}
             for row in fresh:
                 decided[row.get("id")] = row.get("id") in served
         return [row for row in rows if decided.get(row.get("id"))]
@@ -573,7 +575,7 @@ def haul_filter(root, log):
 
 
 def haul_candidates(rows, *, root, log):
-    """Items in `rows` that nothing holds: no live job, no queued task, no pending CI wake."""
+    """Items in `rows` that nothing holds: no live job, no queued task, no gate, no pending CI wake."""
     return haul_filter(root, log)(rows)
 
 
@@ -607,11 +609,16 @@ def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str
     someone owns it would hide that; the fix is resetting the status to `open`.
     """
     out: dict[str, list[str]] = {}
-    rows = list(in_progress_beads) + list(ready_beads)
+    log = log or (lambda msg: print(msg, file=sys.stderr))
+    rows = [b for b in [*in_progress_beads, *ready_beads] if b.get("assignee")]
     # Occupancy-only callers have no deployment root and need no event I/O.
+    # A gate still counts for them: its ledger is in the row, and a worker with
+    # only gated items has no next work, so it must stay on the free list.
     if root is not None:
-        rows = haul_candidates([b for b in rows if b.get("assignee")], root=root,
-                               log=log or (lambda msg: print(msg, file=sys.stderr)))
+        rows = haul_candidates(rows, root=root, log=log)
+    else:
+        from .plate_capacity import drop_gated
+        rows = drop_gated(rows, log)
     for b in rows:
         assignee = b.get("assignee")
         # A message is not a queue; NEITHER is a decision-gated bead. A worker

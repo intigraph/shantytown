@@ -375,7 +375,11 @@ def main():
         with refreshing() as lease:
             if lease is None:
                 return subprocess.run(argv).returncode
-            env = dict(os.environ, AEGIS_NATIVE_SOURCE_REFRESH_FD=str(lease.fd))
+            # Both names carry the one lease. A refresher that finds the name it
+            # reads unset re-enters refresh, meets this exclusive lock and exits
+            # 0 without updating, so the former name stays until none reads it.
+            env = dict(os.environ, SHANTY_NATIVE_SOURCE_REFRESH_FD=str(lease.fd),
+                       AEGIS_NATIVE_SOURCE_REFRESH_FD=str(lease.fd))
             return subprocess.run(argv, env=env, pass_fds=(lease.fd,)).returncode
     except BlockingIOError:
         if args.command == 'refresh':

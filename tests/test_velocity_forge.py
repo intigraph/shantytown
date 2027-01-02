@@ -531,7 +531,7 @@ def test_tend_pass_over_both_forges(tmp_path, monkeypatch, world):
         "github.com/o.r": ("github", [NOW - 9], []),
         "git.example/o.r": ("forgejo", [], [NOW - 3]), "o/quiet": ("forgejo", [], [])}
     # Two slots remain under the governor ceiling after five persistent agents.
-    assert all(lane["allowed"] <= 2 for lane in census["lanes"].values())
+    assert census["lanes"] == {"shared": {"live_eph": 0, "allowed": 2}}
     # The item's Forgejo PR is open; the merged GitHub namesake proves nothing.
     assert census["merged_on_main"] == 0 and ledger == {}
     # Once the Forgejo PR merges, the proof names that host.
@@ -610,7 +610,8 @@ def test_tend_pass_reads_hot_and_archived_jobs_for_nineteen_repositories(
     active = {n: (r["merges"], r["comments"]) for n, r in census["repos"].items()
               if r["merges"] or r["comments"]}
     assert active == {"o/hub0": ([NOW - 9], []), "o/forge0": ([NOW - 8], [NOW - 3])}
-    assert census["lanes"]["claude"]["live_eph"] == 1
+    # Of twelve hot and archived records only the live one holds a slot.
+    assert census["lanes"] == {"shared": {"live_eph": 1, "allowed": 2}}
     hub_proof, forge_proof = f"github.com/o/hub0#5@{A}", f"git.example/o/forge0#7@{B}"
     assert {i: (r["state"], r["why"], r.get("proof")) for i, r in ledger.items()} == {
         "w-hot": ("unverified", "scope acceptance UNKNOWN", hub_proof),

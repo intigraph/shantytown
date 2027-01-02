@@ -23,6 +23,41 @@ NOW = 1_800_000_000
 
 # ---------------------------------------------------------------- lanes
 
+def _writer_totals(rows):
+    return (sum(row["live_eph"] for row in rows.values()),
+            sum(row["allowed"] for row in rows.values()))
+
+
+@pytest.mark.parametrize("rooms, live, paused, expected", [
+    ((12, 12), 5, False, (5, 8)),
+    ((1, 12), 5, False, (5, 8)),
+    ((0, 3), 5, False, (5, 3)),
+    ((0, 0), 5, False, (5, 0)),
+    ((12, 12), 5, True, (5, 0)),
+    ((12, 12), 8, False, (8, 8)),
+    ((12, 12), 9, False, (9, 8)),
+])
+def test_writer_counts_host_once(rooms, live, paused, expected):
+    caps = {"claude": 12, "codex": 12}
+    jobs = [{"harness": "codex"}] * live
+    rows = cv.lane_rows(jobs, caps, host_cap=8, governor_room=dict(zip(caps, rooms)),
+                        paused=paused)
+    assert _writer_totals(rows) == expected
+
+
+@pytest.mark.parametrize("urgent, host, cap, room, expected", [
+    (2, 10, 12, 12, 8),  # only the reserve occupied
+    (3, 10, 12, 12, 7),  # one P0 spills into ordinary capacity
+    (1, 10, 4, 12, 2),   # harness reserves independently
+    (2, 10, 12, 3, 1),   # governor has no reservation
+])
+def test_writer_excludes_reserved_occupants(urgent, host, cap, room, expected):
+    jobs = [{"harness": "codex", "priority": 0}] * urgent
+    rows = cv.lane_rows(jobs, {"codex": cap}, host_cap=host, priority_slots=2,
+                        governor_room={"codex": room})
+    assert _writer_totals(rows) == (0, expected)
+
+
 def test_lane_allowance_is_bounded_by_governor_room():
     live = [{"name": "eph-a", "harness": "claude"}, {"name": "eph-b", "harness": "codex"}]
     rows = cv.lane_rows(live, {"claude": 6, "codex": 4}, host_cap=8,
@@ -538,19 +573,21 @@ PROOF_BUDGET = ("push read UNKNOWN [reason=proof_budget]: push read UNKNOWN: rea
                 "proof budget (bound 6168 ms, cap 5000 ms); no primary polling fallback")
 
 
-def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4):
+def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4, seeds=False):
     """One pass over the real tracker reader. Each reply answers one tracker
     child: a refusal text, or rows. Returns the census, the children run, the
     waits and the pass's elapsed seconds, all on a fake clock."""
     from types import SimpleNamespace
     from shantytown import cli
     from shantytown.br import BrTracker
+    from shantytown.sd import SdTracker
+    tmp_path.mkdir(exist_ok=True)
     cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n'
                 % (tmp_path / "out" / "v.json"))
     (tmp_path / "dispatch-receipts").mkdir()
     clock, children, waits, replies = [0.0], [], [], list(replies)
 
-    class Tracker(BrTracker):
+    class Tracker(SdTracker if seeds else BrTracker):
         def _bd(self, *args):
             children.append(args[0])
             clock[0] += seconds
@@ -584,17 +621,126 @@ READY = [{"id": "w-1", "priority": 0, "assignee": "lead-a"}]
 
 
 def test_a_ready_read_refused_once_still_gives_a_full_census(tmp_path, monkeypatch):
-    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, PROOF_BUDGET, READY, [])
+    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, PROOF_BUDGET, READY)
     assert data["complete"] is True and data["ready_p0"] == 1
-    assert children == ["ready", "ready", "list"] and waits == [cv.REFUSED_WAIT_S]
+    assert children == ["ready", "ready"] and waits == [cv.REFUSED_WAIT_S]
 
 
-def test_a_refused_second_half_reads_the_whole_snapshot_again(tmp_path, monkeypatch):
-    # The first ready answer is dropped with its refused half, never combined.
-    data, children, _, _ = _refused_reads(
-        tmp_path, monkeypatch, READY * 2, PROOF_BUDGET, READY, [])
-    assert data["complete"] is True and data["ready_p0"] == 1
-    assert children == ["ready", "list", "ready", "list"]
+# The shapes the census tells apart. No reader may drop, add or reorder one.
+MIXED_READY = [
+    {"id": "w-1", "priority": 0, "assignee": "lead-a", "status": "open",
+     "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z"},
+    {"id": "w-2", "priority": 1, "assignee": "lead-a", "status": "open",
+     "defer_until": "2999-01-01T00:00:00Z"},
+    {"id": "w-3", "priority": 1, "assignee": None, "status": "open"},
+    {"id": "w-4", "priority": None, "assignee": "lead-a", "issue_type": "ask"},
+    {"id": "w-5", "priority": 0, "assignee": "other", "title": "[message] to lead-a"},
+]
+ACTIVE = [{"id": "w-9", "priority": 0, "assignee": "lead-a", "status": "in_progress"}]
+
+
+def _both_halves(monkeypatch):
+    """The reader the census used before: both lists, then only the first."""
+    from shantytown import cli
+    monkeypatch.setattr(cli, "_ready_snapshot",
+                        lambda a, tracker: cli._priority_snapshot(a, tracker=tracker)[0])
+
+
+@pytest.mark.parametrize("seeds", [False, True], ids=["br", "sd"])
+def test_the_census_reads_only_the_ready_half_and_publishes_the_same_record(
+        tmp_path, monkeypatch, seeds):
+    swept = []
+    monkeypatch.setattr(cv.time, "time", lambda: NOW)
+    monkeypatch.setattr(cv.StaleReady, "sweep", lambda self, candidates: swept.append(
+        list(candidates)) or {"merged_on_main": 0, "unverified": 0, "closed": 0})
+    from shantytown import ephemeral as eph
+    monkeypatch.setattr(eph, "records", lambda root, **kw: [
+        {"item": item, "repo": "o/r", "pr": 5, "name": "j", "forge": "github"}
+        for item in ("w-1", "w-3", "w-9")])
+    monkeypatch.setattr(eph, "live", lambda root: [])
+    monkeypatch.setattr(vf.Forges, "prefetch", lambda self, links: None)
+    with monkeypatch.context() as patch:
+        _both_halves(patch)
+        before, both, _, _ = _refused_reads(
+            tmp_path / "before", patch, MIXED_READY, ACTIVE, seeds=seeds)
+    after, one, waits, _ = _refused_reads(
+        tmp_path / "after", monkeypatch, MIXED_READY, seeds=seeds)
+    assert both == ["ready", "list"] and one == ["ready"] and waits == []
+    assert after == before and after["complete"] is True
+    assert (after["ready_p0"], after["ready_p1"]) == (2, 2)
+    assert len(after["lead_work"]["lead-a"]["items"]) == 3
+    # Stale-ready closure considers the same items in the same order.
+    assert swept == [["w-1", "w-3"]] * 2
+
+
+@pytest.mark.parametrize("refusal,reads", [
+    (PROOF_BUDGET, 3),
+    ("push read UNKNOWN: local transport or pinned input unavailable", 1),
+], ids=["proof-budget", "transport"])
+def test_a_failed_ready_read_publishes_the_same_partial_record(
+        tmp_path, monkeypatch, refusal, reads):
+    """Only the unused list is gone. A ready read that fails still fails."""
+    monkeypatch.setattr(cv.time, "time", lambda: NOW)
+    with monkeypatch.context() as patch:
+        _both_halves(patch)
+        before, old, _, _ = _refused_reads(tmp_path / "before", patch, *[refusal] * 9)
+    after, new, _, _ = _refused_reads(tmp_path / "after", monkeypatch, *[refusal] * 9)
+    # No count survives a failed read: the consumer must drop the sample.
+    assert after == before == {"schema": cv.SCHEMA, "complete": False, "timestamp": NOW,
+                               "why": after["why"]} and refusal[:40] in after["why"]
+    assert new == old == ["ready"] * reads
+
+
+def test_an_unreadable_active_list_no_longer_ends_the_census(tmp_path, monkeypatch):
+    # No census field comes from that list, yet its refusal ended the pass or
+    # had the good ready answer read again.
+    refusal = "push read UNKNOWN: local transport or pinned input unavailable"
+    with monkeypatch.context() as patch:
+        _both_halves(patch)
+        before, _, _, _ = _refused_reads(tmp_path / "before", patch, READY, refusal)
+    after, children, _, _ = _refused_reads(tmp_path / "after", monkeypatch, READY, refusal)
+    assert before["complete"] is False
+    assert after["complete"] is True and after["ready_p0"] == 1 and children == ["ready"]
+
+
+def test_every_extra_store_is_still_read_for_ready_work(monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import cli
+    from shantytown.br import BrTracker
+    children = []
+
+    class Tracker(BrTracker):
+        def _bd(self, *args):
+            return self._bd_in(self.repo, *args)
+
+        def _bd_in(self, repo, *args):
+            children.append((repo, args[0]))
+            return subprocess.CompletedProcess(args, 0, json.dumps([{"id": repo}]), "")
+
+    tracker = Tracker("/primary")
+    tracker.extra_repos = ["/extra"]
+    rows = cli._ready_snapshot(SimpleNamespace(root="."), tracker)
+    assert rows == [{"id": "/primary"}, {"id": "/extra"}]
+    assert children == [("/primary", "ready"), ("/extra", "ready")]
+
+
+def test_other_backends_keep_their_own_ready_rule(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import cli, feed_check
+    from shantytown.files import FilesTracker
+    for row in (dict(id="free", status="open"), dict(id="busy", status="in_progress"),
+                dict(id="held", status="open", dependencies=[{"id": "busy"}]),
+                dict(id="parked", status="open", defer_until="2999-01-01T00:00:00Z")):
+        (tmp_path / f"{row['id']}.json").write_text(json.dumps(row))
+    a = SimpleNamespace(root=str(tmp_path))
+    assert [r["id"] for r in cli._ready_snapshot(a, FilesTracker(tmp_path))] == ["free"]
+    # An unknown backend goes through the shared queue reader, once.
+    seen = []
+    monkeypatch.setattr(cli, "_registry", lambda a: None)
+    monkeypatch.setattr(feed_check, "queue_state",
+                        lambda root, reg, tracker: seen.append(tracker) or (READY, ACTIVE))
+    other = object()
+    assert cli._ready_snapshot(a, other) == READY and seen == [other]
 
 
 def test_an_always_refused_ready_read_is_partial_inside_the_limit(tmp_path, monkeypatch):
@@ -616,7 +762,7 @@ def test_a_refusal_without_time_for_the_wait_is_not_read_again(tmp_path, monkeyp
     "push read UNKNOWN: local transport or pinned input unavailable",
 ])
 def test_another_ready_error_is_not_read_again(tmp_path, monkeypatch, refusal):
-    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, refusal, READY, [])
+    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, refusal, READY)
     assert data["complete"] is False and refusal[:40] in data["why"]
     assert children == ["ready"] and waits == []
 
@@ -651,6 +797,125 @@ def test_config_refuses_bad_velocity_table(tmp_path, body):
 
 # ---------------------------------------------------------------- tend binding
 
+def _tend_census(tmp_path, monkeypatch, *, caps, jobs, limits, lost=(), governors=None, config=""):
+    """One tend pass on a ten-slot host that reserves two. `limits` holds each
+    governor's reading; `governors` names the configured ones when they differ."""
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral as eph
+
+    path = tmp_path / "v.json"
+    cfg = _load(tmp_path, f'[velocity]\ncensus = "{path}"\nrepos = ["github.com/o/r"]\n{config}')
+    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents=10, priority_slots=2,
+                                         max_agents_by_harness=caps))
+    (tmp_path / "dispatch-receipts").mkdir()
+    monkeypatch.setattr(eph, "live", lambda root: jobs)
+    monkeypatch.setattr(cli, "_tracker", lambda *a, **k: object())
+    monkeypatch.setattr(cli, "_priority_snapshot", lambda *a, **k: ([], []))
+    monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+    monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
+    monkeypatch.setattr(vf.Forges, "repo_events",
+                        lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S,
+                                                                 [], [], cutoff))
+    lead = SimpleNamespace(name="lead", role="lead", retired=False,
+                           effective_roles=lambda: ("lead",))
+    governors = dict.fromkeys(limits if governors is None else governors, object())
+    verdicts = {name: SimpleNamespace(max_agents=limit, signal_lost=name in lost)
+                for name, limit in limits.items()}
+    cli._crew_velocity(SimpleNamespace(root=str(tmp_path)), cfg, [lead], None, governors, verdicts)
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("limits, expected", [
+    ({"claude": 12, "codex": 12}, (5, 8)),
+    ({"claude": 4, "codex": 4}, (5, 7)),
+    ({"base": 7}, (5, 6)),
+    ({"base": 0}, (5, 0)),
+    ({"claude": 12}, None),
+])
+def test_tend_writer_utilization(tmp_path, monkeypatch, limits, expected):
+    jobs = [dict(name=f"job-{i}", harness="codex" if i % 2 else "claude",
+                 priority=int(i != 0)) for i in range(6)]
+    data = _tend_census(tmp_path, monkeypatch, caps={"claude": 12, "codex": 12}, jobs=jobs,
+                        limits=limits, governors=("base",) if "base" in limits
+                        else ("claude", "codex"))
+    if expected is None:
+        assert data["complete"] is False and "no governor reading" in data["why"]
+        return
+    assert data["complete"], data
+    live, allowed = _writer_totals(data["lanes"])
+    assert (live, allowed) == expected
+    if expected == (5, 8):
+        assert live / allowed == 0.625
+
+
+# One default account and no [governor] table, so nothing meters the other harness.
+ONE_ACCOUNT = """
+[accounts.team]
+harness = "claude"
+model = "test-model"
+credential_ref = "env:TEAM_TOKEN"
+default = true
+[accounts.team.governor]
+source = "stub"
+stub_pct = 20
+max_agents = 5
+[[accounts.team.governor.tier]]
+at = 95
+action = "drain"
+"""
+
+
+def _jobs(**counts):
+    """`claude=3, codex_p0=1`: ordinary and P0 slot holders by harness."""
+    return [dict(name=f"{key}-{i}", harness=key.removesuffix("_p0"),
+                 priority=0 if key.endswith("_p0") else 1)
+            for key, n in counts.items() for i in range(n)]
+
+
+@pytest.mark.parametrize("jobs, over, claude, codex", [
+    (_jobs(claude=3), dict(limits={"team": 5}, config=ONE_ACCOUNT), (3, 5), (0, 0)),
+    (_jobs(claude=3), dict(limits={"claude": 5}), (3, 5), (0, 0)),
+    # Its own governor is blind, which cannot change a capacity of zero.
+    (_jobs(claude=3), dict(limits={"claude": 5, "codex": 9}, lost=("codex",)), (3, 5), (0, 0)),
+    # Work that outlives the cap is still counted, against no capacity.
+    (_jobs(claude=3, codex=1), dict(limits={"claude": 5}), (3, 5), (1, 0)),
+    # Another provider's P0 spends nothing of this governor's room.
+    (_jobs(claude=3, codex_p0=1), dict(limits={"claude": 5, "codex": 9}), (3, 5), (0, 0)),
+    # Without any governor the harness cap is the only limit.
+    (_jobs(claude=3), dict(limits={}), (3, 6), (0, 0)),
+])
+def test_a_harness_capped_at_zero_needs_no_governor_reading(
+        tmp_path, monkeypatch, jobs, over, claude, codex):
+    data = _tend_census(tmp_path, monkeypatch, caps={"claude": 8, "codex": 0}, jobs=jobs, **over)
+    assert data["complete"] is True, data
+    assert {lane: (row["live_eph"], row["allowed"]) for lane, row in data["lanes"].items()} == {
+        "claude": claude, "codex": codex}
+    assert data["idle_with_ready_seconds"] == {"lead": 0} and list(data["repos"]) == ["o/r"]
+
+
+def test_a_p0_on_a_harness_capped_at_zero_still_spends_shared_governor_room(tmp_path, monkeypatch):
+    data = _tend_census(tmp_path, monkeypatch, caps={"claude": 8, "codex": 0},
+                        jobs=_jobs(claude=3, codex_p0=1), limits={"base": 5})
+    assert data["complete"] is True, data
+    assert _writer_totals(data["lanes"]) == (3, 4)
+
+
+@pytest.mark.parametrize("caps, over, why", [
+    ({"claude": 6, "codex": 1}, dict(limits={"team": 5}, config=ONE_ACCOUNT),
+     "no governor reading for base"),
+    ({"claude": 6}, dict(limits={"team": 5}, config=ONE_ACCOUNT), "no governor reading for base"),
+    ({"claude": 6, "codex": 0}, dict(limits={}, config=ONE_ACCOUNT),
+     "no governor reading for team"),
+    ({"claude": 6, "codex": 0}, dict(limits={"codex": 5}), "no governor reading for base"),
+    ({"claude": 6, "codex": 0}, dict(limits={"base": 5}, lost=("base",)),
+     "governor base cannot read usage"),
+])
+def test_an_enabled_harness_without_a_reading_stays_unknown(tmp_path, monkeypatch, caps, over, why):
+    data = _tend_census(tmp_path, monkeypatch, caps=caps, jobs=_jobs(claude=3), **over)
+    assert data["complete"] is False and "lanes" not in data
+    assert why in data["why"]
+
+
 def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from shantytown import cli
@@ -683,7 +948,7 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
     data = json.loads((tmp_path / "out" / "v.json").read_text())
     assert data["complete"] is True and data["ready_p1"] == 1
     # The governor ceiling (7) less five persistent agents leaves two slots.
-    assert all(row["allowed"] <= 2 for row in data["lanes"].values())
+    assert _writer_totals(data["lanes"]) == (0, 2)
     assert data["idle_with_ready_seconds"] == {"owen": 0}
     assert writes == []
 
@@ -737,8 +1002,8 @@ def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=(), accepted=()):
                         [r for r in records if where is None or where(r)])
     monkeypatch.setattr(eph, "live", lambda root: [dict(r) for r in live])
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
-    monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a, **kw: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
+    monkeypatch.setattr(cli, "_ready_snapshot",
+                        lambda a, tracker: [{"id": "w-1", "priority": 0, "assignee": "lead-a"}])
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
     monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
     monkeypatch.setattr(vf.Forges, "repo_events",

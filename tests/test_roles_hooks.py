@@ -227,7 +227,7 @@ def test_no_bash_guard_emitted_by_default(tmp_path):
     bash = [h for h in s["hooks"]["PreToolUse"] if h.get("matcher") == "Bash"]
     assert len(bash) == 1
     cmds = [h["command"] for h in bash[0]["hooks"]]
-    assert cmds == ["yupana hook pre-bash || exit 0"], cmds
+    assert cmds == [runtime._YUPANA_TRACE], cmds
 
 
 def test_metrics_capture_is_emitted_for_every_role(tmp_path):
@@ -377,7 +377,7 @@ def test_the_bash_guard_and_the_mcp_guard_are_INDEPENDENT(tmp_path):
         ["Edit|Write|MultiEdit", "Bash", "mcp__.*", ".*"]
     bash_cmds = [h["command"] for g in s["hooks"]["PreToolUse"]
                  if g.get("matcher") == "Bash" for h in g["hooks"]]
-    assert bash_cmds == ["yupana hook pre-bash || exit 0"], bash_cmds
+    assert bash_cmds == [runtime._YUPANA_TRACE], bash_cmds
 
 
 # --- the transcript archiver Stop hook (aegis-xfmon3) ------------------------

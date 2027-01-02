@@ -1,9 +1,11 @@
 """Execute the publication and identity gates without a release API writer."""
+import copy
 import os
 from pathlib import Path
 import subprocess
 import shlex
 import sys
+import tomllib
 
 import pytest
 import yaml
@@ -13,7 +15,9 @@ WORKFLOW = Path(__file__).parents[1] / ".github/workflows/release.yml"
 
 
 def test_release_job_timeouts():
-    # The full suite can consume nearly 25 minutes before build and publication.
+    # 40 is reserve, not a budget to spend: the suite in one process grew until it
+    # used all of it and a finished release stayed a draft. Raising the limit again
+    # only moves that day; see release_test_problems.
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     assert {name: job["timeout-minutes"] for name, job in jobs.items()} == {
         "release-please": 25,
@@ -23,6 +27,130 @@ def test_release_job_timeouts():
         "pypi": 25,
         "notify-tap": 5,
     }
+
+
+CI = WORKFLOW.with_name("ci.yml")
+PYPROJECT = WORKFLOW.parents[2] / "pyproject.toml"
+# Spelled out, not only compared with ci.yml: a path, -k, -m, --ignore or --deselect
+# added to both files alike would leave them equal and still leave tests out.
+FULL_SUITE = "python -m pytest -q -n auto --dist loadfile"
+
+
+def test_step(workflow, job):
+    """The job's one step named Test, and its position."""
+    steps = workflow["jobs"][job]["steps"]
+    (index,) = [i for i, step in enumerate(steps) if step.get("name") == "Test"]
+    return index, steps[index]
+
+
+test_step.__test__ = False  # A helper; pytest would collect it by its name.
+
+
+def release_test_problems(release, ci, pyproject):
+    """Every way the release gate no longer runs the whole suite as CI runs it."""
+    problems = []
+    index, gate = test_step(release, "release")
+    _, reference = test_step(ci, "test")
+    if gate.get("run") != reference.get("run"):
+        problems.append("the release and CI test commands differ")
+    for name, workflow, job, step in (("release", release, "release", gate),
+                                      ("ci", ci, "test", reference)):
+        if step.get("run") != FULL_SUITE:
+            problems.append(f"{name}: not the full-suite command")
+        # A condition, a tolerated failure, another folder or an environment such as
+        # PYTEST_ADDOPTS changes what the same command proves.
+        if set(step) != {"name", "run"}:
+            problems.append(f"{name}: the test step carries extra keys")
+        for scope in (workflow, workflow["jobs"][job]):
+            if any(key.startswith("PYTEST") for key in scope.get("env") or {}):
+                problems.append(f"{name}: a pytest setting in the environment")
+            if "defaults" in scope or "continue-on-error" in scope:
+                problems.append(f"{name}: defaults or a tolerated failure around the test step")
+
+    steps = release["jobs"]["release"]["steps"]
+    publish = [i for i, step in enumerate(steps) if step.get("name") == "Publish the release"]
+    if len(publish) != 1 or publish[0] < index:
+        problems.append("publication does not wait for the tests")
+    elif "if" in steps[publish[0]]:
+        problems.append("publication has its own condition and can follow a red suite")
+
+    # `-n auto` needs pytest-xdist, which only the test extra brings.
+    installs = "\n".join(step.get("run", "") for step in steps[:index])
+    if '".[test]"' not in installs:
+        problems.append("the release job does not install the test extra")
+    if not any(name.startswith("pytest-xdist")
+               for name in pyproject["project"]["optional-dependencies"]["test"]):
+        problems.append("the test extra has no pytest-xdist")
+    python = [step["with"]["python-version"] for step in steps[:index]
+              if step.get("uses", "").startswith("actions/setup-python@")]
+    matrix = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    if len(python) != 1 or python[0] not in matrix:
+        problems.append("the release Python version is not one CI tests")
+
+    options = pyproject["tool"]["pytest"]["ini_options"]
+    if options.get("testpaths") != ["tests"] or "addopts" in options:
+        problems.append("the pytest configuration narrows the suite")
+    return problems
+
+
+def release_test_inputs():
+    return (yaml.safe_load(WORKFLOW.read_text()), yaml.safe_load(CI.read_text()),
+            tomllib.loads(PYPROJECT.read_text()))
+
+
+def test_release_runs_the_whole_suite_as_ci_does():
+    assert release_test_problems(*release_test_inputs()) == []
+
+
+def _run(release, ci, command):
+    test_step(release, "release")[1]["run"] = command
+    if ci:
+        test_step(ci, "test")[1]["run"] = command
+
+
+@pytest.mark.parametrize("change,problem", [
+    (lambda r, c, p: _run(r, None, "python -m pytest -q"), "commands differ"),
+    (lambda r, c, p: _run(r, None, FULL_SUITE + " -k 'not slow'"), "commands differ"),
+    (lambda r, c, p: test_step(c, "test")[1].update(run=FULL_SUITE + " --maxfail 1"),
+     "commands differ"),
+    # Both files changed alike: equal, and still not the whole suite.
+    (lambda r, c, p: _run(r, c, FULL_SUITE + " --ignore tests/test_spawn.py"),
+     "release: not the full-suite command"),
+    (lambda r, c, p: _run(r, c, FULL_SUITE + " tests/test_cli.py"),
+     "release: not the full-suite command"),
+    (lambda r, c, p: _run(r, c, FULL_SUITE + " || true"), "release: not the full-suite command"),
+    (lambda r, c, p: test_step(r, "release")[1].update(env={"PYTEST_ADDOPTS": "-k cli"}),
+     "release: the test step carries extra keys"),
+    (lambda r, c, p: test_step(r, "release")[1].update({"continue-on-error": True}),
+     "release: the test step carries extra keys"),
+    (lambda r, c, p: test_step(r, "release")[1].update({"if": "false"}),
+     "release: the test step carries extra keys"),
+    (lambda r, c, p: r["jobs"]["release"]["env"].update(PYTEST_ADDOPTS="-k cli"),
+     "release: a pytest setting"),
+    (lambda r, c, p: r.update(env={"PYTEST_ADDOPTS": "-k cli"}), "release: a pytest setting"),
+    (lambda r, c, p: r["jobs"]["release"].update(
+        defaults={"run": {"working-directory": "tests"}}), "release: defaults"),
+    (lambda r, c, p: r["jobs"]["release"]["steps"].append(
+        r["jobs"]["release"]["steps"].pop(test_step(r, "release")[0])),
+     "publication does not wait"),
+    (lambda r, c, p: r["jobs"]["release"]["steps"][-1].update({"if": "always()"}),
+     "publication has its own condition"),
+    (lambda r, c, p: [step.update(run="python -m pip install -e . pytest")
+                      for step in r["jobs"]["release"]["steps"] if step.get("name") == "Install"],
+     "does not install the test extra"),
+    (lambda r, c, p: p["project"]["optional-dependencies"].update(test=["pytest"]),
+     "no pytest-xdist"),
+    (lambda r, c, p: c["jobs"]["test"]["strategy"]["matrix"].update({"python-version": ["3.14"]}),
+     "Python version"),
+    (lambda r, c, p: p["tool"]["pytest"]["ini_options"].update(testpaths=["tests/unit"]),
+     "narrows the suite"),
+    (lambda r, c, p: p["tool"]["pytest"]["ini_options"].update(addopts="-m 'not slow'"),
+     "narrows the suite"),
+])
+def test_release_test_drift_is_reported(change, problem):
+    inputs = copy.deepcopy(release_test_inputs())
+    change(*inputs)
+    assert any(problem in found for found in release_test_problems(*inputs))
 
 
 def step_script(name):

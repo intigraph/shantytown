@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from .item_status import PLATE_STATUSES
 from .br import BrTracker, _failure_reason, _unknown_msg_ack
 from . import operator_policy
+from . import spawn_attempt
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
 from .job_names import looks_like_job
@@ -898,6 +899,7 @@ class SdTracker(BrTracker):
             proof_options['env'] = dict(proof_options.get('env') or os.environ, **pinned_config)
         from .mini_dispatch import home_environment
         proof_options['env'] = home_environment(proof_options.get('env'))
+        spawn_attempt.sd_environment(proof_options['env'])
         try:
             r = subprocess.run([self._bin, *loc, "where", "--json"], cwd=self.repo,
                                capture_output=True, text=True, timeout=self.timeout,
@@ -1475,7 +1477,8 @@ class SdTracker(BrTracker):
         return sorted(rows, key=key)
 
     def tend_rows(self, owners):
-        result = self.feed_rows(owners)
+        # The sweep reads its anchors separately and logs their gates there.
+        result = self.feed_rows(owners, log=lambda text: None)
         if result is None:
             return None
         ready, active = result
@@ -1515,7 +1518,10 @@ class SdTracker(BrTracker):
             proof, None, feed_owners=(owner,), active_only=True,
             include_waits=True, timeout=self.timeout).exact())
         # Active status proves neither closed dependencies nor a lapsed external
-        # gate. The shared readiness projection reobserves both each pass.
+        # gate. The shared readiness projection reobserves both each pass, but
+        # it drops a gated item without a word, so name those first.
+        from .plate_capacity import drop_gated
+        rows = drop_gated(rows)
         ready = self._candidate_ready(rows, proof)
         return Answer.complete_read(self._tend_order([r for r in rows if r["id"] in ready]),
                                     how="owner-scoped unblocked haul active anchors")
@@ -1541,7 +1547,7 @@ class SdTracker(BrTracker):
         from .seeds_plate import ready_count
         return ready_count(self.prove_store(), timeout=self.timeout)
 
-    def feed_rows(self, owners: list[str]) -> tuple[list[dict], list[dict]] | None:
+    def feed_rows(self, owners: list[str], *, log=None) -> tuple[list[dict], list[dict]] | None:
         """Complete Rule Zero fields scoped to idle workers and unassigned work.
 
         A failed native projection raises; it cannot authorize a hydration
@@ -1555,7 +1561,9 @@ class SdTracker(BrTracker):
                                     feed_owners=tuple(owners),
                                     timeout=self.timeout).exact())
         ready = [row for row in rows if row["status"] == "open"]
-        active = [row for row in rows if row["status"] == "in_progress"]
+        # Readiness drops a gated item without a word; name it here.
+        from .plate_capacity import drop_gated
+        active = drop_gated([row for row in rows if row["status"] == "in_progress"], log)
         ids = self._candidate_ready(ready + active)
         return ([row for row in ready if row["id"] in ids],
                 [row for row in active if row["id"] in ids])
@@ -1949,6 +1957,7 @@ class SdTracker(BrTracker):
             from .tracker_result import observe
             observe(result)
             return result
+        spawn_attempt.sd_environment(options['env'], show=verb == "show")
         # Reads retain their original route and budget. Optional signing
         # observation belongs only to the actual Seeds mutation child.
         from .advise_signing import mutation, run

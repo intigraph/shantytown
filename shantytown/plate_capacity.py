@@ -9,6 +9,7 @@ import sys
 from .item_status import KNOWN_STATUSES, NONTERMINAL, REVIEW_WAITS
 from .inbox import legacy_inbox_enabled, is_anchor, is_board_message, is_ops_record, _deferred_until_is_future
 from .ask_visibility import is_ask, label_names
+from .seeds_gates import describe
 
 MAX_ACTIVE = 10
 ACTIVE = frozenset({'open', 'hooked', 'in_progress', 'blocked'})
@@ -149,6 +150,32 @@ def _future_gate(ledger, identifier):
         if deadline > latest:
             latest, found = deadline, gate
     return found
+
+
+def drop_gated(rows, log=None):
+    """Rows the haul may serve: started items without a gate that still waits.
+
+    The ready read applies gates to open items only. A started item never passes
+    through it, so the haul served one again on every pass although its gate was
+    weeks from its recheck. A row without a status comes from an in-progress
+    listing. An unreadable gate leaves its item out by name, as an unreadable
+    job record does: a wrong serve costs a full turn.
+    """
+    log = log or (lambda text: print(text, file=sys.stderr))
+    free = []
+    for row in rows:
+        why = None
+        if row.get('status', 'in_progress') == 'in_progress':
+            try:
+                gate = future_gate(row)
+                why = gate and describe(gate)
+            except ValueError as error:
+                why = f'gate state UNKNOWN ({error})'
+        if why:
+            log(f"haul: {row.get('id')} left out: {why}")
+        else:
+            free.append(row)
+    return free
 
 
 def _external_dependencies(tracker, seen, owner, *, admission=False):

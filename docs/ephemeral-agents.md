@@ -1084,6 +1084,24 @@ do not prove a deployed event-to-review launch.
 
 ## Spawn attribution
 
+Each launch or retry gets a fresh opaque attempt ID before admission.
+The controller appends start and end records to the owner-only
+`<root>/ephemeral/spawn-attempts.jsonl` (two 1 MiB segments including
+the rotated `.1`). Records are best effort. A busy log or interrupted launch
+can leave a gap, so a missing end means the disposition is unknown.
+Dry runs use a temporary ID and write no attempt records.
+
+The end distinguishes launched, queued, requeued, yielded, refused, unknown
+and error. A drain records a returned claim as requeued only when the queue
+confirms the return, including a name collision or transient hold. A removed
+or replaced claim yields refused or unknown according to the launch result.
+
+`item_reads` counts attempted exact item lookups, combined item
+and comment reads, and separate grant detail reads. Reusing a snapshot adds
+nothing. `sd_shows` counts SDK show calls separately. Neither count measures
+HTTP requests, which remain `null`. Only the sd child environment receives
+`SEEDS_SPAWN_ATTEMPT_ID` for correlation. The ID is never a metric label.
+
 Every job prompt begins with a standalone `st agent stats --begin-task <item>`
 before work tools, including item/PR reads. This also applies to the slim task
 prompt. Attended allowlists admit that local declaration for the exact job item;
@@ -2040,11 +2058,15 @@ nothing has replaced. It is shown until it is solved.
 - **Merged without review.** Merging a pull request closes its item, and a review still
   in the queue is then dropped. So a closed item never solves a lost **review**: it is
   shown as `merged without review`, with the item and the pull request. A review verdict
-  at the merged head solves it, or a settling line (below). A verdict counts at the head
+  at the merged head solves it, an independent approval on the pull request itself (see
+  [Approvals on the pull request](#approvals-on-the-pull-request)), or a settling line
+  (below). A verdict counts at the head
   the reviewer reported (`--report --head`, kept as `reviewed_head` in the job record),
   not at the head the review was launched on. st takes the head that the dropped ticket
   names as the merged one; when it names none, a review that started after the drop
-  counts. A review done on another host is not seen here.
+  counts. A review job on another host is not seen here, only what it left on the pull
+  request. A waiting review or a verdict under another name of the repository counts when
+  the forge gave the same repository id for both names, never for the number alone.
 - **Settled without a job.** Write a comment with
   `st work item comment ITEM --file FILE` that has a line starting `PARKED: why` or
   `DONE BY HAND: why`. A crew signature such as `boss 2026-01-31 14:05Z. ` may stand
@@ -2080,8 +2102,10 @@ configured tracker:
   `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
 - Open answers last an hour. A closure saves reads for at most six hours.
   A newer failed start or a listing showing the item open ends that wait early.
-  Once the closure expires, the item is UNKNOWN until checked again within
-  the same oldest-first read budget.
+- A closure is read again in its last 15 minutes, within the same limits and turns,
+  so that it does not expire between the reap and the metrics of one tend pass. If that
+  read fails, the closure still ends at six hours and is tried again on the next pass.
+  Once it expires, the item is UNKNOWN until a read succeeds.
 - An item that was not reached is UNKNOWN and is counted on its own line.
 
 Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
@@ -2089,6 +2113,40 @@ Nothing else reads the tracker for this. The Stop hooks, the metrics and the pla
 are. A closed item clears a lost task. A missing or failed exact read leaves the task
 visible as `[item state UNKNOWN]`, which does not block a stop. Unreadable records are
 counted separately and never block a stop.
+
+### Approvals on the pull request
+
+The same runs that read items also ask the forge about each pull request shown as merged
+without review (`shantytown/lost_review_evidence.py`). This only decides whether st still
+says that a review is missing. It changes no review requirement and no merge gate, and no
+gate reads it. An approval counts when all of this is proved:
+
+- The pull request belongs to that repository, by its id, and is merged. The approval is
+  for exactly the head the forge names as merged, also when the dropped ticket names an
+  older one.
+- It is a forge review, or on GitHub a comment that was never edited and whose first line
+  is `APPROVE at head <sha>` or `APPROVE at <sha>`, with the full SHA. A note in
+  parentheses may follow, as in `APPROVE at <sha> (independent review).` st does not read
+  the note: it proves no reviewer, and a SHA in it is not the approved head. On GitHub the
+  reviewer is an OWNER, MEMBER or COLLABORATOR.
+- It is that login's latest word. A dismissal takes it back, and so does a later change
+  request by the same login, also any comment that starts with `REQUEST CHANGES`.
+- The reviewer is not the author. Another login proves that. When both use one login, a
+  trusted [signed verdict](#signed-verdicts-one-github-account) of another agent at that head must.
+
+What is not proved stays on the list, and the line says what is missing:
+
+| Line ends the reason with | Meaning |
+|---|---|
+| nothing | the pull request was read, and no approval of the merged head counts |
+| `[approved at the merged head by its author's own login, reviewer UNKNOWN]` | read it, then settle the item by hand if another agent wrote it |
+| `[approvals on the pull request UNKNOWN]` | not read yet, or the read failed or was incomplete |
+
+One run reads at most 10 pull requests or renamed repositories and takes at most 20
+seconds, those read longest ago first. An answer is used for an hour, an approval for a
+day. A failed read keeps the last answer and is never one itself. The answers are in
+`ephemeral/lost-starts/review-reads.json`; the Stop hooks, the metrics and the plain
+`--list` use only those.
 
 Each tend pass publishes, with no item text in any label:
 
@@ -3201,6 +3259,14 @@ the clone and its build output there. The job-end cleanup and the later reap pas
 remove it, also when the worktree itself is kept for diagnosis or for unpushed work.
 A copy in use, or a folder with any other content, stays.
 
+**Codex runtime storage.** On each reap pass, including quiet `st fleet tend`,
+st warns on stderr when the runtime filesystem reaches
+`[ephemeral] runtime_warn_percent` (default 80, range 1–100). This measures
+the whole filesystem that holds the control sockets. If usage cannot be measured, st reports
+`usage UNKNOWN`. The reaper leaves all runtime homes and linked sessions in
+place. It accepts `runtime_grace_minutes` for compatibility, but no value
+enables automatic cleanup.
+
 **Disk floor** (aegis-xa6w). `[ephemeral] disk_floor_gb` (default `0` = off) is
 the free space, in GB, the filesystem worktrees land on must keep. That path is
 `disk_path` when set, else the mounted worktree storage root, else the st root.
@@ -3232,6 +3298,26 @@ floor holds a reclaim job too: blind is held. The pool cap, the host limits and
 a paused pool still apply, and a queued reclaim ticket gets a drain from the
 `st fleet tend` sweep. `--reclaim` is refused to a setting-only role, like the
 `--despite-*` overrides.
+
+**Cleanup before admission.** Set `[ephemeral] cache_before_spawn = true`
+(default false) with a positive `disk_floor_gb` to try cleanup before a spawn
+or drain queues work and during the tend disk check. Below `cache_target_gb`
+(default 30 GiB, at least the floor), one pass per six hours tries caches
+oldest directory modification time first. It stops when the watched filesystem
+reaches the target. The ordinary disk floor still decides admission.
+
+The pass runs `uv cache prune`, `npm cache clean --force`, `go clean -cache`,
+`brew cleanup --prune=all` (writes confined to downloads by `sandbox-exec`),
+and `pip cache purge` with a 60-second limit per command. Missing tools,
+unknown or busy processes, linked cache roots, other filesystems and paths
+outside `tool_cache_allowed_roots` are skipped. A tool starting after the
+process check may need to retry a download or rebuild its cache.
+The pass has 180 seconds total, including process checks, size readings and
+the notice scan; the one message of the day is sent after it. The pass replaces the shared cache sweep below, including its
+temp folder steps. It logs allocated bytes before and after each cleanup and
+free space to stderr. If space remains below the floor the host administrator
+gets one inbox notice per day with the five largest readable home folders.
+Dry runs and governor status reads do no cleanup.
 
 **Shared tool caches.** No job owns the Go build cache, uv's cache or the temp
 folders that test runs leave in the user's temp root, so neither the job-end
@@ -3381,6 +3467,22 @@ descriptor and reports the repair. It names and skips unsafe records without
 using a batch slot or touching their trees. Spawn admission still uses the
 disk reading after cleanup.
 
+A repaired mode does not prove the content. A repaired record serves for
+reports and cleanup lists only. The checks on the folder itself decide whether
+it goes: it must carry the job's name, be clean, be backed by a remote and be
+idle. The receipt names a listed folder that is not the job's own, and the
+folder stays. The scratch sweep also checks the record again, under the ledger
+lock, before it removes a folder.
+
+The record of a job that has not ended is never repaired. Stop and teardown
+check its owner, mode, link count, file type and job name first. If a check
+fails they stop no pane, move or remove nothing, leave the record unchanged and
+print the recovery step. The reaper never ends a job because of a file that
+names another job. Teardown checks the record again when it reads which folders
+to remove. An administrator compares the content with the job's item, pane and
+worktree, restores a regular file with one link, controller ownership and mode
+0600, and repeats the stop.
+
 Both the storage inventory and ended-job cleanup aim to restore 50 GiB
 above the admission floor plus 30 GiB for a measured 29.7 GiB build burst.
 For a 50 GiB floor, cleanup starts below 130 GiB and stops at 130 GiB.
@@ -3417,8 +3519,10 @@ It never drops, pops or rewrites the repository-wide stash refs.
 Provisioning receipts and legacy kit digests prove projected files; instruction
 edits must stay inside the tooling block, and `.bobbin/` and `.work/` are accepted
 runtime kit. Commits must be reachable from a fetched origin ref or have every
-patch represented on the default branch. Eligible trees are removed through
-`git worktree remove`, followed by prune. Each candidate reports removal or its
+patch represented on the default branch. An eligible tree is renamed away, followed by
+`git worktree prune`, and its files go later
+([Files of ended jobs go later](event-cleanup.md#files-of-ended-jobs-go-later)). A tree
+with no ledger record that has submodules stays. Each candidate reports removal or its
 retention reason; `--reap -n` previews without removing trees.
 
 ## Configuration
@@ -4254,6 +4358,31 @@ the original end, even if cadence does not divide the window. Resuming uses
 that same grid. Missing, duplicate, reordered, nonfinite or future samples
 cannot pass, and a changed identity supersedes the run. An incomplete ended
 window is UNKNOWN. A measured bound breach survives another missing metric.
+
+A specification may add a `before` window, so that the program and not a
+person compares the deployment to what came before it:
+
+```toml
+[before]
+start = 1767200000        # its own original start, in epoch seconds
+window_seconds = 1800     # sampled at the watch's own cadence
+[before.maximum_increase]
+error_fraction = 0.01     # largest allowed rise, in the metric's own unit
+```
+
+It must end before the watch starts, and it may name only metrics that the
+watch already limits. When the watch window is complete, each named metric's
+AFTER mean is compared to its BEFORE mean. A rise equal to the limit is allowed
+and a larger one is a BREACH, which has the same consequences as any other
+breach. A missing sample on either side of the comparison is UNKNOWN, never a
+smaller average. `watch_runner` samples BEFORE first, keeps it in its state file
+and does not measure it again after a restart. A specification without
+`before` behaves as it did, and its state and result have no added fields.
+
+BEFORE samples carry no deployment identity: the identity probe answers only
+for the present. Whoever writes the window vouches for what was running then and
+for comparable load. A query that looks back (`rate(...[5m])`) mixes both sides
+near the boundary, so leave a gap of at least its range.
 
 The result separates safety, native activation and improvement. Configuration
 true is not an activation input. An inactive capability can have a safe watch,
@@ -5363,6 +5492,28 @@ in the job's checkout, the supervisor records the remote head. It also records
 change is docs-only. The note names both heads and says `docs-only delta` or
 `UNTESTED code delta`. Any other remote head is refused, and the refusal names
 both SHAs.
+
+A receipt for a PR may carry `title_kept`, the outcome of the job's last title
+request at that PR and head. `true` means that the PR kept its existing title.
+`false` means that the PR carries the requested title. An absent field means that
+the outcome is unknown. The reader accepts only a JSON boolean and refuses
+null, numbers and strings, and it refuses the field on a branch-only receipt. When
+the supervisor records a later head than the tested one, it drops the field.
+
+A job's `--publish` writes the field only when `[ephemeral] receipt_title_kept` is
+`true`; see [configuration](configuration.md) for the rollout order. It writes no
+value when the metadata update was refused, whether the title or the body caused
+the refusal. When redaction changed the requested title, it writes `true` if the PR
+kept its existing title, and no value otherwise, because the PR then does not carry
+the title as requested.
+
+A `--publish` that asks for no title keeps the previous value for the same PR and
+head, with or without a new body. If that new body is refused, the previous value is
+dropped, and a later `--publish` without a title does not bring it back. A `done`
+ending that leaves the title alone keeps the value. A different PR or head drops it.
+The command's own output is unchanged: there, `title_kept` is the sentence that says
+why the title was kept.
+
 The supervisor clears any earlier publication refusal only when it records the
 verified receipt; the publishing job does not mutate the controller ledger after
 a successful push. Pending receipt delivery alone does not make a verified
@@ -5989,6 +6140,14 @@ An ordinary task also refuses a merged PR found through item links or a resumed
 publication. A `--read-only` task can check the item after a merge without an
 override. The queue preserves this flag. A brief alone cannot grant the
 exception, and an unreadable linked PR still refuses launch.
+
+A merged link can point to earlier members of a yielded Haul. The refusal
+identifies an unstarted member at yield only when its checkpoint matches the
+job ledger and the merged head matches the verified publication. Check the
+member report and compare the remaining acceptance criteria with current main.
+If ownership is unconfirmed, reconcile the PR and job records first. For verified
+remaining work, submit a fresh task with `--despite-landed REASON` explaining
+the outstanding scope. The queue never supplies that reason automatically.
 
 Both modes refuse an open PR with approval on its current head. This
 check covers explicit, adopted and resumed PRs. It recognizes trusted verdict

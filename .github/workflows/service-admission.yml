@@ -17,9 +17,13 @@ jobs:
     runs-on: [self-hosted, service-admission]
     timeout-minutes: 5
     steps:
+      - name: Report the former gate variable name
+        if: vars.SERVICE_ADMISSION_GATE == '' && vars.AEGIS_SERVICE_ADMISSION_GATE != ''
+        run: echo '::notice::AEGIS_SERVICE_ADMISSION_GATE is deprecated; set SERVICE_ADMISSION_GATE'
       - name: Verify current shared service admission
         env:
-          ADMISSION_GATE: ${{ vars.AEGIS_SERVICE_ADMISSION_GATE }}
+          # The former name stays a fallback for a value already set under it.
+          ADMISSION_GATE: ${{ vars.SERVICE_ADMISSION_GATE || vars.AEGIS_SERVICE_ADMISSION_GATE }}
           GH_TOKEN: ${{ github.token }}
           ADMISSION_REPO: ${{ github.repository }}
           ADMISSION_GROUP: ${{ github.event.merge_group.head_sha }}

@@ -579,6 +579,8 @@ class FilesInbox:
             self._publish(msg)
             return msg
 
+    supports_keyed_delivery = True
+
     def deliver_once(self, to: str, body: str, key: str, frm: str | None = None) -> Message:
         validate_delivery_key(key)
         identity = json.dumps([frm, to, key], separators=(",", ":")).encode()
@@ -735,6 +737,10 @@ class TrackerInbox:
     def deliver(self, to: str, body: str, frm: str | None = None,
                 *, slug: str | None = None) -> Message:
         return self._deliver(to, body, frm, None, slug)
+
+    @property
+    def supports_keyed_delivery(self) -> bool:
+        return callable(getattr(self._tracker, "create_inbox_message", None))
 
     def deliver_once(self, to: str, body: str, key: str, frm: str | None = None) -> Message:
         validate_delivery_key(key)
@@ -952,6 +958,8 @@ class MessageGraphInbox:
     def deliver(self, to: str, body: str, frm: str | None = None,
                 *, slug: str | None = None) -> Message:
         return self._send(to, body, frm, uuid.uuid4().hex)
+
+    supports_keyed_delivery = True
 
     def deliver_once(self, to: str, body: str, key: str, frm: str | None = None) -> Message:
         validate_delivery_key(key)
