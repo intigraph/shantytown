@@ -20,10 +20,10 @@ or a merge, and the approve of such a review leaves draft and hold in place too
 """
 from __future__ import annotations
 
+import json
 import re
 
-from . import ephemeral as eph, pr_events as pe, publication_providers as providers
-from .hold_comment import DEFAULT as DEFAULT_HOLD
+from . import ephemeral as eph, hold_comment, pr_events as pe, publication_providers as providers
 
 FIELD = "review_handoff"
 #: On the ticket and the job record. It grants nothing; it names who asked.
@@ -34,9 +34,11 @@ SUPERSEDED, DECLINED, CAPPED, EXPIRED = "superseded", "declined", "capped", "exp
 HOLDS = {"hold", "do-not-merge"}
 #: Labels, on the item or the pull request, that say nobody should review it now.
 NO_REVIEW = {"no-review", "wip"}
-#: Holds that wait for something a review cannot give: another change, a time or
-#: a person's decision. The review comes when that is settled and the head is final.
-OTHER_GATES = {"order", "window", "decision"}
+#: Holds that wait for something a review cannot give: another change or a time.
+#: The review comes when that is settled and the head is final. "decision" was one
+#: of them, but most such holds say "release after an independent review", so the
+#: rule kept away the very review they waited for.
+OTHER_GATES = {"order", "window"}
 _WIP = re.compile(r"\s*(?:\[WIP\]|WIP\b)", re.IGNORECASE)
 
 MAX_ATTEMPTS = 8
@@ -65,24 +67,35 @@ def attributed(req) -> bool:
             and req.request_id == pe.event_id(req.repo, req.pr, req.head, "review"))
 
 
-def binding(rec) -> dict | None:
-    """Item, repository, number, branch and head of a completed publication, or None.
+def _proof(rec) -> tuple[dict | None, str]:
+    """(item, repository, number, branch and head of a completed publication, "")
+    or (None, why the record does not prove one).
 
     Only a DONE ending whose own final publication was verified counts, and only
-    when every record the ending wrote names the same pull request and head."""
-    from .job_item_status import WAITS, stated
+    when every record the ending wrote names the same pull request and head.
+
+    What the job said about its ITEM does not matter here. "part" once got no review
+    and no message, although it says only that the item has more to do. A job that
+    says nothing is treated like "part", and "completes" beside an open pull request
+    like "waits-for-merge" (job_item_status.stated), so neither says anything against
+    a review. The review itself never settles the item."""
     result, end = rec.get("result"), rec.get("end_publication")
     receipt, lease = rec.get("publication"), rec.get("publication_binding")
+    unproved = "its record does not prove the published pull request and head"
     if (rec.get("job") != "task" or rec.get("read_only") or rec.get("no_pr")
-            or not all(isinstance(row, dict) for row in (result, end, receipt, lease))
-            or result.get("verdict") != "done" or result.get("delivered_with_residuals")
-            or end.get("state") != "published" or end.get("final") is not True or end.get("draft")
-            or receipt.get("verified") is not True or rec.get("publication_receipt_error")
-            or stated(rec)[0] != WAITS):
-        return None
+            or not all(isinstance(row, dict) for row in (result, end, receipt, lease))):
+        return None, unproved
+    if result.get("verdict") != "done" or result.get("cause") != "report":
+        return None, "the job did not report done itself"
+    if result.get("delivered_with_residuals"):
+        return None, "the job was blocked and left open points"
+    if end.get("state") != "published" or end.get("final") is not True or end.get("draft"):
+        return None, "its last publication is not a finished one"
     out = {key: lease.get(key) for key in ("repo", "pr", "branch", "head")}
     provider = providers.lookup(rec.get("forge") or providers.DEFAULT)
-    if (provider is None or not provider.queue
+    if provider is not None and not provider.queue:
+        return None, "drafts on this forge are not covered"
+    if (provider is None or receipt.get("verified") is not True or rec.get("publication_receipt_error")
             or type(out["pr"]) is not int or out["pr"] < 1
             or not isinstance(out["head"], str) or not eph._SHA.fullmatch(out["head"])
             or not isinstance(out["branch"], str) or not out["branch"]
@@ -91,19 +104,39 @@ def binding(rec) -> dict | None:
             or (end.get("pr"), end.get("head")) != (out["pr"], out["head"])
             or any(receipt.get(key) != value for key, value in out.items())
             or not isinstance(rec.get("item"), str) or not pe._ITEM.fullmatch(rec["item"])):
-        return None
-    return {**out, "item": rec["item"]}
+        return None, unproved
+    return {**out, "item": rec["item"]}, ""
+
+
+def binding(rec) -> dict | None:
+    """Item, repository, number, branch and head of a completed publication, or None."""
+    return _proof(rec)[0]
+
+
+def _left_held(rec) -> bool:
+    """Whether a done ending says that it published to a pull request that stays held."""
+    result, end = rec.get("result"), rec.get("end_publication")
+    return (isinstance(result, dict) and result.get("verdict") == "done"
+            and isinstance(end, dict) and end.get("state") == "published"
+            and (bool(end.get("draft_kept")) or (end.get("hold") or {}).get("set") is True))
 
 
 def capture(root, rec, now) -> None:
     """Record the handoff in the same write as the result that causes it.
 
+    A held draft that gets none says so on the record: one without a word waited
+    until a person happened to look at it.
     Caller holds the ledger lock and writes `rec`. Never raises: a job must end."""
     try:
-        if rec.get("job") == "task" and FIELD not in rec and enabled(root) and binding(rec):
+        if rec.get("job") != "task" or FIELD in rec or not enabled(root):
+            return
+        bound, why = _proof(rec)
+        if bound:
             rec[FIELD] = {"state": PENDING, "since": now, "attempts": 0}
+        elif _left_held(rec):
+            rec[FIELD] = {"state": DECLINED, "reason": why, "at": now}
     except Exception as error:  # noqa: BLE001 - the result matters more than its review
-        rec[FIELD] = {"state": DECLINED, "reason": f"not recorded ({type(error).__name__})"}
+        rec[FIELD] = {"state": DECLINED, "reason": f"not recorded ({type(error).__name__})", "at": now}
 
 
 def open_(rec) -> bool:
@@ -111,13 +144,19 @@ def open_(rec) -> bool:
     return isinstance(state, dict) and state.get("state") == PENDING
 
 
-def line(rec) -> str:
-    """One `--list` line for a handoff that still waits, else ''."""
-    if not open_(rec):
-        return ""
-    state = rec[FIELD]
-    return (f"{rec['name']:<20} review of its held draft not queued yet: "
-            f"{state.get('reason', 'waits for the next drain')}; {state.get('attempts', 0)} attempt(s)")
+def line(rec, now) -> str:
+    """The one `--list` line for a handoff that still waits or was declined, else ''.
+
+    A declined one is shown for a day. Its record stays hot for longer, and a list
+    that only grows is not read."""
+    state = rec.get(FIELD)
+    if open_(rec):
+        return (f"{rec['name']:<20} review of its held draft not queued yet: "
+                f"{state.get('reason', 'waits for the next drain')}; {state.get('attempts', 0)} attempt(s)")
+    if (isinstance(state, dict) and state.get("state") == DECLINED
+            and type(state.get("at")) in (int, float) and now - state["at"] < TTL_S):
+        return f"{rec['name']:<20} its held draft gets no automatic review: {state.get('reason')}"
+    return ""
 
 
 def _expired(state, now) -> bool:
@@ -163,22 +202,66 @@ def waiting(root, now) -> bool:
         return False
 
 
+def _published(job):
+    """The head that this job's own records say it published, or None."""
+    end, receipt = job.get("end_publication") or {}, job.get("publication") or {}
+    if end.get("state") == "published":
+        return end.get("head")
+    return receipt.get("head") if receipt.get("verified") is True else None
+
+
 def _gate(root, b) -> str:
-    """Why st's own records say that this draft does not wait for a review, or ''."""
+    """Why st's own records say that this draft does not wait for a review, or ''.
+
+    The hold of the job that published this very head decides. Any older job on the
+    pull request used to count as well, so the hold of an earlier round kept the
+    review away from every later repair."""
     def same(row):
         return row.get("repo") == b["repo"] and row.get("pr") == b["pr"]
 
-    held = False
-    for job in eph.records(root, include_archive=True, where=same):
+    held, kinds, undated, unread = False, set(), False, []
+    for job in eph.records(root, include_archive=True, where=same, unreadable=unread):
         if not same(job) or job.get("job") != "task":
             continue
-        if job.get("hold") is True:
-            kind = (job.get("hold_details") or DEFAULT_HOLD).get("kind")
-            if kind in OTHER_GATES:
-                return f"its hold waits for something else ({kind})"
         for row in (job.get("publication"), job.get("end_publication")):
             held = held or ((row or {}).get("hold") or {}).get("set") is True
+        # A job that still runs is left to _working.
+        if _published(job) == b["head"] and not eph._is_live(job):
+            kinds.add((job.get("hold_details") or hold_comment.DEFAULT).get("kind")
+                      if job.get("hold") is True else "")
+            undated = undated or type(job.get("ended_at")) not in (int, float)
+    unknown = "the newest job for this head is not known: "
+    if any(eph.name_fits(name, "task") for name in unread):
+        return unknown + "a job record could not be read"
+    if undated:
+        return unknown + "a job record has no end time"
+    # "" is a job without a hold of its own.
+    if kinds - hold_comment.KINDS - {""}:
+        return "the kind of its hold is unreadable"
+    if gates := kinds & OTHER_GATES:
+        if len(kinds) > 1:
+            return unknown + "jobs with different holds published it"
+        return f"its hold waits for something else ({gates.pop()})"
     return "" if held else "no record here says that st held this pull request"
+
+
+def _explained(gh, repo, pr) -> str:
+    """Why the newest hold comment on the pull request keeps a review away, or ''.
+
+    A repair without a hold of its own adds no comment, so the order hold of the job
+    that opened the draft still stands there. A lead can also write a new one."""
+    # No login: on a forge with associations, an insider's comment counts anyway.
+    row = hold_comment.newest(gh, f"repos/{repo}/issues/{pr}/comments", "", providers.DEFAULT)
+    if row is None:
+        return ""
+    try:
+        kind = json.loads(row["body"].splitlines()[0].removeprefix("hold-v1"))["kind"]
+        known = kind in hold_comment.KINDS
+    except (ValueError, KeyError, TypeError):
+        known = False
+    if not known:
+        raise Unread("hold comment unreadable")
+    return f"its newest hold comment waits for something else ({kind})" if kind in OTHER_GATES else ""
 
 
 def _names(rows) -> set:
@@ -218,8 +301,11 @@ def _item_says_no(item) -> str:
         raise Unread("work item status or labels unreadable")
     if status.lower() in eph.CLOSED_STATUSES:
         return "the work item is closed"
-    if {label.casefold() for label in labels} & NO_REVIEW:
+    marks = {label.casefold() for label in labels}
+    if marks & NO_REVIEW:
         return "the work item says that it needs no review now"
+    if marks & HOLDS:
+        return "the work item is on hold"
     return ""
 
 
@@ -356,6 +442,8 @@ def _one(root, rec, *, gh, item_of, enqueue, tell, hold, now) -> str:
                 return settle(outcome, why)
             if verdict := _reviewed(gh, b):
                 return settle(COVERED, verdict)
+            if why := _explained(gh, b["repo"], b["pr"]):
+                return settle(DECLINED, why)
             if why := _item_says_no(item_of(b["item"])):
                 return settle(DECLINED, why)
             with eph.lock(root):
@@ -382,11 +470,13 @@ def recheck(req, gh, item_of) -> None:
     """Before a queued handoff launches: the queue can outlast every fact it rests on.
 
     A no-review or WIP mark set while the ticket waited was once ignored here, and
-    the review started against it. A draft that became ready, or a hold somebody
-    lifted, stops nothing: the lifecycle counts this head as asked for."""
+    the review started against it. A new order or window hold counts the same. A draft
+    that became ready, or a hold somebody lifted, stops nothing: the lifecycle counts
+    this head as asked for."""
     try:
         info = gh(f"repos/{req.repo}/pulls/{req.pr}")
-        why = _over(info, req.pr, req.head) or _marked(info) or _item_says_no(item_of(req.item))
+        why = (_over(info, req.pr, req.head) or _marked(info) or _item_says_no(item_of(req.item))
+               or _names(info.get("labels")) & HOLDS and _explained(gh, req.repo, req.pr))
     except Exception as error:  # noqa: BLE001 - UNKNOWN keeps the ticket
         raise eph.Passing(f"review of a held draft UNKNOWN ({type(error).__name__}: "
                           f"{str(error)[:120]})") from None

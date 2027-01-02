@@ -5393,10 +5393,15 @@ is part of the job's recorded result, and the queue drain that runs when a job e
 decides it.
 
 A request is recorded only when the job's own ledger record proves the publication:
-verdict `done` with `--item-outcome waits-for-merge`, and a final, verified
-publication whose item, repository, number, branch and full head agree everywhere.
-Unfinished haul members, `--no-pr` and read-only jobs record none. Switching the key
-on covers jobs that end from then on. It does not look for older drafts.
+verdict `done`, reported by the job itself, and a final, verified publication whose
+item, repository, number, branch and full head agree everywhere. What the job said
+about its item (`--item-outcome`) does not matter: `part` means that the item has more
+to do, and it stays open whatever the review says. Unfinished haul members, `--no-pr`
+and read-only jobs request none. Switching the key on covers jobs that end from then
+on. It does not look for older drafts.
+
+If a job reports done and leaves a held draft, but gets no request, its record says
+`declined` and why. `st agent spawn --list` shows each declined request for a day.
 
 Before a ticket is queued the drain reads the pull request, its verdicts and the work
 item. This can only stop the review; no text on the pull request can ask for one:
@@ -5405,13 +5410,21 @@ item. This can only stop the review; no text on the pull request can ask for one
 |---|---|
 | closed, merged, or another head | `superseded`; the newer publication has its own request |
 | not a draft, no hold label, an outside author, a fork, another branch | `declined` |
-| label `no-review` or `wip` on the pull request or item, a WIP title, a closed item | `declined` |
-| a hold of kind `order`, `window` or `decision`, or no record that st held it | `declined` |
+| label `no-review` or `wip` on the pull request or item, a WIP title, a closed item, an item with label `hold` or `do-not-merge` | `declined` |
+| the job that published this head has a hold of kind `order` or `window`, or no record says that st held it | `declined` |
+| the newest `hold-v1` comment of an insider has kind `order` or `window` | `declined` |
+| the newest job for this head is not known: jobs with different holds published it and one is `order` or `window`, or a job record is unreadable or has no end time | `declined` |
 | a review that runs, waits or already has a verdict at this head, or a ticket that was cancelled | `covered` |
 | three review rounds used | `capped`, raised once to the administrator |
 | another task or triage job on the same item or pull request | waits, without reading the forge |
 | anything unreadable | UNKNOWN: waits 5 minutes, doubling to 4 hours |
 | 8 failed reads, or 24 hours | `expired`, raised once to the administrator; `superseded` and quiet if one last read proves that the pull request is closed or its head moved |
+
+The hold of an older job on the same pull request does not count. Its `hold-v1` comment
+does, until a newer one replaces it: a job that finds the label already set writes no
+comment. Once the order or window is settled, write the new reason with
+`--renew-hold`, or start the review by hand. A hold of kind `decision` gets its review
+like `review`; a person still decides about the hold.
 
 Waiting requests start no process. They are looked at again by the next drain after
 their delay, and `st agent spawn --list` shows them with the reason.
@@ -5425,7 +5438,9 @@ A ticket can wait for hours, so each launch from the queue reads the pull reques
 the work item again:
 
 - It drops the ticket if the pull request is closed, its head moved, either side now
-  has a `no-review` or `wip` label, the title starts with WIP, or the item is closed.
+  has a `no-review` or `wip` label, the title starts with WIP, the item is closed or
+  has a hold label, or the newest hold comment of a pull request that is still held
+  has kind `order` or `window`.
 - If one of these facts cannot be read, the ticket stays queued and is tried again
   later. Nothing launches on a guess.
 - Removing the mark later does not ask again for the same head. Start the review by
