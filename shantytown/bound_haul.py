@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -298,11 +299,14 @@ def boundary(root, rec, row, challenger):
             elif type(estimate) is int:
                 fit = "yes" if used + estimate * 1000 <= ceiling else "no"
         try:
-            rank, waiting = challenger(rec, following) or ("clear", False)
+            rank, waiting, *ticket = challenger(rec, following) or ("clear", False)
         except Exception:
             waiting, rank = False, "UNKNOWN"
         if waiting:
             group["handoff"] = "yield"
+            # The report line is prose. haul_continuation has to prove later that
+            # this very work, and not merely some other job, got the slot.
+            group["yielded_to"] = dict(item=rank, at=time.time(), **({"ticket": ticket[0]} if ticket else {}))
             action = "stop (yield)"
         elif fit == "no":
             group["context_stop"] = True

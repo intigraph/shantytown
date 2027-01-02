@@ -3414,10 +3414,11 @@ def kick_drain(root, *, source=None, slot_released=False) -> bool:
     ([ephemeral] recruit): that drain fills the freed slot from ranked ready
     work. Before, an empty queue returned here and the slot sat idle until a
     human spawned into it."""
-    from . import review_handoff
+    from . import haul_continuation, review_handoff
     if (not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root)
             and not slot_released and not abandoned_launches(root)
-            and not review_handoff.waiting(root, time.time())):
+            and not review_handoff.waiting(root, time.time())
+            and not haul_continuation.waiting(root)):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
@@ -9253,8 +9254,9 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
                      f" ({res.get('cause', '?')}) · worktree {latest_teardown(r)}")
     # Not cut to `recent`: a write that keeps failing outlives the newest jobs.
     from .job_item_status import line as status_line
+    from .haul_continuation import line as continuation_line
     from .review_handoff import line as handoff_line
-    lines += [text for r in recs for text in (status_line(r), handoff_line(r)) if text]
+    lines += [text for r in recs for text in (status_line(r), handoff_line(r), continuation_line(r)) if text]
     return lines
 
 
