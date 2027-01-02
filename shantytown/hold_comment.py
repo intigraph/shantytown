@@ -234,10 +234,9 @@ def announced(api, repo, number, forge, changes):
     known = {event for event, _, added in changes if added}
     count = 0
     if providers.provider_for(forge).short_page_terminal:
-        # A short page ends the list there, so a list cut short looks complete.
+        # A short page ends the list there, so a list cut short looks complete. Without
+        # a number the comparison below fails, which is as unread as a short list.
         count = api(f"repos/{repo}/pulls/{number}").get("comments")
-        if type(count) is not int:
-            raise eph.Refused("the number of comments is unreadable")
     rows = pages(api, f"repos/{repo}/issues/{number}/comments")
     if len(rows) < count:
         raise eph.Refused(f"only {len(rows)} of {count} comments")

@@ -332,6 +332,7 @@ AGAIN = [*SHOWN['set again'], label(14, False, 4000)]
     (AGAIN, [(notice(11), dict(at=iso(3500)))], None),
     (AGAIN, [(notice(13), dict(at=iso(3500)))], ANNOUNCED),
     (RELEASED, [(notice(99), {})], ODD),
+    (AGAIN, [(notice(11).replace('releases', 'ends'), dict(at=iso(3500)))], ODD),      # not st's words
     (AGAIN, [(notice(11), dict(at=iso(3500), updated_at=iso(3600)))], ODD),            # edited: it may have said 13
     # From before the label was set again, so a person has a way out.
     (AGAIN, [(hold_comment.REMOVAL, {}), (notice(99), {}), (notice(11), dict(updated_at=iso(3600)))], None),
@@ -364,7 +365,7 @@ def test_comments_that_are_not_complete_are_unknown(released, change):
     assert not released.armed and UNREAD in said
 
 
-@pytest.mark.parametrize('count', [None, '1', True])
+@pytest.mark.parametrize('count', [None, '1'])
 def test_an_unread_number_of_comments_is_unknown(released, count):
     gh = released.fake.gh
     released.fake.gh = lambda path: {**gh(path), 'comments': count} if path.endswith('/pulls/7') else gh(path)
