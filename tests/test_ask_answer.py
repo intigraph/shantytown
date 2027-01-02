@@ -74,9 +74,13 @@ def control():
 
 
 def signed_facts(row):
-    """The part of a receipt's proposal that says what was chosen."""
-    return [{"s": row["decision"], "p": ask_answer.RIKUY + name, "o": {"kind": "str", "value": row[key]}}
-            for name, key in (("action", "action"), ("optionLabel", "option")) if key in row]
+    """The facts about the decision in a receipt's proposal, as the card page signs them."""
+    kinds = {"action": "str", "optionLabel": "str", "revision": "int"}
+    return [{"s": row["decision"], "p": name if name == TYPE else ask_answer.RIKUY + name,
+             "o": {"kind": kinds.get(name, "iri"), "value": row[key]}}
+            for name, key in (("action", "action"), ("optionLabel", "option"), (TYPE, "decision_type"),
+                              ("seed", "seed"), ("request", "request"), ("revision", "request_revision"))
+            if key in row]
 
 
 class Server:
@@ -350,6 +354,49 @@ def facts(reply):
 def test_a_receipt_for_another_option_is_unknown(root, change):
     got = one(root, Server(decision(), edit={"/attest/receipt": change}))
     assert got.state == UNKNOWN and got.reason and got.choice is None
+
+
+def fact(reply, name):
+    """The one fact of the receipt with that name."""
+    found, = (f for f in facts(reply) if f["p"] == (TYPE if name == "type" else ask_answer.RIKUY + name))
+    return found
+
+
+ELSEWHERE = {"type": ask_answer.RIKUY + "Comment", "seed": "https://seeds.local/item/demo-2",
+             "request": "urn:example:request:2", "revision": 2}
+
+
+@pytest.mark.parametrize("name", ELSEWHERE)
+@pytest.mark.parametrize("change", [
+    lambda r, name: fact(r, name)["o"].update(value=ELSEWHERE[name]),
+    lambda r, name: fact(r, name)["o"].update(kind="str"),
+    lambda r, name: fact(r, name).update(s=OTHER_DECISION),
+    lambda r, name: fact(r, name).update(o=None),
+    lambda r, name: facts(r).remove(fact(r, name)),
+    lambda r, name: facts(r).append(deepcopy(fact(r, name))),
+    lambda r, name: facts(r).append(deepcopy(fact(r, name)) | {"o": {"kind": "iri", "value": ELSEWHERE[name]}}),
+], ids=["elsewhere", "kind", "subject", "null", "missing", "twice", "contradicted"])
+def test_a_receipt_for_another_request_ask_or_record_is_unknown(root, name, change):
+    got = one(root, Server(decision(), edit={"/attest/receipt": lambda r: change(r, name)}))
+    assert (got.state, got.reason, got.choice) == (UNKNOWN, "the receipt is for another answer", None)
+
+
+@pytest.mark.parametrize("value", [True, 1.0, "1"])
+def test_a_receipt_revision_that_only_looks_like_the_request_revision_is_unknown(root, value):
+    got = one(root, Server(decision(), edit={
+        "/attest/receipt": lambda r: fact(r, "revision")["o"].update(value=value)}))
+    assert got.state == UNKNOWN and got.choice is None
+
+
+def test_a_receipt_may_hold_more_facts_in_any_order(root):
+    # The card page also signs these. st reads nothing from them.
+    row = decision()
+    more = [{"s": row["decision"], "p": ask_answer.RIKUY + "operationId", "o": {"kind": "str", "value": "1"}},
+            {"s": row["decision"], "p": ask_answer.RIKUY + "comment", "o": {"kind": "str", "value": "Why"}},
+            {"s": row["request"] + "#revision-1", "p": ask_answer.RIKUY + "decided",
+             "o": {"kind": "iri", "value": row["decision"]}}]
+    got = one(root, Server(row, edit={"/attest/receipt": lambda r: facts(r).extend(more) or facts(r).reverse()}))
+    assert (got.state, got.choice.option) == (ANSWERED, "Yes")
 
 
 @pytest.mark.parametrize("path, change", [

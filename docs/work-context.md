@@ -86,9 +86,14 @@ the changes in this table, which the tests read:
 | decision_type, request, attestation_type | IRI as text | answered | A reply shows an IRI and a text with the same characters alike. |
 | actor, attest_graph | text as IRI | answered | The same. |
 
-None of these can come from the ordinary writer, which stores all facts of one
-signed answer together. The attested-only graph is the protection against them,
-which is why its proof is required.
+A single-item view also reads the receipt of a current choice. The receipt must
+verify and name the same signer, actor and graph. The facts it holds about the
+decision must be those of the reply: its type, Ask, request, request revision,
+action and option. Otherwise the Ask is unknown.
+
+None of the changes in the table can come from the ordinary writer, which
+stores all facts of one signed answer together. The attested-only graph is the
+protection against them, which is why its proof is required.
 
 ## Related history
 
