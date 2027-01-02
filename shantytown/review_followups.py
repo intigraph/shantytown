@@ -16,6 +16,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -102,12 +103,18 @@ class SourceAbsent(Exception):
     """The board answered that the reviewed item does not exist. An outage is no answer."""
 
 
+class SourceUnread(Exception):
+    """The reviewed item could not be read. Every finding of its review needs that read."""
+
+
 def _read_source(tracker, source):
     # prove_store only shows which store is configured: it passes while that store
     # is down. This read is what shows that the board answers.
     tracker.prove_store()
     try:
         exact(tracker, source)
+    except subprocess.TimeoutExpired:
+        raise  # Asking a board that hangs once more only costs a second timeout.
     except Exception:
         if tracker._bd("show", source, "--json").returncode == SD_NOT_FOUND:
             raise SourceAbsent from None
@@ -120,7 +127,12 @@ def _deliver(db, key, fields, tracker, source):
     if not db.execute("SELECT 1 FROM filings WHERE key=?", (key,)).fetchone():
         # Before the row. A row means that a creation may have been sent, so one
         # written ahead of a failed read ended the filing without ever sending it.
-        _read_source(tracker, source)
+        try:
+            _read_source(tracker, source)
+        except SourceAbsent:
+            raise
+        except Exception as error:
+            raise SourceUnread from error
     # Commit before either remote mutation. Only the insert winner may write,
     # including when a concurrent reap sees an unanswered request.
     with db:
@@ -172,13 +184,21 @@ def _file(root, requests, tracker, source):
     with closing(sqlite3.connect(path, timeout=2)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS filings (key TEXT PRIMARY KEY, "
                    "fields TEXT NOT NULL, item TEXT, state TEXT NOT NULL)")
-        for key, fields in requests.items():
+        for done, (key, fields) in enumerate(requests.items()):
             try:
                 if _deliver(db, key, fields, tracker, source):
                     filed += 1
                     continue
             except SourceAbsent:
                 return dict(state="refused", reason="the source item is not on the board")
+            except SourceUnread:
+                # The pass checks its budget only between reviews. While the board
+                # hung, each further finding here added its own timeouts to the pass.
+                left = len(requests) - done
+                waiting += left
+                print(f"{left} review follow-up(s) wait: the source item could not be read.",
+                      file=sys.stderr)
+                break
             except Exception:
                 waiting += 1
                 print(f"Review follow-up {key[:16]} waits: the board or the ledger "

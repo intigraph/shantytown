@@ -6911,7 +6911,10 @@ acting. The controller creates a blocked task because `sd create` cannot set
 a lane. After verifying the task, it opens it in Later with one update guarded
 by the observed revision. A crash or refusal can leave a blocked task pending.
 st reads the source item before it saves a row, so a board that is down at that
-point delays the filing. A board that fails during the creation can leave a row
-without an item. Replay only reads back the result. During manual
-reconciliation, verify the task and set both status and lane in one
-revision-guarded update. Never open the task separately.
+point delays the filing. The first failed read of the source item ends that
+review for the pass: its remaining findings wait for the next pass. Other
+reviews in the same pass still get their turn within its time budget. A board
+that fails during the creation can leave a row without an item. Replay only
+reads back the result. During manual reconciliation, verify the task and set
+both status and lane in one revision-guarded update. Never open the task
+separately.
