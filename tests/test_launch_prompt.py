@@ -80,6 +80,7 @@ NOT_WORDING = {
     "publication_providers.provider_for": "refusal of an unsupported forge; no prompt is built",
     "investigate_alert.SOURCE": "a key that selects a prompt, never printed",
     "stale_blocker.SOURCE": "a key that selects a sentence, never printed",
+    "job_rules.PRINTED": "a state on the job record that selects a text, never printed",
     "stale_draft.SOURCE": "a key that selects a sentence, never printed",
     "isolated_helper._LOAD": "code inside a command, not a sentence",
     "isolated_helper.APPLICATION": "where this host keeps the package; it differs per host",

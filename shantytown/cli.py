@@ -9288,6 +9288,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 comments=graph_ctx["comments"], pull=pull))
         rec["item_context"] = item_ctx
         rec["quipu_context"] = graph_ctx
+        from . import job_rules
+        if kept := job_rules.load(a.root, policy.process_rules, rec):
+            rec["process_rules"] = kept
+            if kept["state"] == job_rules.UNKNOWN:
+                print(f"  process rules of job kind {rec['job']} UNKNOWN: {kept['reason']}", file=sys.stderr)
         if task_brief or read_only:
             _spawn_job_prompt(rec)  # Refuses here, before a worktree or a pane exists.
         if read_only:
@@ -18007,8 +18012,10 @@ def _cmd_anchor(a) -> int:
         if p.item:
             print(p.item.id)
         return OK
-    from . import crew_rules
-    p.responsibilities = crew_rules.render(crew_rules.load(a.root, [p.me.role]))
+    from . import crew_rules, job_rules
+    # A job whose prompt carries its own rule set asks for no crew rules.
+    if not job_rules.printed(a.root, me):
+        p.responsibilities = crew_rules.render(crew_rules.load(a.root, [p.me.role]))
     if p.me.role == "administrator":
         from . import orphan_directives
         p.orphan_directives = orphan_directives.render(orphan_directives.load(a.root))

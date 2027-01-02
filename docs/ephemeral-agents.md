@@ -3597,6 +3597,7 @@ verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.
 review_only = false         # true: this host reviews but never lands (see "Review-only hosts")
 # [ephemeral.spawn_roles]    # roles that may queue jobs; see "Who may queue a job"
 # [ephemeral.ssh_gates]      # read gates on other hosts; see "Other hosts"
+# [ephemeral.process_rules]  # rule set per job kind; see "Process rules in the job prompt"
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
 [ephemeral.harness_by_job]     # all four break ties in favor of Codex by default
@@ -5083,6 +5084,41 @@ the last example. The instruction is guidance: it adds no gate, review, PR
 comment or permission, and the evidence goes in the job's normal report.
 Review, merge, apply, read-only, protected triage and dream jobs do not get it,
 nor does a job without a source worktree.
+
+### Process rules in the job prompt
+
+Off by default. A deployment that keeps a short rule set for each kind of job in its
+graph names the sets, and `st` prints the matching one in the prompt:
+
+```toml
+[ephemeral.process_rules]
+task = "https://graph.example/ns/job-rules-task"
+review = "https://graph.example/ns/job-rules-review"
+merge = "https://graph.example/ns/job-rules-merge"
+triage = "https://graph.example/ns/job-rules-triage"
+apply = "https://graph.example/ns/job-rules-apply"
+```
+
+`st` asks the stored query named by `SHANTY_RULES_QUERY` once per start, with the
+identifier of the job's kind as `role`, and waits at most 2 seconds. The set is
+printed only if it is proven: a complete answer of exactly 12 rows, each with that
+identifier in `scope`, no rule or sentence twice, and each `summary` one plain line
+of at most 200 characters. Otherwise none of it is printed. The job then starts as
+before, one prompt line says that the rules for its kind are UNKNOWN, and
+`process_rules.reason` in the job record says why. General rules are never printed.
+
+The list comes after the job's own instructions. The sentence above it ranks it:
+limits, holds, permissions, read-only mode and the packet of the job come first.
+`st` does not judge what a sentence says, so whoever writes the sets decides what
+jobs read; no sentence changes what `st` enforces.
+
+The job asks nothing itself. When its prompt carries a set, its session-start anchor
+leaves out the role responsibilities and the instruction to query the general rules.
+
+A kind without an entry reads and prints nothing. So do jobs with a fixed prompt of
+their own: alert triage from a frozen input and external thread drafts. A preview
+(`--dry-run`) makes the same one read. To switch it off, remove the table; an `st`
+older than this setting refuses a configuration that contains it.
 
 ### Publishing an existing-PR task repair
 

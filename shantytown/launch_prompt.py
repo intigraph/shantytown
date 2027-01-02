@@ -45,7 +45,7 @@ WRITERS = (
     "bound_haul.instructions", "bound_haul.brief", "review_scope.prompt", "job_context.render",
     "job_context.render_comments", "job_context.render_lead_comments", "job_context.render_haul_checkpoint",
     "stale_draft.prompt_addendum", "grants.briefing", "job_item_status.instructions",
-    "job_ssh.start_text", "job_tools.profile_brief",
+    "job_ssh.start_text", "job_tools.profile_brief", "job_rules.block",
 )
 
 

@@ -5953,7 +5953,7 @@ def prompt(rec: dict) -> str:
              "existing report path without expanding permissions.\n\n")
     target = f" — {rec['repo']}#{rec['pr']}" if rec.get("repo") and rec.get("pr") else (
         f" — {rec['repo']}" if rec.get("repo") else "")
-    from . import read_only_job
+    from . import job_rules, read_only_job
     if read_only_job.enabled(rec):
         # A separate prompt, not a caveat on the task prompt: that one opens with
         # publication steps, and a job followed them over a narrower request.
@@ -5964,7 +5964,8 @@ def prompt(rec: dict) -> str:
                       report_instruction=report_instruction(rec),
                       bounds=_bounds_prompt(rec), item_outcome="")
         return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
-                + "\n\n" + _directive_read() + _item_block(rec) + render_context(rec.get("quipu_context"))
+                + "\n\n" + _directive_read() + job_rules.block(rec) + _item_block(rec)
+                + render_context(rec.get("quipu_context"))
                 + ("\n\n" + briefing(rec["grant"]) if rec.get("grant") else ""))
     source = (f"Your worktree is a checkout of {rec['repo'] or rec.get('worktree_of')}; edit source there."
               if rec.get("worktree_of") else
@@ -6092,16 +6093,17 @@ Never lift a hold."""
         return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + read_only_job.brief_block(rec)
-                + "\n\n" + guidance + _directive_read() + _entities_brief(rec) + _SLIM_REPORT.format(**fields) + findings + grant_line)
+                + "\n\n" + guidance + _directive_read() + job_rules.block(rec) + _entities_brief(rec) + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
         if rec.get("apply_attended"):
             job_prompt += _JOBS["apply_wait"]
-        return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
+        return (first + _COMMON.format(**fields) + job_prompt.format(**fields) + job_rules.block(rec)
+                + grant_line)
     return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + members
             + read_only_job.brief_block(rec)
-            + "\n\n" + guidance + _directive_read() + _entities_brief(rec) + _item_block(rec)
+            + "\n\n" + guidance + _directive_read() + job_rules.block(rec) + _entities_brief(rec) + _item_block(rec)
             + render_context(rec.get("quipu_context"))
             + findings + grant_line)
 

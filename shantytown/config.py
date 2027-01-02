@@ -250,6 +250,9 @@ class Ephemeral:
     spawn_roles: dict = field(default_factory=dict, kw_only=True)
     # [ephemeral.ssh_gates]: read gates a job may reach with `ssh-gate NAME`.
     ssh_gates: dict = field(default_factory=dict, kw_only=True)
+    # [ephemeral.process_rules]: {job kind: identifier of its rule set}, printed in the
+    # job prompt (shantytown/job_rules.py). Empty = off: nothing is read or printed.
+    process_rules: dict = field(default_factory=dict, kw_only=True)
     # aegis-js1 cause 4: per-repository overrides of the per-job bounds,
     # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
     # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
@@ -1985,7 +1988,8 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "disk_floor_gb", "disk_path", "cache_before_spawn", "cache_target_gb", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
                    "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "cpu_quota_percent", "build_root", "build_idle_minutes",
-                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates"}
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates",
+                   "process_rules"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
@@ -2337,6 +2341,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         values["ssh_gates"] = parse_gates(tbl.get("ssh_gates", {}))
     except ValueError as error:
         raise ConfigError(f"{path}: [ephemeral.ssh_gates] {error}") from None
+    from . import job_rules
+    try:
+        values["process_rules"] = job_rules.configuration(tbl.get("process_rules", {}))
+    except ValueError as error:
+        raise ConfigError(f"{path}: [ephemeral.process_rules] {error}") from None
     repo_limits = tbl.get("repo_limits", {})
     if not isinstance(repo_limits, dict):
         raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")

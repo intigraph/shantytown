@@ -199,8 +199,10 @@ def render(root: str, agent: str) -> str:
     lines = startup_lines(role, empty, stale, pool=job_first.pool(root),
                           ephemeral=is_ephemeral_name(agent),
                           apply=job_first.apply_ready(root))
+    from . import job_rules
     from .deployment import deployment_default
-    rules = rules_line(deployment_default(root, "SHANTY_RULES_QUERY"), role)
+    rules = (job_rules.ANCHOR_LINE if job_rules.printed(root, agent) else
+             rules_line(deployment_default(root, "SHANTY_RULES_QUERY"), role))
     if rules:
         lines.append(rules)
     return "\n".join((BANNER, text.rstrip(), "", "\n".join(lines))) + suffix

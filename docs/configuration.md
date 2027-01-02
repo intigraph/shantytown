@@ -749,6 +749,14 @@ and a job reaches it as `ssh-gate NAME 'COMMAND'`. List only keys that the host 
 to a forced command which allows reads: `st` does not check the command. The default
 is none. See [Other hosts](ephemeral-agents.md#other-hosts).
 
+### Process rules of a job kind
+
+`[ephemeral.process_rules]` maps a job kind (`task`, `review`, `merge`, `triage`,
+`apply`) to the absolute identifier of its rule set in the graph. `st` then reads that
+set once per start through `SHANTY_RULES_QUERY` and prints it in the job prompt. The
+default is none: nothing is read and the prompt is unchanged. See
+[Process rules in the job prompt](ephemeral-agents.md#process-rules-in-the-job-prompt).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching
