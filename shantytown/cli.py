@@ -24905,7 +24905,10 @@ def _dream_sweep(a, cfg, agents, panes, *, force=False, dry_run=False):
                                            owners=owners)
     free = feed_check.free_feedable_workers(_registry(a), panes, _runtime(a, panes),
                                             root=a.root)
-    hauling = feed_check.hauls(ready, active, available=feed_check.occupancy_filter(a.root))
+    # An unreadable job ledger keeps owners busy and does not stop the cycle: its
+    # item is made here, so no job can hold it.
+    hauling = feed_check.hauls(ready, active,
+                               available=feed_check.occupancy_filter(a.root).occupying)
     free = [name for name in free if name not in hauling]
     candidates = []
     cfg_now, governors = _governors(a)

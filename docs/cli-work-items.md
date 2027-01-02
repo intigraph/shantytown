@@ -206,9 +206,13 @@ guard's source). The stop hook and the idle-haul sweep of `st fleet tend` use
 the same filter: each reads the job ledger once per pass and logs each hold. An
 owner whose only items are held this way counts as free: it is not woken or
 paged for them, and it can get other work. A job record with an unknown state
-holds only the item it names, logged as UNKNOWN. A record with no readable item is logged and counted in
+holds only the item it names, logged as UNKNOWN: the item is not served, and its
+owner does not count as free. A record with no readable item is logged and counted in
 `st_haul_ledger_unreadable_total`, and other items proceed. An unlistable
-ledger or unreadable event observation skips delivery. A Chaski CI event for the same
+ledger or queue, or an unreadable event observation, skips delivery. While the
+ledger or the queue cannot be listed, the idle-haul sweep, automatic refill, the
+stalled-lead notice and the coordinator's ready-work check hand out nothing and
+call no owner free; the idle count is UNKNOWN with stage `jobs`. A Chaski CI event for the same
 item, forge, repository and commit can release the wait directly if it was
 observed strictly after the item's last update. If the timestamps tie,
 the update time is missing or invalid, or no matching event is recorded,

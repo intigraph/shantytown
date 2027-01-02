@@ -1133,6 +1133,16 @@ class IdleFleetAlerter:
         # launch may hold the ledger lock that counting a bad record takes.
         available = feed_check.haul_filter(self._shanty_root, self._log,
                                            count=not census_only)
+        try:
+            available.require_jobs()
+        except OSError as exc:
+            # Any item may be a job's, and no owner can be called free. Serving
+            # nothing but going on would page those owners as spare capacity and
+            # publish a count without them.
+            if census_only:
+                raise incomplete('jobs', exc) from exc
+            unknown('jobs', exc)
+            return []
         # Read anchors before the idle ledger: an idle Codex continuation is
         # deliberately absent from free_feedable_workers (it already owns
         # work), but is exactly the state this fallback must recover.
@@ -1149,7 +1159,9 @@ class IdleFleetAlerter:
             # Before the resumable read and the head choice below: both take a
             # started item from this list without asking hauls(), so an item
             # that a job or a queued ticket holds must be out of it already.
-            active = available(active)
+            started = active
+            active = available(started)
+            unread = available.unread(started)
         except Exception as exc:      # noqa: BLE001
             if census_only:
                 raise incomplete('anchors', exc) from exc
@@ -1158,7 +1170,7 @@ class IdleFleetAlerter:
                                reason=f"{type(exc).__name__}: {exc}")
             unknown('anchors', exc)
             census_complete = False
-            active = []
+            active, unread = [], []
         try:
             resumable = feed_check.idle_resumable_codex(
                 self._reg, self._panes, self._runtime, active,
@@ -1245,6 +1257,10 @@ class IdleFleetAlerter:
         # feed_check gate: an item the worker already started is its next work,
         # and `bd ready` structurally cannot report it. Fails open.
         queues = feed_check.hauls(ready_beads, active, available=available)
+        # Who is busy is the other question: an item whose job record is
+        # unreadable is not served, and its owner is not free either.
+        occupied = feed_check.hauls(ready_beads, [*active, *unread],
+                                    available=available.occupying)
         # Gate before choosing/deduplicating the next head: a governor-held
         # first item must neither hide an admitted sibling nor consume delivery
         # state. Active anchors are continuations, not new admissions.
@@ -1317,8 +1333,8 @@ class IdleFleetAlerter:
             self._save(already, heads=heads)
             return []
         hauling_newly = [w for w in newly if queues.get(w)]
-        unhauled_free = [w for w in free if w not in queues]
-        newly = [w for w in newly if w not in queues]
+        unhauled_free = [w for w in free if w not in occupied]
+        newly = [w for w in newly if w not in occupied]
 
         # PREFER THE LANE WITH BUDGET (aegis-03cstj). A REORDER, never a filter:
         # every agent that would have been fed is still fed, and admission is still
@@ -2028,8 +2044,9 @@ class LeadStallAlerter:
                 # Ready work that a job or a queued ticket holds is being done,
                 # whoever started the job; "wake the lead" would be wrong.
                 from .feed_check import occupancy_filter
-                ready = occupancy_filter(self._root, self._log)(
-                    row for row in self._ready() if row.get("assignee"))
+                jobs = occupancy_filter(self._root, self._log)
+                jobs.require_jobs()
+                ready = jobs(row for row in self._ready() if row.get("assignee"))
                 waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
         except Exception as exc:
             # Nothing is raised on a failed read, and nothing is recorded either, so

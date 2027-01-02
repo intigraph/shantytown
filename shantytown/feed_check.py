@@ -532,68 +532,129 @@ def haul_metrics(root) -> str:
             f"st_haul_ledger_unreadable_total {total}\n")
 
 
-def haul_filter(root, log, *, waits=True, count=True):
+class HaulFilter:
     """One pass's haul exclusions: the ledger is read once and each item is
     judged once, however many candidate lists the pass asks about. A stop
     once repeated every ledger and forge read, and every log line, three times.
 
-    Both haul triggers, the stop and the periodic pass, ask this one filter.
-    The periodic pass once read the gates only, and served an owner the same
-    item again and again while a job was working on it.
+    TWO QUESTIONS, and one set of held items cannot answer both. Calling the
+    filter says which items may be SERVED; occupying() says which items still
+    keep their owner BUSY. They differ when the job records cannot be read: the
+    item is not served, but its owner is not free either. One answer for both
+    once turned an unreadable ledger into spare capacity, and owners of started
+    work were given a second item.
+    """
+
+    def __init__(self, root, log, *, waits=True, count=True):
+        self._root, self._log, self._waits, self._count = root, log, waits, count
+        self._read = root is None
+        self._error: OSError | None = None
+        self._held: dict[str, str] = {}
+        self._unknown: dict[str, str] = {}
+        # item -> "free", "waiting" (on a recorded event), "unknown" (job
+        # records unreadable) or "held" (by a job, a ticket or a gate).
+        self._decided: dict[str, str] = {}
+
+    def _jobs(self) -> None:
+        if self._read:
+            return
+        self._read = True
+        from . import ephemeral
+        try:
+            held, self._unknown, unreadable = ephemeral.haul_holds(self._root)
+        except OSError as exc:
+            self._error = exc
+            return
+        self._held = {item: "held by " + ", ".join(on) for item, on in held.items()}
+        for name in unreadable:
+            self._log(f"haul: job record {name} unreadable; it holds only the items it names, others proceed")
+        if unreadable and self._count:
+            _count_unreadable(self._root, unreadable, self._log)
+
+    def require_jobs(self) -> None:
+        """Raise the OSError of a ledger or queue that cannot be listed.
+
+        Then any item may be in a job's hands, unowned ones too, so a caller
+        that hands out work must end its pass as UNKNOWN."""
+        self._jobs()
+        if self._error is not None:
+            raise self._error
+
+    def _judge(self, rows) -> None:
+        from . import quiet_waits
+        from .plate_capacity import drop_gated
+        self._jobs()
+        fresh = []
+        for row in rows:
+            item = row.get("id")
+            if item in self._decided:
+                continue
+            if why := self._held.get(item):
+                self._log(f"haul: {item} {why}")
+                self._decided[item] = "held"
+                continue
+            why = type(self._error).__name__ if self._error else self._unknown.get(item)
+            if why:
+                self._log(f"haul: {item} live job UNKNOWN ({why})")
+            self._decided[item] = "unknown" if why else "free"
+            fresh.append(row)
+        if not fresh:
+            return
+        # A gate is in the row itself, so it is certain whatever the ledger says.
+        open_rows = drop_gated(fresh, self._log)
+        open_ids = {row.get("id") for row in open_rows}
+        for row in fresh:
+            if row.get("id") not in open_ids:
+                self._decided[row.get("id")] = "held"
+        free = self._only(open_rows, "free")
+        if free and self._waits:
+            ready = {row.get("id") for row in
+                     quiet_waits.ready(free, root=self._root, log=self._log)}
+            for row in free:
+                if row.get("id") not in ready:
+                    self._decided[row.get("id")] = "waiting"
+
+    def _only(self, rows, *states):
+        return [row for row in rows if self._decided[row.get("id")] in states]
+
+    def __call__(self, rows) -> list:
+        """The rows that may be served."""
+        rows = list(rows)
+        self._judge(rows)
+        return self._only(rows, "free")
+
+    def unread(self, rows) -> list:
+        """The rows whose job records could not be read."""
+        rows = list(rows)
+        self._judge(rows)
+        return self._only(rows, "unknown")
+
+    def occupying(self, rows) -> list:
+        """The rows that are still their owner's work: all but those that a
+        job, a ticket or a gate is KNOWN to hold."""
+        rows = list(rows)
+        self._judge(rows)
+        return self._only(rows, "free", "waiting", "unknown")
+
+
+def haul_filter(root, log, *, waits=True, count=True) -> HaulFilter:
+    """The filter of one pass. Both haul triggers, the stop and the periodic
+    pass, ask this one. The periodic pass once read the gates only, and served
+    an owner the same item again and again while a job was working on it.
 
     `waits=False` leaves recorded CI and install waits unread; that can need the
     forge. `count=False` leaves the unreadable-record counter alone; that takes
     the ledger lock, which a launch can hold for as long as it runs."""
-    from . import ephemeral, quiet_waits
-    from .plate_capacity import drop_gated
-    holds = None
-    decided: dict[str, bool] = {}
-
-    def available(rows):
-        nonlocal holds
-        rows = list(rows)
-        if root is not None and holds is None:
-            try:
-                held, unknown, unreadable = ephemeral.haul_holds(root)
-            except OSError as exc:
-                held, unknown, unreadable = None, {}, []
-                reason = f"live job UNKNOWN ({type(exc).__name__})"
-            for name in unreadable:
-                log(f"haul: job record {name} unreadable; it holds only the items it names, others proceed")
-            if unreadable and count:
-                _count_unreadable(root, unreadable, log)
-            holds = ({item: f"live job UNKNOWN ({why})" for item, why in unknown.items()}
-                     | {item: "held by " + ", ".join(on) for item, on in held.items()}
-                     if held is not None else reason)
-        fresh = []
-        for row in rows:
-            identifier = row.get("id")
-            if identifier in decided:
-                continue
-            why = holds if isinstance(holds, str) else (holds or {}).get(identifier)
-            if why:
-                log(f"haul: {identifier} {why}")
-                decided[identifier] = False
-            else:
-                fresh.append(row)
-        if fresh:
-            served = drop_gated(fresh, log)
-            if waits:
-                served = quiet_waits.ready(served, root=root, log=log)
-            served = {row.get("id") for row in served}
-            for row in fresh:
-                decided[row.get("id")] = row.get("id") in served
-        return [row for row in rows if decided.get(row.get("id"))]
-
-    return available
+    return HaulFilter(root, log, waits=waits, count=count)
 
 
-def occupancy_filter(root, log=None):
-    """haul_filter for a caller that asks who has work, and serves nothing.
+def occupancy_filter(root, log=None) -> HaulFilter:
+    """haul_filter for a caller that only asks who has work.
 
-    A worker whose only items are held by jobs, tickets or gates has no next
-    work, so it must read as free. A recorded CI or install wait still counts as
-    its work here, as it always has."""
+    Use occupying() for that question: a worker whose only items are held by
+    jobs, tickets or gates reads as free, one whose job records are unreadable
+    does not. A recorded CI or install wait is work here, as it always has been,
+    so no event is read."""
     return haul_filter(root, log or (lambda msg: print(msg, file=sys.stderr)),
                        waits=False, count=False)
 
@@ -628,10 +689,12 @@ def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None,
     entirely, and the agent that handed it back did everything right. Pretending
     someone owns it would hide that; the fix is resetting the status to `open`.
 
-    `available` is the filter this pass already opened (haul_filter or
-    occupancy_filter), so that one pass judges every list by one reading of the
-    job ledger. Without it, `root` opens a full one. With neither, only the
-    gates are read: right for rows that were filtered before, and for nothing else.
+    `available` is the question this pass asks of the filter it already opened:
+    the filter itself for what may be served, its occupying() for who is busy.
+    So one pass judges every list by one reading of the job ledger. Without it,
+    `root` opens a full filter and asks what may be served. With neither, only
+    the gates are read: right for rows that were filtered before, and for
+    nothing else.
     """
     out: dict[str, list[str]] = {}
     log = log or (lambda msg: print(msg, file=sys.stderr))
@@ -929,7 +992,10 @@ def gate_inputs(root, reg, panes, runtime, me: str | None = None, admits=None,
     # to today's behaviour, never wedge the gate the whole crew loop hangs on.
     # An item that a job or a ticket holds is nobody's next work, so it must not
     # hide its owner. Asked once: per worker, every log line came once per worker.
-    hauling = hauls(ready_beads, active, available=occupancy_filter(root))
+    # A ledger that cannot be listed raises: any of these items may be a job's.
+    jobs = occupancy_filter(root)
+    jobs.require_jobs()
+    hauling = hauls(ready_beads, active, available=jobs.occupying)
     free = [w for w in free if w not in hauling]
     if not free:
         return [], [], []

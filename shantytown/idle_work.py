@@ -57,7 +57,7 @@ DAY = 86400
 # A failed census names where it stopped and a short code, never exception text:
 # both become metric labels, so each must stay a small fixed set. A bare
 # "ValueError" could not tell an unknown pane from a timed-out tracker read.
-STAGES = ('setup', 'workers', 'anchors', 'continuations', 'leads', 'ready',
+STAGES = ('setup', 'workers', 'jobs', 'anchors', 'continuations', 'leads', 'ready',
           'admission', 'publish')
 REASONS = ('timeout', 'partial', 'pane_unknown', 'unreadable', 'malformed',
            'invalid', 'error')

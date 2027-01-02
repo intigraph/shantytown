@@ -211,6 +211,10 @@ class Refiller:
             from .frozen import eligible
             ready = eligible(ready, root=self.root, log=self.log)
             active = eligible(active, root=self.root, log=self.log)
+            # With no readable job ledger any item may be a job's, and no owner
+            # can be called free: the tick is UNKNOWN, as for a failed snapshot.
+            jobs = feed_check.occupancy_filter(self.root, self.log)
+            jobs.require_jobs()
         except Exception as exc:
             state.update(observed_at=self.clock(), observation_error=type(exc).__name__)
             write_json_atomic(path, state)
@@ -226,7 +230,7 @@ class Refiller:
         # and neither does one whose items jobs or queued tickets hold.
         queues = feed_check.hauls([row for row in ready if workable(row)],
                                  [row for row in active if workable(row)], log=self.log,
-                                 available=feed_check.occupancy_filter(self.root, self.log))
+                                 available=jobs.occupying)
         owned_idle = [name for name in free if queues.get(name) and name not in pending]
         free = [name for name in free if not queues.get(name) and name not in pending]
         after = state.get('last_worker')
