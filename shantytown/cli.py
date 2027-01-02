@@ -10796,12 +10796,29 @@ def _drain_events(a, discovery=None) -> int:
             github_ids = {e["event_id"] for e in pr_only}
             events = [e for e in events if e["event_id"] not in github_ids or pe.scope(e) in order]
             pr_only = [e for e in pr_only if e["repo"] in selected_repos]
+        read = discovery.read if discovery else _gh_json
+        listed = {}
+
+        def discovery_read(path, *args):
+            rows = read(path, *args)
+            repo, sep, _ = path.removeprefix("repos/").partition("/pulls?state=open&")
+            if sep and isinstance(rows, list):
+                listed.setdefault(repo, []).extend(rows)
+            return rows
         repairs, discovery_problems = pr_triage.discover(
-            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time(),
+            pr_only, gh=discovery_read, now=time.time(),
             **({"selected": order} if discovery else {}))
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
+        # Before the review history is read below, so that a reopened step keeps
+        # its round cap. Discovery listed these PRs anyway: no extra forge read.
+        for ev in pe.closed_reopens(settled, pr_only, listed):
+            print(f"  reopened {ev['job']} {ev['repo']}#{ev['pr']}@{ev['head'][:12]}: "
+                  "the PR is open again at this head")
+            if not a.dry_run:
+                pe.settle(a.root, ev, pe.PR_REOPENED, time.time(), "listed open at the same head")
+            del settled[ev["event_id"]]
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
                                            and not pe.is_ready_work(e)] + repairs)
         landing_repairs = pe.landing_repairs(settled, observed_heads)
@@ -11003,7 +11020,7 @@ def _drain_events(a, discovery=None) -> int:
             # before review-round caps, with no LLM job or respawn path.
             review_detail = {}
             from .forge_lifecycle import api as lifecycle_api
-            from .pr_auto_merge import ReviewRequired, capture_execution
+            from .pr_auto_merge import ClosedUnmerged, ReviewRequired, capture_execution
             execution = None
             if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
                     _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
@@ -11052,6 +11069,9 @@ def _drain_events(a, discovery=None) -> int:
                         pe.settle(a.root, ev, "admitted", time.time(), receipt,
                                   execution=execution.receipt(_state) if execution else None)
                     counts["admitted"] += 1
+                    continue
+                except ClosedUnmerged as error:
+                    _drain_event_pr_closed(a, pe, ev, label, counts, error)
                     continue
                 except ReviewRequired as error:
                     # Reuse review admission so replay, caps and stale-head
@@ -11130,6 +11150,9 @@ def _drain_events(a, discovery=None) -> int:
                     print("  " + receipt)
                 except Exhausted:
                     raise
+                except ClosedUnmerged as error:
+                    _drain_event_pr_closed(a, pe, ev, label, counts, error)
+                    continue
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
@@ -12304,6 +12327,15 @@ def _drain_event_review_awaited(a, pe, ev, label, refused, counts, why) -> None:
         pe.settle(a.root, ev, pe.REVIEW_AWAITED, time.time(), why)
 
 
+def _drain_event_pr_closed(a, pe, ev, label, counts, why) -> None:
+    """Settle an event whose PR is proved closed and unmerged at its own head.
+    `pe.closed_reopens` offers it again when the PR is open at that head."""
+    if not a.dry_run:
+        pe.settle(a.root, ev, pe.PR_CLOSED, time.time(), str(why))
+    counts["superseded"] += 1
+    print(f"  closed {label}: {why}; not offered again unless it reopens at this head")
+
+
 def _drain_event_hold_seconds(ev, start, end) -> float | None:
     """How long a GitHub PR carried a hold label in this window, or None when
     its label history cannot be read. Other events have no such history here."""
@@ -12582,25 +12614,26 @@ def _spawn_recover_launches(a) -> list[str]:
         name, panes = rec["name"], _panes(a)
         delivered = rec.get("turns") or (rec.get("delivery") or {}).get("state") == "verified"
         try:
-            if delivered and getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
-                # The agent has its job. Requeueing would do the work twice.
-                eph.run_begin(a.root, name)
-                eph.mark_live(a.root, name)
-                lines.append(f"{name}: launcher died after the job started; job kept")
-                continue
-            started = delivered or (rec.get("bound_haul") or {}).get("started")
-            ticket = None if started else eph.abandoned_ticket(a.root, rec)
-            if ticket is None:
-                _spawn_end(a, name, "failed", "job not started: "
-                           + (rec.get("launch_crash") or "its launcher died")
-                           if not started else "launcher and agent both died",
-                           "launcher died", detached=False, drain=False)
-                lines.append(f"{name}: launcher died -> ended as failed, not queued again")
-                continue
-            eph.teardown(a.root, name, requeue=ticket, session_exists=panes.exists,
-                         kill_session=lambda session, panes=panes: _spawn_kill_session(panes, session, root=a.root))
-            lines.append(f"{name}: {ticket['last_reason']}; {rec['job']} on {rec['item']} "
-                         f"is back in the queue as {ticket['id']}")
+            with eph.claim_teardown(a.root, name):
+                if delivered and getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
+                    # The agent has its job. Requeueing would do the work twice.
+                    eph.run_begin(a.root, name)
+                    eph.mark_live(a.root, name)
+                    lines.append(f"{name}: launcher died after the job started; job kept")
+                    continue
+                started = delivered or (rec.get("bound_haul") or {}).get("started")
+                ticket = None if started else eph.abandoned_ticket(a.root, rec)
+                if ticket is None:
+                    _spawn_end(a, name, "failed", "job not started: "
+                               + (rec.get("launch_crash") or "its launcher died")
+                               if not started else "launcher and agent both died",
+                               "launcher died", detached=False, drain=False)
+                    lines.append(f"{name}: launcher died -> ended as failed, not queued again")
+                    continue
+                eph.teardown(a.root, name, requeue=ticket, session_exists=panes.exists,
+                             kill_session=lambda session, panes=panes: _spawn_kill_session(panes, session, root=a.root))
+                lines.append(f"{name}: {ticket['last_reason']}; {rec['job']} on {rec['item']} "
+                             f"is back in the queue as {ticket['id']}")
         except (eph.Refused, OSError, ValueError) as error:
             # Another pass owns it, or its end is unproved: the record stays.
             lines.append(f"{name}: launcher died; not settled yet ({str(error)[:160]})")
@@ -13033,6 +13066,21 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None, reclaim=
     return CANNOT_TELL if problems else OK
 
 
+def _spawn_claimed(root, recs, busy, problems):
+    """Each job whose teardown is free, with that teardown claimed while the loop
+    body runs. A job that another process tears down is named in `busy`: its
+    mailbox stays unread, so the later pass repeats no landing and no comment."""
+    from . import ephemeral as eph
+    for rec in recs:
+        try:
+            with eph.claim_teardown(root, rec['name']):
+                yield rec
+        except eph.TeardownBusy as error:
+            busy.append(f"{rec['name']}: {error}; left to a later pass")
+        except (eph.Refused, OSError) as error:
+            problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
+
+
 def _spawn_reap_say(lines) -> None:
     for line in lines:
         print(f"  ephemeral: {line}", file=sys.stderr)
@@ -13044,7 +13092,7 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
     from .actor_identity import IdentityError
     import subprocess
     panes = _panes(a)
-    problems = []
+    problems, busy = [], []
 
     if not dry_run:
         _policy, reap_cfg = _spawn_verdict_policy(a)
@@ -13057,9 +13105,8 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
         jobs = eph.live(a.root)
         if orphan_budget_s is not None:
             print(f"  tend reap live_jobs={len(jobs)}", file=sys.stderr)
-        for rec in jobs:
-            if 'uid_binding' not in rec or rec['state'] == eph.ENDING:
-                continue
+        bound = [r for r in jobs if 'uid_binding' in r and r['state'] != eph.ENDING]
+        for rec in _spawn_claimed(a.root, bound, busy, problems):
             try:
                 state = job_launch.poll(a.root, rec)
                 result, cause = eph.apply_mailbox(a.root, rec['name'], state, time.time())
@@ -13190,7 +13237,8 @@ def _spawn_reap_pass(a, *, dry_run=False, orphan_budget_s=None) -> tuple[list[st
     if recovered:
         eph.kick_drain(a.root)
     from .submission_trace_retention import pane_snapshot
-    lines = recovered + eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
+    lines = busy + recovered + eph.reap(
+                     a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
                      orphan_budget_s=orphan_budget_s, rejection_over=_rejection_over(a))
     if not dry_run:

@@ -98,6 +98,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class TeardownBusy(Refused):
+    """Another process tears this job down now. Nothing was changed."""
+
+
 class UntrustedRecord(Refused):
     """A job's record fails its file checks, so nothing may act on what it says."""
 
@@ -8098,15 +8102,50 @@ def _retire_one(root: Path, path: Path, dry_run: bool, *, directory=False) -> st
         return f"kept (settings retirement uncertain: {type(error).__name__})"
 
 
+_TEARDOWNS = ContextVar("ephemeral_teardowns_claimed", default=frozenset())
+
+
 @contextmanager
-def _teardown_lock(root, name: str):
-    """Serialize two teardowns of ONE job without holding the ledger lock."""
+def _teardown_lock(root, name: str, *, wait=True):
+    """Serialize two teardowns of ONE job without holding the ledger lock.
+
+    Inside claim_teardown() of the same job the lock is already ours: a second
+    flock on a new descriptor would wait for this very process."""
+    key = (str(ledger_dir(root).resolve()), name)
+    if key in _TEARDOWNS.get():
+        yield
+        return
     with _lock_file(root, f".teardown-{name}.lock") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise TeardownBusy(f"another teardown of {name} is running") from None
+        token = _TEARDOWNS.set(_TEARDOWNS.get() | {key})
         try:
             yield
         finally:
+            _TEARDOWNS.reset(token)
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+@contextmanager
+def claim_teardown(root, name: str):
+    """The teardown lock for a pass over many jobs: TeardownBusy, never a wait.
+
+    One detached disposal held this lock for minutes, and the fleet pass waited
+    on it with every other job and the census behind it.
+    Claim before the first step of an ending, so that a busy job is left exactly
+    as it was. The kernel frees the lock however its owner ends, so the next pass
+    finishes what a dead owner left. A caller that must see the job gone (a stop,
+    a detached teardown, a slot release) calls teardown() and waits there.
+
+    A teardown() inside deletes no files: it would do so under this lock, which
+    it never holds for that on its own. They go here once the lock is free, and
+    in a reap_pass() later still."""
+    from . import discard
+    with _teardown_lock(root, name, wait=False), discard.later():
+        yield
+    discard.finish(root, name)
 
 
 def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
@@ -8968,6 +9007,27 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     except OSError as error:
         out.append(f'launch failure receipts: retention UNKNOWN ({type(error).__name__}); retained')
     from .terminal_verification import finalized
+
+    def settle(rec, verdict, cause):
+        """What `end` said, or None when this job is not this pass's to end."""
+        with ExitStack() as held:
+            try:
+                held.enter_context(claim_teardown(root, rec["name"]))
+            except TeardownBusy as busy:
+                out.append(f"{rec['name']}: {busy}; left to a later pass")
+                return None
+            except Refused:
+                pass    # an unsafe lock file: `end` meets it too and reports this one job
+            # An owner that finished after the listing leaves the lock free.
+            try:
+                current = read(root, rec["name"])
+            except _RECORD_ERRORS:
+                pass    # spoiled since the listing: `end` refuses it and names the recovery
+            else:
+                if not isinstance(current, dict) or current.get("state") != rec["state"]:
+                    return None
+            return end(rec["name"], verdict, cause) is not False
+
     for path, rec, error in list(_hot_records(root, False)):
         if error is not None or not isinstance(rec, dict):
             continue
@@ -8980,7 +9040,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         if rec.get("state") == DONE and not finalized(rec):
             out.append(f"{name}: final terminal verification pending")
             if not dry_run:
-                end(name, None, None)
+                settle(rec, None, None)
             continue
         if rec.get("state") not in (LAUNCHING, LIVE, ENDING):
             continue
@@ -9004,10 +9064,11 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             if _pane_at_risk(root, name):
                 out.append(f"{name}: reporter separation unproven; teardown deferred")
                 continue
-            out.append(f"{name}: finishing interrupted teardown")
-            if not dry_run:
-                if end(name, None, None) is False:
-                    out.append(f'{name}: termination unproven; retained')
+            settled = True if dry_run else settle(rec, None, None)
+            if settled is not None:
+                out.append(f"{name}: finishing interrupted teardown")
+            if settled is False:
+                out.append(f'{name}: termination unproven; retained')
             continue
         launching = (rec["state"] == LAUNCHING
                      and now - rec.get("spawned_at", 0) < LAUNCH_GRACE_S)
@@ -9047,7 +9108,10 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         if not cause:
             continue
         if not dry_run:
-            if end(name, verdict, cause) is False:
+            settled = settle(rec, verdict, cause)
+            if settled is None:
+                continue
+            if not settled:
                 out.append(f'{name}: termination unproven; retained')
                 continue
         out.append(f"{name}: {cause} -> reported to {rec['administrator']}, torn down")
