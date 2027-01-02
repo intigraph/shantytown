@@ -984,6 +984,14 @@ reads the file first: an older one refuses a file with an unknown key. Before go
 back to an older version, remove the key and cancel the tickets it queued. See
 [A finished held draft asks for its own review](ephemeral-agents.md#a-finished-held-draft-asks-for-its-own-review).
 
+`[ephemeral.haul_continuation]` is absent by default, and then nothing resumes. With
+exactly `authorized = true`, `haul`, `job` and `member` it lets one named, unstarted
+member of a yielded haul be queued once. An incomplete table or another key prevents
+configuration loading. Removing the table withdraws the authority, also for a ticket
+that still waits. An older version refuses a file with this table, so remove it before
+going back. See
+[Resume one member after a yield](ephemeral-agents.md#resume-one-member-after-a-yield).
+
 With `[ephemeral]` recruiting enabled (`recruit = true`), set
 `require_ready_label = "sprint-ready"` in `[ephemeral.pool]` to limit ranked
 refill to explicit tasks carrying that exact, case-sensitive label. The value

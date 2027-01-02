@@ -993,6 +993,66 @@ all remaining work is blocked. If another member can run, record the
 individual blocker and continue. A successful handoff ends the job once.
 It grants no additional budget and starts no successor.
 
+### Resume one member after a yield
+
+A yield starts no successor either. The remaining members go back to the board, and
+the recruiter takes only what its own filters admit. An operator can name one of them
+to resume by itself, once. This is off unless the table is there:
+
+```toml
+[ephemeral.haul_continuation]
+authorized = true
+haul = "example-group"
+job = "eph-task-example"     # the job whose yield left the member behind
+member = "example-two"
+```
+
+The entry is the whole authority. It covers that member after that job's yield and
+nothing else: no other member, no second attempt, no override. The queue drain decides
+it, and queues a ticket only when all of this is proved:
+
+| Fact | Evidence |
+|---|---|
+| the haul yielded and its finish was acknowledged | the job's ledger record, and `sd haul show` with the same job, state `handed-off` and reason `yield` |
+| the job released its slot | its record is torn down |
+| the finished work is published and held | the verified publication, its binding and the ending name one repository, pull request, branch and full head, and the hold was read back |
+| the member never started | the haul's record and its reported actuals |
+| the checkpoint is current | the newest `Haul checkpoint:` comment on the member is exactly the one this haul posted |
+| the more urgent work had its turn | the ticket the haul yielded to became a job that received its prompt. For a ready item without a ticket, a task job on that item did so after the yield |
+| nobody else has the member | no later job or ticket, no assignee, status `open`, no blocker, hold, parking label or later date |
+
+The ticket keeps the haul's repository, checkout, harness, track, requester and brief,
+and the member's own board priority. Its pull request opens with a hold. The haul's
+overrides, root grant and context window do not pass to it. Pool size, budget, pause,
+priority and every launch check apply as for any other ticket. The launch proves the
+authority, the checkpoint and the free member again. It drops the ticket if one of them
+changed and keeps it queued if one cannot be read.
+
+What is missing or unreadable is UNKNOWN: nothing is queued, the drain's log says why,
+and a later drain asks again. Three findings end the continuation for good, and
+`st agent spawn --list` shows the reason: another job or ticket took the member, the
+member is closed or has another checkpoint, or the delivery of the ticket is ambiguous.
+
+The ticket ID follows from haul, job, member and checkpoint. The ticket is saved beside
+the queue first and then moved into it. After a crash the saved file proves that nothing
+was queued, and its absence that the one move took place. If neither a ticket nor a job
+can then be found, st does not queue it again.
+
+Some conditions cannot be proved from the records st keeps. Each of these stays UNKNOWN,
+and a person submits the member by hand if it is still wanted:
+
+- A yield from before this version. The record did not name the work it yielded to,
+  only the prose of the report did.
+- A haul without a finished member. It publishes nothing, so there is no held publication.
+- A publication without a hold, or one whose hold was queued and never read back.
+- More urgent work that ran on another host, was dropped or was cancelled. This host's
+  ledger has no started job for it.
+- A haul from another host's ledger.
+
+If the haul's pull request has merged, the launch can refuse the member because its
+checkpoint links that pull request. That check is unchanged, and its override stays with
+a person.
+
 When the work is complete, publish the combined change and use the usual final
 `--report` without `--member` to end the job. The pull request lists completed
 titles. Private landing records carry their IDs. Each completed member gets
@@ -3641,6 +3701,7 @@ unattended = false          # keep approval prompts; omission inherits the admin
 require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
+# [ephemeral.haul_continuation] names one member to resume after a yield; absent = off
 review_handoff = false      # a finished task job asks for the review of its held draft
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)

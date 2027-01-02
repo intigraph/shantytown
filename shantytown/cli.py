@@ -7446,7 +7446,7 @@ def _cmd_haul(a):
 
 
 def _haul_ticket(a, routes, live, others, queue, reserved, level):
-    """What the queue says about ending a haul: (rank text, yield), or None.
+    """What the queue says about ending a haul: (rank text, yield[, ticket id]), or None.
 
     Tickets are never counted as taken slots here. Subtracting them made every full
     pool with a waiting ticket look full after the haul too, so no haul could yield."""
@@ -7462,20 +7462,20 @@ def _haul_ticket(a, routes, live, others, queue, reserved, level):
                 states[key] = _spawn_item_state(a, key)
             if states[key] == "open" or (states[key] == "closed"
                                          and (ticket.get("despite_blocker") or "").strip()):
-                return key
+                return key, ticket["id"]
             if states[key] not in ("closed", "missing"):
                 raise ValueError("ticket item state UNKNOWN")
             # The drain drops this ticket. A full pool keeps it queued until then.
 
-    if key := first(live):
-        return key + " free slot", False
-    if key := first(others):
-        return key, True
+    if found := first(live):
+        return found[0] + " free slot", False
+    if found := first(others):
+        return found[0], True, found[1]
 
 
 def _haul_challenger(a, cfg, policy, tracker, rec, following):
-    """(rank text for the report line, whether this haul yields), or None when
-    nothing outranks the next member."""
+    """(rank text for the report line, whether this haul yields[, for which ticket]),
+    or None when nothing outranks the next member."""
     from functools import cache
     from types import SimpleNamespace
     from . import ephemeral as eph, feed_check, investigate_alert, recruit
@@ -8441,6 +8441,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             from .work_item import exact
             review_handoff.recheck(req, _gh_json, lambda item: exact(_tracker(a), item))
             pr_recruit = {"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
+        from . import haul_continuation
+        if haul_continuation.FIELD in (ticket or {}):
+            import dataclasses
+            haul_continuation.recheck(a.root, ticket, lambda: _spawn_reader(a))
+            # The job record keeps the id, so a restart finds the launch by it.
+            req = dataclasses.replace(req, request_id=ticket["request_id"])
         if pr_recruit is not None:
             # A Chaski PR-event job (fh6 attribution ruling): the record names
             # requester chaski, its condition and the triggering event id. The
@@ -12876,6 +12882,43 @@ def _drain_review_handoffs(a, policy) -> None:
         print(f"  review handoff: UNKNOWN ({type(error).__name__}); nothing queued", file=sys.stderr)
 
 
+def _drain_haul_continuation(a, policy) -> None:
+    """Queue the one member an operator named to resume after a yield (haul_continuation).
+
+    Before the tickets are claimed, like the review handoffs. It only adds a ticket:
+    slots, budgets, holds and priorities decide about it as about every other."""
+    from . import ephemeral as eph, haul_continuation, queue_priority
+
+    def build(rec, item, at):
+        req = eph.Request(job="task", item=item.id, repo=rec["repo"], forge=rec["forge"],
+                          harness=rec["harness"], track=rec.get("track"),
+                          checkout=rec.get("checkout") or rec.get("worktree_of"))
+        eph.validate(req)
+        if refusal := _spawn_checkout_refusal(req):
+            raise eph.Refused(refusal)
+        # The haul's own requester. The overrides and the root grant of that launch
+        # were given for the haul and do not pass to another job.
+        ticket = eph.ticket_for(req, harness=rec["harness"], priority=item.priority,
+                                requester=rec["spawned_by"], now=time.time())
+        ticket.update(rank=getattr(item, "rank", None), hold=True, hold_details=rec.get("hold_details"))
+        if rec.get("task_brief"):
+            ticket["task_brief"] = rec["task_brief"]
+        return queue_priority.place(ticket, item.priority, at)
+
+    if policy.haul_continuation is None:
+        return
+    try:
+        pool = eph.pool_state(a.root)
+        line = haul_continuation.advance(
+            a.root, tracker=lambda: _tracker(a), build=build,
+            hold=(eph.pool_refusal(pool) if pool["draining"] else
+                  "the pool is off" if policy.max_agents <= 0 else ""))
+    except Exception as error:  # noqa: BLE001 - one continuation never stops the queue
+        line = f"UNKNOWN ({type(error).__name__})"
+    if line:
+        print(f"  haul continuation: {line}", file=sys.stderr)
+
+
 def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     """Drain the queue; if the host holds what is left, leave a waiter behind.
 
@@ -12915,6 +12958,7 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
         _sweep_alert_tickets(a)
         if not host_error:
             _drain_review_handoffs(a, policy)
+            _drain_haul_continuation(a, policy)
     if a.dry_run:
         holders = eph.slot_holders(eph.live(a.root))
         free = max(0, policy.max_agents - len(holders))
