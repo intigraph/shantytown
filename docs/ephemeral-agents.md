@@ -1926,6 +1926,25 @@ one live notice attempt. Uncertain submissions are never resent. An unverified s
 queued once in a fresh pane, ahead of its priority peers. A second unverified
 submission ends terminally. The original pane never receives a second body.
 
+**Repeated composer refusals.** After two consecutive queued startups on the
+same harness refuse input before Enter because of the composer, the drain
+leaves that harness's remaining tickets in place and alerts the administrator
+once. Other harnesses continue. Automatic tickets on those harnesses cannot
+reserve a slot on the held harness ahead of a direct recovery job.
+Recruitment skips the held harness. Its pending tickets still prevent duplicate
+work but use no slots. Existing claims and running jobs still count.
+The hold survives restarts and gives no credit
+against the queue age limit. Inspect the composer and start a real job directly
+on the affected harness through normal admission. Verified startup clears the
+hold. The next drain uses the usual queue order. Clearing the hold does not
+replay failed jobs.
+
+If saving the hold or its release fails, the launcher reports `queue startup
+guard UNKNOWN` and stops the drain. It still ends an unfed pane or marks a
+verified job live. A separate marker keeps the affected harness paused if the
+ledger can still create it. Check storage and the live jobs before starting
+another job directly. A verified start with working storage clears the marker.
+
 **Pane without its own scope.** With MCP limits enabled, a launch is refused
 while its pane still shares a systemd scope. st keeps the pane and waits up to
 15 seconds for the scope. Nothing has been typed by then, so after that st
@@ -2240,7 +2259,10 @@ general and P0-only slots after all pending claims. Each queued ticket is
 checked independently against live jobs and only the claims ahead of it in
 drain order. An urgent ticket can therefore fit even when a lower-priority
 claim takes the last slot in the totals. The check also accounts for delays,
-item waits and harness and job caps. Several tickets may fit the same slot.
+item waits, harness and job caps, and startup holds. A ticket on a held
+harness stays blocked even at P0. Automatic tickets on other harnesses
+cannot count a held destination as available. If startup holds cannot be
+read, status reports capacity as UNKNOWN. Several tickets may fit the same slot.
 Launch checks still apply.
 Recruitable room also accounts for queued work and the explicit reserve.
 With ranked recruitment enabled, status breaks that total into ordinary
