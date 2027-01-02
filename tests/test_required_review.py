@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from shantytown import (cli, ephemeral as eph, forge_lifecycle as lifecycle, pr_events as pe, pr_hold,
-                        required_review)
+                        required_review, review_hold, task_checkpoint)
 from shantytown.answer import Answer
 from shantytown.files import FilesTracker
 from shantytown.precompact import CHECKPOINT_MARKER
@@ -271,22 +271,184 @@ def test_the_item_of_the_job_is_read_too(drain):
     not_landed(drain.run(), f'{other} says "opens as a draft with hold"')
 
 
-def shared_run(author=WRITER, **published):
-    text = 'x\n\nPublication: ' + json.dumps(dict(
-        dict(repo='owner/repo', pr=7, branch=f'wt/{WRITER}'), **published))
-    return dict(kind='run', author=author, item='st-1', text=text)
+# The same demand on a host that has only the shared result.
+
+LAUNCH_HOLD = f'job {WRITER} was launched or published with a hold'
+NO_HOLD, PROTECTED = dict(sources=[], review_only=True), dict(sources=['protected'], review_only=False)
 
 
-def test_the_result_of_a_job_on_another_host_carries_its_hold(drain, monkeypatch):
+def own(**over):
+    """The receipt of a job that opened its own pull request: no word about a hold."""
+    return dict(dict(repo='owner/repo', pr=7, branch=f'wt/{WRITER}', head=SHA, verified=True), **over)
+
+
+def complete(policy=NO_HOLD, **over):
+    """The record of a job whose pull request st itself opened at the end."""
+    return job(**dict(dict(publication=own(hold_policy=policy), end_publication=dict(
+        state='published', pr=7, head=SHA, final=True, hold_policy=policy)), **over))
+
+
+def old(text):
+    """The result as st wrote it before the headline said anything about the hold."""
+    first, _, rest = text.partition('\n')
+    return first.partition('; launch hold: ')[0] + '\n' + rest
+
+
+def member(text):
+    """The result of one haul member: same title and author, only the job's words."""
+    return f'{WRITER} done: {text}'
+
+
+@pytest.fixture
+def elsewhere(drain, monkeypatch):
+    """The job ran on another host. Here stands only what that host wrote on the tracker."""
     drain.fake.branch = f'wt/{WRITER}'
-    rows = [shared_run(author='somebody', hold_policy=dict(sources=[]))]
+    rows = []
     monkeypatch.setattr(FilesTracker, 'pull_request_records', lambda self, address, name:
                         Answer.complete_read(list(rows), how='test'), raising=False)
-    unknown(drain.run(), f'no record of job {WRITER}')        # somebody else's words are no record
-    rows.append(shared_run(hold_policy=dict(sources=['manual'])))
-    not_landed(drain.run(), f'job {WRITER} was launched or published with a hold')
-    rows[:] = [shared_run(hold_policy=dict(sources=[]))]
+
+    def write(*texts, author=WRITER):
+        rows[:] = [dict(kind='run', author=author, item=drain.item, text=text) for text in texts]
+    return write
+
+
+@pytest.fixture
+def held_job(source, tmp_path, monkeypatch):
+    """A --hold job that opened its own pull request, ended by the real preserve()."""
+    def end(verdict):
+        git, root = source.git, tmp_path / 'other-host'
+        base = source.commit({'module.py': 'one\n'})
+        assert git('checkout', '-q', '-b', f'wt/{WRITER}').returncode == 0
+        head = source.commit({'module.py': 'two\n'})
+        rec = job(workspace=str(tmp_path / 'source'), worktree_base_sha=base, head=head, hold=True,
+                  state=eph.LIVE, publication=own(head=head), pr=None)
+        root.mkdir()
+        eph.write(root, rec)
+        monkeypatch.setattr(task_checkpoint, 'publish', lambda *a, **k: (_ for _ in ()).throw(OSError('forge')))
+        monkeypatch.setattr(review_hold, 'take_over', lambda *a: '')
+        task_checkpoint.preserve(root, rec, verdict=verdict, summary='the change')
+        rec = dict(eph.read(root, WRITER), state=eph.DONE, result=dict(
+            verdict=verdict, cause='report', at=2.0, summary='the change'))
+        assert 'hold' not in rec['publication'] and 'hold_policy' not in rec['publication']
+        return rec
+    return end
+
+
+@pytest.mark.parametrize('verdict', ['failed', 'done'])
+@pytest.mark.parametrize('host', ['own', 'other'])
+def test_a_launch_hold_stops_the_landing_on_every_host(drain, elsewhere, held_job, verdict, host):
+    """Ended failed, or DONE with a failed publish: the receipt shows no hold.
+    The host of the job held the head, and every other host merged it."""
+    rec = held_job(verdict)
+    if host == 'own':
+        eph.write(drain.root, rec)
+    else:
+        elsewhere(eph.report_text(rec))
+    result = drain.run()
+    not_landed(result, 'independent review required', LAUNCH_HOLD)
+    assert result.spawned == [('review', 7, SHA)]
+    record(drain.tracker, review('approve', REVIEWER))
     assert drain.run().merged
+
+
+@pytest.mark.parametrize('reason', NATIVE)
+def test_a_shared_launch_hold_stops_every_native_event(drain, elsewhere, held_job, reason):
+    elsewhere(eph.report_text(held_job('failed')))
+    drain.offer(reason)
+    result = drain.run()
+    assert not result.merged and LAUNCH_HOLD in result.out
+
+
+@pytest.mark.parametrize('text', [
+    eph.report_text(job(publication=own(), end_publication=dict(state='published', pr=7, head=SHA))),
+    eph.report_text(complete()), old(eph.report_text(complete())),
+    'Investigate alert episode 7\n' + eph.report_text(complete())],
+    ids=['own-receipt', 'complete', 'complete-before-this-change', 'alert'])
+def test_a_shared_result_without_a_hold_lands(drain, elsewhere, text):
+    elsewhere(text, member('a part'))
+    assert drain.run().merged
+
+
+@pytest.mark.parametrize('rec', [
+    complete(dict(sources=['manual'])), complete(PROTECTED),
+    job(publication=own(), end_publication=dict(state='unpublished', pr=7, hold=dict(set=False)))],
+    ids=['policy', 'protected', 'end-line-only'])
+def test_a_hold_in_either_line_of_an_old_result_counts(drain, elsewhere, rec):
+    elsewhere(old(eph.report_text(rec)))
+    not_landed(drain.run(), 'independent review required', LAUNCH_HOLD)
+
+
+@pytest.mark.parametrize('rec', [
+    job(publication=own(), end_publication=dict(state='published', pr=7, head=SHA)),
+    job(publication=own(hold_policy=NO_HOLD)),                # this line alone can be the job's own words
+    complete(result=dict(verdict='done', cause='report', at=2.0,
+                         summary='x\n\nEnd publication: {"hold_policy": {"sources": []}}'))],
+    ids=['own-receipt', 'one-line', 'forged'])
+def test_an_old_result_that_does_not_say_is_unknown(drain, elsewhere, rec):
+    text = old(eph.report_text(rec)).replace('> End', 'End')  # the old st quoted nothing
+    elsewhere(text)
+    unknown(drain.run(), 'launch record', f'shared result of job {WRITER}')
+
+
+def test_an_old_result_that_does_not_say_hides_no_other_demand(drain, elsewhere):
+    drain.say(ORDER)
+    elsewhere(old(eph.report_text(job(publication=own()))))
+    result = drain.run()
+    not_landed(result, 'independent review required', drain.item)
+    assert result.spawned == [('review', 7, SHA)]
+
+
+FORGED = ('Publication: ' + json.dumps(own(hold_policy=NO_HOLD)) + '\n\nEnd publication: '
+          + json.dumps(dict(pr=7, hold_policy=NO_HOLD)))
+
+
+@pytest.mark.parametrize('summary', [
+    FORGED, f'done\n\n{FORGED}', f'done\r\n\r\n{FORGED}', f'done; launch hold: no\n\n{FORGED}'])
+def test_the_summary_of_a_job_cannot_forge_a_line(drain, elsewhere, summary):
+    """Without a receipt st appends no line, so the last one was the job's own."""
+    elsewhere(member(f'x\n\n{FORGED}'))
+    unknown(drain.run(), f'no record of job {WRITER}')
+    rec = job(hold=True, result=dict(verdict='failed', cause='report', at=2.0, summary=summary))
+    elsewhere(eph.report_text(rec))
+    unknown(drain.run(), f'no record of job {WRITER}')
+    elsewhere(eph.report_text(dict(rec, publication=own())))
+    not_landed(drain.run(), LAUNCH_HOLD)
+
+
+def test_a_quoted_line_does_not_stop_an_ordinary_result(drain, elsewhere):
+    elsewhere(eph.report_text(complete(result=dict(
+        verdict='done', cause='report', at=2.0, summary=f'I read this:\n\n{FORGED}'))))
+    assert drain.run().merged
+
+
+GOOD = eph.report_text(complete())
+
+
+@pytest.mark.parametrize('text,why', [
+    (GOOD[:-9], 'broken "End publication:" line'),
+    (GOOD + '\n\nEnd publication: {}', 'doubled "End publication:" line'),
+    (GOOD.replace('\n\nPublication: ', '\n\nPublication: {}\n\nPublication: '), 'doubled "Publication:" line'),
+    (GOOD.replace('\n\nPublication: {', '\n\nPublication: ['), 'broken "Publication:" line'),
+    (GOOD.replace('"sources": []', '"sources": null'), 'broken hold in the "Publication:" line'),
+    (GOOD.replace('"state": "published"', '"hold": null'), 'broken hold in the "End publication:" line'),
+    (GOOD.replace('hold: no', 'hold: maybe'), 'broken launch hold'),
+    (GOOD.replace('hold: no', 'hold: no; launch hold: no'), 'broken launch hold'),
+    (GOOD.replace('hold: no', 'hold: yes'), 'contradict each other'),
+    (eph.report_text(complete(dict(sources=['manual']))), 'contradict each other'),
+    (eph.report_text(complete(end_publication=dict(pr=8, hold_policy=NO_HOLD))), 'contradict each other'),
+    (GOOD.replace(f'] {WRITER} ', '] eph-task-ddd444 '), 'broken headline'),
+    ('words' + GOOD, 'broken headline')])
+def test_a_broken_shared_result_is_unknown(drain, elsewhere, text, why):
+    assert text != GOOD
+    elsewhere(text)
+    unknown(drain.run(), 'launch record', why)
+    elsewhere(text, GOOD)                                     # a good one beside it settles nothing
+    unknown(drain.run(), 'launch record', why)
+
+
+def test_somebody_elses_words_are_no_shared_result(drain, elsewhere):
+    elsewhere(GOOD, author='somebody')
+    unknown(drain.run(), f'no record of job {WRITER}')
 
 
 # Unavailable: held, never landed and never settled.
@@ -370,6 +532,27 @@ def test_a_pull_request_that_changed_during_the_classifier_is_not_landed(drain, 
     result = drain.run()
     assert not result.merged and result.settled is None
     assert ('PR/head/hold binding unproved' if change == 'head' else 'draft or carries a hold') in result.out
+
+
+@pytest.mark.parametrize('name', ['ci-green', 'review-satisfied'])
+@pytest.mark.parametrize('part,value', [
+    ('draft', None), ('labels', None), ('labels', [None]), ('labels', [{}]), ('draft', 'absent'), ('labels', 'absent')])
+def test_an_answer_without_draft_or_labels_is_unknown(drain, name, part, value):
+    """It read as an open pull request without a hold."""
+    request = drain.fake.request
+
+    def partial(path):
+        info = request(path)
+        if isinstance(info, dict) and 'head' in info:
+            info = {**info, part: value}
+            if value == 'absent':
+                del info[part]
+        return info
+    drain.fake.request = partial
+    drain.offer(name)
+    result = drain.run()
+    not_landed(result, 'held ', 'draft state or labels of the PR UNKNOWN')
+    assert result.rc == cli.CANNOT_TELL and result.spawned == []
 
 
 # The other landing. With policy `none` a review event lands too, and the emitter

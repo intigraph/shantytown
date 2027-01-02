@@ -93,7 +93,7 @@ def test_github_refuses_forgejo_digest():
 
 def pull():
     repo = {'full_name': 'owner/repo'}
-    return dict(number=7, state='open', head=dict(sha=SHA, repo=repo), base=dict(repo=repo))
+    return dict(number=7, state='open', draft=False, labels=[], head=dict(sha=SHA, repo=repo), base=dict(repo=repo))
 
 
 def test_forge_identity_and_replay(tmp_path):

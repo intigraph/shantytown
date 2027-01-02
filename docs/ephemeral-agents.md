@@ -2866,7 +2866,10 @@ incomplete, the original stays open.
     repository without that file protects no path here, whatever the path is.
   - The job of the branch, or a job on this host that worked on the pull request,
     was launched or published with a hold. Its record keeps that when the label or
-    the draft state was lost. The result on the tracker carries it between hosts.
+    the draft state was lost. The result on the tracker carries it between hosts:
+    its first line ends with `launch hold: yes` or `launch hold: no`, and its
+    `Publication:` and `End publication:` lines show a hold set later. st quotes
+    (`> `) such a line in the job's own summary, so a job cannot write one.
   - The title, text, acceptance criteria or a comment of the work item asks for a
     pull request that opens with a hold, or says "only after an independent review"
     or "not merged before (without, until) an independent review". Automatic
@@ -2875,7 +2878,10 @@ incomplete, the original stays open.
   **Required and not there:** no merge. The drain starts the review as it does for a
   GitHub head without one, under the usual caps, and offers the landing again.
   **UNKNOWN:** one of these could not be read, a branch named after a job has no
-  record of that job, or the recorded reviews could not be read. The landing prints
+  record of that job, or the recorded reviews could not be read. So is a shared
+  result whose lines are broken, doubled or contradict each other, and one from an
+  older st that does not say whether the launch had a hold. In that older form only
+  a `hold_policy` in the `End publication:` line answers it. The landing prints
   `held` with what could not be read, settles nothing, starts no review, and the
   drain exits 2. Repair that read, or let a review job approve the head. When
   everything was read and nothing requires a review, the head lands as before.
@@ -2890,8 +2896,8 @@ incomplete, the original stays open.
   recorded APPROVE proves the review.
 - **Last look.** Every Forgejo landing, by an event or by an APPROVE, asks all of
   this again right before it runs the execute, in this order: classifier currency,
-  the recorded reviews, the pull request (a moved head, a draft or a hold label
-  stops it), the required review, then the pull request and the operator hold files
+  the recorded reviews, the pull request (a moved head, a draft, a hold label, or
+  an answer without draft state or labels stops it), the required review, then the pull request and the operator hold files
   once more. If the base moved, its new list of protected paths is fetched first.
   The holds come last because the other reads take time in which one can be set.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets

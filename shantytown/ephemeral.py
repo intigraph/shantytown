@@ -7327,9 +7327,21 @@ def report_head(rec: dict) -> str:
     return head
 
 
+def launch_hold(rec: dict) -> str:
+    """What the headline of a shared result says about the launch, or "".
+
+    Another host sees only that result. A --hold job that opened its own pull
+    request and then failed left no word of the hold in it, and that host merged
+    the head unreviewed. On the headline, because only st writes there."""
+    return f"; launch hold: {'yes' if rec.get('hold') is True else 'no'}" if source_job(rec) else ""
+
+
 def report_text(rec: dict) -> str:
     r = rec["result"]
-    text = report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    # The job's own words must not look like a line that st appends below: when
+    # st had none to append, the job's line was the last one and was believed.
+    summary = re.sub(r"(?m)(^|(?<=\r))(?=(?:Publication|End publication): )", "> ", r["summary"] or "")
+    text = report_head(rec) + launch_hold(rec) + ("\n\n" + summary if summary else "")
     if mini := rec.get('mini_outcome'):
         text += '\n\nMini lifecycle: ' + json.dumps(mini, sort_keys=True)
     if diagnostic := rec.get('exit_diagnostics'):

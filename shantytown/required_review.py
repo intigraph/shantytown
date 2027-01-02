@@ -81,28 +81,85 @@ def _held(name, *publications, hold=False):
     return ''
 
 
-def _launch(ev, branch, records, rows):
-    """(reason, items) from the job records of this host and the shared results.
+#: The headline of ephemeral.report_text, alone on its line and written by st.
+_RUN = re.compile(r'(?:Investigate alert episode [^\n]*\n)?(\[ephemeral [^\n]*?\] (\S+) \([^()\n]*\): [^\n]*)')
+_LAUNCH_HOLD = '; launch hold: '
+_SILENT = 'it does not say whether the launch had a hold'
 
-    Raises Unread when the branch belongs to a job and neither has that job:
-    what its launch asked for is then not known here."""
-    writer, found, reason, items = pr_events.job_of_branch(branch), False, '', []
+
+def _line(text, label):
+    """The one object st appended under this label, or {} without such a line."""
+    found = text.split(f'\n\n{label}: ')[1:]
+    if not found:
+        return {}
+    try:
+        value = json.loads(found[0].split('\n', 1)[0])
+    except ValueError:
+        value = None
+    if len(found) > 1 or not isinstance(value, dict):
+        raise Unread(f'{"doubled" if len(found) > 1 else "broken"} "{label}:" line')
+    policy = value.get('hold_policy', {'sources': []})
+    sources = policy.get('sources') if isinstance(policy, dict) else None
+    if (not isinstance(value.get('hold', {}), dict) or not isinstance(sources, list)
+            or any(not isinstance(source, str) for source in sources)):
+        raise Unread(f'broken hold in the "{label}:" line')
+    return value
+
+
+def _shared_hold(writer, text):
+    """Why the shared result of this job demands a review, or ''; Unread when it
+    does not say, or when its lines are broken, doubled or contradict each other."""
+    head = _RUN.match(text)
+    if not head or head[2] != writer:
+        raise Unread('broken headline')
+    _, said, value = head[1].partition(_LAUNCH_HOLD)
+    if said and value not in ('yes', 'no'):
+        raise Unread('broken launch hold')
+    lines = [_line(text, label) for label in ('Publication', 'End publication')]
+    answers = {bool({'manual', 'decision'} & set(row['hold_policy']['sources']))
+               for row in lines if 'hold_policy' in row}
+    answers |= {value == 'yes'} if said else set()
+    if len(answers) > 1 or len({row['pr'] for row in lines if row.get('pr') is not None}) > 1:
+        raise Unread('its lines contradict each other')
+    reason = _held(writer, *lines, hold=value == 'yes')
+    # A result without a launch hold is from an older st. Its "Publication:" line
+    # can be the job's own words. Nearly every ending of a task appends an "End
+    # publication:" line, so a second one shows there as doubled.
+    if not reason and not said and 'hold_policy' not in lines[1]:
+        raise Unread(_SILENT)
+    return reason
+
+
+def _launch(ev, branch, records, rows):
+    """(reason, items, unread) from the job records of this host and the shared results.
+
+    `unread` says why the launch is UNKNOWN: a shared result that does not answer,
+    or a branch of a job that neither place has. It hides no demand and no item."""
+    writer, found, reason, items, unread = pr_events.job_of_branch(branch), False, '', [], ''
     for rec in records:
         found = found or rec.get('name') == writer
         items.append(rec.get('item'))
         reason = reason or _held(rec['name'], rec.get('publication') or {}, rec.get('end_publication') or {},
                                  hold=pr_hold.wanted(rec))
     for row in rows:
-        if row['kind'] != 'run' or not pr_events._binds(ev, branch, row):
+        # A haul member's result has the same title and author. It starts with the
+        # job's name, holds only the job's own words and answers nothing.
+        if row['kind'] != 'run' or row['author'] != writer or row['text'].startswith(f'{writer} '):
             continue
-        found = True
-        items.append(row['item'])
-        # _binds has proved that this line is there and is an object.
-        published = json.loads(row['text'].rpartition('\n\nPublication: ')[2].split('\n', 1)[0])
-        reason = reason or _held(writer, published)
-    if writer and not found and not reason:
-        raise Unread(f'no record of job {writer}, whose branch this is, on this host or on the tracker')
-    return reason, [item for item in items if item]
+        bound = pr_events._binds(ev, branch, row)
+        try:
+            demand = _shared_hold(writer, row['text'])
+        except Unread as error:
+            if bound or str(error) != _SILENT:
+                unread = unread or f'shared result of job {writer}: {error}'
+            demand = ''
+        if bound:
+            found = True
+            items.append(row['item'])
+            reason = reason or demand
+    if writer and not found:
+        unread = unread or f'no record of job {writer}, whose branch this is, on this host or on the tracker'
+    return reason, [item for item in items if item], '' if reason else unread
 
 
 def _item(tracker, item):
@@ -159,8 +216,10 @@ def state(ev, info, *, git, mode, records, tracker, approving=None):
     needed.append(ask('repository review policy', mode))
     if git:
         needed.append(ask('protected paths', lambda: _paths(git, info)))
-    reason, items = ask('launch record', launch, ('', []))
+    reason, items, silent = ask('launch record', launch, ('', [], ''))
     needed.append(reason)
+    if silent:
+        unread.append(f'launch record ({silent})')
     for item in dict.fromkeys([ev.get('item'), *items]):
         if item:
             needed.append(ask(f'work item {item}', lambda item=item: _item(tracker(), item)))
