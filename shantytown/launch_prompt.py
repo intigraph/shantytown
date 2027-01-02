@@ -32,8 +32,10 @@ CONSTANTS = (
     "alert_triage_job.CONTRACT", "job_context.COMMENTS_UNREAD", "stale_draft.FINISH_TASK",
     "review_scope.IN", "review_scope.OUT", "read_only_job.VERDICTS", "ephemeral.ROOT_REFUSED",
     "ephemeral.ROOT_STOP", "job_ssh.START_TEXT", "entities_used.BRIEF",
+    "refused_steps.REFUSED_STEP", "refused_steps.WRITE_FILES",
 )
 WRITERS = (
+    "cli._spawn_job_prompt", "refused_steps.start_text",
     "cli._spawn_prompt_text", "cli._spawn_main_red_prompt", "ephemeral.prompt",
     "ephemeral.report_args", "ephemeral.report_instruction", "ephemeral.report_file",
     "ephemeral.task_pr_metadata", "ephemeral._bounds_prompt", "ephemeral._item_block",

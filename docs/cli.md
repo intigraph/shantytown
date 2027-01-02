@@ -1305,6 +1305,25 @@ A task launched with `--read-only` can inspect a red default branch or an item
 with a merged PR link without an override, including after a queue wait. A
 brief alone cannot select this mode. Omit `--pr` for a post-merge check.
 
+`--read-only` refuses to launch when the brief orders a command that such a job is
+denied, such as `git merge`, `git commit`, `git push`, `gh pr create` or `sd update`.
+The refusal names the command and the sentence. The commands come from the list in
+`shantytown/read_only_job.py`; merging, pushing, committing, cherry-picking and
+tagging are also found as plain words ("merge main into the branch"). A brief that
+forbids such a command, or only mentions it, still launches. The check reads
+prose, so it can miss an order; the job is then refused the command as before.
+A queued job and a retry are checked again when they launch.
+
+The start text of every job says what to do about a refused step: do not do it
+another way, go on with other work, name it in the result under the heading
+`REFUSED` and leave the decision to the lead. The notice to the lead then ends with a
+line such as `REFUSED: 2 entries, first: git push origin main`, also when the notice is
+cut or only points to an evidence item. Messages that st signs (the line typed into a
+pane and the notice bundle) give the number only, because the entry is the job's own
+text. `REFUSED: none` adds nothing, and a section st cannot read is named as such. Jobs that
+change source are also told to write files with their file tool from the start, not with
+a shell here-document.
+
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,
 `--despite-red-base`, `--despite-landed` and `--despite-done`. `--despite-landed`

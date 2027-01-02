@@ -542,6 +542,7 @@ def needs_decision(rec, recorded):
 def result(root, policy, routes, recipient, rec, recorded):
     from .ephemeral import reported_pr_head
     from .job_evidence import authorship_failure
+    from .refused_steps import notice
     verdict = rec["result"]["verdict"]
     repo, pr, head = reported_pr_head(rec)
     target = f"{repo}#{pr}" if pr else "PR —"
@@ -553,6 +554,8 @@ def result(root, policy, routes, recipient, rec, recorded):
         line += " (authorship UNKNOWN)"
     if rec.get("review_capped"):
         line += " (review cap reached)"
+    if refused := notice(rec, words=False):
+        line += f" ({refused})"
     if evidence := (rec.get("report_evidence") or {}).get("item"):
         if recorded:
             line += f" evidence {evidence}"
