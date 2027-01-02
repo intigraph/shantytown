@@ -1863,7 +1863,8 @@ def validate(req: Request) -> None:
                       "or route it through an item carrying chaski's work request")
     if req.request_id is not None and not re.fullmatch(r"[0-9a-f]{64}", req.request_id):
         raise Refused("request_id must be chaski's 64-hex work request id")
-    if req.recruit is not None and not (
+    from .review_handoff import attributed
+    if req.recruit is not None and not attributed(req) and not (
             isinstance(req.recruit, dict) and set(req.recruit) == {"requester", "source"}
             and req.recruit["requester"] == "chaski"
             and isinstance(req.recruit["source"], str)
@@ -3413,8 +3414,10 @@ def kick_drain(root, *, source=None, slot_released=False) -> bool:
     ([ephemeral] recruit): that drain fills the freed slot from ranked ready
     work. Before, an empty queue returned here and the slot sat idle until a
     human spawned into it."""
+    from . import review_handoff
     if (not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root)
-            and not slot_released and not abandoned_launches(root)):
+            and not slot_released and not abandoned_launches(root)
+            and not review_handoff.waiting(root, time.time())):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
@@ -7280,6 +7283,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 from .publication_binding import recover
                 recover(root, rec)
             request_settle(rec)
+            from . import review_handoff
+            review_handoff.capture(root, rec, now)
             if failed_start and not (duplicate and cause == "launch refused"):
                 from . import startup_alert
                 startup_alert.stage_job(root, rec)
@@ -7467,8 +7472,9 @@ def lifecycle_route(rec: dict) -> str | None:
     if rec.get("review_capped") or rec.get("lifecycle_refusal"):
         return TO_LEAD
     # "elsewhere": a review-only host approved; nothing here lands it, so a
-    # lead must hand it to the landing host or it stays open unseen.
-    if (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"):
+    # lead must hand it to the landing host or it stays open unseen. "held": an
+    # approve that leaves draft and hold for a person, who has to hear of it.
+    if (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere", "held"):
         return TO_LEAD
     verdict = (rec.get("result") or {}).get("verdict")
     if verdict == "blocked":
@@ -9197,7 +9203,8 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
                      f" ({res.get('cause', '?')}) · worktree {latest_teardown(r)}")
     # Not cut to `recent`: a write that keeps failing outlives the newest jobs.
     from .job_item_status import line as status_line
-    lines += [text for r in recs if (text := status_line(r))]
+    from .review_handoff import line as handoff_line
+    lines += [text for r in recs for text in (status_line(r), handoff_line(r)) if text]
     return lines
 
 

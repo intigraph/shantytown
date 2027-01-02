@@ -5670,7 +5670,11 @@ def _spawn_land_approval(a, rec, head, *, review_job=None):
     if providers.for_record(rec).native_landing:
         from .forge_lifecycle import land
         return land(rec["repo"], rec["pr"], head)
-    return _spawn_auto_merge(a, rec["repo"], rec["pr"], head, review_job=review_job, approval=rec)
+    from . import review_handoff
+    if kept := review_handoff.landing_held(rec, _gh_json):
+        return "held", kept
+    return _spawn_auto_merge(a, rec["repo"], rec["pr"], head, review_job=review_job,
+                             approval=None if review_handoff.dispatched(rec) else rec)
 
 
 def _spawn_land_queued_approval(a, name, problems) -> str:
@@ -5878,8 +5882,9 @@ def _spawn_disarm_changes(rec, *, gh=None, run=None, root=None, head=None):
 def _spawn_release_own_hold(root, rec, head, *, gh=None, run=None):
     """An approve at the current head removes only the hold st itself set."""
     import subprocess
-    from . import review_hold
-    if providers.for_record(rec).native_landing:
+    from . import review_handoff, review_hold
+    # A review nobody asked for lifts no hold, st's own included.
+    if providers.for_record(rec).native_landing or review_handoff.dispatched(rec):
         return [], ""
     note, problem = review_hold.release(root, rec, head, gh=gh or _gh_json,
                                         run=run or subprocess.run)
@@ -8353,6 +8358,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           and ticket["recruit"].get("requester") == "chaski"
                           and ticket["recruit"].get("source") in pe_recruit_sources()
                           else None))
+        from . import review_handoff
+        if review_handoff.dispatched(ticket):
+            from .work_item import exact
+            review_handoff.recheck(req, _gh_json, lambda item: exact(_tracker(a), item))
+            pr_recruit = {"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
         if pr_recruit is not None:
             # A Chaski PR-event job (fh6 attribution ruling): the record names
             # requester chaski, its condition and the triggering event id. The
@@ -12743,6 +12753,40 @@ def _board_listed(root, rows, asked_at, log, *, tracker=None) -> None:
         log(f"queue priorities NOT followed ({type(error).__name__}: {str(error)[:160]})")
 
 
+def _drain_review_handoffs(a, policy) -> None:
+    """Queue the reviews that finished task jobs asked for (review_handoff).
+
+    Before the tickets are claimed, so the slot a job just freed can take its
+    review. Never fails the drain: an undecided handoff waits on its record."""
+    from . import ephemeral as eph, pr_events as pe, review_handoff
+    from .recruit import REQUESTER
+    from .work_item import exact
+
+    def enqueue(ev, rec):
+        ns = _parse_args(["--root", str(a.root), "agent", "spawn", *pe.argv(ev)])
+        ns.root, ns.registry, ns.repo = a.root, getattr(a, "registry", None), getattr(a, "repo", None)
+        ns._automatic_pr = True
+        req = eph.Request(job="review", item=ev["item"], repo=ev["repo"], pr=ev["pr"], head=ev["head"],
+                          track=ns.track, checkout=rec.get("worktree_of"), request_id=ev["event_id"],
+                          recruit=dict(review_handoff.RECRUIT))
+        # The pool's requester: it launches on the administrator's standing authority.
+        _spawn_enqueue(ns, req, policy, REQUESTER, "its held draft was published")
+
+    try:
+        pool = eph.pool_state(a.root)
+        for line in review_handoff.drain(
+                a.root, gh=_gh_json, item_of=lambda item: exact(_tracker(a), item), enqueue=enqueue,
+                tell=lambda ev, outcome, text: _drain_event_raise(
+                    a, ev, f"review-handoff-{outcome}", text, f"review-handoff:{ev['event_id']}"),
+                # Paused still takes work into the queue; draining and off take none.
+                hold=(eph.pool_refusal(pool) if pool["draining"] else
+                      "the pool is off" if policy.max_agents <= 0 else ""),
+                now=time.time()):
+            print(f"  review handoff: {line}", file=sys.stderr)
+    except Exception as error:  # noqa: BLE001 - a review request never stops the queue
+        print(f"  review handoff: UNKNOWN ({type(error).__name__}); nothing queued", file=sys.stderr)
+
+
 def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     """Drain the queue; if the host holds what is left, leave a waiter behind.
 
@@ -12780,6 +12824,8 @@ def _spawn_drain_pass(a, policy, *, startup, alert_readers=None) -> int:
                 if ticket.get("job") == "merge":
                     eph.drop(a.root, ticket["id"], "merge jobs retired; forge auto-merge owns CI wait", time.time())
         _sweep_alert_tickets(a)
+        if not host_error:
+            _drain_review_handoffs(a, policy)
     if a.dry_run:
         holders = eph.slot_holders(eph.live(a.root))
         free = max(0, policy.max_agents - len(holders))

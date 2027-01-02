@@ -535,7 +535,7 @@ def needs_decision(rec, recorded):
     return (rec["result"]["verdict"] == "request-changes"
             or rec.get("review_capped") or rec.get("lifecycle_refusal")
             or (landing is not None and (not isinstance(landing, dict)
-                                         or landing.get("state") in ("unproved", "elsewhere")))
+                                         or landing.get("state") in ("unproved", "elsewhere", "held")))
             or not recorded or bool(authorship_failure(rec)))
 
 
