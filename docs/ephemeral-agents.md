@@ -6710,8 +6710,9 @@ They stay in the report and are never filed. Only blockers go into the repair
 prompt. Reviewers open no items. A format refusal saves nothing. Correct the
 errors and send the report again. Older jobs retain their original report format.
 
-Only the two explicit low-risk tags opt in to filing. Direct reviews keep
-follow-ups in the private report for manual handling.
+Only the two explicit low-risk tags opt in to filing. The source item of the
+review must exist on the board. Otherwise nothing is filed and the follow-ups
+stay in the private report for manual handling.
 
 After a review has ended, the controller files each distinct tagged
 finding as an independent, unassigned Seeds task in Later. It records the
