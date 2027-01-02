@@ -2076,7 +2076,8 @@ class LeadStallAlerter:
         if verdict is not None and verdict.excludes(ag, self._catalog):
             store.pop(ag.name, None)
             return False
-        mine = _assigned_to(ag.name, ready)
+        mine = _assigned_to(ag.name, ready,
+                            log=lambda msg: self._log(f"lead-stalled: {msg}"))
         if mine and verdict is not None:
             from .feed_check import admitted_haul
             mine = admitted_haul(

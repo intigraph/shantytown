@@ -5,6 +5,7 @@ from shantytown import seeds_inbox as si, seeds_plate as sp
 from shantytown.sd import SdTracker, StoreProof
 from shantytown.inbox import TrackerInbox
 from shantytown.answer import PartialAnswer
+from sparql_once import ask
 
 G = 'https://example.test/project/inbox'
 PROOF = StoreProof('--quipu', None, 'https://example.test', 'demo', G)
@@ -28,7 +29,7 @@ def wire(monkeypatch):
     data, calls = Dataset(), []
     def query(proof, text, timeout):
         calls.append(text)
-        result = data.query(text)
+        result = ask(data, text)
         rows = [{str(k): v.toPython() if isinstance(v, Literal) else str(v)
                  for k, v in row.asdict().items()} for row in result]
         return {'rows': rows, 'count': len(rows), 'truncated': False}

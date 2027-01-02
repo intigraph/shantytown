@@ -81,13 +81,13 @@ def yields_slot(root, ticket, policy, skip, now, *, host_hold=False, disk_hold=F
     from . import host_admission
     from .investigate_alert import alert_ticket
     jobs = eph.records(root)
-    others = [t for t in eph.tickets(root) if t["id"] not in skip
+    others = [t for t in eph.drain_candidates(root) if t["id"] not in skip
               and t["id"] != ticket["id"] and not alert_ticket(t)
               and (not host_hold or host_admission.overridden(t))
               and (not disk_hold or eph.reclaims(t))]
     reserved = [t for t in eph.starting(root, jobs, now) if t["id"] != ticket["id"]]
     ready = eph.claimable([dict(ticket, state=eph.QUEUED), *others],
-                          eph.live_jobs(jobs), reserved, now, **eph.routing(policy))
+                          eph.live_jobs(jobs), reserved, now, **eph.queue_routing(root, policy))
     return not ready or ready[0]["id"] != ticket["id"]
 
 
@@ -125,7 +125,7 @@ def follow(root, rows: dict, at: float, now: float, *, wanted=()) -> list[dict]:
     number. Returns the tickets that may start now and could not before: they became P0,
     or their item stopped waiting."""
     freed = []
-    for t in eph.tickets(root):
+    for t in eph.drain_candidates(root):
         if t.get("state") != eph.QUEUED or at < (t.get("item_priority_at") or 0):
             continue            # launching already, or this listing is older than what it knows
         source = _source(t)
@@ -188,7 +188,7 @@ def listed(root, rows, at: float, *, now: float | None = None) -> list[dict]:
             return []
         items = {str(r["id"]): r for r in rows if isinstance(r, dict) and r.get("id")}
         freed = _accept(root, state, items, at, now)
-        return freed + [t for t in eph.tickets(root) if t.get("state") == eph.QUEUED
+        return freed + [t for t in eph.drain_candidates(root) if t.get("state") == eph.QUEUED
                         and t.get("waits_on") and t["waits_on"]["until"] <= now]
 
 
@@ -205,7 +205,7 @@ def _slot_free(root, policy, waiting: list[dict], now: float) -> bool:
     asked = [{**t, "priority": 0, "waits_on": None} for t in waiting
              if (t.get("not_before") or 0) <= now]
     return bool(eph.route(asked, [*eph.live_jobs(jobs), *eph.starting(root, jobs, now)],
-                          **eph.routing(policy)))
+                          **eph.queue_routing(root, policy)))
 
 
 def refresh(root, policy, read, *, now: float | None = None) -> bool:
@@ -220,7 +220,7 @@ def refresh(root, policy, read, *, now: float | None = None) -> bool:
         last = max(state.get("tried_at") or 0, state.get("read_at") or 0)
         if last and now - last < READ_EVERY_S:
             return False
-        waiting = [t for t in eph.tickets(root)
+        waiting = [t for t in eph.drain_candidates(root)
                    if t.get("state") == eph.QUEUED and not alert_ticket(t)]
         if not waiting or not _slot_free(root, policy, waiting, now):
             return False

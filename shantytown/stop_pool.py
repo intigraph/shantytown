@@ -167,7 +167,7 @@ def _queue(root, jobs, policy, now, *, successors=False):
 
     eph.release_usage_holds(candidates, jobs, now)  # only the drain writes these changes
     no_account = _account_waits(candidates, jobs)
-    routes = eph.routing(policy)
+    routes = eph.queue_routing(root, policy)
     routes["harness_caps"].update(dict.fromkeys(no_account, 0))
     # A successor must fit once holders turn over, even at a full pool.
     running = [] if successors else eph.live_jobs(jobs)
@@ -223,7 +223,7 @@ def read(root, cfg, error, *, now=None, owner=None) -> Pool | None:
         # Individually eligible tickets can compete for the same harness or
         # job limit. Replay the drain so each launch uses its actual lane.
         running.extend(starting)
-        routes = eph.routing(policy)
+        routes = eph.queue_routing(root, policy)
         routes["harness_caps"].update(dict.fromkeys(no_account, 0))
         plan = eph.drain_plan(ready, running, now=now, **routes)
         running.extend(plan)
@@ -266,7 +266,7 @@ def refill_line(root, cfg, now) -> Refill | None:
         eph._listed(directory, lambda name: False)
     jobs = eph.records(root, strict=True)
     _, starting, eligible, _, blocked = _queue(root, jobs, policy, now, successors=True)
-    routes = eph.routing(policy)
+    routes = eph.queue_routing(root, policy)
     routes["harness_caps"].update(dict.fromkeys(blocked, 0))
     running = [*eph.slot_holders(eph.live_jobs(jobs)), *starting]
     # Charge immediate starts only once. The rest are successive launches,
