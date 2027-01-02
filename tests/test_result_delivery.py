@@ -153,13 +153,13 @@ def board(monkeypatch):
     made = Board()
     made.put("it-1")
     monkeypatch.setattr(cli, "_tracker", lambda a, default="files": made)
-    monkeypatch.setattr(rd, "WRITE_GRACE_S", 0)
-    monkeypatch.setattr(rd, "CLAIM_LAG_S", 0, raising=False)
+    real = {name: getattr(rd, name) for name in ("WRITE_GRACE_S", "CLAIM_LAG_S")}
+    for name in real:
+        monkeypatch.setattr(rd, name, 0)
     clock = SimpleNamespace(time=made.clock, monotonic=made.clock)
     monkeypatch.setattr(rd, "time", clock)
     monkeypatch.setattr(job_evidence, "time", clock)
-    made.grace = lambda: (monkeypatch.setattr(rd, "WRITE_GRACE_S", 300),
-                          monkeypatch.setattr(rd, "CLAIM_LAG_S", 120, raising=False))
+    made.grace = lambda: [monkeypatch.setattr(rd, name, value) for name, value in real.items()]
     return made
 
 
