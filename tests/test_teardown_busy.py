@@ -17,7 +17,10 @@ import pytest
 
 from shantytown import cli, config
 from shantytown import ephemeral as eph
+from shantytown.files import FilesTracker
 from shantytown.tmux import NullPanes
+
+from test_result_delivery import board  # noqa: F401
 
 NOW = 1_800_000_000.0
 BUSY, OTHER = "eph-task-00000a", "eph-task-00000b"
@@ -356,10 +359,19 @@ def finished(monkeypatch):
     return names
 
 
+@pytest.fixture
+def items(tmp_path):
+    """The items of these jobs, on the board of this root. A job's result goes to its item,
+    and a pass that cannot read the item says so."""
+    tracker = FilesTracker(tmp_path / "items")
+    for name in (BEFORE, BUSY, OTHER):
+        tracker.update(f"it-{name[-1]}", title="work", status="open")
+
+
 @pytest.mark.parametrize("kind", UNSAFE)
 @pytest.mark.parametrize("state", [eph.ENDING, eph.LIVE])
 def test_an_unsafe_lock_file_fails_its_own_job_and_not_the_pass(
-        tmp_path, quiet, finished, capsys, state, kind):
+        tmp_path, quiet, finished, items, capsys, state, kind):
     """It is no busy teardown: that would be deferred for ever and reported as fine."""
     _job(tmp_path, BEFORE, state=eph.LIVE)
     _job(tmp_path, BUSY, state=state)
@@ -383,6 +395,57 @@ def test_an_unsafe_lock_file_fails_its_own_job_and_not_the_pass(
         assert cli._spawn_reap(_args(tmp_path), quiet=True) == cli.OK
     assert finished == [BEFORE, OTHER, BUSY]
     assert eph.read(tmp_path, BUSY)["state"] == eph.DONE
+
+
+@pytest.mark.parametrize("cleared_first", ["lock", "board"])
+@pytest.mark.parametrize("away", ["one item", "whole board"])
+@pytest.mark.parametrize("state", [eph.ENDING, eph.LIVE])
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_an_unsafe_lock_and_an_unproven_result_are_each_named_in_one_pass(
+        tmp_path, quiet, finished, board, capsys, kind, state, away, cleared_first):  # noqa: F811
+    """One is about the cleanup and one about the board. Repairing either must leave the other visible."""
+    jobs = [_job(tmp_path, BEFORE, state=eph.LIVE), _job(tmp_path, BUSY, state=state),
+            _job(tmp_path, OTHER, state=eph.LIVE)]
+    for rec in jobs:
+        board.put(rec["item"])
+    lock, now = _unsafe_lock(tmp_path, kind)
+    before = now()
+    hidden = board.rows.pop("it-b") if away == "one item" else None
+    board.away = away == "whole board"
+    # A job listed here as ENDING ended under a version that asked for no delivery.
+    asked = [BEFORE, OTHER] + [BUSY] * (state == eph.LIVE)
+
+    def reap():
+        code = cli._spawn_reap(_args(tmp_path), quiet=True)
+        lines = capsys.readouterr().err.splitlines()
+        named = {what: sorted(name for line in lines if what in line for name in (BEFORE, BUSY, OTHER)
+                              if name in line) for what in ("lane retained", "result not proven")}
+        assert not any("lane retained" in line and "result not proven" in line for line in lines)
+        return code, named["lane retained"], named["result not proven"]
+
+    unproven = sorted(asked) if board.away else [OTHER]
+    for _pass in range(2):
+        assert reap() == (cli.CANNOT_TELL, [BUSY], unproven)
+        assert finished == [BEFORE, OTHER] and now() == before
+        assert eph.read(tmp_path, BUSY)["state"] == eph.ENDING
+
+    def clear_lock():
+        lock.rmdir() if kind == "directory" else lock.unlink()
+
+    def answer():
+        board.away = False
+        board.rows.update({"it-b": hidden} if hidden else {})
+    first, second = (clear_lock, answer) if cleared_first == "lock" else (answer, clear_lock)
+    first()
+    assert reap() == (cli.CANNOT_TELL, *(([], unproven) if cleared_first == "lock" else ([BUSY], [])))
+    second()
+    for _pass in range(2):
+        assert reap() == (cli.OK, [], [])
+    assert finished == [BEFORE, OTHER, BUSY]
+    assert sorted(child["parent"] for child in board.evidence()) == sorted(f"it-{name[-1]}" for name in asked)
+    for name in asked:
+        assert len(board.told(f"it-{name[-1]}")) == 1
+        assert eph.read(tmp_path, name)["report_evidence"]["state"] == "posted"
 
 
 @pytest.mark.parametrize("kind", UNSAFE)
