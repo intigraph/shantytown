@@ -3266,6 +3266,7 @@ Measurement leaves the contents untouched.
 
 Claude Code gives each session a folder
 `/tmp/claude-<uid>/s/<12 digits>/`, separate from the TMPDIR that st makes for a job.
+(A Claude job placed on another disk has it there instead; see `scratch_parent`.)
 `[ephemeral] scratch_reap` (default `"off"`) decides what happens to it once the
 job has ended; `"list"` only reports, `"remove"` deletes. The tend reap pass does it,
 at most 8 folders and about a minute per pass.
@@ -3577,9 +3578,9 @@ queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays q
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once
-scratch_parent = ""
-scratch_jobs = 0
-scratch_min_free_gb = 0
+scratch_parent = ""         # private folder on another disk for jobs' temporary files; "" = off
+scratch_jobs = 0            # how many live jobs may use it, or "all"; 0 = off
+scratch_min_free_gb = 0     # free GiB it must have at launch, else the job uses /tmp
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 part_label = ""             # label for an item whose job ended with `part`, so a merge leaves it open; "" = off
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
@@ -5747,8 +5748,8 @@ and teardown removes it even when the worktree is retained. Uncertain cleanup
 preserves the directory and records that result. The worktree scratch is excluded
 from the clean-tree check.
 
-For attended Codex source jobs, set `[ephemeral] scratch_parent` to an existing
-absolute directory owned by the controller user with mode 0700. Use letters,
+For attended Codex source jobs and attended Claude jobs, set `[ephemeral]
+scratch_parent` to an existing absolute directory owned by the controller user with mode 0700. Use letters,
 digits, underscores, dots, hyphens and slashes only, with no symlinks.
 Set `scratch_jobs` to a positive integer for a concurrent trial or `"all"`.
 An empty parent or a count of zero or `""` disables placement. Launching and
@@ -5758,7 +5759,7 @@ Disabled placement adds no scratch fields to the job record. When enabled,
 the record gives the selected `scratch_tmpdir`. A full allocation, unsafe
 path or creation failure also logs and records `scratch_fallback`.
 
-Only the private job subdirectory becomes an additional writable root.
+Only the private job subdirectory becomes an additional writable root of a Codex job.
 Queued tasks use the same placement policy when the pool admits them.
 Launch checks the sandbox arguments against the job record. If the record
 write fails, the controller rolls back only the empty directory it created.
@@ -5771,7 +5772,39 @@ following symlinks. The record reports `removed` after verifying absence,
 `none` for an already absent directory, or `kept` with the reason.
 Runtime sockets keep the short path below. Tools creating their own sockets in
 `TMPDIR` still need a short parent to fit the Unix socket limit.
-Claude scratch and standing sessions are unchanged.
+Standing sessions are unchanged.
+
+**Claude jobs on the other disk.** The same three settings, the same limit and the
+same checks apply; Codex and Claude jobs share the count. A placed Claude job starts
+with `TMPDIR` and `CLAUDE_CODE_TMPDIR` both naming its private folder
+`<scratch_parent>/stj-<16 hex digits>`, so `mktemp` and Claude Code's own
+`claude-<uid>/` tree (the scratchpad and task output) land there. Measured with Claude Code
+2.1.358: that tree follows `CLAUDE_CODE_TMPDIR`, which wins over `TMPDIR`. The test temp
+root `PYTEST_DEBUG_TEMPROOT` stays in the short folder in `/tmp`.
+
+- Without a place, the job starts as it does with placement off, and its record gives
+  the reason in `scratch_fallback`. It has no `scratch_tmpdir`, because it writes
+  straight to `/tmp`.
+- Two kinds always stay in `/tmp`: a job under its own UID, which every unattended job
+  is, because the controller cannot give another user a private folder; and an apply,
+  because it can outlive its pane.
+- Launch refuses if the folder is no longer the reserved one.
+- At the end of the job, st first records `scratch_bytes`: what the job's temporary
+  folders occupy, or `"unknown"` if that takes more than five seconds. A job that fell
+  back to `/tmp` gets the number too, except one under its own UID.
+- Teardown then removes the folder when the verdict is `done`, `approve` or
+  `request-changes`, or when the job never received its prompt. The folder of any other
+  job is evidence for two days. It also stays while a session is live, a process uses it,
+  the job result names it, a mount is inside, or it holds git work that exists nowhere
+  else. `scratch_teardown` gives the reason, and the tend reap pass looks again.
+- `scratch_reap` does not apply here. It governs the folders in `/tmp`, which st did not
+  make; the placed folder is st's own. Folders under `scratch_parent` that no job record
+  names are never touched.
+- A kept folder no longer counts toward `scratch_jobs`. `scratch_min_free_gb` is what
+  stops new jobs from filling the disk beside it.
+
+To roll back, empty `scratch_parent` or set `scratch_jobs = 0`. Running jobs keep their
+folder, and teardown still removes it, because it reads the record and not the setting.
 
 `scripts/clean-job-tmpdirs.py --root <st root>` counts leftover directories, such as
 those from test runs before the suite cleaned up after itself. `--apply` removes them.

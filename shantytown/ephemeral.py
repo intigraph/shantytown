@@ -3383,6 +3383,8 @@ def _drain_environment(root, source=None) -> dict | None:
                 # Legacy jobs have no controller snapshot. Keep tickets queued
                 # for the existing controller drain; never guess a bus address.
                 return None
+        from .job_tmp import without_claude_env
+        env = without_claude_env(env, rec)
     env.pop("SHANTY_AGENT", None)
     from .read_only_job import without_no_push
     return without_no_push(env)
@@ -8160,10 +8162,13 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
         out = _teardown_trees(root, name, rec, git=git)
     # Workspace stashes preserve source, not unrelated database/test scratch.
     # The job has ended; TMPDIR retains its own identity checks and receipt.
+    from . import job_scratch, job_tmp
     with _part("scratch"):
+        job_scratch.measure_end(root, rec)
         out['tmpdir_teardown'] = remove_job_tmpdir(rec, root)
-        if rec.get("scratch_identity"):
-            from . import job_tmp
+        if job_tmp.claude_folder(rec):
+            out["scratch_teardown"] = job_scratch.end(root, rec)
+        elif rec.get("scratch_identity"):
             out["scratch_teardown"] = job_tmp.remove(rec, root)
     # Exact external owner declarations also apply to scratch-only jobs.
     from . import event_cleanup
@@ -8694,10 +8699,16 @@ def detached_teardown(root, name: str, delay: float = 2.0) -> None:
     It starts outside the checkout: a teardown whose working directory is the
     tree it removes holds that tree itself, and every normally ended job's own
     pass kept it as "worktree in use or process state unknown" (2026-12-25)."""
+    from .job_tmp import without_claude_env
+    try:
+        rec = read(root, name)
+    except _RECORD_ERRORS:
+        rec = None      # the teardown itself reports an unreadable record
     subprocess.Popen([sys.executable, "-P", "-m", "shantytown.ephemeral", "teardown",
                       "--root", str(Path(root).absolute()), "--delay", str(delay), name],
                      cwd=os.path.abspath(os.sep), start_new_session=True, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     env=without_claude_env(os.environ, rec))
 
 
 # --- the reaper (code-side, run by `st fleet tend`) ---------------------------

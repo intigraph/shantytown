@@ -1,4 +1,9 @@
-"""Optional second disk for Codex tool shells. Runtime sockets keep their short path."""
+"""Optional second disk for a job's temporary files. Runtime sockets keep their short path.
+
+Codex gets it as the TMPDIR of its tool shells, Claude Code for its whole process
+(`claude_env`). Removing a Claude job's folder is `job_scratch.end`: it also holds the
+session's scratchpad, which can be evidence or unfinished work.
+"""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
@@ -35,13 +40,26 @@ def _identity(fd, name):
     return [info.st_dev, info.st_ino]
 
 
+def _unplaced(rec, short):
+    """Name the folder the job uses without placement. A Claude job has none of its
+    own: it writes straight to /tmp, and a path here would claim otherwise."""
+    if rec.get("harness") == "claude":
+        rec.pop("scratch_tmpdir", None)
+    else:
+        rec["scratch_tmpdir"] = str(short)
+
+
+def enabled(policy) -> bool:
+    return bool(policy.scratch_parent and policy.scratch_jobs)
+
+
 def reserve(root, rec, policy):
     """Choose and persist placement under the caller's admission lock."""
-    if not policy.scratch_parent or not policy.scratch_jobs:
+    if not enabled(policy):
         eph.write(root, rec)
         return
     short = eph.job_tmpdir(rec)
-    rec["scratch_tmpdir"] = str(short)
+    _unplaced(rec, short)
     rollback = None
     with ExitStack() as stack:
         try:
@@ -49,7 +67,8 @@ def reserve(root, rec, policy):
         except (OSError, ValueError, RuntimeError) as error:
             stack.close()
             rec["scratch_fallback"] = str(error)
-            print(f"{rec['name']}: using {short} for TMPDIR: {error}", file=sys.stderr)
+            usual = short if "scratch_tmpdir" in rec else eph.JOB_TMP_PARENT
+            print(f"{rec['name']}: using {usual} for TMPDIR: {error}", file=sys.stderr)
         try:
             eph.write(root, rec)
         except BaseException:
@@ -58,7 +77,7 @@ def reserve(root, rec, policy):
             if rollback is not None:
                 published = eph.read(root, rec["name"]) == rec
                 rec.pop("scratch_identity")
-                rec["scratch_tmpdir"] = str(short)
+                _unplaced(rec, short)
                 if published:
                     eph.write(root, rec)
             raise
@@ -176,6 +195,56 @@ def remove(rec, root=None):
             return "kept (TMPDIR still exists)"
     except (OSError, ValueError, RuntimeError) as error:
         return f"kept (TMPDIR: {error})"
+
+
+def unplaceable(rec) -> str:
+    """Why a Claude job of this kind stays in /tmp whatever the limits say, or ""."""
+    if rec.get("uid_binding"):
+        # Every unattended job is one. Only a privileged step could give another user a
+        # private folder here, and the operator stages that job's environment beforehand.
+        return "the job runs under its own UID"
+    if rec.get("job") == "apply":
+        return "an apply can outlive its pane"
+    return ""
+
+
+def claude_folder(rec) -> Path | None:
+    """The folder reserved for a Claude job, from its record; None for any other job."""
+    if (rec or {}).get("harness") != "claude" or not rec.get("scratch_identity"):
+        return None
+    return Path(rec["scratch_tmpdir"])
+
+
+#: TMPDIR reaches everything the job starts. CLAUDE_CODE_TMPDIR is where Claude Code puts
+#: `claude-<uid>/`, with its scratchpad and task output. Measured with 2.1.358: without it
+#: that folder follows TMPDIR, and with both it wins. Name both, so that neither an
+#: inherited value nor a change of that order splits one job over two disks.
+CLAUDE_KEYS = ("TMPDIR", "CLAUDE_CODE_TMPDIR")
+
+
+def claude_env(rec) -> dict:
+    """Launch environment of a placed Claude job; {} leaves the launch as it always was."""
+    path = claude_folder(rec)
+    if path is None:
+        return {}
+    try:
+        with _parent(path.parent) as fd:
+            if path.name != eph.job_tmpdir(rec).name or _identity(fd, path.name) != rec["scratch_identity"]:
+                raise ValueError("scratch directory replaced")
+    except (OSError, ValueError, RuntimeError) as error:
+        raise eph.Refused(f"job scratch folder {path} is not the reserved one ({error}); "
+                          "refusing to launch") from None
+    return dict.fromkeys(CLAUDE_KEYS, str(path))
+
+
+def without_claude_env(env, rec) -> dict:
+    """`env` for a process that outlives the job whose shell starts it.
+
+    The teardown and the drain it runs are started from inside the job. With the job's
+    TMPDIR they would hand a removed folder to `mktemp` and to the next job's launch."""
+    path = claude_folder(rec)
+    return {key: value for key, value in env.items()
+            if path is None or key not in CLAUDE_KEYS or value != str(path)}
 
 
 def sandbox_arg(arg, args, rec):

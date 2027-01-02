@@ -620,6 +620,9 @@ class ClaudeHarness:
         if job:
             root_env += "".join(f"{key}={shlex.quote(value)} "
                                 for key, value in ephemeral.job_uv_cache_env(root, job).items())
+            from .job_tmp import claude_env as scratch_env
+            root_env += "".join(f"{key}={shlex.quote(value)} "
+                                for key, value in scratch_env(job).items())
         # Carry the same declared actor for Seeds and the legacy tracker.
         # This is attribution, not an authenticated signing identity.
         # BEADS_ACTOR is WHO the tracker records for a create/close/reassign

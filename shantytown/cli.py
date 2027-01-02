@@ -9380,6 +9380,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
             rec["codex_sandbox"] = str(sandbox) if sandbox else None
+        elif rec.get("harness") == "claude":
+            from . import job_tmp
+            if job_tmp.enabled(policy):
+                if why := job_tmp.unplaceable(rec):
+                    rec["scratch_fallback"] = why
+                else:
+                    save_launch(choose_scratch=True)
         # What the trust guard compares against (aegis-e579): the exact base
         # commit the worktree was cut from, and the settings st just wrote.
         rec.setdefault("kit_settings_sha256", None)
