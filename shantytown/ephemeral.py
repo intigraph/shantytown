@@ -8983,13 +8983,17 @@ def _settings_candidates(root) -> list[dict]:
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None, orphan_budget_s=None, rejection_over=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None, rejection_over=None,
+         problems=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL.
+
+    `problems`, when given, receives each job whose state stayed UNKNOWN; without
+    it those lines are returned with the others.
 
     `rejection_over` goes to archive_pass."""
     if not dry_run:
@@ -9077,48 +9081,55 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                     return None
             return end(rec["name"], verdict, cause) is not False
 
-    for path, rec, error in list(_hot_records(root, False)):
-        if error is not None or not isinstance(rec, dict):
-            continue
-        name = path.stem
+    unknown = out if problems is None else problems
+
+    def visit(name, rec):
         # Jobs are ended by name here. A file with another job's name and a
         # passed deadline ended that job, whose own record was in order.
         if not _named(rec, name):
             out.append(f"{name}: job record names another job; nothing was stopped or removed")
-            continue
+            return
         if rec.get("state") == DONE and not finalized(rec):
             out.append(f"{name}: final terminal verification pending")
             if not dry_run:
                 settle(rec, None, None)
-            continue
+            return
         if rec.get("state") not in (LAUNCHING, LIVE, ENDING):
-            continue
-        if not dry_run and rec['state'] in (LIVE, LAUNCHING):
-            from .publication_receipt import merge
+            return
+        if rec['state'] in (LIVE, LAUNCHING):
+            from .publication_receipt import Damaged, load, merge
             try:
-                if note := merge(root, name):
+                if dry_run:
+                    load(rec, name)
+                elif note := merge(root, name):
                     out.append(f'{name}: {note}')
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
+            except Damaged as error:
+                # Whether this job published is UNKNOWN. Ending it would settle
+                # that as "no", so it waits for its file or for a person's --stop.
+                unknown.append(f'{name}: publication UNKNOWN: {str(error)[:180]}; '
+                               'receipt file and slot retained')
+                return
+            except (*_RECORD_ERRORS, subprocess.SubprocessError) as error:
                 out.append(f'{name}: publication receipt retained: {str(error)[:180]}')
         if "terminal_release" in rec:
             from .terminal_release import released
             if not released(rec):
                 out.append(f"{name}: release record invalid; slot and evidence retained")
-            continue
+            return
         if rec["state"] == ENDING:
             # Teardown would wait for it here, and hold up every other job's reap.
             if left := report_wait(root, rec):
                 out.append(f"{name}: still reporting; teardown waits up to {left:.0f}s more")
-                continue
+                return
             if _pane_at_risk(root, name):
                 out.append(f"{name}: reporter separation unproven; teardown deferred")
-                continue
+                return
             settled = True if dry_run else settle(rec, None, None)
             if settled is not None:
                 out.append(f"{name}: finishing interrupted teardown")
             if settled is False:
                 out.append(f'{name}: termination unproven; retained')
-            continue
+            return
         launching = (rec["state"] == LAUNCHING
                      and now - rec.get("spawned_at", 0) < LAUNCH_GRACE_S)
         # Past the grace a job still LAUNCHING has no live spawner: the spawner
@@ -9140,7 +9151,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                     with lock(root):
                         current = read(root, name)
                         if not current or current["state"] != LIVE or current.get("result"):
-                            continue
+                            return
                         current["usage_limit"] = limit
                         write(root, current)
         if not cause and not launching and rec["state"] == LIVE and prompting is not None:
@@ -9155,15 +9166,26 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         if not cause and rec["state"] == LIVE and _idle(root, rec, now):
             cause = IDLE_CAUSE
         if not cause:
-            continue
+            return
         if not dry_run:
             settled = settle(rec, verdict, cause)
             if settled is None:
-                continue
+                return
             if not settled:
                 out.append(f'{name}: termination unproven; retained')
-                continue
+                return
         out.append(f"{name}: {cause} -> reported to {rec['administrator']}, torn down")
+
+    for path, rec, error in list(_hot_records(root, False)):
+        if error is not None or not isinstance(rec, dict):
+            continue
+        try:
+            visit(path.stem, rec)
+        except Exception as error:  # noqa: BLE001 - one job must not cost the others their ending
+            # One malformed receipt ended the whole pass here, and every job
+            # listed after it kept its slot past its deadline.
+            unknown.append(f"{path.stem}: state UNKNOWN ({type(error).__name__}: "
+                           f"{' '.join(str(error).split())[:180]}); left to a later pass")
     return out
 
 
