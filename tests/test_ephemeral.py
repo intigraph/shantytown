@@ -9798,7 +9798,7 @@ def deferred_ticket(request, store, monkeypatch):
     row.update(status="open", defer_until=None)
     assert _task(root, "it-2") == cli.OK
     first, = eph.live(root)
-    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-1", *getattr(request, "param", ())) == cli.OK
     row.update(later)
     tracker.get = lambda item: SimpleNamespace(**row)
     monkeypatch.setattr(cli, "_spawn_item_state", check)
@@ -9835,6 +9835,105 @@ def test_drain_keeps_a_ticket_whose_deferral_holds(deferred_ticket, changes, rea
     ticket, = eph.tickets(root)
     assert ticket["state"] == eph.QUEUED and reason in ticket["waits_on"]["why"]
     assert not writes and not launched and row["status"] == "deferred"
+
+
+# The queue passed over an open item with one of these labels, but an ended deferral
+# reopened the item and launched on it.
+QUEUE_HOLDS = ["#parked", "blocked", "Blocked", "blocked_external"]
+
+
+@pytest.mark.parametrize("label", QUEUE_HOLDS)
+@pytest.mark.parametrize("route", ["direct", "retry"])
+def test_ended_deferral_keeps_every_label_the_queue_honours(store, deferred_launch, capsys, label, route):
+    from shantytown.queue_priority import start_condition
+
+    root, _, launched = store
+    row, _, writes = deferred_launch
+    deferred = {k: row[k] for k in ("status", "defer_until")}
+    args = ["--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1"]
+    if route == "retry":
+        row.update(status="open", defer_until=None)
+        assert _task(root, "it-1") == cli.OK
+        args = ["--retry", eph.live(root)[0]["name"]]
+        launched.clear()
+    before = [r["name"] for r in eph.live(root)]
+    row.update(deferred, labels=[label], notes="scheduled work")
+    assert start_condition(dict(row, status="open"), time.time()) == f"label {label}"
+    capsys.readouterr()
+    assert _st(root, *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert f"hold {label}" in err and deferred["defer_until"] in err
+    assert not launched and not writes and row["status"] == "deferred"
+    assert [r["name"] for r in eph.live(root)] == before and not eph.tickets(root)
+
+
+@pytest.mark.parametrize("label", QUEUE_HOLDS)
+def test_drain_keeps_a_ticket_under_every_label_the_queue_honours(deferred_ticket, label):
+    root, row, _, writes, launched = deferred_ticket
+    row.update(labels=[label], notes="scheduled work")
+    assert _st(root, "--drain") == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["state"] == eph.QUEUED and f"hold {label}" in ticket["waits_on"]["why"]
+    assert not writes and not launched and row["status"] == "deferred"
+
+
+READ_ONLY = ("--harness", "claude", "--read-only", "--no-pr", "--summary", "Count the open findings.")
+
+
+@pytest.mark.parametrize("route", ["direct", "dry-run", "retry", "queue"])
+def test_read_only_job_starts_beside_an_ended_deferral(store, deferred_launch, route):
+    """It cannot reopen the item, and refusing it for that kept it from ever starting."""
+    root, _, launched = store
+    row, _, writes = deferred_launch
+    deferred = {k: row[k] for k in ("status", "defer_until")}
+    row["revision"] = None      # nothing is written, so no revision is needed
+    if route in ("retry", "queue"):
+        row.update(status="open", defer_until=None)
+        assert _task(root, "it-1" if route == "retry" else "it-2", *READ_ONLY) == cli.OK
+        first, = eph.live(root)
+        launched.clear()
+        row.update(deferred)
+    if route == "retry":
+        assert _st(root, "--retry", first["name"]) == cli.OK
+    else:
+        assert _task(root, "it-1", *READ_ONLY, *(["--dry-run"] if route == "dry-run" else [])) == cli.OK
+    if route == "queue":
+        assert len(eph.tickets(root)) == 1 and not launched
+        assert _st(root, "--stop", first["name"]) == cli.OK
+        assert _st(root, "--drain") == cli.OK
+    assert not writes and row["status"] == "deferred" and row["defer_until"] == deferred["defer_until"]
+    assert not eph.tickets(root)
+    if route == "dry-run":
+        assert not launched and not eph.live(root)
+        return
+    rec, = eph.live(root)
+    assert launched and rec["item"] == "it-1" and rec["read_only"]
+    assert rec["deferral"] == f"deferral ended at {row['defer_until']}"
+
+
+@pytest.mark.parametrize("deferred_ticket", [READ_ONLY], indirect=True)
+def test_drain_starts_a_read_only_ticket_without_a_write(deferred_ticket):
+    root, row, _, writes, launched = deferred_ticket
+    assert _st(root, "--drain") == cli.OK
+    rec, = eph.live(root)
+    assert rec["item"] == "it-1" and rec["read_only"] and launched and not eph.tickets(root)
+    assert not writes and row["status"] == "deferred"
+
+
+@pytest.mark.parametrize("changes,reason", [
+    (dict(defer_until="2099-01-02T00:00:00Z"), "waiting until"),
+    (dict(defer_until=None), "no time"),
+    (dict(labels=["#parked"]), "hold #parked"),
+    (dict(open_blockers=("it-2",)), "it-2"),
+    (dict(external_blockers=dict(status="unknown")), "holds unknown"),
+])
+def test_read_only_job_still_waits_for_what_holds(store, deferred_launch, capsys, changes, reason):
+    root, _, launched = store
+    row, _, writes = deferred_launch
+    row.update(changes)
+    assert _task(root, "it-1", *READ_ONLY) == cli.REFUSED
+    assert reason in capsys.readouterr().err
+    assert not launched and not writes and not eph.tickets(root)
 
 
 def test_drain_keeps_the_ticket_when_another_writer_wins(deferred_ticket, monkeypatch):

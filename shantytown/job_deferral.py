@@ -8,7 +8,7 @@ from .deferral_notes import MARKER_PREFIX, parse_provenance
 from .deferrals import _CONDITION, parse_condition
 from .ephemeral import Passing, Refused
 from .protocols import BLOCKER_KIND_LABELS
-from .recruit import _HOLD
+from .queue_priority import hold_label
 from .unblocked_events import HOLDING_LABEL, TOPIC_LABELS
 from .work_item import exact, refuse_open_admission, show_with_comments
 
@@ -48,9 +48,9 @@ def _clear(item, raw, tracker, now):
     if (kind and kind != parked) or is_ask(item) or getattr(item, "lane", None) == "icebox" or raw.get("hold"):
         raise ValueError(f"hold {kind or 'on item'}")
     labels = label_names(getattr(item, "labels", ()))
-    for label in labels - {parked}:
+    for label in sorted(labels - {parked}):
         name = label.casefold()
-        if (name == "do-not-merge" or _HOLD.search(name)
+        if (hold_label((label,)) or name == "do-not-merge"
                 or (HOLDING_LABEL.match(name) and name not in TOPIC_LABELS)):
             raise ValueError(f"hold {label}")
     refuse_open_admission(item)
@@ -114,18 +114,20 @@ def holding(item, tracker):
 
 
 def release(item, raw, tracker, *, dry_run, read_only, queued=False):
-    """Return the launch note. The caller refreshes its cached snapshot after a write."""
+    """Return the launch note. The caller refreshes its cached snapshot after a write.
+
+    A read-only job starts beside the ended deferral and leaves the item alone. Refusing
+    it for the write it may not make kept its ticket from ever starting."""
     until = getattr(item, "defer_until", None)
     prefix = f"{item.id} deferred until {until or '(no time)'}"
     try:
         fields = _ended(item, raw, tracker)
-        if read_only:
-            raise ValueError("read-only job cannot reopen item")
-        revision = getattr(item, "revision", None)
-        if type(revision) is not int or revision < 1:
-            raise ValueError("revision unknown")
-        if not dry_run:
-            tracker.update(item.id, status="open", defer_until="", if_revision=revision, **fields)
+        if not read_only:
+            revision = getattr(item, "revision", None)
+            if type(revision) is not int or revision < 1:
+                raise ValueError("revision unknown")
+            if not dry_run:
+                tracker.update(item.id, status="open", defer_until="", if_revision=revision, **fields)
     except Exception as error:
         # A timeout may have committed. Never retry against a newer revision. A queued
         # ticket keeps its place: its next check reads the item afresh.

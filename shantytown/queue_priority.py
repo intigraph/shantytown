@@ -98,20 +98,28 @@ def last_known(root, item: str) -> tuple[int | None, float]:
     return _level(items.get(item) or {}), at or 0.0
 
 
+def hold_label(labels) -> str:
+    """The first label that keeps an item from starting, or "". The one rule for it: an
+    ended deferral used its own list and reopened items that the queue passes over."""
+    from .recruit import _HOLD, _PARKED
+    for label in labels or ():
+        text = str(label).lower()
+        if _HOLD.search(text) or text in _PARKED or text.startswith(("parked:", "blocked")):
+            return str(label)
+    return ""
+
+
 def start_condition(row: dict, now: float) -> str:
     """What keeps the item from starting, however urgent it is, or "". Labels, status
     and dates only: a title that mentions waiting must not strand a queued job."""
     from .lost_starts import deferred
-    from .recruit import _HOLD, _PARKED
     status = str(row.get("status") or "").lower()
     if status == "blocked":
         return "status blocked"
     if deferred(row, now):
         return "deferred" + (f" until {row['defer_until']}" if row.get("defer_until") else "")
-    for label in row.get("labels") or ():
-        text = str(label).lower()
-        if _HOLD.search(text) or text in _PARKED or text.startswith(("parked:", "blocked")):
-            return f"label {label}"
+    if label := hold_label(row.get("labels")):
+        return f"label {label}"
     if blockers := tuple(row.get("open_blockers") or ()):
         return (BLOCKER + ", ".join(map(str, blockers[:5]))
                 + (f" (+{len(blockers) - 5} more)" if len(blockers) > 5 else ""))

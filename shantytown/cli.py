@@ -8687,7 +8687,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 a._deferral = job_deferral.release(
                     snapshot, shown[1] if shown else None, _spawn_reader(a),
                     dry_run=a.dry_run, read_only=read_only, queued=ticket is not None)
-                if not a.dry_run:
+                if not (a.dry_run or read_only):
                     # PR adoption and the job claim must use the reopened revision.
                     context = _spawn_item_context(a, req.item)
                     current = a._spawn_item_snapshot
